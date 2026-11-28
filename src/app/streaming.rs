@@ -575,7 +575,20 @@ impl Raku {
                 questions,
                 delivery,
             } => {
-                if self.accepts_turn_output(session_id) && !questions.is_empty() {
+                // A side chat's or subagent's panel has no question form, so a
+                // blocking question there would hang the child (and a task
+                // waiting on it) until stopped. Decline it at once; the child
+                // was told nobody can answer and proceeds on assumptions.
+                let child = self
+                    .state
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == session_id && session.is_child());
+                if child {
+                    if delivery.is_blocking() {
+                        runtime.driver.respond_user_input(request_id, Vec::new());
+                    }
+                } else if self.accepts_turn_output(session_id) && !questions.is_empty() {
                     let pending = PendingUserInput::new(request_id, questions, delivery);
                     if self.state.selected_session == Some(session_id) {
                         self.set_user_input_field(Some(pending.answer_field()), cx);

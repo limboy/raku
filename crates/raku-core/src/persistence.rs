@@ -778,6 +778,11 @@ fn search_session_messages(
                    FROM messages
                    INNER JOIN sessions ON sessions.id = messages.session_id
                   WHERE messages.streaming = 0
+                    -- Side chats and subagents are never listed as tasks;
+                    -- excluding them here keeps their copies of a task's
+                    -- text from using up the LIMIT.
+                    AND sessions.side_chat IS NULL
+                    AND sessions.subagent IS NULL
                     AND messages.role IN ('user', 'assistant')
                     AND instr(lower(messages.content), lower(?1)) > 0
              )
@@ -4034,6 +4039,53 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![user_match_id],
             "SQL wildcard characters are searched literally"
+        );
+
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn message_search_leaves_out_side_chats_and_subagents() {
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let project_id = state.projects[0].id;
+        let task_id = state.sessions[0].id;
+        state.sessions[0].begin_turn("Task needle");
+        state.sessions[0].finish_active_turn(crate::model::TurnStatus::Completed);
+
+        // Children carry newer copies of the same text; they must not use up
+        // the limit ahead of the task that is actually listed.
+        let mut side_chat = AgentSession::new(project_id, ProviderKind::Pi);
+        side_chat.side_chat = Some(crate::model::SideChatOrigin {
+            parent_session_id: task_id,
+            anchor: None,
+        });
+        side_chat.begin_turn("Side chat needle");
+        side_chat.finish_active_turn(crate::model::TurnStatus::Completed);
+        let mut subagent = AgentSession::new(project_id, ProviderKind::Pi);
+        subagent.subagent = Some(crate::model::SubagentOrigin {
+            parent_session_id: task_id,
+            call_id: None,
+            agent: "explore".into(),
+            description: "Find needle".into(),
+            read_only: true,
+            background: false,
+            delivered: true,
+        });
+        subagent.begin_turn("Subagent needle");
+        subagent.finish_active_turn(crate::model::TurnStatus::Completed);
+        state.sessions.push(side_chat);
+        state.sessions.push(subagent);
+        store.save(&mut state).unwrap();
+
+        let matches = store_in(&directory).session_message_search("needle".into(), 1)().unwrap();
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| matched.session_id)
+                .collect::<Vec<_>>(),
+            vec![task_id]
         );
 
         fs::remove_dir_all(directory).ok();

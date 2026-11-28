@@ -82,6 +82,26 @@ impl SubagentsState {
     }
 }
 
+/// The access mode a subagent launches with, and whether it runs under the
+/// read-only execution policy.
+///
+/// A child never gets wider access than its task. When the agent's provider
+/// cannot run under the task's access mode, the child is launched read-only
+/// rather than in whatever mode that provider supports: Pi supports only Full
+/// access, so falling back to its "narrowest" mode would widen a Supervised
+/// task's subagent to Full access.
+fn subagent_access(
+    agent_read_only: bool,
+    provider: ProviderKind,
+    parent_mode: RuntimeMode,
+) -> (RuntimeMode, bool) {
+    if !agent_read_only && provider.validate_access_mode(parent_mode).is_ok() {
+        (parent_mode, false)
+    } else {
+        (side_chat::side_chat_runtime_mode(provider), true)
+    }
+}
+
 /// The agent an agent-mention link names, if `target` is such a link.
 pub(super) fn agent_link_name(target: &str) -> Option<&str> {
     let name = target.strip_prefix(md::render::AGENT_LINK_PREFIX)?;
@@ -439,15 +459,9 @@ impl Raku {
                 .then(|| parent.reasoning_effort.clone())
                 .flatten()
         });
-        session.runtime_mode = if agent.read_only {
-            side_chat::side_chat_runtime_mode(provider)
-        } else if provider.validate_access_mode(parent.runtime_mode).is_ok() {
-            parent.runtime_mode
-        } else {
-            // The agent's provider cannot run under the task's access mode.
-            // Fall back to its narrowest supported one rather than a wider.
-            side_chat::side_chat_runtime_mode(provider)
-        };
+        let (runtime_mode, read_only) =
+            subagent_access(agent.read_only, provider, parent.runtime_mode);
+        session.runtime_mode = runtime_mode;
         let description = if description.is_empty() {
             agent.name.clone()
         } else {
@@ -459,7 +473,7 @@ impl Raku {
             call_id,
             agent: agent.name.clone(),
             description,
-            read_only: agent.read_only,
+            read_only,
             background: call.is_none(),
             delivered: false,
         });
@@ -946,6 +960,27 @@ pub(super) mod settings_page;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subagent_never_runs_wider_than_its_task() {
+        // Pi supports only Full access, so it cannot honour a Supervised task's
+        // mode and must run read-only instead of widening.
+        assert_eq!(
+            subagent_access(false, ProviderKind::Pi, RuntimeMode::Ask),
+            (side_chat::side_chat_runtime_mode(ProviderKind::Pi), true)
+        );
+        // A provider that supports the task's mode inherits it.
+        assert_eq!(
+            subagent_access(false, ProviderKind::Pi, RuntimeMode::FullAccess),
+            (RuntimeMode::FullAccess, false)
+        );
+        assert_eq!(
+            subagent_access(false, ProviderKind::Claude, RuntimeMode::AutoAcceptEdits),
+            (RuntimeMode::AutoAcceptEdits, false)
+        );
+        // A read-only agent stays read-only whatever the task allows.
+        assert!(subagent_access(true, ProviderKind::Claude, RuntimeMode::FullAccess).1);
+    }
 
     #[test]
     fn agent_links_name_only_a_valid_agent() {

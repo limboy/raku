@@ -170,6 +170,12 @@ tool, received the answer, and used it in its reply.
 | `explore` | The existing read-only launch policy (`DriverStartOptions::read_only`) | A cheap model chosen in **Settings → Subagents** |
 | `general` | The parent's access mode, never wider | The parent's provider and model |
 
+When the agent's provider cannot run under the task's access mode — Pi offers
+only Full access, so it cannot honour a Supervised task — the child launches
+read-only rather than in a mode its provider does support, which could be
+wider (`subagent_access` in [src/app/subagents.rs](../src/app/subagents.rs)).
+Its panel header shows the read-only badge.
+
 Access is deliberately coarse. Pi has no permission system, so an OpenCode
 style rule engine has nothing to enforce against; the launch-time tool
 allowlist is the real boundary on every provider.
