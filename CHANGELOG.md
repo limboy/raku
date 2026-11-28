@@ -16,6 +16,15 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.0.0] - 2026-11-29
+
+- Add group chat: put several models in one conversation, edit membership with notices in the transcript, and let members edit files or answer approvals from their owner
+- Add routines to group chat with auto-reply and speaker headers that show each reply's model
+- Keep group members read-only when you want, and checkpoint rounds that may edit
+- Keep subagents within their task's access and out of search
+- Finish Claude turns when only background processes or monitors remain
+- Enable side chat and subagents for Antigravity with a read-only sandbox
+
 ## [2.8.1] - 2026-11-28
 
 - Match Markdown file previews to the transcript's font and text-size settings
