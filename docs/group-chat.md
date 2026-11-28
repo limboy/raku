@@ -415,7 +415,7 @@ members, or hide the control.
 | Idle runtime sweep, title polling | Skip; there is no runtime |
 | Model and provider picker, context meter | Hide; they belong to members |
 | `/agent`, `@agent` delegation (`agent_slash_commands`, `launch_agent_command`) | Disable |
-| Routines ([routine_dialog.rs](../src/app/routine_dialog.rs)) | Disable in v1 |
+| Routines ([routine_dialog.rs](../src/app/routine_dialog.rs)) | Allow; picks a subagent runner, updates reach members in `group_delta` as `<group-notice>`, and optional auto-reply starts a read-only round |
 | Steer, follow-up queue | Queue only; drained at round settle |
 | Manual compaction, goals | Disable; members compact themselves |
 | Fork, rewind, Edit & resend, retry | Disable in v1 |

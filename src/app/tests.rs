@@ -199,6 +199,36 @@ fn remote_task_catalog_adds_web_tasks_without_replacing_hydrated_detail() {
 }
 
 #[test]
+fn remote_task_catalog_keeps_newer_local_routine_and_preparing_status() {
+    use crate::model::{RoutineSchedule, SessionRoutine};
+
+    let project_id = Uuid::new_v4();
+    let mut local = AgentSession::new(project_id, ProviderKind::Pi);
+    local.status = SessionStatus::Connecting;
+    local.updated_at = 200;
+    let mut routine = SessionRoutine::new(
+        "watch goog, let @general comment".into(),
+        RoutineSchedule::EveryMinutes { minutes: 60 },
+        200,
+    );
+    routine.auto_reply = true;
+    local.routine = Some(routine.clone());
+    let local_id = local.id;
+
+    let mut stale_remote = local.list_projection();
+    stale_remote.status = SessionStatus::Idle;
+    stale_remote.updated_at = 100;
+    stale_remote.routine = None;
+
+    let mut catalog = vec![local];
+    merge_remote_session_catalog(&mut catalog, vec![stale_remote], |id| id == local_id);
+
+    let merged = catalog.iter().find(|session| session.id == local_id).unwrap();
+    assert_eq!(merged.status, SessionStatus::Connecting);
+    assert_eq!(merged.routine, Some(routine));
+}
+
+#[test]
 fn composer_only_offers_stop_after_submission_preparation() {
     assert_eq!(
         composer_submit_action(SessionStatus::Idle.is_busy(), false),

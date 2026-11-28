@@ -998,9 +998,15 @@ pub struct SessionRoutine {
     pub schedule: RoutineSchedule,
     /// Name of the subagent definition whose provider, model, effort and
     /// instructions run each check. `None` runs on the task's own provider
-    /// and model. Checks stay read-only whatever the agent's access.
+    /// and model (or, for a group chat, its default member). Checks stay
+    /// read-only whatever the agent's access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
+    /// For a group chat: whether delivering a routine update also kicks off a
+    /// read-only group round so members react automatically. Ignored on
+    /// regular tasks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_reply: bool,
     pub created_at: u64,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1028,6 +1034,7 @@ impl SessionRoutine {
             prompt,
             schedule,
             runner: None,
+            auto_reply: false,
             created_at: now,
             updated_at: now,
             last_checked_at: None,

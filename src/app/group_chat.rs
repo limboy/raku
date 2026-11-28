@@ -17,7 +17,8 @@ use crate::model::{
 };
 use raku_protocol::group::{
     MAX_GROUP_MEMBERS, MAX_LIVE_GROUP_MEMBERS, format_group_delta,
-    format_group_instructions_update, group_delta, group_member_preamble,
+    format_group_instructions_update, format_group_routine_prompt, group_delta,
+    group_member_preamble,
 };
 
 pub(super) mod dialog;
@@ -52,6 +53,10 @@ struct ActiveRound {
     /// The baseline is still being captured. Members that may edit wait for
     /// it, an in-turn round waits entirely, and the round cannot settle.
     baseline_pending: bool,
+    /// Set when a routine update kicked off this round automatically. Holds
+    /// `(trigger_label, routine_prompt)` for each member's private transcript
+    /// and reaction cue, and forces every member read-only for the round.
+    routine_trigger: Option<(String, String)>,
 }
 
 impl ActiveRound {
@@ -267,6 +272,11 @@ impl GroupChatState {
     pub(super) fn has_work(&self) -> bool {
         !self.rounds.is_empty()
     }
+
+    /// Group sessions currently running an in-memory round.
+    pub(super) fn active_round_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.rounds.keys().copied()
+    }
 }
 
 /// A member's final reply, or why there is none.
@@ -352,48 +362,91 @@ impl Raku {
             .is_some_and(|selected| self.group_of_member(session_id) == Some(selected))
     }
 
-    /// "Provider · Model" for a live member row of the selected group, read
-    /// from the group's own roster so a row never scans other sessions.
+    /// "Provider · Model · Effort" for a live member row of the selected group,
+    /// read from the group's own roster so a row never scans other sessions.
     pub(super) fn group_member_detail(&self, member: Uuid) -> Option<SharedString> {
         let spec = self.selected_session()?.group_chat.as_ref()?;
         let member = spec.member(member)?;
         let provider = member.agent.provider?;
-        Some(self.format_group_speaker_detail(provider, member.agent.model.as_deref(), member.removed))
+        Some(self.format_group_speaker_detail(
+            provider,
+            member.agent.model.as_deref(),
+            member.agent.reasoning_effort.as_deref(),
+            member.removed,
+        ))
     }
 
-    /// "Provider · Model" for a settled reply: uses the provider and model
-    /// snapshotted on `speaker` when the reply settled so later Settings edits
-    /// don't rewrite past headers, falling back to the roster for older rows.
+    /// "Provider · Model · Effort" for a settled reply: uses the provider,
+    /// model, and effort snapshotted on `speaker` when the reply settled so
+    /// later Settings edits don't rewrite past headers, falling back to the
+    /// roster for older rows.
     pub(super) fn group_speaker_detail(&self, speaker: &MessageSpeaker) -> Option<SharedString> {
         let spec = self.selected_session()?.group_chat.as_ref()?;
         let member = spec.member(speaker.member_session_id);
-        let (provider, model) = match speaker.provider {
-            Some(provider) => (provider, speaker.model.as_deref()),
+        let (provider, model, reasoning_effort) = match speaker.provider {
+            Some(provider) => {
+                let fallback_effort = member
+                    .filter(|member| {
+                        member.agent.provider == Some(provider)
+                            && member.agent.model.as_deref() == speaker.model.as_deref()
+                    })
+                    .and_then(|member| member.agent.reasoning_effort.as_deref());
+                (
+                    provider,
+                    speaker.model.as_deref(),
+                    speaker.reasoning_effort.as_deref().or(fallback_effort),
+                )
+            }
             None => {
                 let agent = &member?.agent;
-                (agent.provider?, agent.model.as_deref())
+                (
+                    agent.provider?,
+                    agent.model.as_deref(),
+                    agent.reasoning_effort.as_deref(),
+                )
             }
         };
         let removed = member.is_some_and(|member| member.removed);
-        Some(self.format_group_speaker_detail(provider, model, removed))
+        Some(self.format_group_speaker_detail(provider, model, reasoning_effort, removed))
     }
 
     fn format_group_speaker_detail(
         &self,
         provider: ProviderKind,
         model: Option<&str>,
+        reasoning_effort: Option<&str>,
         removed: bool,
     ) -> SharedString {
+        let probe = self.provider_probe(provider);
         let model = model.or_else(|| {
-            self.provider_probe(provider)
+            probe
                 .and_then(ProviderProbe::preferred_model)
                 .map(|model| model.id.as_str())
+        });
+        let model_meta = model.and_then(|id| probe.and_then(|probe| probe.model(id)));
+        let effort_id = reasoning_effort
+            .filter(|effort| {
+                model_meta.is_none_or(|meta| {
+                    meta.reasoning_efforts.is_empty()
+                        || meta.reasoning_efforts.iter().any(|opt| opt.id == *effort)
+                })
+            })
+            .or_else(|| model_meta.and_then(|meta| meta.default_reasoning_effort.as_deref()));
+        let effort_label = effort_id.map(|effort| {
+            model_meta
+                .and_then(|meta| meta.reasoning_efforts.iter().find(|opt| opt.id == effort))
+                .map(|opt| opt.label.as_str())
+                .unwrap_or(effort)
         });
         let mut detail = format!(
             "{} · {}",
             provider.short_name(),
             self.model_display_name(provider, model)
         );
+        if let Some(effort) = effort_label {
+            detail.push_str(" · ");
+            detail.push_str(effort);
+        }
         // Its replies stay; the tag says why it no longer answers.
         if removed {
             detail.push_str(" · ");
@@ -566,6 +619,7 @@ impl Raku {
                 stopped: false,
                 checkpointed,
                 baseline_pending: baseline.is_some(),
+                routine_trigger: None,
             },
         );
         if let Some((turn_count, path)) = baseline {
@@ -574,6 +628,72 @@ impl Raku {
         self.advance_group_round(group_id, cx);
         self.save();
         cx.notify();
+    }
+
+    /// Start an automatic read-only group round in reaction to a routine
+    /// update that just landed in `group_id`. Uses the routine's prompt for
+    /// `@member` addressing (falling back to the group's default reply), and
+    /// forces every member read-only so unattended runs never edit files or
+    /// stall on approval prompts. Returns whether a round started.
+    pub(super) fn start_group_routine_round(
+        &mut self,
+        group_id: Uuid,
+        routine_prompt: &str,
+        trigger_label: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.group_chat.rounds.contains_key(&group_id) || self.ending_checkpoint_pending(group_id)
+        {
+            return false;
+        }
+        let Some(spec) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+            .and_then(|session| session.group_chat.clone())
+        else {
+            return false;
+        };
+        let addressed = spec.addressed_members(routine_prompt, &[]);
+        if addressed.is_empty() {
+            return false;
+        }
+        let previous_kinds = self.snapshot_selected_transcript_rows(group_id);
+        let turn_id = {
+            let Some(session) = self.state.session_mut(group_id) else {
+                return false;
+            };
+            let turn_id = session.begin_provider_turn();
+            if let Some(turn) = session.turns.last_mut() {
+                turn.provider_turn_started = true;
+            }
+            session.status = SessionStatus::Working;
+            session.updated_at = unix_time();
+            turn_id
+        };
+        self.group_chat.rounds.insert(
+            group_id,
+            ActiveRound {
+                turn_id,
+                waiting: addressed.into(),
+                live: Vec::new(),
+                started_after: HashMap::new(),
+                order: spec.reply_order,
+                attachments: Vec::new(),
+                stopped: false,
+                checkpointed: false,
+                baseline_pending: false,
+                routine_trigger: Some((trigger_label, routine_prompt.to_owned())),
+            },
+        );
+        if let Some(previous_kinds) = previous_kinds.as_deref() {
+            self.splice_transcript_rows_after_visibility_change(previous_kinds);
+        }
+        self.advance_group_round(group_id, cx);
+        self.save();
+        cx.notify();
+        true
     }
 
     /// Snapshot the workspace before a round's members may edit it, as a
@@ -760,6 +880,11 @@ impl Raku {
         let Some(origin) = member.group_member.as_ref() else {
             return;
         };
+        let routine_trigger = self
+            .group_chat
+            .rounds
+            .get(&group_id)
+            .and_then(|round| round.routine_trigger.clone());
         let delta = group_delta(&group.messages, member_id, origin.seen_through);
         let mut prompt = String::new();
         let send_preamble = member.turns.is_empty() || origin.needs_preamble;
@@ -771,19 +896,27 @@ impl Raku {
             }
         }
         prompt.push_str(&format_group_delta(&delta));
+        if let Some((_, routine_prompt)) = routine_trigger.as_ref() {
+            if !prompt.is_empty() && !prompt.ends_with('\n') {
+                prompt.push('\n');
+            }
+            prompt.push_str(&format_group_routine_prompt(routine_prompt));
+        }
         let newest = group
             .messages
             .iter()
             .rev()
             .find(|message| !message.streaming)
             .map(|message| message.id);
-        let display = group
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == MessageRole::User)
-            .map(|message| message.visible_content().to_owned())
-            .unwrap_or_default();
+        let display = routine_trigger.map(|(label, _)| label).unwrap_or_else(|| {
+            group
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == MessageRole::User)
+                .map(|message| message.visible_content().to_owned())
+                .unwrap_or_default()
+        });
         if let Some(member) = self.state.session_mut(member_id)
             && let Some(origin) = member.group_member.as_mut()
         {
@@ -916,6 +1049,20 @@ impl Raku {
                     .map(|model| model.id.clone())
             })
         });
+        let reasoning_effort = member.and_then(|session| {
+            session
+                .turns
+                .last()
+                .and_then(|turn| turn.reasoning_effort.clone())
+                .or_else(|| session.reasoning_effort.clone())
+                .or_else(|| {
+                    let model_id = model.as_deref()?;
+                    self.provider_probe(session.provider)?
+                        .model(model_id)?
+                        .default_reasoning_effort
+                        .clone()
+                })
+        });
         let reply = match member {
             None => Err((tr!("group.member_removed"), None)),
             Some(session) if session.turns.len() <= turns_before => {
@@ -934,6 +1081,7 @@ impl Raku {
         message.speaker = Some(MessageSpeaker {
             provider,
             model,
+            reasoning_effort,
             ..MessageSpeaker::member(member_id, name)
         });
         if let Some(group) = self.state.session_mut(group_id) {
@@ -1189,15 +1337,29 @@ impl Raku {
         }
     }
 
+    /// Whether `group_id` is currently running a routine-triggered round that
+    /// forces every member read-only.
+    fn group_round_is_read_only(&self, group_id: Uuid) -> bool {
+        self.group_chat
+            .rounds
+            .get(&group_id)
+            .is_some_and(|round| round.routine_trigger.is_some())
+    }
+
     /// The access mode `member` runs under and whether it is read-only:
     /// a read & write member takes the group's access when its provider can
-    /// run it, and is read-only otherwise.
-    fn member_access(group: &AgentSession, member: Uuid) -> Option<(RuntimeMode, bool)> {
+    /// run it, and is read-only otherwise. `force_read_only` overrides it for
+    /// unattended routine auto-reply rounds.
+    fn member_access(
+        group: &AgentSession,
+        member: Uuid,
+        force_read_only: bool,
+    ) -> Option<(RuntimeMode, bool)> {
         let spec = group.group_chat.as_ref()?;
         let member = spec.member(member)?;
         let provider = member.agent.provider?;
         Some(subagents::subagent_access(
-            spec.read_only || !member.writer,
+            force_read_only || spec.read_only || !member.writer,
             provider,
             group.runtime_mode,
         ))
@@ -1205,11 +1367,12 @@ impl Raku {
 
     /// Whether `member` would edit the workspace if it started now.
     fn member_is_writable(&self, group_id: Uuid, member: Uuid) -> bool {
+        let force_read_only = self.group_round_is_read_only(group_id);
         self.state
             .sessions
             .iter()
             .find(|session| session.id == group_id)
-            .and_then(|group| Self::member_access(group, member))
+            .and_then(|group| Self::member_access(group, member, force_read_only))
             .is_some_and(|(_, read_only)| !read_only)
     }
 
@@ -1322,7 +1485,8 @@ impl Raku {
         let Some(provider) = definition.agent.provider else {
             return;
         };
-        let Some((mode, read_only)) = Self::member_access(group, member_id) else {
+        let force_read_only = self.group_round_is_read_only(group_id);
+        let Some((mode, read_only)) = Self::member_access(group, member_id, force_read_only) else {
             return;
         };
         let busy = self.member_is_busy(member_id);
@@ -1726,24 +1890,42 @@ mod tests {
         });
 
         assert_eq!(
-            Raku::member_access(&group, ids[0]),
+            Raku::member_access(&group, ids[0], false),
             Some((RuntimeMode::Ask, false))
         );
         // Pi runs only Full access, so under Ask it reads instead of
         // running wider than the group allows.
-        assert_eq!(Raku::member_access(&group, ids[1]).map(|(_, ro)| ro), Some(true));
-        assert_eq!(Raku::member_access(&group, ids[2]).map(|(_, ro)| ro), Some(true));
+        assert_eq!(
+            Raku::member_access(&group, ids[1], false).map(|(_, ro)| ro),
+            Some(true)
+        );
+        assert_eq!(
+            Raku::member_access(&group, ids[2], false).map(|(_, ro)| ro),
+            Some(true)
+        );
 
         group.runtime_mode = RuntimeMode::FullAccess;
         assert_eq!(
-            Raku::member_access(&group, ids[1]),
+            Raku::member_access(&group, ids[1], false),
             Some((RuntimeMode::FullAccess, false))
         );
+
+        // An unattended routine round keeps every member read-only without
+        // mutating the group's access setting.
+        for id in ids {
+            assert_eq!(
+                Raku::member_access(&group, id, true).map(|(_, ro)| ro),
+                Some(true)
+            );
+        }
 
         // A read-only group keeps every member reading.
         group.group_chat.as_mut().unwrap().read_only = true;
         for id in ids {
-            assert_eq!(Raku::member_access(&group, id).map(|(_, ro)| ro), Some(true));
+            assert_eq!(
+                Raku::member_access(&group, id, false).map(|(_, ro)| ro),
+                Some(true)
+            );
         }
     }
 
@@ -1776,6 +1958,7 @@ mod tests {
             stopped: false,
             checkpointed: true,
             baseline_pending: true,
+            routine_trigger: None,
         }
     }
 

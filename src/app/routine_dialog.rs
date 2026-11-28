@@ -99,6 +99,7 @@ struct RoutineRunnerOption {
 
 pub(super) struct RoutineDialogState {
     pub(super) session_id: Uuid,
+    is_group: bool,
     prompt: Entity<TextInput>,
     frequency: RoutineFrequency,
     /// The interval's count, typed; read through [`Self::schedule`].
@@ -109,10 +110,13 @@ pub(super) struct RoutineDialogState {
     /// Local time of day shared by the daily and weekly schedules.
     hour: u8,
     minute: u8,
-    /// Chosen subagent definition by name; `None` is the task's own model.
+    /// Chosen subagent definition by name.
     runner: Option<String>,
     /// The runner choices as of opening.
     runner_options: Vec<RoutineRunnerOption>,
+    /// For a group chat: whether delivering an update starts a read-only
+    /// group round automatically.
+    auto_reply: bool,
     save_focus: FocusHandle,
     check_now_focus: FocusHandle,
     toggle_focus: FocusHandle,
@@ -121,6 +125,14 @@ pub(super) struct RoutineDialogState {
 }
 
 impl RoutineDialogState {
+    fn runner_is_valid(&self) -> bool {
+        self.runner.is_some()
+            && self
+                .runner_options
+                .iter()
+                .any(|option| option.name == self.runner && option.available)
+    }
+
     /// The interval in minutes, or `None` while the typed count is not a
     /// whole number reaching [`ROUTINE_MIN_INTERVAL_MINUTES`].
     fn interval_minutes(&self, cx: &App) -> Option<u32> {
@@ -167,9 +179,10 @@ impl Raku {
         else {
             return;
         };
-        if session.is_child() || session.is_group() {
+        if session.is_child() {
             return;
         }
+        let is_group = session.is_group();
         let existing = session.routine.clone();
         let initial_prompt = existing
             .as_ref()
@@ -244,28 +257,70 @@ impl Raku {
                 _ => {}
             },
         )];
-        let runner = existing.as_ref().and_then(|routine| routine.runner.clone());
-        let mut runner_options = vec![RoutineRunnerOption {
-            name: None,
-            label: tr!("routine.runner_task"),
-            available: true,
-        }];
-        runner_options.extend(
-            self.state
-                .subagents
-                .iter()
-                .filter(|agent| {
-                    agent.enabled && self.subagent_is_available(agent, session.provider)
-                })
-                .map(|agent| RoutineRunnerOption {
+        let auto_reply = existing
+            .as_ref()
+            .map_or(is_group, |routine| routine.auto_reply);
+        let default_member = session.group_chat.as_ref().and_then(|spec| {
+            spec.default_member()
+                .and_then(|id| spec.member(id))
+                .or_else(|| spec.active_members().next())
+        });
+        let fallback_provider = if is_group {
+            default_member
+                .and_then(|member| member.agent.provider)
+                .unwrap_or(session.provider)
+        } else {
+            session.provider
+        };
+        let task_model = (!is_group)
+            .then(|| self.turn_model_options(session).0)
+            .flatten();
+        let mut runner_options = self
+            .state
+            .subagents
+            .iter()
+            .filter(|agent| agent.enabled && self.subagent_is_available(agent, fallback_provider))
+            .map(|agent| {
+                let provider = agent.provider.unwrap_or(fallback_provider);
+                let resolved_model = agent
+                    .model
+                    .as_deref()
+                    .or_else(|| {
+                        (!is_group && agent.provider.is_none())
+                            .then_some(task_model.as_deref())
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        self.provider_probe(provider)
+                            .and_then(ProviderProbe::preferred_model)
+                            .map(|model| model.id.as_str())
+                    });
+                let label = format!(
+                    "{} · {} · {}",
+                    agent.name,
+                    provider.short_name(),
+                    self.model_display_name(provider, resolved_model),
+                );
+                RoutineRunnerOption {
                     name: Some(agent.name.clone()),
-                    label: match agent.model.as_deref() {
-                        Some(model) => format!("{} · {model}", agent.name),
-                        None => agent.name.clone(),
-                    },
+                    label,
                     available: true,
-                }),
-        );
+                }
+            })
+            .collect::<Vec<_>>();
+        let default_member_name = default_member.map(|member| member.name().to_owned());
+        let runner = existing
+            .as_ref()
+            .and_then(|routine| routine.runner.clone())
+            .or_else(|| {
+                default_member_name.as_deref().and_then(|name| {
+                    runner_options
+                        .iter()
+                        .find(|option| option.name.as_deref() == Some(name))
+                        .and_then(|option| option.name.clone())
+                })
+            })
+            .or_else(|| runner_options.first().and_then(|option| option.name.clone()));
         if let Some(current) = runner.as_ref()
             && !runner_options
                 .iter()
@@ -280,6 +335,7 @@ impl Raku {
 
         self.routine_dialog = Some(RoutineDialogState {
             session_id,
+            is_group,
             prompt,
             frequency,
             interval,
@@ -289,6 +345,7 @@ impl Raku {
             minute,
             runner,
             runner_options,
+            auto_reply,
             save_focus: cx.focus_handle(),
             check_now_focus: cx.focus_handle(),
             toggle_focus: cx.focus_handle(),
@@ -337,13 +394,17 @@ impl Raku {
         let Some(schedule) = dialog.schedule(cx) else {
             return;
         };
+        if !dialog.runner_is_valid() {
+            return;
+        }
         let runner = dialog.runner.clone();
+        let auto_reply = dialog.auto_reply;
         let prompt = dialog.prompt.read(cx).content().trim().to_owned();
         if prompt.is_empty() {
             return;
         }
         self.close_routine_dialog(window, cx);
-        self.save_session_routine(session_id, prompt, schedule, runner, cx);
+        self.save_session_routine(session_id, prompt, schedule, runner, auto_reply, cx);
     }
 
     fn check_now_from_routine_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -354,7 +415,11 @@ impl Raku {
         let Some(schedule) = dialog.schedule(cx) else {
             return;
         };
+        if !dialog.runner_is_valid() {
+            return;
+        }
         let runner = dialog.runner.clone();
+        let auto_reply = dialog.auto_reply;
         let prompt = dialog.prompt.read(cx).content().trim().to_owned();
         if prompt.is_empty() {
             return;
@@ -369,9 +434,10 @@ impl Raku {
                 routine.prompt.trim() != prompt
                     || routine.schedule != schedule
                     || routine.runner != runner
+                    || routine.auto_reply != auto_reply
             });
         if needs_save {
-            self.save_session_routine(session_id, prompt, schedule, runner, cx);
+            self.save_session_routine(session_id, prompt, schedule, runner, auto_reply, cx);
         }
         self.close_routine_dialog(window, cx);
         self.trigger_session_routine_now(session_id, cx);
@@ -406,7 +472,7 @@ impl Raku {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let session = self.selected_session()?;
-        if session.is_child() || session.is_group() {
+        if session.is_child() {
             return None;
         }
         let session_id = session.id;
@@ -564,10 +630,13 @@ impl Raku {
         let running = self.is_routine_running(session_id);
         let prompt_non_empty = !dialog.prompt.read(cx).content().trim().is_empty();
         let schedule_valid = dialog.schedule(cx).is_some();
+        let runner_valid = dialog.runner_is_valid();
         let frequency = dialog.frequency;
         let interval_unit = dialog.interval_unit;
         let interval_valid = dialog.interval_minutes(cx).is_some();
         let (weekday, hour, minute) = (dialog.weekday, dialog.hour, dialog.minute);
+        let is_group = dialog.is_group;
+        let auto_reply = dialog.auto_reply;
         let selected_runner = dialog.runner.clone();
         let theme = Theme::current(cx);
         let weak = cx.entity().downgrade();
@@ -752,7 +821,7 @@ impl Raku {
             .iter()
             .find(|(name, ..)| *name == selected_runner)
             .map(|(_, label, available)| (label.clone(), *available))
-            .unwrap_or_else(|| (tr!("routine.runner_task"), true));
+            .unwrap_or_else(|| (tr!("routine.runner_none"), false));
         let runner_weak = weak.clone();
         let runner_field = dropdown_menu_with_priority(
             chip("routine-runner", runner_label, runner_handle.is_open())
@@ -764,16 +833,12 @@ impl Raku {
             MenuAlign::BelowRight,
             ROUTINE_DIALOG_MENU_PRIORITY,
             move |_| {
-                let mut items = Vec::new();
-                for (index, (name, label, available)) in runner_options.iter().enumerate() {
-                    // The task's own model first, then the subagents.
-                    if index == 1 {
-                        items.push(MenuItem::Separator);
-                    }
-                    let weak = runner_weak.clone();
-                    let name = name.clone();
-                    let selected = name == selected_runner;
-                    items.push(
+                runner_options
+                    .iter()
+                    .map(|(name, label, available)| {
+                        let weak = runner_weak.clone();
+                        let name = name.clone();
+                        let selected = name == selected_runner;
                         MenuItem::new(label.clone(), move |_, cx| {
                             let name = name.clone();
                             let _ = weak.update(cx, |raku, cx| {
@@ -781,14 +846,13 @@ impl Raku {
                             });
                         })
                         .selected(selected)
-                        .disabled(!available),
-                    );
-                }
-                items
+                        .disabled(!available)
+                    })
+                    .collect()
             },
         );
 
-        let row = |label: String, hint: Option<String>, control: AnyElement| {
+        let row = |label: String, hint: Option<(String, gpui::Hsla)>, control: AnyElement| {
             div()
                 .min_h(px(40.0))
                 .px(px(12.0))
@@ -799,24 +863,24 @@ impl Raku {
                 .gap(px(12.0))
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .text_size(sp(13.0))
                         .line_height(sp(16.0))
                         .text_color(theme.text_secondary)
                         .child(label)
-                        .when_some(hint, |column, hint| {
+                        .when_some(hint, |column, (hint, color)| {
                             column.child(
                                 div()
                                     .text_size(sp(11.5))
                                     .line_height(sp(14.0))
-                                    .text_color(theme.danger)
+                                    .text_color(color)
                                     .child(hint),
                             )
                         }),
                 )
-                .child(div().min_w_0().flex().justify_end().child(control))
+                .child(div().flex_none().flex().justify_end().child(control))
                 .into_any_element()
         };
         let mut rows = vec![row(tr!("routine.schedule_label"), None, frequency_field)];
@@ -824,9 +888,12 @@ impl Raku {
             RoutineFrequency::Interval => rows.push(row(
                 tr!("routine.every_label"),
                 (!interval_valid).then(|| {
-                    tr!(
-                        "routine.interval_minimum",
-                        count = ROUTINE_MIN_INTERVAL_MINUTES
+                    (
+                        tr!(
+                            "routine.interval_minimum",
+                            count = ROUTINE_MIN_INTERVAL_MINUTES
+                        ),
+                        theme.danger,
                     )
                 }),
                 interval_field,
@@ -840,6 +907,25 @@ impl Raku {
             }
         }
         rows.push(row(tr!("routine.runner_label"), None, runner_field));
+        if is_group {
+            let auto_reply_toggle = toggle_switch(
+                "routine-dialog-auto-reply",
+                auto_reply,
+                false,
+                theme,
+                cx,
+                move |raku, _, cx| {
+                    raku.update_routine_dialog(cx, |dialog| {
+                        dialog.auto_reply = !dialog.auto_reply;
+                    });
+                },
+            );
+            rows.push(row(
+                tr!("routine.auto_reply_label"),
+                Some((tr!("routine.auto_reply_hint"), theme.text_tertiary)),
+                auto_reply_toggle.into_any_element(),
+            ));
+        }
         let mut settings = div()
             .mx(px(16.0))
             .mt(px(14.0))
@@ -964,7 +1050,7 @@ impl Raku {
                 );
         }
 
-        let can_save = prompt_non_empty && schedule_valid;
+        let can_save = prompt_non_empty && schedule_valid && runner_valid;
         let check_enabled = can_save && !running;
         let check_now = div()
             .id("routine-dialog-check-now")
@@ -1168,7 +1254,7 @@ impl Raku {
             .sessions
             .iter()
             .filter_map(|session| {
-                if session.is_child() || session.is_group() {
+                if session.is_child() {
                     return None;
                 }
                 let routine = session.routine.as_ref()?;
@@ -1180,6 +1266,7 @@ impl Raku {
                     .map(|project| project.name.clone());
                 Some((
                     session.id,
+                    session.is_group(),
                     localized_session_title(session),
                     project_name,
                     routine.clone(),
@@ -1187,9 +1274,9 @@ impl Raku {
             })
             .collect::<Vec<_>>();
         entries.sort_by(|a, b| {
-            b.3.enabled
-                .cmp(&a.3.enabled)
-                .then_with(|| b.3.updated_at.cmp(&a.3.updated_at))
+            b.4.enabled
+                .cmp(&a.4.enabled)
+                .then_with(|| b.4.updated_at.cmp(&a.4.updated_at))
         });
 
         let mut root = div().w_full().flex().flex_col().gap(px(14.0)).child(
@@ -1230,7 +1317,9 @@ impl Raku {
             .overflow_hidden()
             .bg(theme.raised);
 
-        for (index, (session_id, title, project_name, routine)) in entries.into_iter().enumerate() {
+        for (index, (session_id, is_group, title, project_name, routine)) in
+            entries.into_iter().enumerate()
+        {
             let running = self.is_routine_running(session_id);
             let schedule_label = routine_schedule_label(routine.schedule);
             let mut subtitle_parts = Vec::new();
@@ -1240,6 +1329,9 @@ impl Raku {
             subtitle_parts.push(schedule_label);
             if let Some(runner) = routine.runner.as_deref() {
                 subtitle_parts.push(tr!("routine.runner_via", name = runner));
+            }
+            if is_group && routine.auto_reply {
+                subtitle_parts.push(tr!("routine.auto_reply_tag"));
             }
             if let Some(last) = routine.last_checked_at {
                 subtitle_parts.push(tr!(
@@ -1338,6 +1430,9 @@ impl Raku {
                 .on_activation(cx, move |raku, window, cx| {
                     raku.close_settings_popup(window, cx);
                     raku.select_session(session_id, cx);
+                })
+                .when(is_group, |row| {
+                    row.child(icon("icons/ant/users.svg", 13.0, theme.text_tertiary))
                 })
                 .child(div().min_w_0().truncate().child(SharedString::from(title)))
                 .when(running, |row| {

@@ -133,7 +133,9 @@ pub(super) fn merge_remote_session_catalog(
             local.model = remote.model;
             local.created_at = remote.created_at;
             local.last_reply_at = remote.last_reply_at;
-            local.routine = remote.routine;
+            if remote.updated_at >= local.updated_at {
+                local.routine = remote.routine;
+            }
             if !has_local_runtime(local.id) {
                 local.status = remote.status;
                 local.active_compaction = remote.active_compaction;
@@ -769,6 +771,8 @@ impl Raku {
             .runtimes
             .keys()
             .copied()
+            .chain(self.submission_preparations.iter().copied())
+            .chain(self.group_chat.active_round_ids())
             .chain(self.goal_runtime_starts.iter().copied())
             .chain(self.pending_compactions.keys().copied())
             .collect::<HashSet<_>>();
@@ -856,6 +860,8 @@ impl Raku {
             return;
         }
         if self.runtimes.contains_key(&session_id)
+            || self.submission_preparations.contains(&session_id)
+            || self.goal_runtime_starts.contains(&session_id)
             || !self.runtime_attach_pending.insert(session_id)
         {
             return;
@@ -894,7 +900,9 @@ impl Raku {
                 else {
                     return;
                 };
-                if !self.runtimes.contains_key(&session_id) {
+                if !self.runtimes.contains_key(&session_id)
+                    && !self.submission_preparations.contains(&session_id)
+                {
                     self.state.sessions[index] = session;
                     self.install_prepared_driver(session_id, prepared);
                     if self.state.selected_session == Some(session_id) {
@@ -3226,7 +3234,11 @@ impl Raku {
             self.enqueue_follow_up_submission(session_id, submission, cx);
             return None;
         }
-        let submission = routines::attach_unseen_routine_updates(session, submission);
+        let submission = if session.is_group() {
+            submission
+        } else {
+            routines::attach_unseen_routine_updates(session, submission)
+        };
         let prompt = submission.prompt.clone();
         let human_prompt = submission.human_prompt();
         let has_input = !submission

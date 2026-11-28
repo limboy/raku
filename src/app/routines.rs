@@ -213,6 +213,34 @@ fn resolve_routine_runner(
     }
 }
 
+/// Resolves the probe runner for a group chat: the chosen agent (with an unset
+/// provider falling back to the group's default member), or the group's
+/// default/first active member when no runner is pinned.
+fn resolve_group_routine_runner(
+    group: &AgentSession,
+    runner: Option<&SubagentDefinition>,
+) -> Option<RoutineRunnerConfig> {
+    let spec = group.group_chat.as_ref()?;
+    let default_member = spec
+        .default_member()
+        .and_then(|id| spec.member(id))
+        .or_else(|| spec.active_members().next());
+    let fallback_provider = default_member
+        .and_then(|member| member.agent.provider)
+        .unwrap_or(group.provider);
+    let agent = match runner {
+        Some(agent) => agent,
+        None => &default_member?.agent,
+    };
+    Some(RoutineRunnerConfig {
+        provider: agent.provider.unwrap_or(fallback_provider),
+        model: agent.model.clone(),
+        reasoning_effort: agent.reasoning_effort.clone(),
+        on_task_model: false,
+        instructions: agent.instructions.trim().to_owned(),
+    })
+}
+
 /// Builds the isolated probe prompt sent to the read-only routine runner.
 pub(super) fn build_routine_probe_prompt(
     runner_instructions: &str,
@@ -221,6 +249,7 @@ pub(super) fn build_routine_probe_prompt(
     last_snapshot: Option<&str>,
     last_checked_at: Option<u64>,
     now_secs: u64,
+    group_auto_reply: bool,
 ) -> String {
     let now_label = Local
         .timestamp_opt(now_secs as i64, 0)
@@ -294,6 +323,15 @@ pub(super) fn build_routine_probe_prompt(
          that language. Otherwise write them in {reply_language}. Keep names, product terms, and \
          quotes in their original form.\n"
     ));
+    if group_auto_reply {
+        prompt.push_str(
+            "- Group mentions: any @name mentions in <monitoring_target> (such as @general) and \
+             instructions asking them to comment, review, or react are group-chat routing tags — \
+             Raku will trigger those members separately after your update is posted. Report only \
+             the monitored facts/news in <message>; never role-play, impersonate, or write a take \
+             on behalf of any @mentioned member.\n",
+        );
+    }
     prompt
 }
 
@@ -919,6 +957,7 @@ impl Raku {
         prompt: String,
         schedule: RoutineSchedule,
         runner: Option<String>,
+        auto_reply: bool,
         cx: &mut Context<Self>,
     ) {
         let prompt = prompt.trim().to_owned();
@@ -932,12 +971,15 @@ impl Raku {
         if session.is_child() {
             return;
         }
+        let is_group = session.is_group();
+        let auto_reply = is_group && auto_reply;
         let mut prompt_changed = false;
         if let Some(existing) = session.routine.as_mut() {
             prompt_changed = existing.prompt.trim() != prompt;
             existing.prompt = prompt.clone();
             existing.schedule = schedule;
             existing.runner = runner;
+            existing.auto_reply = auto_reply;
             existing.enabled = true;
             existing.updated_at = now;
             existing.consecutive_failures = 0;
@@ -949,9 +991,12 @@ impl Raku {
         } else {
             let mut routine = SessionRoutine::new(prompt.clone(), schedule, now);
             routine.runner = runner;
+            routine.auto_reply = auto_reply;
             session.routine = Some(routine);
         }
-        session.set_title_from_prompt(&prompt);
+        if !is_group {
+            session.set_title_from_prompt(&prompt);
+        }
         session.updated_at = now;
         if prompt_changed {
             // A probe of the old target would otherwise store its snapshot as
@@ -1013,15 +1058,27 @@ impl Raku {
         manual: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(runner_name) = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .and_then(|session| session.routine.as_ref())
-            .map(|routine| routine.runner.clone())
-        else {
-            return false;
+        let (is_group, runner_name, group_member_runner) = {
+            let Some(session) = self
+                .state
+                .sessions
+                .iter()
+                .find(|session| session.id == session_id)
+            else {
+                return false;
+            };
+            let Some(routine) = session.routine.as_ref() else {
+                return false;
+            };
+            let member_runner = routine.runner.as_deref().and_then(|name| {
+                session
+                    .group_chat
+                    .as_ref()?
+                    .active_members()
+                    .find(|member| member.name() == name)
+                    .map(|member| member.agent.clone())
+            });
+            (session.is_group(), routine.runner.clone(), member_runner)
         };
         let runner = match runner_name {
             None => None,
@@ -1030,8 +1087,10 @@ impl Raku {
                 .subagents
                 .iter()
                 .find(|agent| agent.enabled && agent.name == name)
+                .cloned()
+                .or(group_member_runner)
             {
-                Some(agent) => Some(agent.clone()),
+                Some(agent) => Some(agent),
                 None => {
                     // Never fall back to the task's model: the runner was
                     // usually chosen to keep checks cheap.
@@ -1065,7 +1124,15 @@ impl Raku {
             reasoning_effort,
             on_task_model,
             instructions,
-        } = resolve_routine_runner(session.provider, task_model, task_effort, runner.as_ref());
+        } = if is_group {
+            let Some(config) = resolve_group_routine_runner(session, runner.as_ref()) else {
+                self.record_routine_failure(session_id, 0, tr!("group.no_members"), manual, cx);
+                return false;
+            };
+            config
+        } else {
+            resolve_routine_runner(session.provider, task_model, task_effort, runner.as_ref())
+        };
         // A runner on another provider without its own model gets that
         // provider's preferred model, as a delegated subagent would.
         let model = model.or_else(|| {
@@ -1132,6 +1199,7 @@ impl Raku {
             routine.last_snapshot.as_deref(),
             routine.last_checked_at,
             now,
+            is_group && routine.auto_reply,
         );
         let needs_hydration = !session.detail_loaded;
         let daemon = self.daemon.clone();
@@ -1326,7 +1394,7 @@ impl Raku {
             self.routine_checks.pending.remove(&session_id);
             return;
         }
-        if busy {
+        if busy || self.ending_checkpoint_pending(session_id) {
             // A running turn owns the end of the transcript. The probe's
             // transcript copy is stale once that turn adds to it.
             if let Some(pending) = self.routine_checks.pending.get_mut(&session_id) {
@@ -1372,6 +1440,9 @@ impl Raku {
             return;
         }
         hydrated.routine = existing.routine.take();
+        if existing.group_chat.is_some() {
+            hydrated.group_chat = existing.group_chat.take();
+        }
         *existing = hydrated;
         if self.state.selected_session == Some(session_id) {
             self.reset_visible_state();
@@ -1453,9 +1524,12 @@ impl Raku {
         let Some(session) = self.state.session_mut(session_id) else {
             return;
         };
+        let is_group = session.is_group();
         let Some(routine) = session.routine.as_mut() else {
             return;
         };
+        let auto_reply = is_group && routine.auto_reply;
+        let routine_prompt = routine.prompt.clone();
         routine.record_run(
             checked_at,
             duration_ms,
@@ -1471,13 +1545,13 @@ impl Raku {
         // Stamped at delivery, not at the check: a turn may have finished in
         // between, and only messages after the last turn count as unseen.
         let delivered_at = unix_time();
-        session.messages.push(Message::new(
-            MessageRole::System,
-            tr!(
-                "routine.update_pill",
-                time = format_routine_timestamp(checked_at)
-            ),
-        ));
+        let pill_label = tr!(
+            "routine.update_pill",
+            time = format_routine_timestamp(checked_at)
+        );
+        session
+            .messages
+            .push(Message::new(MessageRole::System, pill_label.clone()));
         session
             .messages
             .push(Message::new(MessageRole::Assistant, body));
@@ -1511,11 +1585,15 @@ impl Raku {
             self.splice_transcript_rows_after_visibility_change(previous_kinds);
         }
 
-        self.save();
         if manual {
             self.show_info_toast(tr!("routine.toast_updated"));
         }
-        cx.notify();
+        let started_round = auto_reply
+            && self.start_group_routine_round(session_id, &routine_prompt, pill_label, cx);
+        if !started_round {
+            self.save();
+            cx.notify();
+        }
     }
 
     fn routine_notification_title(&self, session_id: Uuid, cx: &Context<Self>) -> Option<String> {
@@ -1823,11 +1901,21 @@ mod tests {
             None,
             None,
             1_700_000_000,
+            false,
         );
         assert!(with.contains("<agent_instructions>\nCite URLs.\n</agent_instructions>"));
-        let without =
-            build_routine_probe_prompt("", "English", "watch x", None, None, 1_700_000_000);
+        assert!(!with.contains("Group mentions:"));
+        let without = build_routine_probe_prompt(
+            "",
+            "English",
+            "watch x",
+            None,
+            None,
+            1_700_000_000,
+            true,
+        );
         assert!(!without.contains("<agent_instructions>"));
+        assert!(without.contains("never role-play, impersonate, or write a take"));
     }
 
     #[test]
@@ -1839,6 +1927,7 @@ mod tests {
             None,
             None,
             1_700_000_000,
+            false,
         );
         assert!(prompt.contains("Otherwise write them in Simplified Chinese."));
         // A language asked for in the target takes precedence over the setting.
@@ -1913,5 +2002,95 @@ mod tests {
             routine.consecutive_failures,
             ROUTINE_MAX_CONSECUTIVE_FAILURES
         );
+    }
+
+    #[test]
+    fn group_routine_runner_defaults_to_default_member_and_respects_overrides() {
+        use crate::model::{GroupDefaultReply, GroupMember, GroupSpec};
+
+        let mut group = AgentSession::new(Uuid::new_v4(), ProviderKind::Pi);
+        let architect = GroupMember {
+            session_id: Uuid::new_v4(),
+            agent: SubagentDefinition {
+                name: "architect".into(),
+                provider: Some(ProviderKind::Claude),
+                model: Some("claude-opus".into()),
+                reasoning_effort: Some("high".into()),
+                instructions: "  Focus on architecture.  ".into(),
+                ..agent(Some(ProviderKind::Claude), Some("claude-opus"), Some("high"))
+            },
+            writer: false,
+            removed: false,
+            instructions_updated: false,
+        };
+        let reviewer = GroupMember {
+            session_id: Uuid::new_v4(),
+            agent: SubagentDefinition {
+                name: "reviewer".into(),
+                provider: Some(ProviderKind::Codex),
+                model: Some("gpt-5".into()),
+                reasoning_effort: Some("medium".into()),
+                instructions: "Check regressions.".into(),
+                ..agent(Some(ProviderKind::Codex), Some("gpt-5"), Some("medium"))
+            },
+            writer: false,
+            removed: false,
+            instructions_updated: false,
+        };
+        let reviewer_id = reviewer.session_id;
+        group.group_chat = Some(GroupSpec {
+            members: vec![architect, reviewer],
+            default_reply: GroupDefaultReply::Member(reviewer_id),
+            ..GroupSpec::default()
+        });
+
+        // Default runner follows the group's default member, not session.provider.
+        let default_cfg = resolve_group_routine_runner(&group, None).expect("default member");
+        assert_eq!(default_cfg.provider, ProviderKind::Codex);
+        assert_eq!(default_cfg.model.as_deref(), Some("gpt-5"));
+        assert_eq!(default_cfg.reasoning_effort.as_deref(), Some("medium"));
+        assert!(!default_cfg.on_task_model);
+        assert_eq!(default_cfg.instructions, "Check regressions.");
+
+        // A pinned runner without its own provider inherits the default member's provider.
+        let watcher = agent(None, Some("gpt-5-mini"), None);
+        let override_cfg =
+            resolve_group_routine_runner(&group, Some(&watcher)).expect("override runner");
+        assert_eq!(override_cfg.provider, ProviderKind::Codex);
+        assert_eq!(override_cfg.model.as_deref(), Some("gpt-5-mini"));
+        assert_eq!(override_cfg.reasoning_effort, None);
+        assert_eq!(override_cfg.instructions, "Only material news.");
+
+        // When default_reply is All, default runner falls back to the first active member.
+        group.group_chat.as_mut().unwrap().default_reply = GroupDefaultReply::All;
+        let all_cfg = resolve_group_routine_runner(&group, None).expect("first active member");
+        assert_eq!(all_cfg.provider, ProviderKind::Claude);
+        assert_eq!(all_cfg.model.as_deref(), Some("claude-opus"));
+
+        // With no active members, default runner cannot resolve.
+        for member in &mut group.group_chat.as_mut().unwrap().members {
+            member.removed = true;
+        }
+        assert!(resolve_group_routine_runner(&group, None).is_none());
+    }
+
+    #[test]
+    fn session_routine_auto_reply_round_trips_and_defaults_false() {
+        let mut routine = SessionRoutine::new(
+            "watch releases".into(),
+            RoutineSchedule::EveryMinutes { minutes: 30 },
+            1000,
+        );
+        assert!(!routine.auto_reply);
+        let encoded_false = serde_json::to_string(&routine).unwrap();
+        assert!(!encoded_false.contains("autoReply"));
+        let decoded_false: SessionRoutine = serde_json::from_str(&encoded_false).unwrap();
+        assert!(!decoded_false.auto_reply);
+
+        routine.auto_reply = true;
+        let encoded_true = serde_json::to_string(&routine).unwrap();
+        assert!(encoded_true.contains("\"autoReply\":true"));
+        let decoded_true: SessionRoutine = serde_json::from_str(&encoded_true).unwrap();
+        assert!(decoded_true.auto_reply);
     }
 }

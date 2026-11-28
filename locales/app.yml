@@ -2589,14 +2589,20 @@ routine.settings_error_banner:
   en: "Last error: %{error}"
 routine.runner_label:
   en: "Run with"
-routine.runner_task:
-  en: "This task's model"
+routine.runner_none:
+  en: "No available agents"
 routine.runner_unavailable:
   en: "%{name} (unavailable)"
 routine.runner_missing:
   en: "Routine runner \"%{name}\" is not available. Enable it in Settings → Subagents or choose another runner."
 routine.runner_via:
   en: "via %{name}"
+routine.auto_reply_label:
+  en: "Auto-reply"
+routine.auto_reply_hint:
+  en: "Members react when an update arrives"
+routine.auto_reply_tag:
+  en: "Auto-reply"
 menu.new_group_chat:
   en: "New Group Chat"
 group.title:

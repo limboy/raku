@@ -1746,6 +1746,7 @@ impl Raku {
                     cx,
                 ),
             )
+            .children(self.render_group_members_trigger(cx))
             .children(self.render_routine_header_button(cx))
             .child(self.render_background_work_summary(cx))
             .when(

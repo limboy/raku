@@ -605,6 +605,7 @@ pub(super) fn speaker_header(theme: &Theme, name: &str, detail: Option<SharedStr
         .map(|first| first.to_uppercase().collect())
         .unwrap_or_default();
     div()
+        .h(px(18.0))
         .flex()
         .items_center()
         .gap(px(7.0))
@@ -621,6 +622,7 @@ pub(super) fn speaker_header(theme: &Theme, name: &str, detail: Option<SharedStr
                 .items_center()
                 .justify_center()
                 .text_size(px(10.0))
+                .line_height(px(10.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text_secondary)
                 .child(monogram),
@@ -629,6 +631,7 @@ pub(super) fn speaker_header(theme: &Theme, name: &str, detail: Option<SharedStr
             div()
                 .flex_none()
                 .text_size(px(13.0))
+                .line_height(px(18.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text)
                 .child(SharedString::from(name.to_owned())),
@@ -639,6 +642,7 @@ pub(super) fn speaker_header(theme: &Theme, name: &str, detail: Option<SharedStr
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.0))
+                    .line_height(px(18.0))
                     .text_color(theme.text_tertiary)
                     .child(detail),
             )
