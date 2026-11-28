@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use crate::group::{
-    GroupDefaultReply, GroupMember, GroupMemberOrigin, GroupReplyOrder, GroupSpec, MessageSpeaker,
+    GroupDefaultReply, GroupMember, GroupMemberOrigin, GroupMembershipEvent, GroupReplyOrder, GroupSpec,
+    MessageSpeaker,
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]

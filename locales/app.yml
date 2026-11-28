@@ -2675,3 +2675,23 @@ group.member_tag:
   en: "Group member"
 group.unsupported:
   en: "Not available in a group chat"
+group.edit_title:
+  en: "Edit Group"
+group.save:
+  en: "Save"
+group.edit_button:
+  en: "Edit group"
+group.edit_menu:
+  en: "Edit Group…"
+group.member_joined:
+  en: "%{name} joined the group"
+group.member_left:
+  en: "%{name} left the group"
+group.member_left_tag:
+  en: "Left"
+group.member_will_stop:
+  en: "Replying — will be stopped"
+group.member_will_skip:
+  en: "Waiting — will be skipped"
+group.member_rejoins:
+  en: "Left earlier — rejoins with its context"

@@ -12,14 +12,17 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::model::{
-    GroupMember, GroupMemberOrigin, GroupReplyOrder, GroupSpec, MessageError, MessageSpeaker,
-    SubagentDefinition,
+    GroupDefaultReply, GroupMember, GroupMemberOrigin, GroupMembershipEvent, GroupReplyOrder,
+    GroupSpec, MessageError, MessageSpeaker, SubagentDefinition,
 };
 use raku_protocol::group::{
-    MAX_LIVE_GROUP_MEMBERS, format_group_delta, group_delta, group_member_preamble,
+    MAX_GROUP_MEMBERS, MAX_LIVE_GROUP_MEMBERS, format_group_delta, group_delta,
+    group_member_preamble,
 };
 
 pub(super) mod dialog;
+
+use crate::ui::ActivationExt as _;
 
 const READ_ONLY_ICON: &str = "icons/ant/eye.svg";
 
@@ -94,6 +97,93 @@ pub(super) struct NewGroup {
     /// The index in `agents` of the member that answers a message that
     /// mentions no one; `None` means everyone answers.
     pub(super) default_member: Option<usize>,
+}
+
+/// One member the Edit Group form keeps or adds, in roster order.
+pub(super) enum EditedMember {
+    /// Already in the group, or removed earlier and brought back with its own
+    /// session, so it keeps its context and catch-up point.
+    Existing(Uuid),
+    /// A new member from an agent, with its provider resolved.
+    New(SubagentDefinition),
+}
+
+/// What the Edit Group form saves.
+pub(super) struct GroupEdit {
+    pub(super) group_id: Uuid,
+    pub(super) name: String,
+    pub(super) members: Vec<EditedMember>,
+    pub(super) reply_order: GroupReplyOrder,
+    /// The index in `members` of the member that answers a message that
+    /// mentions no one; `None` means everyone answers.
+    pub(super) default_member: Option<usize>,
+}
+
+/// A new member's hidden session, under the group's access.
+fn new_member_session(
+    project_id: Uuid,
+    group_id: Uuid,
+    group_mode: RuntimeMode,
+    agent: SubagentDefinition,
+) -> Option<(GroupMember, AgentSession)> {
+    let provider = agent.provider?;
+    let mut member = AgentSession::new(project_id, provider);
+    member.model = agent.model.clone();
+    member.reasoning_effort = agent.reasoning_effort.clone();
+    // A read & write agent runs under the group's access, as a subagent runs
+    // under its task's; one whose provider can't is read-only instead, never
+    // wider.
+    let (runtime_mode, read_only) = subagents::subagent_access(agent.read_only, provider, group_mode);
+    member.runtime_mode = runtime_mode;
+    member.set_title(&agent.name);
+    member.group_member = Some(GroupMemberOrigin {
+        group_session_id: group_id,
+        name: agent.name.clone(),
+        read_only,
+        seen_through: None,
+    });
+    Some((
+        GroupMember {
+            session_id: member.id,
+            writer: !agent.read_only,
+            agent,
+            removed: false,
+        },
+        member,
+    ))
+}
+
+/// The transcript line for a member joining or leaving. Its speaker tells
+/// the other members in their next delta.
+fn membership_notice(member: &GroupMember, event: GroupMembershipEvent) -> Message {
+    let text = match event {
+        GroupMembershipEvent::Joined { .. } => tr!("group.member_joined", name = member.name()),
+        GroupMembershipEvent::Left => tr!("group.member_left", name = member.name()),
+    };
+    let mut message = Message::new(MessageRole::System, text);
+    message.speaker = Some(MessageSpeaker {
+        event: Some(event),
+        ..MessageSpeaker::member(member.session_id, member.name())
+    });
+    message
+}
+
+/// The roster after an edit: kept and added members in the order chosen, then
+/// everyone else marked removed, so their replies keep their speaker.
+fn edited_roster(mut members: Vec<GroupMember>, keep: &[Uuid]) -> Vec<GroupMember> {
+    let mut roster = Vec::with_capacity(members.len());
+    for id in keep {
+        if let Some(index) = members.iter().position(|member| member.session_id == *id) {
+            let mut member = members.remove(index);
+            member.removed = false;
+            roster.push(member);
+        }
+    }
+    for mut member in members {
+        member.removed = true;
+        roster.push(member);
+    }
+    roster
 }
 
 /// What a member's row shows while a round runs.
@@ -214,21 +304,25 @@ impl Raku {
     /// group's own roster so a row never scans other sessions.
     pub(super) fn group_member_detail(&self, member: Uuid) -> Option<SharedString> {
         let spec = self.selected_session()?.group_chat.as_ref()?;
-        let agent = &spec.member(member)?.agent;
+        let member = spec.member(member)?;
+        let agent = &member.agent;
         let provider = agent.provider?;
         let model = agent.model.as_deref().or_else(|| {
             self.provider_probe(provider)
                 .and_then(ProviderProbe::preferred_model)
                 .map(|model| model.id.as_str())
         });
-        Some(
-            format!(
-                "{} · {}",
-                provider.short_name(),
-                self.model_display_name(provider, model)
-            )
-            .into(),
-        )
+        let mut detail = format!(
+            "{} · {}",
+            provider.short_name(),
+            self.model_display_name(provider, model)
+        );
+        // Its replies stay; the tag says why it no longer answers.
+        if member.removed {
+            detail.push_str(" · ");
+            detail.push_str(&tr!("group.member_left_tag"));
+        }
+        Some(detail.into())
     }
 
     /// A member's place in its group's current round, if it has one.
@@ -291,30 +385,10 @@ impl Raku {
         let mut members = Vec::new();
         let mut member_sessions = Vec::new();
         for agent in agents {
-            let provider = agent.provider?;
-            let mut member = AgentSession::new(project_id, provider);
-            member.model = agent.model.clone();
-            member.reasoning_effort = agent.reasoning_effort.clone();
-            // A read & write agent runs under the group's access, as a
-            // subagent runs under its task's; one whose provider can't is
-            // read-only instead, never wider.
-            let (runtime_mode, read_only) =
-                subagents::subagent_access(agent.read_only, provider, group.runtime_mode);
-            member.runtime_mode = runtime_mode;
-            member.set_title(&agent.name);
-            member.group_member = Some(GroupMemberOrigin {
-                group_session_id: group_id,
-                name: agent.name.clone(),
-                read_only,
-                seen_through: None,
-            });
-            members.push(GroupMember {
-                session_id: member.id,
-                writer: !agent.read_only,
-                agent,
-                removed: false,
-            });
-            member_sessions.push(member);
+            let (member, session) =
+                new_member_session(project_id, group_id, group.runtime_mode, agent)?;
+            members.push(member);
+            member_sessions.push(session);
         }
         if members.is_empty() {
             return None;
@@ -328,8 +402,8 @@ impl Raku {
             group.set_title(names.join(", "));
         }
         let default_reply = match default_member.and_then(|index| members.get(index)) {
-            Some(member) => crate::model::GroupDefaultReply::Member(member.session_id),
-            None => crate::model::GroupDefaultReply::All,
+            Some(member) => GroupDefaultReply::Member(member.session_id),
+            None => GroupDefaultReply::All,
         };
         group.group_chat = Some(GroupSpec {
             members,
@@ -718,6 +792,18 @@ impl Raku {
         };
         round.live.retain(|id| *id != member_id);
         let turn_id = round.turn_id;
+        // A member removed while replying leaves no reply: what it had said
+        // so far is dropped, and its "left" notice already explains it.
+        let removed = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+            .and_then(|group| group.group_chat.as_ref()?.member(member_id))
+            .is_some_and(|member| member.removed);
+        if removed {
+            return;
+        }
         let turns_before = round.started_after.get(&member_id).copied().unwrap_or(0);
         let member = self
             .state
@@ -743,10 +829,7 @@ impl Raku {
                 message
             }
         };
-        message.speaker = Some(MessageSpeaker {
-            member_session_id: member_id,
-            name,
-        });
+        message.speaker = Some(MessageSpeaker::member(member_id, name));
         if let Some(group) = self.state.session_mut(group_id) {
             group.messages.push(message);
             group.updated_at = unix_time();
@@ -757,24 +840,34 @@ impl Raku {
         let Some(round) = self.group_chat.rounds.remove(&group_id) else {
             return;
         };
-        let answered = self
+        let replies: Vec<bool> = self
             .state
             .sessions
             .iter()
             .find(|session| session.id == group_id)
-            .is_some_and(|session| {
-                session.messages.iter().any(|message| {
-                    message.turn_id == Some(round.turn_id)
-                        && message.speaker.is_some()
-                        && message.error.is_none()
-                })
-            });
+            .map(|session| {
+                session
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        message.turn_id == Some(round.turn_id)
+                            && message.role == MessageRole::Assistant
+                            && message.speaker.is_some()
+                    })
+                    .map(|message| message.error.is_none())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A round whose every addressed member was removed before answering
+        // has neither a reply nor a failure: it was cut short, not failed.
         let (status, outcome) = if round.stopped {
             (TurnStatus::Interrupted, crate::analytics::TurnOutcome::Cancelled)
-        } else if answered {
+        } else if replies.iter().any(|ok| *ok) {
             (TurnStatus::Completed, crate::analytics::TurnOutcome::Completed)
-        } else {
+        } else if !replies.is_empty() {
             (TurnStatus::Failed, crate::analytics::TurnOutcome::Failed)
+        } else {
+            (TurnStatus::Interrupted, crate::analytics::TurnOutcome::Cancelled)
         };
         if let Some(group) = self.state.session_mut(group_id) {
             group.status = if status == TurnStatus::Failed {
@@ -806,6 +899,135 @@ impl Raku {
                 self.drain_queued_message(group_id, cx);
             }
         }
+        self.save();
+        cx.notify();
+    }
+
+    /// Save the Edit Group form. Added members join from the next round;
+    /// removed ones keep their session and replies. A removed member still
+    /// waiting in the current round is skipped, and one replying is stopped
+    /// with its partial reply dropped.
+    pub(super) fn apply_group_edit(&mut self, edit: GroupEdit, cx: &mut Context<Self>) {
+        let GroupEdit {
+            group_id,
+            name,
+            members: edited,
+            reply_order,
+            default_member,
+        } = edit;
+        let Some(group) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+        else {
+            return;
+        };
+        let Some(spec) = group.group_chat.clone() else {
+            return;
+        };
+        let (project_id, group_mode) = (group.project_id, group.runtime_mode);
+
+        let mut keep = Vec::new();
+        let mut added = Vec::new();
+        for member in edited {
+            match member {
+                EditedMember::Existing(id) if spec.member(id).is_some() => keep.push(id),
+                EditedMember::Existing(_) => {}
+                EditedMember::New(agent) => {
+                    let Some((member, session)) =
+                        new_member_session(project_id, group_id, group_mode, agent)
+                    else {
+                        continue;
+                    };
+                    keep.push(member.session_id);
+                    added.push((member, session));
+                }
+            }
+        }
+        if keep.is_empty() || keep.len() > MAX_GROUP_MEMBERS {
+            return;
+        }
+        let left: Vec<GroupMember> = spec
+            .active_members()
+            .filter(|member| !keep.contains(&member.session_id))
+            .cloned()
+            .collect();
+        // Brought back from removed, or new: both announce themselves.
+        let joined: Vec<Uuid> = keep
+            .iter()
+            .copied()
+            .filter(|id| spec.member(*id).is_none_or(|member| member.removed))
+            .collect();
+
+        let mut members = spec.members.clone();
+        members.extend(added.iter().map(|(member, _)| member.clone()));
+        let roster = edited_roster(members, &keep);
+        let mut notices: Vec<Message> = left
+            .iter()
+            .map(|member| membership_notice(member, GroupMembershipEvent::Left))
+            .collect();
+        notices.extend(
+            joined
+                .iter()
+                .filter_map(|id| roster.iter().find(|member| member.session_id == *id))
+                .map(|member| {
+                    membership_notice(
+                        member,
+                        GroupMembershipEvent::Joined {
+                            description: member.agent.description.trim().to_owned(),
+                        },
+                    )
+                }),
+        );
+        let default_reply = match default_member.and_then(|index| keep.get(index)) {
+            Some(id) => GroupDefaultReply::Member(*id),
+            None => GroupDefaultReply::All,
+        };
+        let title = match name.trim() {
+            "" => roster
+                .iter()
+                .filter(|member| !member.removed)
+                .map(GroupMember::name)
+                .collect::<Vec<_>>()
+                .join(", "),
+            title => title.to_owned(),
+        };
+
+        for (_, session) in added {
+            self.state.push_session(session);
+        }
+        if let Some(group) = self.state.session_mut(group_id) {
+            if let Some(spec) = group.group_chat.as_mut() {
+                spec.members = roster;
+                spec.reply_order = reply_order;
+                spec.default_reply = default_reply;
+            }
+            group.set_title(title);
+            group.messages.extend(notices);
+            group.updated_at = unix_time();
+        }
+        self.invalidate_group_index();
+        // A member brought back runs under the group's current access.
+        for id in &joined {
+            self.sync_group_member_access(group_id, *id, cx);
+        }
+
+        // The current round skips members who left, and stops those replying.
+        let mut stop = Vec::new();
+        if let Some(round) = self.group_chat.rounds.get_mut(&group_id) {
+            let left_ids: Vec<Uuid> = left.iter().map(|member| member.session_id).collect();
+            round.waiting.retain(|id| !left_ids.contains(id));
+            stop.extend(round.live.iter().copied().filter(|id| left_ids.contains(id)));
+        }
+        for member in stop {
+            self.cancel_session_turn(member, cx);
+        }
+        if self.state.selected_session == Some(group_id) {
+            self.sync_transcript_rows();
+            self.remeasure_transcript_tail();
+        }
+        self.reconcile_group_rounds(cx);
         self.save();
         cx.notify();
     }
@@ -1053,6 +1275,43 @@ impl Raku {
         .into_any_element()
     }
 
+    /// The pencil beside a selected group's title: opens the Edit Group form.
+    /// Always shown, not only on hover, and reachable by Tab.
+    pub(super) fn render_group_edit_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let group_id = self
+            .selected_session()
+            .filter(|session| session.is_group())?
+            .id;
+        let theme = Theme::current(cx);
+        let focus = self.transcript_control_focus("group-edit", cx);
+        Some(
+            div()
+                .id("group-edit-button")
+                .track_focus(&focus)
+                .tab_index(0)
+                .tab_stop(true)
+                // The hit area extends past the 14px glyph.
+                .size(px(24.0))
+                .flex_none()
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_default()
+                .hover(|style| style.bg(theme.overlay))
+                .active(|style| style.bg(theme.overlay_strong))
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .child(icon("icons/pencil.svg", 14.0, theme.text_secondary))
+                .tooltip(Tooltip::text(tr!("group.edit_button")))
+                // The title sits in a window drag region.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_activation(cx, move |raku, window, cx| {
+                    raku.open_group_edit_dialog(group_id, window, cx);
+                })
+                .into_any_element(),
+        )
+    }
+
     /// The header button for a selected group: opens a menu of its members
     /// and, during a round, where each stands. Choosing
     /// a member opens its transcript in the right panel.
@@ -1111,6 +1370,16 @@ impl Raku {
                         }),
                     );
                 }
+                let edit_weak = weak.clone();
+                items.push(MenuItem::Separator);
+                items.push(
+                    MenuItem::new(tr!("group.edit_menu"), move |window, cx| {
+                        let _ = edit_weak.update(cx, |raku, cx| {
+                            raku.open_group_edit_dialog(group_id, window, cx);
+                        });
+                    })
+                    .icon("icons/pencil.svg"),
+                );
                 items
             },
         ))
@@ -1261,10 +1530,7 @@ mod tests {
         let turn = group.begin_turn("What do you think?");
         for name in ["architect", "reviewer", "pi"] {
             let mut reply = Message::new_for_turn(MessageRole::Assistant, format!("{name} says"), turn);
-            reply.speaker = Some(MessageSpeaker {
-                member_session_id: Uuid::new_v4(),
-                name: name.into(),
-            });
+            reply.speaker = Some(MessageSpeaker::member(Uuid::new_v4(), name));
             group.messages.push(reply);
         }
         group.finish_active_turn(TurnStatus::Completed);

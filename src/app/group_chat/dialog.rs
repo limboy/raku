@@ -1,5 +1,7 @@
 //! The New Group Chat dialog: name the group, pick its members, and choose
-//! how they answer. Each member runs on its agent's own provider.
+//! how they answer. Each member runs on its agent's own provider. The same
+//! form edits an existing group: switching a member off removes it, and
+//! switching an agent on adds it, all applied on Save.
 
 use gpui::{
     AnyElement, App, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton, Subscription,
@@ -7,7 +9,8 @@ use gpui::{
 };
 
 use super::super::*;
-use crate::model::{GroupReplyOrder, SubagentDefinition};
+use super::MemberRoundStatus;
+use crate::model::{GroupMember, GroupReplyOrder, SubagentDefinition};
 use crate::ui::ActivationExt as _;
 use crate::ui::menu::dropdown_menu_with_priority;
 use raku_protocol::group::MAX_GROUP_MEMBERS;
@@ -39,10 +42,35 @@ struct MemberOption {
     selected: bool,
     /// The provider the member runs on, starting from the agent's own.
     provider: ProviderKind,
+    /// When editing, the group member this option already is: a current one,
+    /// or one removed earlier that switching on brings back.
+    member: Option<Uuid>,
+    /// The member left the group earlier.
+    removed: bool,
+}
+
+impl MemberOption {
+    fn new(agent: SubagentDefinition, provider: ProviderKind) -> Self {
+        Self {
+            agent,
+            selected: false,
+            provider,
+            member: None,
+            removed: false,
+        }
+    }
+
+    /// A current member keeps running where it already runs, so only an
+    /// option that would launch someone new needs its provider checked.
+    fn launches_new(&self) -> bool {
+        self.member.is_none() || self.removed
+    }
 }
 
 pub(in crate::app) struct GroupDialogState {
     project_id: Uuid,
+    /// The group being edited; `None` while creating one.
+    editing: Option<Uuid>,
     name: Entity<TextInput>,
     options: Vec<MemberOption>,
     reply_order: GroupReplyOrder,
@@ -90,6 +118,19 @@ impl Raku {
         self.open_group_dialog(window, cx);
     }
 
+    /// The provider an agent that names none runs on: the one new tasks
+    /// start on when it can run a member, else the first that can.
+    fn group_member_fallback_provider(&self, project_id: Uuid) -> ProviderKind {
+        let default_provider = self.state.new_session(project_id).provider;
+        if member_capable(default_provider) {
+            return default_provider;
+        }
+        ProviderKind::ALL
+            .into_iter()
+            .find(|provider| member_capable(*provider) && self.provider_is_available(*provider))
+            .unwrap_or(ProviderKind::Pi)
+    }
+
     pub(in crate::app) fn open_group_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project_id) = self
             .selected_project()
@@ -100,27 +141,113 @@ impl Raku {
             cx.notify();
             return;
         };
-        let default_provider = self.state.new_session(project_id).provider;
-        let fallback = if member_capable(default_provider) {
-            default_provider
-        } else {
-            ProviderKind::ALL
-                .into_iter()
-                .find(|provider| member_capable(*provider) && self.provider_is_available(*provider))
-                .unwrap_or(ProviderKind::Pi)
-        };
+        let fallback = self.group_member_fallback_provider(project_id);
         let options = self
             .state
             .subagents
             .iter()
             .filter(|agent| agent.enabled)
-            .map(|agent| MemberOption {
-                agent: agent.clone(),
-                selected: false,
-                provider: agent.provider.unwrap_or(fallback),
-            })
+            .map(|agent| MemberOption::new(agent.clone(), agent.provider.unwrap_or(fallback)))
             .collect();
-        let name = cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("group.name_placeholder")));
+        self.install_group_dialog(
+            project_id,
+            None,
+            String::new(),
+            options,
+            GroupReplyOrder::InTurn,
+            None,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the form on an existing group: its name, its members in reply
+    /// order, members who left earlier, then the other enabled agents.
+    pub(in crate::app) fn open_group_edit_dialog(
+        &mut self,
+        group_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+        else {
+            return;
+        };
+        let Some(spec) = group.group_chat.as_ref() else {
+            return;
+        };
+        let project_id = group.project_id;
+        let title = group.title.clone();
+        let fallback = self.group_member_fallback_provider(project_id);
+        let option_for = |member: &GroupMember| MemberOption {
+            selected: !member.removed,
+            provider: member.agent.provider.unwrap_or(fallback),
+            member: Some(member.session_id),
+            removed: member.removed,
+            agent: member.agent.clone(),
+        };
+        // Members keep the agent copy they were added with, so one whose
+        // agent was since disabled or deleted is still listed to remove.
+        let mut options: Vec<MemberOption> = spec.active_members().map(option_for).collect();
+        let listed = |options: &[MemberOption], name: &str| {
+            options.iter().any(|option| option.agent.name == name)
+        };
+        for member in spec.members.iter().filter(|member| member.removed) {
+            if !listed(&options, member.name()) {
+                options.push(option_for(member));
+            }
+        }
+        for agent in self.state.subagents.iter().filter(|agent| agent.enabled) {
+            if !listed(&options, &agent.name) {
+                options.push(MemberOption::new(
+                    agent.clone(),
+                    agent.provider.unwrap_or(fallback),
+                ));
+            }
+        }
+        let reply_all = spec.default_reply == crate::model::GroupDefaultReply::All;
+        let default_member = spec
+            .default_member()
+            .and_then(|id| options.iter().position(|option| option.member == Some(id)));
+        let reply_order = spec.reply_order;
+        self.install_group_dialog(
+            project_id,
+            Some(group_id),
+            title,
+            options,
+            reply_order,
+            default_member,
+            reply_all,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_group_dialog(
+        &mut self,
+        project_id: Uuid,
+        editing: Option<Uuid>,
+        title: String,
+        options: Vec<MemberOption>,
+        reply_order: GroupReplyOrder,
+        default_member: Option<usize>,
+        reply_all: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = cx.new(|cx| {
+            let mut input = TextInput::new(window, cx).placeholder(tr!("group.name_placeholder"));
+            if !title.is_empty() {
+                input.set_content(title, cx);
+            }
+            input
+        });
         let name_focus = name.read(cx).focus_handle(cx);
         let subscriptions = vec![cx.subscribe_in(
             &name,
@@ -133,11 +260,12 @@ impl Raku {
         )];
         self.group_chat.dialog = Some(GroupDialogState {
             project_id,
+            editing,
             name,
             options,
-            reply_order: GroupReplyOrder::InTurn,
-            default_member: None,
-            reply_all: false,
+            reply_order,
+            default_member,
+            reply_all,
             create_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -179,7 +307,9 @@ impl Raku {
         !selected.is_empty()
             && selected.len() <= MAX_GROUP_MEMBERS
             && selected.iter().all(|option| {
-                member_capable(option.provider) && self.provider_is_available(option.provider)
+                !option.launches_new()
+                    || (member_capable(option.provider)
+                        && self.provider_is_available(option.provider))
             })
     }
 
@@ -199,22 +329,41 @@ impl Raku {
                 .filter(|option| option.selected)
                 .count()
         });
-        let agents = dialog
-            .options
-            .into_iter()
-            .filter(|option| option.selected)
-            .map(|option| {
-                let mut agent = option.agent;
-                // The agent's own model and effort hold only on its own
-                // provider; elsewhere the provider's default applies.
-                if agent.provider != Some(option.provider) {
-                    agent.model = None;
-                    agent.reasoning_effort = None;
-                }
-                agent.provider = Some(option.provider);
-                agent
-            })
-            .collect();
+        let resolve = |option: MemberOption| {
+            let mut agent = option.agent;
+            // The agent's own model and effort hold only on its own
+            // provider; elsewhere the provider's default applies.
+            if agent.provider != Some(option.provider) {
+                agent.model = None;
+                agent.reasoning_effort = None;
+            }
+            agent.provider = Some(option.provider);
+            agent
+        };
+        let selected = dialog.options.into_iter().filter(|option| option.selected);
+        if let Some(group_id) = dialog.editing {
+            let members = selected
+                .map(|option| match option.member {
+                    Some(id) => super::EditedMember::Existing(id),
+                    None => super::EditedMember::New(resolve(option)),
+                })
+                .collect();
+            self.apply_group_edit(
+                super::GroupEdit {
+                    group_id,
+                    name,
+                    members,
+                    reply_order: dialog.reply_order,
+                    default_member,
+                },
+                cx,
+            );
+            let focus = self.composer_focus(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+        let agents = selected.map(resolve).collect();
         if self
             .create_group_chat(
                 super::NewGroup {
@@ -299,9 +448,22 @@ impl Raku {
             if index > 0 {
                 members = members.child(div().mx(px(12.0)).h(px(1.0)).bg(theme.border));
             }
-            let available =
-                member_capable(option.provider) && self.provider_is_available(option.provider);
+            let available = !option.launches_new()
+                || (member_capable(option.provider) && self.provider_is_available(option.provider));
             let selected = option.selected;
+            // What Save does to a member that is mid-round when switched off.
+            let round_note = dialog
+                .editing
+                .zip(option.member)
+                .filter(|_| !selected && !option.removed)
+                .and_then(|(group, member)| self.member_round_status(group, member))
+                .map(|status| match status {
+                    MemberRoundStatus::Waiting => tr!("group.member_will_skip"),
+                    MemberRoundStatus::Replying | MemberRoundStatus::NeedsApproval => {
+                        tr!("group.member_will_stop")
+                    }
+                });
+            let rejoins = option.removed;
             let toggle = toggle_switch(
                 SharedString::from(format!("group-member-toggle-{index}")),
                 selected,
@@ -374,6 +536,30 @@ impl Raku {
                                         .text_size(sp(11.5))
                                         .text_color(theme.text_tertiary)
                                         .child(SharedString::from(description)),
+                                )
+                            })
+                            .when(rejoins, |column| {
+                                column.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(sp(11.5))
+                                        .text_color(theme.text_tertiary)
+                                        .child(icon("icons/ant/history.svg", 11.0, theme.text_tertiary))
+                                        .child(tr!("group.member_rejoins")),
+                                )
+                            })
+                            .when_some(round_note, |column, note| {
+                                column.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(sp(11.5))
+                                        .text_color(theme.warning)
+                                        .child(icon("icons/alert-bold.svg", 11.0, theme.warning))
+                                        .child(note),
                                 )
                             })
                             .when(selected && !available, |column| {
@@ -546,8 +732,13 @@ impl Raku {
         let cancel = button("group-dialog-cancel", &dialog.cancel_focus, false, true)
             .child(tr!("group.cancel"))
             .on_activation(cx, |raku, window, cx| raku.close_group_dialog(window, cx));
+        let editing = dialog.editing.is_some();
         let create = button("group-dialog-create", &dialog.create_focus, true, can_create)
-            .child(tr!("group.create"))
+            .child(if editing {
+                tr!("group.save")
+            } else {
+                tr!("group.create")
+            })
             .child(
                 div()
                     .text_size(sp(11.0))
@@ -589,8 +780,20 @@ impl Raku {
                     .gap(px(9.0))
                     .text_size(sp(14.0))
                     .text_color(theme.text)
-                    .child(icon("icons/ant/users.svg", 15.0, theme.text))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(tr!("group.title"))),
+                    .child(icon(
+                        if editing {
+                            "icons/pencil.svg"
+                        } else {
+                            "icons/ant/users.svg"
+                        },
+                        15.0,
+                        theme.text,
+                    ))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(if editing {
+                        tr!("group.edit_title")
+                    } else {
+                        tr!("group.title")
+                    })),
             )
             .child(
                 div()

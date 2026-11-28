@@ -2356,10 +2356,7 @@ mod tests {
         let group = state.session_mut(group_id).unwrap();
         group.begin_turn("hello");
         let reply = group.push_message(MessageRole::Assistant, "hi");
-        let speaker = MessageSpeaker {
-            member_session_id: member_id,
-            name: "explore".into(),
-        };
+        let speaker = MessageSpeaker::member(member_id, "explore");
         group.messages.last_mut().unwrap().speaker = Some(speaker.clone());
         group.finish_active_turn(crate::model::TurnStatus::Completed);
         reopened.save(&mut state).unwrap();

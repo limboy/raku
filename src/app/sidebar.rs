@@ -1735,7 +1735,8 @@ impl Raku {
                                 .text_size(sp(14.0))
                                 .text_color(theme.text)
                                 .child(SharedString::from(title)),
-                        ),
+                        )
+                        .children(self.render_group_edit_button(cx)),
                     cx,
                 ),
             )
