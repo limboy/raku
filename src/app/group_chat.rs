@@ -42,6 +42,46 @@ struct ActiveRound {
     /// Stop was pressed: start nobody else, and cancel live members as soon
     /// as their runtime can be stopped.
     stopped: bool,
+    /// The round addresses a member that may edit, so it is checkpointed
+    /// like a task's turn: a baseline before anyone edits, and an ending
+    /// snapshot when it settles, which the transcript shows as changed files.
+    checkpointed: bool,
+    /// The baseline is still being captured. Members that may edit wait for
+    /// it, an in-turn round waits entirely, and the round cannot settle.
+    baseline_pending: bool,
+}
+
+impl ActiveRound {
+    /// The position in `waiting` of the next member to start, or `None` when
+    /// nobody may start yet. `writable` says whether a member would edit.
+    fn next_to_start(&self, writable: impl Fn(Uuid) -> bool) -> Option<usize> {
+        let limit = match self.order {
+            GroupReplyOrder::InTurn => 1,
+            GroupReplyOrder::Parallel => MAX_LIVE_GROUP_MEMBERS,
+        };
+        // Until the baseline lands an in-turn round keeps its order by
+        // starting no one.
+        if self.stopped
+            || self.live.len() >= limit
+            || (self.baseline_pending && self.order == GroupReplyOrder::InTurn)
+        {
+            return None;
+        }
+        // Members that edit take turns even in a parallel round, so two never
+        // change the same files at once, and none edits before the baseline
+        // exists. Readers may pass a writer that is held back.
+        let writer_held =
+            self.baseline_pending || self.live.iter().any(|member| writable(*member));
+        self.waiting
+            .iter()
+            .position(|member| !writer_held || !writable(*member))
+    }
+
+    /// Everyone has answered. A round stopped before its baseline landed
+    /// settles only once it has, so the ending snapshot never races it.
+    fn is_done(&self) -> bool {
+        self.live.is_empty() && self.waiting.is_empty() && !self.baseline_pending
+    }
 }
 
 /// What the New Group Chat dialog asks for.
@@ -344,6 +384,19 @@ impl Raku {
             cx.notify();
             return;
         }
+        // Only a member that may edit can change the workspace. Its agent's
+        // access decides, not the group's current mode, so a group switched
+        // out of Read-only mid-round still has a baseline to diff against.
+        let checkpointed = addressed
+            .iter()
+            .any(|member| spec.member(*member).is_some_and(|member| member.writer));
+        let baseline = checkpointed
+            .then(|| {
+                let turn_count = group.turns.last()?.turn_count;
+                let path = self.workspace_path_for_session(group)?.to_path_buf();
+                Some((turn_count, path))
+            })
+            .flatten();
         if let Some(session) = self.state.session_mut(group_id) {
             session.status = SessionStatus::Working;
             if let Some(turn) = session.turns.last_mut() {
@@ -360,15 +413,78 @@ impl Raku {
                 order: spec.reply_order,
                 attachments: submission.attachments,
                 stopped: false,
+                checkpointed,
+                baseline_pending: baseline.is_some(),
             },
         );
+        if let Some((turn_count, path)) = baseline {
+            self.capture_group_round_baseline(group_id, turn_id, turn_count, path, cx);
+        }
         self.advance_group_round(group_id, cx);
         self.save();
         cx.notify();
     }
 
-    /// Start as many waiting members as the round's order allows, and finish
-    /// the round once nobody is left.
+    /// Snapshot the workspace before a round's members may edit it, as a
+    /// task's turn does in preparation. Members run no preparation of their
+    /// own (they are children), so the group's turn owns the baseline.
+    fn capture_group_round_baseline(
+        &mut self,
+        group_id: Uuid,
+        turn_id: Uuid,
+        turn_count: usize,
+        cwd: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = raku_client::WorkspaceClient::new(self.daemon.client());
+        cx.spawn(async move |raku, cx| {
+            let captured = cx
+                .background_executor()
+                .spawn(async move {
+                    match workspace.request(raku_client::WorkspaceOperation::CaptureTurnStart {
+                        cwd,
+                        session_id: group_id,
+                        turn_count,
+                    })? {
+                        raku_client::WorkspaceResult::Ack => Ok(()),
+                        _ => anyhow::bail!("the daemon returned an invalid workspace response"),
+                    }
+                })
+                .await;
+            let _ = raku.update(cx, |raku, cx| {
+                raku.finish_group_round_baseline(group_id, turn_id, captured, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The baseline landed: let the held members start. A failed capture
+    /// still lets the round run, as a task's turn does, with a warning.
+    fn finish_group_round_baseline(
+        &mut self,
+        group_id: Uuid,
+        turn_id: Uuid,
+        captured: anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(round) = self
+            .group_chat
+            .rounds
+            .get_mut(&group_id)
+            .filter(|round| round.turn_id == turn_id)
+        else {
+            return;
+        };
+        round.baseline_pending = false;
+        if let Err(error) = captured
+            && self.state.selected_session == Some(group_id)
+        {
+            self.show_toast(tr!("errors.capture_pre_turn_checkpoint", error = error));
+        }
+        self.advance_group_round(group_id, cx);
+        cx.notify();
+    }
+
     /// Start waiting members up to the round's limit, and finish the round
     /// once everyone has answered. Returns whether it settled a member.
     fn advance_group_round(&mut self, group_id: Uuid, cx: &mut Context<Self>) -> bool {
@@ -392,24 +508,8 @@ impl Raku {
             let Some(round) = self.group_chat.rounds.get(&group_id) else {
                 return settled;
             };
-            let limit = match round.order {
-                GroupReplyOrder::InTurn => 1,
-                GroupReplyOrder::Parallel => MAX_LIVE_GROUP_MEMBERS,
-            };
-            if round.stopped || round.live.len() >= limit {
-                break;
-            }
-            // Members that edit take turns even in a parallel round, so two
-            // never change the same files at once. Readers may pass a writer
-            // that is held back.
-            let writer_live = round
-                .live
-                .iter()
-                .any(|member| self.member_is_writable(group_id, *member));
-            let Some(position) = round
-                .waiting
-                .iter()
-                .position(|member| !writer_live || !self.member_is_writable(group_id, *member))
+            let Some(position) =
+                round.next_to_start(|member| self.member_is_writable(group_id, member))
             else {
                 break;
             };
@@ -446,7 +546,7 @@ impl Raku {
             .group_chat
             .rounds
             .get(&group_id)
-            .is_some_and(|round| round.live.is_empty() && round.waiting.is_empty())
+            .is_some_and(ActiveRound::is_done)
         {
             self.finish_group_round(group_id, cx);
         }
@@ -689,10 +789,22 @@ impl Raku {
         if let Some(previous_kinds) = previous_kinds.as_deref() {
             self.splice_active_transcript_rows_after_visibility_change(previous_kinds);
         }
+        // The round's edits, whoever made them, become one checkpoint on the
+        // group's turn. Stopped and failed rounds are captured too: a member
+        // may have edited before it was cut off.
+        if round.checkpointed {
+            self.capture_latest_turn_checkpoint_for(group_id);
+            self.start_pending_checkpoint_captures(cx);
+        }
         // A finished round has no provider event to drain the follow-up
-        // queue, so the group drains its own.
+        // queue, so the group drains its own — once its ending snapshot has
+        // landed, so the next round's baseline cannot race it.
         if !round.stopped {
-            self.drain_queued_message(group_id, cx);
+            if self.ending_checkpoint_pending(group_id) {
+                self.defer_queue_drain(group_id);
+            } else {
+                self.drain_queued_message(group_id, cx);
+            }
         }
         self.save();
         cx.notify();
@@ -1162,6 +1274,50 @@ mod tests {
             .filter(|row| matches!(row, TranscriptRowKind::Message(_)))
             .count();
         assert_eq!(shown, 4, "the prompt and all three replies stay visible");
+    }
+
+    fn round(order: GroupReplyOrder, waiting: &[Uuid]) -> ActiveRound {
+        ActiveRound {
+            turn_id: Uuid::new_v4(),
+            waiting: waiting.iter().copied().collect(),
+            live: Vec::new(),
+            started_after: HashMap::new(),
+            order,
+            attachments: Vec::new(),
+            stopped: false,
+            checkpointed: true,
+            baseline_pending: true,
+        }
+    }
+
+    #[test]
+    fn nobody_edits_before_the_rounds_baseline_lands() {
+        let [writer, reader] = [Uuid::new_v4(), Uuid::new_v4()];
+        let writable = |member: Uuid| member == writer;
+
+        // In turn, nobody starts, so the reply order holds.
+        let mut in_turn = round(GroupReplyOrder::InTurn, &[writer, reader]);
+        assert_eq!(in_turn.next_to_start(writable), None);
+        in_turn.baseline_pending = false;
+        assert_eq!(in_turn.next_to_start(writable), Some(0));
+
+        // In parallel, a reader may go ahead of the held writer.
+        let mut parallel = round(GroupReplyOrder::Parallel, &[writer, reader]);
+        assert_eq!(parallel.next_to_start(writable), Some(1));
+        parallel.waiting.remove(1);
+        parallel.live.push(reader);
+        assert_eq!(parallel.next_to_start(writable), None);
+        parallel.baseline_pending = false;
+        assert_eq!(parallel.next_to_start(writable), Some(0));
+    }
+
+    #[test]
+    fn a_round_stopped_before_its_baseline_settles_after_it() {
+        let mut stopped = round(GroupReplyOrder::InTurn, &[]);
+        stopped.stopped = true;
+        assert!(!stopped.is_done(), "the ending snapshot must not race the baseline");
+        stopped.baseline_pending = false;
+        assert!(stopped.is_done());
     }
 
     #[test]

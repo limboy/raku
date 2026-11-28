@@ -303,12 +303,20 @@ How they answer depends on `reply_order`:
   parallel round, so no two agents edit the same files at once. A waiting
   reader may start ahead of a writer that is held back. Readers may read files
   while a writer is changing them.
-- **Checkpoints.** Each round is a `Turn` on the group session. Round start
-  captures the pre-turn baseline (`CaptureTurnStart`), and round settle or Stop
-  calls `capture_latest_turn_checkpoint_for(group_id)`. The capture needs no
-  runtime, only a settled turn and a workspace. The baseline does need a
-  round-start path of its own, because today it runs only inside
-  `prepare_submission` ([runtime.rs](../src/app/runtime.rs)).
+- **Checkpoints.** Each round is a `Turn` on the group session, and a round
+  that addresses a member from a "Read & write" agent is checkpointed like a
+  task's turn, so its edits show as one changed-files card under the round.
+  Rounds of readers only take no snapshots.
+  - Round start captures the pre-turn baseline (`CaptureTurnStart`) on the
+    background executor. Members run no preparation of their own, so the
+    group's round owns it (`capture_group_round_baseline` in
+    [group_chat.rs](../src/app/group_chat.rs)).
+  - Until it lands no member that may edit starts. An in-turn round starts
+    no one, to keep its order; a parallel round lets readers go ahead.
+  - A failed baseline warns and lets the round run, as a task's turn does.
+  - Round settle or Stop calls `capture_latest_turn_checkpoint_for(group_id)`,
+    after the baseline has landed. A queued message waits for that ending
+    snapshot before it starts the next round.
 - **Approvals.** A member's permission request stays on its own runtime, whose
   driver is waiting for the answer, and is answered from the group
   ([approvals.rs](../src/app/approvals.rs)). Subagents work the same way with
@@ -424,7 +432,7 @@ members, or hide the control.
    - The runtime-path gates above, and the two streaming changes.
 2. **Reach.**
    - Parallel order.
-   - The writer role, with approval routing (done) and round checkpoints.
+   - The writer role, with approval routing and round checkpoints (done).
    - Adding and removing members mid-conversation.
    - Activity summaries and usage totals.
 3. **Polish.**

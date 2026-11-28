@@ -1502,7 +1502,7 @@ impl Raku {
             .is_some_and(|turn| self.checkpoint_capture_pending(session_id, turn.turn_count))
     }
 
-    fn defer_queue_drain(&mut self, session_id: Uuid) {
+    pub(super) fn defer_queue_drain(&mut self, session_id: Uuid) {
         if !self.pending_queue_drains.contains(&session_id) {
             self.pending_queue_drains.push(session_id);
         }
