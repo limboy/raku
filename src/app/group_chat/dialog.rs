@@ -107,7 +107,7 @@ impl GroupDialogState {
 
 /// Providers that can run a member: installed, enabled, and able to launch
 /// as a read-only child session.
-fn member_capable(provider: ProviderKind) -> bool {
+pub(super) fn member_capable(provider: ProviderKind) -> bool {
     let capabilities = provider.capabilities();
     capabilities.side_chat && capabilities.subagent_target
 }

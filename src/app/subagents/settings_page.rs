@@ -10,6 +10,9 @@ pub(in crate::app) struct SubagentSettingsState {
     pub(in crate::app) instructions: Entity<TextInput>,
     /// Index into the stored list of the agent whose editor is open.
     editing: Option<usize>,
+    /// Name the edited agent had when loaded (or last synced), so renaming an
+    /// agent can auto-update active group members that still carry the old name.
+    editing_original_name: Option<String>,
     /// Text edits are applied in memory as they are typed and written once
     /// the editor closes; a save per keystroke would be a daemon round trip.
     dirty: bool,
@@ -29,6 +32,7 @@ impl SubagentSettingsState {
                     .placeholder(tr!("subagent.instructions_placeholder"))
             }),
             editing: None,
+            editing_original_name: None,
             dirty: false,
         }
     }
@@ -111,10 +115,38 @@ impl Raku {
         }
     }
 
+    /// Sync active group members with any agent edits, including a rename in
+    /// the currently open editor.
+    fn sync_group_members_after_settings_change(&mut self, cx: &mut Context<Self>) {
+        let renamed = self
+            .subagents
+            .settings
+            .editing
+            .and_then(|index| self.state.subagents.get(index))
+            .zip(self.subagents.settings.editing_original_name.clone())
+            .and_then(|(agent, old_name)| {
+                (old_name != agent.name).then(|| (old_name, agent.name.clone()))
+            });
+        self.sync_group_members_for_agent_settings(
+            renamed
+                .as_ref()
+                .map(|(old_name, new_name)| (old_name.as_str(), new_name.as_str())),
+            cx,
+        );
+        if let Some(index) = self.subagents.settings.editing {
+            self.subagents.settings.editing_original_name = self
+                .state
+                .subagents
+                .get(index)
+                .map(|agent| agent.name.clone());
+        }
+    }
+
     /// Write pending agent edits. Called wherever the editor is left.
     pub(in crate::app) fn commit_subagent_settings(&mut self, cx: &mut Context<Self>) {
         self.sync_subagent_editor(cx);
         if std::mem::take(&mut self.subagents.settings.dirty) {
+            self.sync_group_members_after_settings_change(cx);
             self.release_runtimes_for_agent_change();
             self.save();
         }
@@ -123,9 +155,11 @@ impl Raku {
     fn load_subagent_editor(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(agent) = self.state.subagents.get(index).cloned() else {
             self.subagents.settings.editing = None;
+            self.subagents.settings.editing_original_name = None;
             return;
         };
         self.subagents.settings.editing = Some(index);
+        self.subagents.settings.editing_original_name = Some(agent.name.clone());
         let settings = &self.subagents.settings;
         settings
             .name
@@ -171,6 +205,7 @@ impl Raku {
         self.commit_subagent_settings(cx);
         if self.subagents.settings.editing == Some(index) {
             self.subagents.settings.editing = None;
+            self.subagents.settings.editing_original_name = None;
         } else {
             self.load_subagent_editor(index, cx);
             let field = if self
@@ -220,6 +255,7 @@ impl Raku {
         }
         self.state.subagents.remove(index);
         self.subagents.settings.editing = None;
+        self.subagents.settings.editing_original_name = None;
         self.subagent_settings_changed(cx);
     }
 
@@ -262,6 +298,7 @@ impl Raku {
     /// `@` list on its next refresh.
     fn subagent_settings_changed(&mut self, cx: &mut Context<Self>) {
         self.subagents.settings.dirty = false;
+        self.sync_group_members_after_settings_change(cx);
         self.release_runtimes_for_agent_change();
         self.invalidate_agent_completions();
         self.composer_sources_stale = true;

@@ -2321,6 +2321,7 @@ mod tests {
             name: "explore".into(),
             read_only: true,
             seen_through: None,
+            needs_preamble: false,
         };
         member.group_member = Some(origin.clone());
         let mut group = AgentSession::new(project_id, ProviderKind::Pi);
@@ -2330,6 +2331,7 @@ mod tests {
                 agent: SubagentDefinition::builtins().remove(0),
                 writer: false,
                 removed: false,
+                instructions_updated: false,
             }],
             ..GroupSpec::default()
         };

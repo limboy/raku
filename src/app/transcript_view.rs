@@ -1649,9 +1649,10 @@ impl Raku {
                                 format!("message-error-details-{}", message.id),
                                 cx,
                             ),
-                            speaker_detail: message.speaker.as_ref().and_then(|speaker| {
-                                self.group_member_detail(speaker.member_session_id)
-                            }),
+                            speaker_detail: message
+                                .speaker
+                                .as_ref()
+                                .and_then(|speaker| self.group_speaker_detail(speaker)),
                         },
                         window,
                         cx,

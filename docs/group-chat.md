@@ -75,9 +75,14 @@ pub struct MessageSpeaker {
   for each member, filled in from the agent. The member stores the concrete
   choice. The group's required `AgentSession.provider` field holds the default
   member's provider, and nothing reads it as a runtime choice.
-- **A copy of the agent.** A member keeps the definition it was added with.
-  Editing, renaming or deleting the agent in Settings does not change existing
-  groups. The member's menu offers "Update to current settings".
+- **Live settings sync.** Active group members automatically stay in sync when
+  their agent is edited in **Settings → Subagents**: model, effort, and access
+  changes apply live (or on the next turn if replying); updated instructions
+  arrive as a `<group-notice>` on the next turn; switching to another
+  member-capable provider resets that member's native thread so it catches up
+  from the recent 32 KB group transcript. Disabling or deleting an agent in
+  Settings leaves existing groups intact, and removed members keep their
+  historical snapshot.
 - **Default reply is keyed by session.** `DefaultReply::Member` holds the
   member's session id, so removing a member and re-adding the same agent can't
   collide. If the default member is removed, the default becomes the first
@@ -444,7 +449,7 @@ members, or hide the control.
    - Adding and removing members mid-conversation (done).
    - Activity summaries and usage totals.
 3. **Polish.**
-   - Update to current settings.
+   - Auto-update active members when agents change in Settings (done).
    - Export of group transcripts
      ([session_export.rs](../src/session_export.rs)) with speaker names.
    - Search hits labelled by speaker.

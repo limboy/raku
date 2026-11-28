@@ -16,8 +16,8 @@ use crate::model::{
     GroupSpec, MessageError, MessageSpeaker, SubagentDefinition,
 };
 use raku_protocol::group::{
-    MAX_GROUP_MEMBERS, MAX_LIVE_GROUP_MEMBERS, format_group_delta, group_delta,
-    group_member_preamble,
+    MAX_GROUP_MEMBERS, MAX_LIVE_GROUP_MEMBERS, format_group_delta,
+    format_group_instructions_update, group_delta, group_member_preamble,
 };
 
 pub(super) mod dialog;
@@ -143,6 +143,7 @@ fn new_member_session(
         name: agent.name.clone(),
         read_only,
         seen_through: None,
+        needs_preamble: false,
     });
     Some((
         GroupMember {
@@ -150,9 +151,58 @@ fn new_member_session(
             writer: !agent.read_only,
             agent,
             removed: false,
+            instructions_updated: false,
         },
         member,
     ))
+}
+
+/// Apply an updated agent definition from Settings to an active group member.
+/// Returns whether the member's stored definition or writer flag changed.
+/// An unsupported provider (one that cannot launch a child session) is ignored
+/// so editing Settings never breaks an existing group member.
+fn sync_member_from_agent(
+    member: &mut GroupMember,
+    agent: &SubagentDefinition,
+    allow_rename: bool,
+) -> bool {
+    let mut updated = member.agent.clone();
+    if allow_rename {
+        updated.name = agent.name.clone();
+    }
+    updated.description = agent.description.clone();
+    updated.instructions = agent.instructions.clone();
+    updated.read_only = agent.read_only;
+    updated.enabled = agent.enabled;
+    updated.builtin = agent.builtin;
+    match agent.provider {
+        Some(provider) if dialog::member_capable(provider) => {
+            updated.provider = Some(provider);
+            updated.model = agent.model.clone();
+            updated.reasoning_effort = agent.reasoning_effort.clone();
+        }
+        None => {
+            // An agent with no pinned provider keeps the member's resolved
+            // provider, and adopts model/effort if any were configured.
+            updated.model = agent.model.clone();
+            updated.reasoning_effort = agent.reasoning_effort.clone();
+        }
+        Some(_) => {
+            // Provider cannot run as a group member; keep the existing
+            // provider/model/effort so this member stays runnable.
+        }
+    }
+    let writer = !updated.read_only;
+    let instructions_changed = member.agent.instructions.trim() != updated.instructions.trim();
+    if member.agent == updated && member.writer == writer {
+        return false;
+    }
+    member.agent = updated;
+    member.writer = writer;
+    if instructions_changed {
+        member.instructions_updated = true;
+    }
+    true
 }
 
 /// The transcript line for a member joining or leaving. Its speaker tells
@@ -302,14 +352,39 @@ impl Raku {
             .is_some_and(|selected| self.group_of_member(session_id) == Some(selected))
     }
 
-    /// "Provider · Model" for a member of the selected group, read from the
-    /// group's own roster so a row never scans other sessions.
+    /// "Provider · Model" for a live member row of the selected group, read
+    /// from the group's own roster so a row never scans other sessions.
     pub(super) fn group_member_detail(&self, member: Uuid) -> Option<SharedString> {
         let spec = self.selected_session()?.group_chat.as_ref()?;
         let member = spec.member(member)?;
-        let agent = &member.agent;
-        let provider = agent.provider?;
-        let model = agent.model.as_deref().or_else(|| {
+        let provider = member.agent.provider?;
+        Some(self.format_group_speaker_detail(provider, member.agent.model.as_deref(), member.removed))
+    }
+
+    /// "Provider · Model" for a settled reply: uses the provider and model
+    /// snapshotted on `speaker` when the reply settled so later Settings edits
+    /// don't rewrite past headers, falling back to the roster for older rows.
+    pub(super) fn group_speaker_detail(&self, speaker: &MessageSpeaker) -> Option<SharedString> {
+        let spec = self.selected_session()?.group_chat.as_ref()?;
+        let member = spec.member(speaker.member_session_id);
+        let (provider, model) = match speaker.provider {
+            Some(provider) => (provider, speaker.model.as_deref()),
+            None => {
+                let agent = &member?.agent;
+                (agent.provider?, agent.model.as_deref())
+            }
+        };
+        let removed = member.is_some_and(|member| member.removed);
+        Some(self.format_group_speaker_detail(provider, model, removed))
+    }
+
+    fn format_group_speaker_detail(
+        &self,
+        provider: ProviderKind,
+        model: Option<&str>,
+        removed: bool,
+    ) -> SharedString {
+        let model = model.or_else(|| {
             self.provider_probe(provider)
                 .and_then(ProviderProbe::preferred_model)
                 .map(|model| model.id.as_str())
@@ -320,11 +395,11 @@ impl Raku {
             self.model_display_name(provider, model)
         );
         // Its replies stay; the tag says why it no longer answers.
-        if member.removed {
+        if removed {
             detail.push_str(" · ");
             detail.push_str(&tr!("group.member_left_tag"));
         }
-        Some(detail.into())
+        detail.into()
     }
 
     /// A member's place in its group's current round, if it has one.
@@ -660,8 +735,9 @@ impl Raku {
         attachments: Vec<MessageAttachment>,
         cx: &mut Context<Self>,
     ) {
-        // A change of group access made while it was replying lands now.
-        self.sync_group_member_access(group_id, member_id, cx);
+        // Any group-access or Settings change deferred while this member was
+        // busy or unloaded lands now, before its next turn begins.
+        self.sync_group_member_runtime_settings(group_id, member_id, cx);
         let Some(group) = self
             .state
             .sessions
@@ -686,10 +762,13 @@ impl Raku {
         };
         let delta = group_delta(&group.messages, member_id, origin.seen_through);
         let mut prompt = String::new();
-        if member.turns.is_empty()
-            && let Some(definition) = spec.member(member_id)
-        {
-            prompt.push_str(&group_member_preamble(spec, definition));
+        let send_preamble = member.turns.is_empty() || origin.needs_preamble;
+        if let Some(definition) = spec.member(member_id) {
+            if send_preamble {
+                prompt.push_str(&group_member_preamble(spec, definition));
+            } else if definition.instructions_updated {
+                prompt.push_str(&format_group_instructions_update(definition));
+            }
         }
         prompt.push_str(&format_group_delta(&delta));
         let newest = group
@@ -709,6 +788,16 @@ impl Raku {
             && let Some(origin) = member.group_member.as_mut()
         {
             origin.seen_through = newest;
+            origin.needs_preamble = false;
+        }
+        if let Some(group) = self.state.session_mut(group_id)
+            && let Some(spec) = group.group_chat.as_mut()
+            && let Some(definition) = spec
+                .members
+                .iter_mut()
+                .find(|member| member.session_id == member_id)
+        {
+            definition.instructions_updated = false;
         }
         self.submit_submission_for_session(
             member_id,
@@ -819,6 +908,14 @@ impl Raku {
             .and_then(|session| session.group_member.as_ref())
             .map(|origin| origin.name.clone())
             .unwrap_or_default();
+        let provider = member.map(|session| session.provider);
+        let model = member.and_then(|session| {
+            session.model.clone().or_else(|| {
+                self.provider_probe(session.provider)
+                    .and_then(ProviderProbe::preferred_model)
+                    .map(|model| model.id.clone())
+            })
+        });
         let reply = match member {
             None => Err((tr!("group.member_removed"), None)),
             Some(session) if session.turns.len() <= turns_before => {
@@ -834,7 +931,11 @@ impl Raku {
                 message
             }
         };
-        message.speaker = Some(MessageSpeaker::member(member_id, name));
+        message.speaker = Some(MessageSpeaker {
+            provider,
+            model,
+            ..MessageSpeaker::member(member_id, name)
+        });
         if let Some(group) = self.state.session_mut(group_id) {
             group.messages.push(message);
             group.updated_at = unix_time();
@@ -1027,9 +1128,9 @@ impl Raku {
             group.updated_at = unix_time();
         }
         self.invalidate_group_index();
-        // A member brought back runs under the group's current access.
+        // A member brought back runs under the group's current access and settings.
         for id in &joined {
-            self.sync_group_member_access(group_id, *id, cx);
+            self.sync_group_member_runtime_settings(group_id, *id, cx);
         }
 
         // The current round skips members who left, and stops those replying.
@@ -1135,17 +1236,73 @@ impl Raku {
         spec.read_only = read_only;
         group.runtime_mode = mode;
         for member in self.group_member_ids_for(group_id) {
-            self.sync_group_member_access(group_id, member, cx);
+            self.sync_group_member_runtime_settings(group_id, member, cx);
         }
         self.save();
         cx.notify();
     }
 
-    /// Bring a member's access in line with its group's. A change of mode
-    /// reaches a live runtime at once. Becoming read-only, or ceasing to be,
-    /// changes how the runtime launches, so it waits until the member is not
-    /// replying and then relaunches on its next turn.
-    fn sync_group_member_access(&mut self, group_id: Uuid, member_id: Uuid, cx: &mut Context<Self>) {
+    /// Auto-sync active members across all groups after an agent is edited in
+    /// Settings → Subagents. Disabling or deleting an agent leaves existing
+    /// groups intact; renames apply unless the group already has a member with
+    /// the new name.
+    pub(super) fn sync_group_members_for_agent_settings(
+        &mut self,
+        renamed: Option<(&str, &str)>,
+        cx: &mut Context<Self>,
+    ) {
+        let agents = self.state.subagents.clone();
+        let mut updated_members: Vec<(Uuid, Uuid)> = Vec::new();
+        for session in &mut self.state.sessions {
+            let group_id = session.id;
+            let Some(spec) = session.group_chat.as_mut() else {
+                continue;
+            };
+            let active_names: Vec<String> = spec
+                .active_members()
+                .map(|member| member.name().to_owned())
+                .collect();
+            for member in &mut spec.members {
+                if member.removed {
+                    continue;
+                }
+                let (target_agent, allow_rename) = match renamed {
+                    Some((old_name, new_name)) if member.name() == old_name => {
+                        let collides =
+                            old_name != new_name && active_names.iter().any(|name| name == new_name);
+                        (
+                            agents.iter().find(|agent| agent.name == new_name),
+                            !collides,
+                        )
+                    }
+                    _ => (
+                        agents.iter().find(|agent| agent.name == member.name()),
+                        false,
+                    ),
+                };
+                if let Some(agent) = target_agent
+                    && sync_member_from_agent(member, agent, allow_rename)
+                {
+                    updated_members.push((group_id, member.session_id));
+                }
+            }
+        }
+        for (group_id, member_id) in updated_members {
+            self.sync_group_member_runtime_settings(group_id, member_id, cx);
+        }
+    }
+
+    /// Bring a member session and its runtime in line with its group spec:
+    /// provider, model, effort, access mode, read-only policy, and display
+    /// name. Changes that require a relaunch (provider switch or read-only
+    /// change) or touch hydrated session detail wait until the member is idle
+    /// and loaded, and are re-applied right before its next turn starts.
+    fn sync_group_member_runtime_settings(
+        &mut self,
+        group_id: Uuid,
+        member_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
         let Some(group) = self
             .state
             .sessions
@@ -1154,10 +1311,54 @@ impl Raku {
         else {
             return;
         };
+        let Some(definition) = group
+            .group_chat
+            .as_ref()
+            .and_then(|spec| spec.member(member_id))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(provider) = definition.agent.provider else {
+            return;
+        };
         let Some((mode, read_only)) = Self::member_access(group, member_id) else {
             return;
         };
         let busy = self.member_is_busy(member_id);
+        let (loaded, provider_changed) = {
+            let Some(member) = self.state.session_mut(member_id) else {
+                return;
+            };
+            if let Some(origin) = member.group_member.as_mut()
+                && origin.name != definition.agent.name
+            {
+                origin.name = definition.agent.name.clone();
+                member.set_title(&definition.agent.name);
+            }
+            (member.detail_loaded, member.provider != provider)
+        };
+        if !loaded || busy {
+            return;
+        }
+        if provider_changed {
+            // A provider cursor cannot cross providers; tear down the old
+            // runtime and catch up on the new provider from the group delta.
+            self.reset_session_runtime(member_id);
+            if let Some(member) = self.state.session_mut(member_id) {
+                member.provider = provider;
+                member.model = definition.agent.model;
+                member.reasoning_effort = definition.agent.reasoning_effort;
+                member.runtime_mode = mode;
+                member.provider_cursor = None;
+                if let Some(origin) = member.group_member.as_mut() {
+                    origin.read_only = read_only;
+                    origin.seen_through = None;
+                    origin.needs_preamble = true;
+                }
+            }
+            return;
+        }
         let Some(member) = self.state.session_mut(member_id) else {
             return;
         };
@@ -1165,15 +1366,16 @@ impl Raku {
             return;
         };
         let launch_changed = origin.read_only != read_only;
-        if launch_changed && busy {
-            return;
-        }
-        let mode_changed = member.runtime_mode != mode;
+        let options_changed = member.model != definition.agent.model
+            || member.reasoning_effort != definition.agent.reasoning_effort
+            || member.runtime_mode != mode;
         origin.read_only = read_only;
+        member.model = definition.agent.model;
+        member.reasoning_effort = definition.agent.reasoning_effort;
         member.runtime_mode = mode;
         if launch_changed {
             self.reset_session_runtime(member_id);
-        } else if mode_changed {
+        } else if options_changed {
             self.apply_session_options(member_id, cx);
         }
     }
@@ -1511,6 +1713,7 @@ mod tests {
                 writer: !agent.read_only,
                 agent,
                 removed: false,
+                instructions_updated: false,
             }
         };
         let writer = member("writer", false, ProviderKind::Claude);
@@ -1628,6 +1831,7 @@ mod tests {
             },
             writer: false,
             removed,
+            instructions_updated: false,
         };
         let a = make("a", false);
         let b = make("b", false);
@@ -1685,6 +1889,7 @@ mod tests {
             },
             writer: false,
             removed: false,
+            instructions_updated: false,
         };
         let mut reply = Message::new_for_turn(MessageRole::Assistant, "Looks good", turn);
         reply.speaker = Some(MessageSpeaker::member(architect.session_id, architect.name()));
@@ -1706,5 +1911,60 @@ mod tests {
             .filter(|row| matches!(row, TranscriptRowKind::Message(_)))
             .count();
         assert_eq!(shown, 4, "prompt, reply, left notice, and joined notice all stay visible");
+    }
+
+    #[test]
+    fn sync_member_from_agent_updates_settings_and_protects_unsupported_providers() {
+        let mut member = GroupMember {
+            session_id: Uuid::new_v4(),
+            agent: SubagentDefinition {
+                name: "reviewer".into(),
+                description: "Old desc".into(),
+                provider: Some(ProviderKind::Claude),
+                model: Some("claude-sonnet".into()),
+                reasoning_effort: Some("medium".into()),
+                read_only: true,
+                instructions: "Be strict".into(),
+                enabled: true,
+                builtin: false,
+            },
+            writer: false,
+            removed: false,
+            instructions_updated: false,
+        };
+
+        // Model, effort, read_only, and description change without touching
+        // instructions -> instructions_updated stays false.
+        let mut edited = member.agent.clone();
+        edited.model = Some("claude-opus".into());
+        edited.reasoning_effort = Some("high".into());
+        edited.read_only = false;
+        edited.description = "New desc".into();
+        assert!(sync_member_from_agent(&mut member, &edited, false));
+        assert_eq!(member.agent.model.as_deref(), Some("claude-opus"));
+        assert_eq!(member.agent.reasoning_effort.as_deref(), Some("high"));
+        assert!(member.writer);
+        assert!(!member.instructions_updated);
+        assert!(!sync_member_from_agent(&mut member, &edited, false));
+
+        // Switching to a member-capable provider and changing instructions
+        // updates provider/model and flags instructions_updated.
+        edited.provider = Some(ProviderKind::Codex);
+        edited.model = Some("gpt-5".into());
+        edited.instructions = "Focus on performance".into();
+        assert!(sync_member_from_agent(&mut member, &edited, false));
+        assert_eq!(member.agent.provider, Some(ProviderKind::Codex));
+        assert_eq!(member.agent.model.as_deref(), Some("gpt-5"));
+        assert!(member.instructions_updated);
+
+        // Switching to a non-member-capable provider keeps the member's
+        // existing runnable provider/model while applying rename when allowed.
+        edited.provider = Some(ProviderKind::Antigravity);
+        edited.model = Some("unsupported-model".into());
+        edited.name = "perf-reviewer".into();
+        assert!(sync_member_from_agent(&mut member, &edited, true));
+        assert_eq!(member.agent.name, "perf-reviewer");
+        assert_eq!(member.agent.provider, Some(ProviderKind::Codex));
+        assert_eq!(member.agent.model.as_deref(), Some("gpt-5"));
     }
 }
