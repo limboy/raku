@@ -567,7 +567,7 @@ impl Raku {
         cx.notify();
     }
 
-    fn close_image_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_image_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(preview) = self.image_preview.take() else {
             return;
         };

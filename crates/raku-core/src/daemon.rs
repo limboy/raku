@@ -1746,10 +1746,10 @@ mod capability_tests {
     }
 
     #[test]
-    fn antigravity_capabilities_reject_side_chat_and_subagent_child() {
+    fn antigravity_capabilities_support_side_chat_and_subagent_child() {
         let caps = ProviderKind::Antigravity.capabilities();
-        assert!(!caps.side_chat);
-        assert!(!caps.subagent_target);
+        assert!(caps.side_chat);
+        assert!(caps.subagent_target);
         assert!(!caps.conversation.fork);
         assert!(!caps.conversation.rollback);
     }

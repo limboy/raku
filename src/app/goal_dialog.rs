@@ -98,6 +98,7 @@ impl Raku {
             objective.update(cx, |input, cx| input.set_content(content, cx));
         }
         let objective_focus = objective.read(cx).focus();
+        self.dismiss_overlays_for_dialog(window, cx);
         self.goal_dialog = Some(GoalDialogState {
             session_id: request.session_id,
             replace: request.replace,
@@ -115,7 +116,7 @@ impl Raku {
         cx.notify();
     }
 
-    fn close_goal_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_goal_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.goal_dialog_request = None;
         if self.goal_dialog.take().is_none() {
             return;

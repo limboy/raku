@@ -2321,6 +2321,15 @@ mod tests {
         let agy_probes = [probe(ProviderKind::Antigravity, &[("gemini-4-neon", true)])];
         assert_eq!(
             resolve_side_chat_target(&agy_probes, &[], ProviderKind::Antigravity, None),
+            Some((ProviderKind::Antigravity, Some("gemini-4-neon".into())))
+        );
+        assert_eq!(
+            resolve_side_chat_target(
+                &agy_probes,
+                &[ProviderKind::Antigravity],
+                ProviderKind::Antigravity,
+                None
+            ),
             None
         );
     }

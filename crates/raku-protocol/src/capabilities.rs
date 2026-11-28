@@ -134,8 +134,8 @@ impl ProviderKind {
                 model_discovery: true,
                 goals: false,
                 plan_mode: true,
-                side_chat: false,
-                subagent_target: false,
+                side_chat: true,
+                subagent_target: true,
                 text_generation: false,
             },
         }
@@ -215,8 +215,8 @@ mod tests {
         assert!(agy.model_discovery);
         assert!(!agy.goals);
         assert!(agy.plan_mode);
-        assert!(!agy.side_chat);
-        assert!(!agy.subagent_target);
+        assert!(agy.side_chat);
+        assert!(agy.subagent_target);
         assert!(!agy.text_generation);
         for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Pi] {
             assert!(provider.capabilities().side_chat);

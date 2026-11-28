@@ -66,6 +66,7 @@ otherwise the model's default. Existing side chats keep their own effort.
 | Pi | `--tools read,grep,find,ls,web_search,fetch_content,get_search_content,source_check --no-mcp --no-skills --no-prompt-templates`. The web tools come from the `pi-web-access` extension when it is installed; unregistered names are ignored. The title extension is not loaded. |
 | Claude Code | `--tools Read,Grep,Glob,WebSearch,WebFetch --allowedTools Read,Grep,Glob,WebSearch,WebFetch --permission-mode dontAsk --strict-mcp-config --disable-slash-commands`. Raku requests no title and runs no title polling. |
 | Codex | approval `never`, sandbox `read-only` on the thread and on every turn. Web search follows the user's Codex configuration. No Raku title turn. |
+| Antigravity | `agy acp --sandbox` in ACP `"default"` mode (`plan_mode` forced off), with every `session/request_permission` auto-declined so read tools work without prompting and mutating edits/commands never run. |
 
 All three replace Raku's run-block instructions with `SIDE_CHAT_INSTRUCTIONS`, which tell the model to answer from the shared conversation first and to search project files or the web when the question needs more.
 

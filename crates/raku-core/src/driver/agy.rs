@@ -124,6 +124,7 @@ struct AgyRuntimeState {
     current_effort: Option<String>,
     plan_mode: bool,
     base_mode: RuntimeMode,
+    read_only: bool,
     active_prompt_id: Option<u64>,
     pending_rpc: HashMap<u64, Sender<Value>>,
     pending_permissions: HashMap<String, (Value, Vec<AcpPermissionOption>)>,
@@ -231,9 +232,15 @@ impl AgyDriver {
             None => None,
         };
 
+        let effective_mode = if read_only { RuntimeMode::Ask } else { mode };
+        let effective_plan_mode = !read_only && plan_mode;
+
         let instructions = super::system_instructions(read_only, &subagent);
         let mut command = crate::command_env::command(&binary);
         command.arg("acp");
+        if read_only {
+            command.arg("--sandbox");
+        }
         let manifest = super::context_inspection::launch_manifest(
             &command,
             instructions,
@@ -269,8 +276,9 @@ impl AgyDriver {
         // them while it blocks on a handshake or config RPC.
         let (reader_commands, urgent_rx) = unbounded::<CommandMessage>();
         let state = Arc::new(Mutex::new(AgyRuntimeState {
-            base_mode: mode,
-            plan_mode,
+            base_mode: effective_mode,
+            plan_mode: effective_plan_mode,
+            read_only,
             ..Default::default()
         }));
         let suppress_replay = Arc::new(AtomicBool::new(false));
@@ -294,7 +302,8 @@ impl AgyDriver {
                                     &reader_commands,
                                     &reader_events,
                                     &mut stream,
-                                    mode,
+                                    effective_mode,
+                                    read_only,
                                     subagent_child,
                                 ),
                                 Err(error) => {
@@ -352,8 +361,8 @@ impl AgyDriver {
                     resume_session_id.as_deref(),
                     model.as_deref(),
                     reasoning_effort.as_deref(),
-                    mode,
-                    plan_mode,
+                    effective_mode,
+                    effective_plan_mode,
                 ) {
                     drop(stdin);
                     return;
@@ -955,7 +964,7 @@ fn apply_session_options_rpc(
     events: &impl DriverEventSink,
     options: &SessionOptions,
 ) {
-    let (session_id, prev_model, prev_effort, prev_plan_mode, base_mode) = {
+    let (session_id, prev_model, prev_effort, prev_plan_mode, base_mode, read_only) = {
         let guard = state.lock();
         let Some(session_id) = guard.session_id.clone() else {
             return;
@@ -966,6 +975,7 @@ fn apply_session_options_rpc(
             guard.current_effort.clone(),
             guard.plan_mode,
             guard.base_mode,
+            guard.read_only,
         )
     };
 
@@ -1011,7 +1021,7 @@ fn apply_session_options_rpc(
         );
     }
 
-    if options.plan_mode != prev_plan_mode {
+    if !read_only && options.plan_mode != prev_plan_mode {
         let target_mode = effective_acp_mode(base_mode, options.plan_mode);
         if set_config_option_sync(
             stdin,
@@ -1162,6 +1172,7 @@ fn handle_acp_message(
     events: &impl DriverEventSink,
     stream: &mut AgyStreamState,
     mode: RuntimeMode,
+    read_only: bool,
     subagent_child: bool,
 ) {
     let method = value.get("method").and_then(Value::as_str);
@@ -1206,7 +1217,7 @@ fn handle_acp_message(
                     commands,
                     events,
                     mode,
-                    subagent_child,
+                    read_only,
                 );
             } else {
                 // Every JSON-RPC request carrying an `id` requires a reply so
@@ -1228,6 +1239,8 @@ fn handle_acp_message(
                     suppress_replay,
                     events,
                     stream,
+                    read_only,
+                    subagent_child,
                 );
             }
         }
@@ -1243,7 +1256,10 @@ fn handle_prompt_response(
     stream: &mut AgyStreamState,
 ) {
     stream.close_reasoning(events);
-    let plan_mode = state.lock().plan_mode;
+    let (plan_mode, read_only) = {
+        let guard = state.lock();
+        (guard.plan_mode, guard.read_only)
+    };
     let saw_plan = stream.saw_plan_artifact;
     stream.reset_turn(events);
 
@@ -1285,7 +1301,7 @@ fn handle_prompt_response(
         .and_then(Value::as_str)
         .unwrap_or("");
     if stop_reason == "end_turn" {
-        if plan_mode && saw_plan {
+        if plan_mode && !read_only && saw_plan {
             let _ = events.send(DriverEvent::PlanProposed { request_id: None });
         }
         let _ = events.send(DriverEvent::TurnFinished {
@@ -1315,7 +1331,7 @@ fn handle_permission_request(
     commands: &Sender<CommandMessage>,
     events: &impl DriverEventSink,
     mode: RuntimeMode,
-    subagent_child: bool,
+    read_only: bool,
 ) {
     let options: Vec<AcpPermissionOption> = params
         .get("options")
@@ -1342,7 +1358,7 @@ fn handle_permission_request(
         })
         .collect();
 
-    if subagent_child {
+    if read_only {
         let reject_id = options
             .iter()
             .find(|opt| matches!(opt.kind.as_str(), "reject_once" | "reject_always"))
@@ -1424,6 +1440,8 @@ fn handle_session_update(
     suppress_replay: &AtomicBool,
     events: &impl DriverEventSink,
     stream: &mut AgyStreamState,
+    read_only: bool,
+    subagent_child: bool,
 ) {
     let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
         return;
@@ -1474,11 +1492,12 @@ fn handle_session_update(
             }
         }
         "session_info_update" => {
-            if let Some(title) = update
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
+            if !subagent_child
+                && let Some(title) = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
             {
                 let _ = events.send(DriverEvent::AutoTitleUpdated(Some(title.to_owned())));
             }
@@ -1489,7 +1508,9 @@ fn handle_session_update(
             apply_extracted_config(&mut guard, extracted);
         }
         "current_mode_update" => {
-            if let Some(mode_id) = update.get("currentModeId").and_then(Value::as_str) {
+            if !read_only
+                && let Some(mode_id) = update.get("currentModeId").and_then(Value::as_str)
+            {
                 state.lock().plan_mode = mode_id == "plan";
             }
         }
@@ -2174,6 +2195,7 @@ mod tests {
             &mut stream,
             RuntimeMode::Ask,
             false,
+            false,
         );
         let cmd = cmd_rx.try_recv().expect("method-not-found reply");
         assert!(matches!(
@@ -2207,6 +2229,7 @@ mod tests {
             &events,
             &mut stream,
             RuntimeMode::Ask,
+            false,
             false,
         );
         let ev = rx.try_recv().expect("rich activity");
@@ -2254,6 +2277,7 @@ mod tests {
                 &events,
                 &mut stream,
                 RuntimeMode::Ask,
+                false,
                 false,
             );
         }
@@ -2325,6 +2349,7 @@ mod tests {
             &mut stream,
             RuntimeMode::Ask,
             false,
+            false,
         );
         assert!(cmd_rx.try_recv().is_err());
         let event = rx.try_recv().expect("permission event");
@@ -2348,6 +2373,7 @@ mod tests {
             &mut stream,
             RuntimeMode::FullAccess,
             false,
+            false,
         );
         assert!(rx.try_recv().is_err());
         let cmd = cmd_rx.try_recv().expect("auto-approve reply");
@@ -2357,7 +2383,53 @@ mod tests {
                 if raw_id == json!("1") && result["outcome"]["optionId"] == "allow"
         ));
 
-        // 3. Subagent child: auto-declines without raising UI card.
+        // 3. Read & write subagent child in Ask mode: raises Permission so the
+        // parent task or group approval card can answer it.
+        let state = Mutex::new(AgyRuntimeState::default());
+        let (commands, cmd_rx) = unbounded();
+        let (events, rx) = test_event_channel();
+        handle_acp_message(
+            req.clone(),
+            &state,
+            &suppress,
+            &commands,
+            &events,
+            &mut stream,
+            RuntimeMode::Ask,
+            false,
+            true,
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(matches!(
+            rx.try_recv().expect("child permission event"),
+            DriverEvent::Permission { ref request_id, .. } if request_id == "1"
+        ));
+
+        // 4. Read & write subagent child in FullAccess mode: auto-approves.
+        let state = Mutex::new(AgyRuntimeState::default());
+        let (commands, cmd_rx) = unbounded();
+        let (events, rx) = test_event_channel();
+        handle_acp_message(
+            req.clone(),
+            &state,
+            &suppress,
+            &commands,
+            &events,
+            &mut stream,
+            RuntimeMode::FullAccess,
+            false,
+            true,
+        );
+        assert!(rx.try_recv().is_err());
+        let cmd = cmd_rx.try_recv().expect("child full-access auto-approve");
+        assert!(matches!(
+            cmd,
+            CommandMessage::RespondPermissionRaw { raw_id, result }
+                if raw_id == json!("1") && result["outcome"]["optionId"] == "allow"
+        ));
+
+        // 5. Read-only launch (side chat or read-only subagent): always
+        // auto-declines without raising a UI card, even under FullAccess.
         let state = Mutex::new(AgyRuntimeState::default());
         let (commands, cmd_rx) = unbounded();
         let (events, rx) = test_event_channel();
@@ -2370,6 +2442,7 @@ mod tests {
             &mut stream,
             RuntimeMode::FullAccess,
             true,
+            true,
         );
         assert!(rx.try_recv().is_err());
         let cmd = cmd_rx.try_recv().expect("auto-decline reply");
@@ -2378,6 +2451,23 @@ mod tests {
             CommandMessage::RespondPermissionRaw { raw_id, result }
                 if raw_id == json!("1") && result["outcome"]["optionId"] == "deny"
         ));
+
+        // 6. Subagent child suppresses AutoTitleUpdated.
+        let state = Mutex::new(AgyRuntimeState::default());
+        let (commands, _cmd_rx) = unbounded();
+        let (events, rx) = test_event_channel();
+        handle_acp_message(
+            fixtures["session_info_update"].clone(),
+            &state,
+            &suppress,
+            &commands,
+            &events,
+            &mut stream,
+            RuntimeMode::Ask,
+            false,
+            true,
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -2414,6 +2504,7 @@ mod tests {
                 &mut stream,
                 RuntimeMode::Ask,
                 false,
+                false,
             );
         }
 
@@ -2446,6 +2537,7 @@ mod tests {
             &mut stream,
             RuntimeMode::FullAccess,
             false,
+            false,
         );
         handle_acp_message(
             fixtures["prompt_end_turn"].clone(),
@@ -2455,6 +2547,7 @@ mod tests {
             &events,
             &mut stream,
             RuntimeMode::FullAccess,
+            false,
             false,
         );
         let emitted: Vec<_> = rx.try_iter().collect();
@@ -2480,6 +2573,7 @@ mod tests {
             &mut stream,
             RuntimeMode::FullAccess,
             false,
+            false,
         );
         let emitted: Vec<_> = rx.try_iter().collect();
         assert!(matches!(
@@ -2502,6 +2596,7 @@ mod tests {
             &events,
             &mut stream,
             RuntimeMode::FullAccess,
+            false,
             false,
         );
         let emitted: Vec<_> = rx.try_iter().collect();
@@ -2852,6 +2947,119 @@ done
         }
         assert!(saw_exit, "expected ProcessExited quickly after early crash");
         assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_subagent_passes_sandbox_forces_default_mode_and_auto_declines() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("raku-agy-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-agy-ro");
+        let log_file = dir.join("log.txt");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+echo "ARGS:$*" >> "{log}"
+while IFS= read -r line; do
+  echo "IN:$line" >> "{log}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"ro-sess-1","modes":{{"currentModeId":"auto"}},"configOptions":[{{"id":"mode","category":"mode","currentValue":"auto","options":[]}}]}}}}'
+      ;;
+    *'"method":"session/set_config_option"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' '{{"jsonrpc":"2.0","id":"perm-ro","method":"session/request_permission","params":{{"sessionId":"ro-sess-1","toolCall":{{"toolCallId":"t1","name":"write_file","title":"write","kind":"edit"}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"deny","name":"Deny","kind":"reject_once"}}]}}}}'
+      IFS= read -r reply || break
+      echo "PERM_REPLY:$reply" >> "{log}"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ro-sess-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"blocked"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                log = log_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let (events, rx) = test_event_channel();
+        let driver = AgyDriver::start(
+            DriverStartOptions {
+                binary: script,
+                cwd: dir.clone(),
+                mode: RuntimeMode::FullAccess,
+                plan_mode: true,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: true,
+                subagent: crate::model::SubagentLaunch {
+                    child: true,
+                    ..Default::default()
+                },
+            },
+            events,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut connected = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200))
+                && matches!(ev, DriverEvent::Connected { .. })
+            {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "expected Connected event");
+
+        driver.prompt("try to write".into());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut finished = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                assert!(
+                    !matches!(ev, DriverEvent::Permission { .. }),
+                    "read-only subagent must never raise Permission"
+                );
+                if matches!(ev, DriverEvent::TurnFinished { success: true, .. }) {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(finished, "expected TurnFinished");
+        drop(driver);
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        assert!(log.contains("ARGS:acp --sandbox"), "expected --sandbox: {log}");
+        assert!(
+            log.contains("\"configId\":\"mode\"") && log.contains("\"value\":\"default\""),
+            "expected mode forced to default: {log}"
+        );
+        assert!(
+            log.contains("PERM_REPLY:") && log.contains("\"optionId\":\"deny\""),
+            "expected permission auto-declined: {log}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

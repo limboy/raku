@@ -2140,14 +2140,14 @@ mod tests {
         assert_eq!(member.agent.model.as_deref(), Some("gpt-5"));
         assert!(member.instructions_updated);
 
-        // Switching to a non-member-capable provider keeps the member's
-        // existing runnable provider/model while applying rename when allowed.
+        // Switching to Antigravity updates provider/model and applies rename
+        // when allowed, since Antigravity supports child and read-only launches.
         edited.provider = Some(ProviderKind::Antigravity);
-        edited.model = Some("unsupported-model".into());
+        edited.model = Some("gemini-4-neon".into());
         edited.name = "perf-reviewer".into();
         assert!(sync_member_from_agent(&mut member, &edited, true));
         assert_eq!(member.agent.name, "perf-reviewer");
-        assert_eq!(member.agent.provider, Some(ProviderKind::Codex));
-        assert_eq!(member.agent.model.as_deref(), Some("gpt-5"));
+        assert_eq!(member.agent.provider, Some(ProviderKind::Antigravity));
+        assert_eq!(member.agent.model.as_deref(), Some("gemini-4-neon"));
     }
 }

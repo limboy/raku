@@ -530,7 +530,9 @@ silently ignored.
 
 **Models** — `agy models` (tab-delimited stdout, collapsing effort suffixes `-low`..`-max` only when 2+ rows share a stem so standalone IDs like `gpt-oss-120b-medium` and tier suffixes stay intact), reconciled on live ACP connect against the session's authoritative base `model` options (`model-cache/agy.json`), with an ACP `initialize` → `session/new` → `session/close` fallback.
 
-**MVP limits** — `side_chat`, `subagent_target`, `text_generation` (every `agy -p` turn creates a persisted conversation in `~/.gemini/antigravity-cli/conversations/`), `conversation.rollback` / `fork`, `compaction`, `steer`, and external session import (`session/list` stamps all sessions with the ACP process's cwd) are currently disabled for Antigravity.
+**Read-only & child sessions** — Read-only launches (`side_chat`, read-only subagents, read-only group members, routines) run `agy acp --sandbox` in `"default"` mode (`plan_mode` disabled) and auto-decline every `session/request_permission` request without prompting. Read & write subagents and group members run under their resolved access mode (`FullAccess` auto-approves; supervised modes route `DriverEvent::Permission` to the parent task or group approval card) and suppress provider auto-titles.
+
+**Current limits** — `text_generation` (every `agy -p` turn creates a persisted conversation in `~/.gemini/antigravity-cli/conversations/`), `conversation.rollback` / `fork`, `compaction`, `steer`, delegating from an Antigravity task via Raku's `subagent` tool, and external session import (`session/list` stamps all sessions with the ACP process's cwd) are currently disabled for Antigravity.
 
 ---
 

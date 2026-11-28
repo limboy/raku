@@ -262,6 +262,7 @@ impl Raku {
                 }
             },
         )];
+        self.dismiss_overlays_for_dialog(window, cx);
         self.group_chat.dialog = Some(GroupDialogState {
             project_id,
             editing,

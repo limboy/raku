@@ -168,6 +168,7 @@ impl Raku {
         });
         let message_focus = message.read(cx).focus();
         let id = Uuid::new_v4();
+        self.dismiss_overlays_for_dialog(window, cx);
         self.commit_dialog = Some(CommitDialogState {
             id,
             workspace: workspace.clone(),
@@ -222,7 +223,7 @@ impl Raku {
         .detach();
     }
 
-    fn close_commit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_commit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.commit_dialog.take().is_none() {
             return;
         }

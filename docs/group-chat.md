@@ -295,12 +295,12 @@ How they answer depends on `reply_order`:
   [subagents.rs](../src/app/subagents.rs)). Falling back to whatever mode the
   provider supports would widen access: Pi supports only Full access. A writer
   that fell back shows the read-only badge in its panel.
-- **Provider support.** A provider must allow child launches. Antigravity
-  rejects both read-only and child launches today (`side_chat` and
-  `subagent_target` are false in
-  [capabilities.rs](../crates/raku-protocol/src/capabilities.rs)), so the
-  dialog lists Antigravity agents as unavailable, with an icon and text saying
-  why.
+- **Provider support.** A provider must allow read-only and child launches
+  (`side_chat` and `subagent_target` in
+  [capabilities.rs](../crates/raku-protocol/src/capabilities.rs)). Every
+  built-in provider — Claude Code, Codex CLI, Pi, and Antigravity — supports
+  running as a group member. Any future provider that lacks either capability
+  is listed as unavailable, with an icon and text saying why.
 - **Access-mode picker.** The composer has no provider or model picker, since
   those belong to members. While the group has a writer it shows how many
   members can edit and the access-mode picker, which lists every mode plus

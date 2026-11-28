@@ -1752,9 +1752,10 @@ mod tests {
         assert_eq!(state.subagents[1].provider, Some(ProviderKind::Codex));
         assert!(!state.resolve_subagent_providers());
 
-        // A provider that cannot run subagents is passed over.
+        // Antigravity can run subagents; a disabled provider is passed over.
         state.last_provider = ProviderKind::Antigravity;
-        state.disabled_providers = vec![ProviderKind::Claude];
+        assert_eq!(state.default_subagent_provider(), ProviderKind::Antigravity);
+        state.disabled_providers = vec![ProviderKind::Antigravity, ProviderKind::Claude];
         assert_eq!(state.default_subagent_provider(), ProviderKind::Codex);
     }
 

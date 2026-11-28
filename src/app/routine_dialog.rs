@@ -333,6 +333,7 @@ impl Raku {
             });
         }
 
+        self.dismiss_overlays_for_dialog(window, cx);
         self.routine_dialog = Some(RoutineDialogState {
             session_id,
             is_group,
