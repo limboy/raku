@@ -1,7 +1,8 @@
 # Group chats
 
-**Status: proposed — not implemented.** Revised after a code-checked review.
-The prerequisite fixes in [Phase 0](#phases) have landed.
+**Status: Phase 1 done; Phase 2 in progress.** Parallel order, writers with
+approvals, round checkpoints, and editing groups (adding/removing members) have
+landed. The prerequisite fixes in [Phase 0](#phases) have landed.
 
 A group chat is a task where the user talks with several agents at once. Each
 member is one of the agents from **Settings → Subagents**, on a concrete
@@ -255,10 +256,18 @@ How they answer depends on `reply_order`:
 - A member that fails or is cancelled leaves an error reply (icon and word,
   with the provider's reason behind a disclosure), and an in-turn round
   continues with the next member.
-- **Membership changes mid-round.** An added member joins from the next round,
-  with `seen_through` anchored at the newest group message when it joins. A
-  removed member that is still waiting is skipped. A removed member that is
-  replying is stopped, and its partial reply is dropped.
+- **Membership changes mid-round.** Editing a group (from the pencil button
+  beside its title or **Edit Group…** in the members menu) reuses the group
+  dialog to rename, update reply order or default reply, and switch members on
+  or off; all changes apply on Save. An added member joins from the next round
+  and catches up on the recent conversation (capped at 32 KB); switching a
+  previously removed member back on revives its original session with its
+  context and catch-up point. A removed member keeps its session and past
+  replies (tagged "Left" in their speaker header); if it is still waiting in
+  the current round it is skipped, and if it is replying it is stopped with its
+  partial reply dropped. Join and leave notices appear as quiet system lines in
+  the transcript and reach the other members in their next delta as
+  `<group-notice>` blocks.
 
 ### Composer in a group
 
@@ -433,7 +442,7 @@ members, or hide the control.
 2. **Reach.**
    - Parallel order.
    - The writer role, with approval routing and round checkpoints (done).
-   - Adding and removing members mid-conversation.
+   - Adding and removing members mid-conversation (done).
    - Activity summaries and usage totals.
 3. **Polish.**
    - Update to current settings.

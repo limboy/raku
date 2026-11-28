@@ -2209,7 +2209,7 @@ impl Raku {
         let palette = MarkdownPalette::from_theme(theme);
         let mut column = div().w_full().flex().flex_col().gap(px(14.0));
         for (member_id, status) in self.group_round_members(group.id) {
-            let Some(definition) = spec.member(member_id) else {
+            let Some(definition) = spec.member(member_id).filter(|member| !member.removed) else {
                 continue;
             };
             let header = speaker_header(

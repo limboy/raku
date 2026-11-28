@@ -460,6 +460,51 @@ mod tests {
     }
 
     #[test]
+    fn rejoined_member_catches_up_without_hearing_its_own_notices() {
+        let group = spec(&["a", "b", "c"]);
+        let (a, b, c) = (&group.members[0], &group.members[1], &group.members[2]);
+        let notice = |member: &GroupMember, event| {
+            let mut message = Message::new(MessageRole::System, "shown to the user");
+            message.speaker = Some(MessageSpeaker {
+                event: Some(event),
+                ..MessageSpeaker::member(member.session_id, member.name())
+            });
+            message
+        };
+        let u1 = Message::new(MessageRole::User, "U1");
+        let ra1 = reply(a, "RA1");
+        let rb1 = reply(b, "RB1");
+        let a_left = notice(a, GroupMembershipEvent::Left);
+        let u2 = Message::new(MessageRole::User, "U2");
+        let rb2 = reply(b, "RB2");
+        let c_joined = notice(
+            c,
+            GroupMembershipEvent::Joined {
+                description: "c agent".into(),
+            },
+        );
+        let a_rejoined = notice(
+            a,
+            GroupMembershipEvent::Joined {
+                description: "a agent".into(),
+            },
+        );
+        let u3 = Message::new(MessageRole::User, "U3");
+        let messages = vec![u1.clone(), ra1, rb1, a_left, u2, rb2, c_joined, a_rejoined, u3];
+
+        let delta = group_delta(&messages, a.session_id, Some(u1.id));
+        let formatted = format_group_delta(&delta);
+        assert!(formatted.contains("RB1"));
+        assert!(formatted.contains("U2"));
+        assert!(formatted.contains("RB2"));
+        assert!(formatted.contains("`c` joined the group: c agent"));
+        assert!(formatted.contains("U3"));
+        assert!(!formatted.contains("RA1"));
+        assert!(!formatted.contains("`a` left"));
+        assert!(!formatted.contains("`a` joined"));
+    }
+
+    #[test]
     fn delimiters_inside_messages_are_escaped() {
         let group = spec(&["a"]);
         let sneaky = reply(

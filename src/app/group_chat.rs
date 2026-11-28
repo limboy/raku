@@ -124,6 +124,7 @@ fn new_member_session(
     project_id: Uuid,
     group_id: Uuid,
     group_mode: RuntimeMode,
+    group_read_only: bool,
     agent: SubagentDefinition,
 ) -> Option<(GroupMember, AgentSession)> {
     let provider = agent.provider?;
@@ -131,9 +132,10 @@ fn new_member_session(
     member.model = agent.model.clone();
     member.reasoning_effort = agent.reasoning_effort.clone();
     // A read & write agent runs under the group's access, as a subagent runs
-    // under its task's; one whose provider can't is read-only instead, never
-    // wider.
-    let (runtime_mode, read_only) = subagents::subagent_access(agent.read_only, provider, group_mode);
+    // under its task's; one whose provider can't (or when the group is
+    // read-only) is read-only instead, never wider.
+    let (runtime_mode, read_only) =
+        subagents::subagent_access(group_read_only || agent.read_only, provider, group_mode);
     member.runtime_mode = runtime_mode;
     member.set_title(&agent.name);
     member.group_member = Some(GroupMemberOrigin {
@@ -386,7 +388,7 @@ impl Raku {
         let mut member_sessions = Vec::new();
         for agent in agents {
             let (member, session) =
-                new_member_session(project_id, group_id, group.runtime_mode, agent)?;
+                new_member_session(project_id, group_id, group.runtime_mode, false, agent)?;
             members.push(member);
             member_sessions.push(session);
         }
@@ -745,9 +747,10 @@ impl Raku {
                         .find(|session| session.id == member_id)
                         .is_some_and(AgentSession::is_busy);
                 if busy {
-                    // A stopped round cancels a member as soon as its runtime
-                    // exists; preparation has no safe interrupt.
-                    if stopped && !preparing {
+                    // A stopped round (or a member removed mid-round) cancels
+                    // as soon as its runtime exists; preparation has no safe
+                    // interrupt.
+                    if (stopped || self.member_is_removed(group_id, member_id)) && !preparing {
                         self.cancel_session_turn(member_id, cx);
                     }
                     if self.member_is_busy(member_id) {
@@ -784,6 +787,15 @@ impl Raku {
                 .is_some_and(AgentSession::is_busy)
     }
 
+    fn member_is_removed(&self, group_id: Uuid, member_id: Uuid) -> bool {
+        self.state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+            .and_then(|group| group.group_chat.as_ref()?.member(member_id))
+            .is_some_and(|member| member.removed)
+    }
+
     /// Append `member`'s reply (or why there is none) to the group, and take
     /// it out of the round.
     fn settle_member(&mut self, group_id: Uuid, member_id: Uuid) {
@@ -792,19 +804,12 @@ impl Raku {
         };
         round.live.retain(|id| *id != member_id);
         let turn_id = round.turn_id;
+        let turns_before = round.started_after.get(&member_id).copied().unwrap_or(0);
         // A member removed while replying leaves no reply: what it had said
         // so far is dropped, and its "left" notice already explains it.
-        let removed = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == group_id)
-            .and_then(|group| group.group_chat.as_ref()?.member(member_id))
-            .is_some_and(|member| member.removed);
-        if removed {
+        if self.member_is_removed(group_id, member_id) {
             return;
         }
-        let turns_before = round.started_after.get(&member_id).copied().unwrap_or(0);
         let member = self
             .state
             .sessions
@@ -926,7 +931,8 @@ impl Raku {
         let Some(spec) = group.group_chat.clone() else {
             return;
         };
-        let (project_id, group_mode) = (group.project_id, group.runtime_mode);
+        let (project_id, group_mode, previous_title) =
+            (group.project_id, group.runtime_mode, group.title.clone());
 
         let mut keep = Vec::new();
         let mut added = Vec::new();
@@ -935,9 +941,13 @@ impl Raku {
                 EditedMember::Existing(id) if spec.member(id).is_some() => keep.push(id),
                 EditedMember::Existing(_) => {}
                 EditedMember::New(agent) => {
-                    let Some((member, session)) =
-                        new_member_session(project_id, group_id, group_mode, agent)
-                    else {
+                    let Some((member, session)) = new_member_session(
+                        project_id,
+                        group_id,
+                        group_mode,
+                        spec.read_only,
+                        agent,
+                    ) else {
                         continue;
                     };
                     keep.push(member.session_id);
@@ -993,6 +1003,15 @@ impl Raku {
                 .join(", "),
             title => title.to_owned(),
         };
+
+        let changed = previous_title != title
+            || spec.members != roster
+            || spec.reply_order != reply_order
+            || spec.default_reply != default_reply
+            || !notices.is_empty();
+        if !changed {
+            return;
+        }
 
         for (_, session) in added {
             self.state.push_session(session);
@@ -1401,11 +1420,45 @@ impl Raku {
             .collect()
     }
 
-    /// Forget a deleted group's round.
+    /// Forget a deleted group's round and close any open edit dialog for it.
     pub(super) fn forget_group(&mut self, group_id: Uuid) {
         self.group_chat.rounds.remove(&group_id);
+        if self
+            .group_chat
+            .dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.is_editing(group_id))
+        {
+            self.group_chat.dialog = None;
+        }
         self.invalidate_group_index();
     }
+}
+
+/// Compact status badge pairing an icon with a word (never color alone).
+pub(super) fn render_member_round_status(status: MemberRoundStatus, cx: &mut App) -> AnyElement {
+    let theme = Theme::current(cx);
+    let (status_icon, word) = match status {
+        MemberRoundStatus::Replying => (pulse_dot(6.0, theme.accent), tr!("group.status_replying")),
+        MemberRoundStatus::Waiting => (
+            icon("icons/hourglass-bold.svg", 10.0, theme.text_tertiary).into_any_element(),
+            tr!("group.status_waiting"),
+        ),
+        MemberRoundStatus::NeedsApproval => (
+            icon("icons/alert-bold.svg", 10.0, theme.warning).into_any_element(),
+            tr!("group.status_needs_approval"),
+        ),
+    };
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(sp(11.5))
+        .text_color(theme.text_tertiary)
+        .child(status_icon)
+        .child(word)
+        .into_any_element()
 }
 
 fn render_group_member_row(
@@ -1433,30 +1486,7 @@ fn render_group_member_row(
         )
         // Status pairs an icon with a word, never color alone.
         .when_some(status, |element, status| {
-            let (status_icon, word) = match status {
-                MemberRoundStatus::Replying => {
-                    (pulse_dot(6.0, theme.accent), tr!("group.status_replying"))
-                }
-                MemberRoundStatus::Waiting => (
-                    icon("icons/hourglass-bold.svg", 10.0, theme.text_tertiary).into_any_element(),
-                    tr!("group.status_waiting"),
-                ),
-                MemberRoundStatus::NeedsApproval => (
-                    icon("icons/alert-bold.svg", 10.0, theme.warning).into_any_element(),
-                    tr!("group.status_needs_approval"),
-                ),
-            };
-            element.child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(sp(11.5))
-                    .text_color(theme.text_tertiary)
-                    .child(status_icon)
-                    .child(word),
-            )
+            element.child(render_member_round_status(status, cx))
         })
         .into_any_element()
 }
@@ -1595,5 +1625,96 @@ mod tests {
         assert!(member_reply(&member_with_turn(TurnStatus::Completed, None)).is_err());
         assert!(member_reply(&member_with_turn(TurnStatus::Interrupted, Some("par"))).is_err());
         assert!(member_reply(&AgentSession::new(Uuid::new_v4(), ProviderKind::Pi)).is_err());
+    }
+
+    #[test]
+    fn edited_roster_keeps_order_marks_removed_and_revives_members() {
+        let make = |name: &str, removed: bool| GroupMember {
+            session_id: Uuid::new_v4(),
+            agent: SubagentDefinition {
+                name: name.into(),
+                provider: Some(ProviderKind::Claude),
+                ..SubagentDefinition::builtins().remove(0)
+            },
+            writer: false,
+            removed,
+        };
+        let a = make("a", false);
+        let b = make("b", false);
+        let c = make("c", true);
+        let d = make("d", false);
+        let ids = (a.session_id, b.session_id, c.session_id, d.session_id);
+
+        let roster = edited_roster(vec![a, b, c, d], &[ids.1, ids.2, ids.3]);
+        let summary: Vec<(Uuid, bool)> = roster
+            .iter()
+            .map(|member| (member.session_id, member.removed))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(ids.1, false), (ids.2, false), (ids.3, false), (ids.0, true)]
+        );
+    }
+
+    #[test]
+    fn new_member_session_respects_group_read_only() {
+        let agent = SubagentDefinition {
+            name: "writer".into(),
+            provider: Some(ProviderKind::Claude),
+            read_only: false,
+            ..SubagentDefinition::builtins().remove(0)
+        };
+        let (member_ro, session_ro) = new_member_session(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            RuntimeMode::Ask,
+            true,
+            agent.clone(),
+        )
+        .unwrap();
+        assert!(member_ro.writer);
+        assert!(session_ro.group_member.as_ref().unwrap().read_only);
+
+        let (member_rw, session_rw) =
+            new_member_session(Uuid::new_v4(), Uuid::new_v4(), RuntimeMode::Ask, false, agent)
+                .unwrap();
+        assert!(member_rw.writer);
+        assert!(!session_rw.group_member.as_ref().unwrap().read_only);
+    }
+
+    #[test]
+    fn membership_notices_stay_visible_in_folded_transcript() {
+        let mut group = AgentSession::new(Uuid::new_v4(), ProviderKind::Pi);
+        let turn = group.begin_turn("Thoughts?");
+        let architect = GroupMember {
+            session_id: Uuid::new_v4(),
+            agent: SubagentDefinition {
+                name: "architect".into(),
+                provider: Some(ProviderKind::Pi),
+                ..SubagentDefinition::builtins().remove(0)
+            },
+            writer: false,
+            removed: false,
+        };
+        let mut reply = Message::new_for_turn(MessageRole::Assistant, "Looks good", turn);
+        reply.speaker = Some(MessageSpeaker::member(architect.session_id, architect.name()));
+        group.messages.push(reply);
+        group.finish_active_turn(TurnStatus::Completed);
+        group
+            .messages
+            .push(membership_notice(&architect, GroupMembershipEvent::Left));
+        group.messages.push(membership_notice(
+            &architect,
+            GroupMembershipEvent::Joined {
+                description: "designs".into(),
+            },
+        ));
+
+        let (rows, _) = super::super::folded_transcript_rows(&group, &HashSet::new());
+        let shown = rows
+            .iter()
+            .filter(|row| matches!(row, TranscriptRowKind::Message(_)))
+            .count();
+        assert_eq!(shown, 4, "prompt, reply, left notice, and joined notice all stay visible");
     }
 }

@@ -84,6 +84,10 @@ pub(in crate::app) struct GroupDialogState {
 }
 
 impl GroupDialogState {
+    pub(super) fn is_editing(&self, group_id: Uuid) -> bool {
+        self.editing == Some(group_id)
+    }
+
     fn selected_count(&self) -> usize {
         self.options.iter().filter(|option| option.selected).count()
     }
@@ -451,18 +455,20 @@ impl Raku {
             let available = !option.launches_new()
                 || (member_capable(option.provider) && self.provider_is_available(option.provider));
             let selected = option.selected;
-            // What Save does to a member that is mid-round when switched off.
-            let round_note = dialog
+            let live_status = dialog
                 .editing
                 .zip(option.member)
-                .filter(|_| !selected && !option.removed)
-                .and_then(|(group, member)| self.member_round_status(group, member))
-                .map(|status| match status {
-                    MemberRoundStatus::Waiting => tr!("group.member_will_skip"),
-                    MemberRoundStatus::Replying | MemberRoundStatus::NeedsApproval => {
-                        tr!("group.member_will_stop")
-                    }
-                });
+                .filter(|_| !option.removed)
+                .and_then(|(group, member)| self.member_round_status(group, member));
+            // While switched on, show live round status; once switched off,
+            // spell out what Save will do to that member's turn.
+            let round_note = live_status.filter(|_| !selected).map(|status| match status {
+                MemberRoundStatus::Waiting => tr!("group.member_will_skip"),
+                MemberRoundStatus::Replying | MemberRoundStatus::NeedsApproval => {
+                    tr!("group.member_will_stop")
+                }
+            });
+            let active_status = live_status.filter(|_| selected);
             let rejoins = option.removed;
             let toggle = toggle_switch(
                 SharedString::from(format!("group-member-toggle-{index}")),
@@ -578,6 +584,9 @@ impl Raku {
                                 )
                             }),
                     )
+                    .when_some(active_status, |row, status| {
+                        row.child(super::render_member_round_status(status, cx))
+                    }),
             );
         }
 
@@ -853,7 +862,11 @@ impl Raku {
                     .text_size(sp(11.5))
                     .line_height(sp(15.0))
                     .text_color(theme.text_tertiary)
-                    .child(tr!("group.read_only_note")),
+                    .child(if editing {
+                        tr!("group.edit_note")
+                    } else {
+                        tr!("group.read_only_note")
+                    }),
             )
             .child(div().mt(px(14.0)).h(px(1.0)).bg(theme.border))
             .child(
