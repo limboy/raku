@@ -257,9 +257,8 @@ How they answer depends on `reply_order`:
   with the provider's reason behind a disclosure), and an in-turn round
   continues with the next member.
 - **Membership changes mid-round.** Editing a group (from the pencil button
-  beside its title or **Edit Group…** in the members menu) reuses the group
-  dialog to rename, update reply order or default reply, and switch members on
-  or off; all changes apply on Save. An added member joins from the next round
+  beside its title) reuses the group dialog to rename, update reply order or
+  default reply, and switch members on or off; all changes apply on Save. An added member joins from the next round
   and catches up on the recent conversation (capped at 32 KB); switching a
   previously removed member back on revives its original session with its
   context and catch-up point. A removed member keeps its session and past

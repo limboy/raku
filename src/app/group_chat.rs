@@ -1389,16 +1389,6 @@ impl Raku {
                         }),
                     );
                 }
-                let edit_weak = weak.clone();
-                items.push(MenuItem::Separator);
-                items.push(
-                    MenuItem::new(tr!("group.edit_menu"), move |window, cx| {
-                        let _ = edit_weak.update(cx, |raku, cx| {
-                            raku.open_group_edit_dialog(group_id, window, cx);
-                        });
-                    })
-                    .icon("icons/pencil.svg"),
-                );
                 items
             },
         ))

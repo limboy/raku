@@ -2681,8 +2681,6 @@ group.save:
   en: "Save"
 group.edit_button:
   en: "Edit group"
-group.edit_menu:
-  en: "Edit Group…"
 group.member_joined:
   en: "%{name} joined the group"
 group.member_left:
