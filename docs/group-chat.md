@@ -274,7 +274,7 @@ How they answer depends on `reply_order`:
 | Role | Comes from | Runs as |
 | --- | --- | --- |
 | Reader | An agent set to "Read-only" | The read-only launch policy (`DriverStartOptions::read_only`, see [side-chat.md](side-chat.md#read-only-tool-policy)) |
-| Writer | An agent set to "Read & write" | The group's access mode. If the member's provider cannot run under it, the member runs read-only instead, never wider |
+| Writer | An agent set to "Read & write", while the group is not set to Read-only | The group's access mode. If the member's provider cannot run under it, the member runs read-only instead, never wider |
 
 - Access is the agent's own setting, copied when the member is added
   (`GroupMember.writer`). A group may have several writers.
@@ -290,7 +290,9 @@ How they answer depends on `reply_order`:
   why.
 - **Access-mode picker.** The composer has no provider or model picker, since
   those belong to members. While the group has a writer it shows how many
-  members can edit and the access-mode picker, which lists every mode. A new
+  members can edit and the access-mode picker, which lists every mode plus
+  **Read-only** (`GroupSpec.read_only`). Read-only keeps every member reading
+  for this group, whatever its agent's access, until another mode is chosen. A new
   group starts from the access last chosen for a task; changing it is not
   remembered as the default for tasks.
   - A mode change reaches a live member at once.

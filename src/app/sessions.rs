@@ -1129,7 +1129,7 @@ impl Raku {
             .filter(|session| session.is_group())
             .map(|session| session.id)
         {
-            self.set_group_access_mode(group_id, mode, cx);
+            self.set_group_access_mode(group_id, Some(mode), cx);
             return;
         }
         let Some((session_id, session_changed)) = self

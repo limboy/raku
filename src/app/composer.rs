@@ -1429,11 +1429,8 @@ impl Raku {
             .selected_session()
             .map(|session| session.runtime_mode)
             .unwrap_or_default();
-        // A group's access applies to members on several providers; each
-        // one that can't run it is read-only instead.
         let access_modes = self
             .selected_session()
-            .filter(|session| !session.is_group())
             .map(|session| session.provider.capabilities().access_modes)
             .unwrap_or(&RuntimeMode::ACCESS_OPTIONS);
         let label = if access_modes.contains(&selected_mode) {
@@ -1460,49 +1457,13 @@ impl Raku {
                         let weak = weak.clone();
                         let selected = option == selected_mode;
                         MenuItem::custom(move |_, _| {
-                            div()
-                                .w(px(288.0))
-                                .py(px(4.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(icon(option.icon(), 14.0, theme.text_tertiary))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .truncate()
-                                                .text_size(sp(SMALL_UI_FONT_SIZE))
-                                                .font_weight(if selected {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(theme.text)
-                                                .child(option.label()),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .mt(px(2.0))
-                                                .text_size(sp(SMALL_UI_FONT_SIZE))
-                                                .line_height(sp(14.0))
-                                                .whitespace_normal()
-                                                .text_color(theme.text_tertiary)
-                                                .child(option.description()),
-                                        ),
-                                )
-                                .when(selected, |element| {
-                                    element.child(icon(
-                                        "icons/check.svg",
-                                        11.0,
-                                        theme.text_tertiary,
-                                    ))
-                                })
-                                .into_any_element()
+                            access_option_row(
+                                &theme,
+                                option.icon(),
+                                option.label(),
+                                option.description(),
+                                selected,
+                            )
                         })
                         .on_click(move |_, cx| {
                             let _ = weak.update(cx, |this, cx| this.set_runtime_mode(option, cx));
@@ -3893,4 +3854,54 @@ pub(super) fn visible_picker_models(
         });
     }
     models
+}
+
+/// One choice in an access menu: icon, label, a line saying what it allows,
+/// and a check on the current one.
+pub(super) fn access_option_row(
+    theme: &Theme,
+    icon_path: &'static str,
+    label: String,
+    description: String,
+    selected: bool,
+) -> AnyElement {
+    div()
+        .w(px(288.0))
+        .py(px(4.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(icon(icon_path, 14.0, theme.text_tertiary))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(theme.text)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .mt(px(2.0))
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .line_height(sp(14.0))
+                        .whitespace_normal()
+                        .text_color(theme.text_tertiary)
+                        .child(description),
+                ),
+        )
+        .when(selected, |element| {
+            element.child(icon("icons/check.svg", 11.0, theme.text_tertiary))
+        })
+        .into_any_element()
 }

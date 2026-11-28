@@ -2665,6 +2665,8 @@ group.members_button:
   en: "Group members"
 group.can_edit:
   en: "%{count} can edit"
+group.read_only_description:
+  en: "Members read the project but don't change it"
 group.read_only:
   en: "Read-only"
 group.open_member:

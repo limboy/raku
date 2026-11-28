@@ -33,6 +33,10 @@ pub struct GroupSpec {
     pub reply_order: GroupReplyOrder,
     #[serde(default)]
     pub default_reply: GroupDefaultReply,
+    /// Every member reads only, whatever its agent's access, until the user
+    /// lets the read & write members edit again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]

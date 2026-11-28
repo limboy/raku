@@ -21,6 +21,8 @@ use raku_protocol::group::{
 
 pub(super) mod dialog;
 
+const READ_ONLY_ICON: &str = "icons/ant/eye.svg";
+
 /// A round in progress. Rounds live only in memory: replies that settled are
 /// already group messages, and a member cut off by a quit is interrupted like
 /// any orphaned runtime, so nothing needs repairing on relaunch.
@@ -293,6 +295,7 @@ impl Raku {
             members,
             reply_order,
             default_reply,
+            read_only: false,
         });
         for member in member_sessions {
             self.state.push_session(member);
@@ -736,10 +739,11 @@ impl Raku {
     /// a read & write member takes the group's access when its provider can
     /// run it, and is read-only otherwise.
     fn member_access(group: &AgentSession, member: Uuid) -> Option<(RuntimeMode, bool)> {
-        let member = group.group_chat.as_ref()?.member(member)?;
+        let spec = group.group_chat.as_ref()?;
+        let member = spec.member(member)?;
         let provider = member.agent.provider?;
         Some(subagents::subagent_access(
-            !member.writer,
+            spec.read_only || !member.writer,
             provider,
             group.runtime_mode,
         ))
@@ -756,20 +760,26 @@ impl Raku {
     }
 
     /// The group composer's access picker: what its read & write members run
-    /// under. Never remembered as the default for new tasks.
+    /// under, or `None` to keep every member read-only. Never remembered as
+    /// the default for new tasks.
     pub(super) fn set_group_access_mode(
         &mut self,
         group_id: Uuid,
-        mode: RuntimeMode,
+        mode: Option<RuntimeMode>,
         cx: &mut Context<Self>,
     ) {
-        let Some(group) = self
-            .state
-            .session_mut(group_id)
-            .filter(|group| group.is_group() && group.runtime_mode != mode)
-        else {
+        let Some(group) = self.state.session_mut(group_id).filter(|group| group.is_group()) else {
             return;
         };
+        let Some(spec) = group.group_chat.as_mut() else {
+            return;
+        };
+        let read_only = mode.is_none();
+        let mode = mode.unwrap_or(group.runtime_mode);
+        if spec.read_only == read_only && group.runtime_mode == mode {
+            return;
+        }
+        spec.read_only = read_only;
         group.runtime_mode = mode;
         for member in self.group_member_ids_for(group_id) {
             self.sync_group_member_access(group_id, member, cx);
@@ -831,36 +841,104 @@ impl Raku {
     }
 
     /// Where a task's model picker sits, a group's composer says whether its
-    /// members can change the project. With read & write members it also
-    /// carries the access picker they run under.
+    /// members can change the project. With read & write members it carries
+    /// the access picker they run under, which can also keep them read-only.
     pub(super) fn render_group_composer_note(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
-        let writers = self
-            .selected_session()
-            .and_then(|group| group.group_chat.as_ref())
-            .map_or(0, |spec| spec.active_members().filter(|member| member.writer).count());
-        let note = div()
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .px(px(4.0))
-            .text_color(theme.text_tertiary)
-            .child(icon("icons/ant/users.svg", 12.0, theme.text_tertiary))
-            .child(if writers == 0 {
-                tr!("group.read_only")
-            } else {
-                tr!("group.can_edit", count = writers)
-            });
+        let Some(group) = self.selected_session() else {
+            return div().into_any_element();
+        };
+        let spec = group.group_chat.as_ref();
+        let writers = spec.map_or(0, |spec| {
+            spec.active_members().filter(|member| member.writer).count()
+        });
+        let read_only = spec.is_some_and(|spec| spec.read_only);
+        let note = |label: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(4.0))
+                .text_color(theme.text_tertiary)
+                .child(icon("icons/ant/users.svg", 12.0, theme.text_tertiary))
+                .child(label)
+        };
         if writers == 0 {
-            return note.into_any_element();
+            return note(tr!("group.read_only")).into_any_element();
         }
         div()
             .flex()
             .items_center()
             .gap(px(4.0))
-            .child(note)
-            .child(self.render_access_control(cx))
+            .when(!read_only, |row| {
+                row.child(note(tr!("group.can_edit", count = writers)))
+            })
+            .child(self.render_group_access_control(group.id, group.runtime_mode, read_only, cx))
             .into_any_element()
+    }
+
+    /// The group's access picker: Read-only, or the mode its read & write
+    /// members run under. Every mode is listed, since members may run on
+    /// different providers; one that can't run the mode reads instead.
+    fn render_group_access_control(
+        &self,
+        group_id: Uuid,
+        mode: RuntimeMode,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::current(cx);
+        let (chip_icon, label) = if read_only {
+            (READ_ONLY_ICON, tr!("group.read_only"))
+        } else {
+            (mode.icon(), mode.label())
+        };
+        let weak = cx.entity().downgrade();
+        let handle = self.menu_handle("group-access", cx);
+        dropdown_menu(
+            MenuChip::new("group-access")
+                .icon(chip_icon, theme.text_tertiary)
+                .label(label)
+                .caret(false)
+                .selected(handle.is_open()),
+            "group-access-menu",
+            &handle,
+            MenuAlign::AboveLeft,
+            move |_| {
+                std::iter::once(None)
+                    .chain(RuntimeMode::ACCESS_OPTIONS.iter().copied().map(Some))
+                    .map(|option| {
+                        let weak = weak.clone();
+                        let selected = match option {
+                            None => read_only,
+                            Some(option) => !read_only && option == mode,
+                        };
+                        MenuItem::custom(move |_, _| match option {
+                            None => composer::access_option_row(
+                                &theme,
+                                READ_ONLY_ICON,
+                                tr!("group.read_only"),
+                                tr!("group.read_only_description"),
+                                selected,
+                            ),
+                            Some(option) => composer::access_option_row(
+                                &theme,
+                                option.icon(),
+                                option.label(),
+                                option.description(),
+                                selected,
+                            ),
+                        })
+                        .on_click(move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.set_group_access_mode(group_id, option, cx);
+                            });
+                        })
+                    })
+                    .collect()
+            },
+        )
+        .into_any_element()
     }
 
     /// The header button for a selected group: opens a menu of its members
@@ -1057,6 +1135,12 @@ mod tests {
             Raku::member_access(&group, ids[1]),
             Some((RuntimeMode::FullAccess, false))
         );
+
+        // A read-only group keeps every member reading.
+        group.group_chat.as_mut().unwrap().read_only = true;
+        for id in ids {
+            assert_eq!(Raku::member_access(&group, id).map(|(_, ro)| ro), Some(true));
+        }
     }
 
     #[test]
