@@ -959,6 +959,9 @@ struct SessionRuntime {
     park_announced: bool,
     stream_remeasure_pending: bool,
     pending_permission: Option<PendingPermission>,
+    /// When `pending_permission` arrived, so an owner answering several
+    /// sessions' requests takes them in order.
+    permission_at: Instant,
     pending_user_input: Option<PendingUserInput>,
     last_driver_error: Option<String>,
     /// When this session last sent or received anything, for idle reaping.
@@ -1787,6 +1790,7 @@ pub struct Raku {
 mod activity_diff;
 mod activity_input;
 mod activity_read;
+mod approvals;
 mod artifacts;
 mod autocomplete;
 mod background_work;

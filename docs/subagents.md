@@ -190,9 +190,9 @@ Each agent has:
 | --- | --- |
 | Name | Lowercase, unique, no spaces. It is what the user types after `@` or `/` and what the model passes as `agent`. |
 | Description | One line telling the model when to pick this agent. Shown in the tool description and in autocomplete. |
-| Provider and model | Any installed provider, or "Same as task". A child may run on a different provider than its parent. |
+| Provider and model | Any installed provider that can run subagents. Agents with none saved, including the built-ins on first launch, take the provider new tasks start on, or the first enabled one that can run subagents. A child may run on a different provider than its parent. |
 | Reasoning | Options come from the selected model, as in the side-chat settings. |
-| Access | Read-only, or "Same as task". Never wider than the parent's mode. |
+| Access | Read-only, or "Read & write", which runs under the parent's mode. Never wider than the parent's mode. |
 | Instructions | Optional system prompt for the child. |
 
 Agents are stored with the app settings, beside the side-chat settings in
@@ -218,8 +218,11 @@ addition; Settings is the only source for now.
 - **No user questions.** A child's user-input request is declined
   automatically, telling it to decide for itself or report back. A background
   child must never hang on a card the user is not looking at.
-- **Approvals.** Once Claude and Codex children exist, a child's permission
-  request surfaces on the parent, labelled with the subagent.
+- **Approvals.** A child's permission request stays on the child's runtime
+  and is answered from its task: the task's approval card shows it, labelled
+  with the subagent, oldest request first
+  ([approvals.rs](../src/app/approvals.rs)). The task's sidebar row shows
+  Waiting meanwhile.
 
 ## Lifecycle
 

@@ -37,8 +37,7 @@ pub fn init(cx: &mut App) {
 struct MemberOption {
     agent: SubagentDefinition,
     selected: bool,
-    /// The provider the member runs on: the agent's own, or the project's for
-    /// an agent set to "Same as task", since a group has no task to follow.
+    /// The provider the member runs on, starting from the agent's own.
     provider: ProviderKind,
 }
 

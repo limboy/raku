@@ -546,6 +546,7 @@ impl Raku {
                         detail,
                         options,
                     });
+                    runtime.permission_at = Instant::now();
                     if let Some(session) = self.state.session_mut(session_id) {
                         session.status = SessionStatus::Waiting;
                     }

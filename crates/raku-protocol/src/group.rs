@@ -41,10 +41,10 @@ pub struct GroupMember {
     /// The member's hidden child session.
     pub session_id: Uuid,
     /// The agent as it was when the member was added, with its provider and
-    /// model resolved: a group has no task provider for "Same as task" to
-    /// inherit.
+    /// model resolved.
     pub agent: SubagentDefinition,
-    /// May edit the workspace. At most one member of a group.
+    /// Added from a read & write agent: runs under the group's access when
+    /// its provider can, and read-only otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writer: bool,
     /// Left the group. Its session and replies stay so the transcript still

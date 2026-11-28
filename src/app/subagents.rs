@@ -90,7 +90,7 @@ impl SubagentsState {
 /// rather than in whatever mode that provider supports: Pi supports only Full
 /// access, so falling back to its "narrowest" mode would widen a Supervised
 /// task's subagent to Full access.
-fn subagent_access(
+pub(super) fn subagent_access(
     agent_read_only: bool,
     provider: ProviderKind,
     parent_mode: RuntimeMode,

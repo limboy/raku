@@ -59,6 +59,8 @@ pub(super) struct NewGroup {
 pub(super) enum MemberRoundStatus {
     Waiting,
     Replying,
+    /// Replying, and blocked until the user answers a permission request.
+    NeedsApproval,
 }
 
 #[derive(Default)]
@@ -194,7 +196,9 @@ impl Raku {
         member: Uuid,
     ) -> Option<MemberRoundStatus> {
         let round = self.group_chat.rounds.get(&group)?;
-        if round.live.contains(&member) {
+        if round.live.contains(&member) && self.awaits_approval(member) {
+            Some(MemberRoundStatus::NeedsApproval)
+        } else if round.live.contains(&member) {
             Some(MemberRoundStatus::Replying)
         } else if round.waiting.contains(&member) {
             Some(MemberRoundStatus::Waiting)
@@ -239,6 +243,9 @@ impl Raku {
         let first_provider = agents.first().and_then(|agent| agent.provider)?;
         let mut group = AgentSession::new(project_id, first_provider);
         let group_id = group.id;
+        // The group's access is what its read & write members run under. It
+        // starts from the access the user last chose for a task.
+        group.runtime_mode = self.state.last_runtime_mode;
         let mut members = Vec::new();
         let mut member_sessions = Vec::new();
         for agent in agents {
@@ -246,20 +253,23 @@ impl Raku {
             let mut member = AgentSession::new(project_id, provider);
             member.model = agent.model.clone();
             member.reasoning_effort = agent.reasoning_effort.clone();
-            // Phase 1 members are readers; the read-only policy picks the
-            // narrowest access mode the provider supports.
-            member.runtime_mode = side_chat::side_chat_runtime_mode(provider);
+            // A read & write agent runs under the group's access, as a
+            // subagent runs under its task's; one whose provider can't is
+            // read-only instead, never wider.
+            let (runtime_mode, read_only) =
+                subagents::subagent_access(agent.read_only, provider, group.runtime_mode);
+            member.runtime_mode = runtime_mode;
             member.set_title(&agent.name);
             member.group_member = Some(GroupMemberOrigin {
                 group_session_id: group_id,
                 name: agent.name.clone(),
-                read_only: true,
+                read_only,
                 seen_through: None,
             });
             members.push(GroupMember {
                 session_id: member.id,
+                writer: !agent.read_only,
                 agent,
-                writer: false,
                 removed: false,
             });
             member_sessions.push(member);
@@ -268,7 +278,6 @@ impl Raku {
             return None;
         }
         group.model = members[0].agent.model.clone();
-        group.runtime_mode = side_chat::side_chat_runtime_mode(first_provider);
         let title = name.trim();
         if !title.is_empty() {
             group.set_title(title);
@@ -387,9 +396,21 @@ impl Raku {
             if round.stopped || round.live.len() >= limit {
                 break;
             }
-            let Some(member) = round.waiting.front().copied() else {
+            // Members that edit take turns even in a parallel round, so two
+            // never change the same files at once. Readers may pass a writer
+            // that is held back.
+            let writer_live = round
+                .live
+                .iter()
+                .any(|member| self.member_is_writable(group_id, *member));
+            let Some(position) = round
+                .waiting
+                .iter()
+                .position(|member| !writer_live || !self.member_is_writable(group_id, *member))
+            else {
                 break;
             };
+            let member = round.waiting[position];
             let failed = self.group_chat.unloadable.remove(&member);
             if !failed && self.member_needs_load(member) {
                 // Loading resumes the round when it lands.
@@ -398,7 +419,7 @@ impl Raku {
             let Some(round) = self.group_chat.rounds.get_mut(&group_id) else {
                 return settled;
             };
-            round.waiting.pop_front();
+            round.waiting.remove(position);
             round.live.push(member);
             let attachments = round.attachments.clone();
             let turns_before = self
@@ -460,6 +481,8 @@ impl Raku {
         attachments: Vec<MessageAttachment>,
         cx: &mut Context<Self>,
     ) {
+        // A change of group access made while it was replying lands now.
+        self.sync_group_member_access(group_id, member_id, cx);
         let Some(group) = self
             .state
             .sessions
@@ -709,6 +732,89 @@ impl Raku {
         }
     }
 
+    /// The access mode `member` runs under and whether it is read-only:
+    /// a read & write member takes the group's access when its provider can
+    /// run it, and is read-only otherwise.
+    fn member_access(group: &AgentSession, member: Uuid) -> Option<(RuntimeMode, bool)> {
+        let member = group.group_chat.as_ref()?.member(member)?;
+        let provider = member.agent.provider?;
+        Some(subagents::subagent_access(
+            !member.writer,
+            provider,
+            group.runtime_mode,
+        ))
+    }
+
+    /// Whether `member` would edit the workspace if it started now.
+    fn member_is_writable(&self, group_id: Uuid, member: Uuid) -> bool {
+        self.state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+            .and_then(|group| Self::member_access(group, member))
+            .is_some_and(|(_, read_only)| !read_only)
+    }
+
+    /// The group composer's access picker: what its read & write members run
+    /// under. Never remembered as the default for new tasks.
+    pub(super) fn set_group_access_mode(
+        &mut self,
+        group_id: Uuid,
+        mode: RuntimeMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self
+            .state
+            .session_mut(group_id)
+            .filter(|group| group.is_group() && group.runtime_mode != mode)
+        else {
+            return;
+        };
+        group.runtime_mode = mode;
+        for member in self.group_member_ids_for(group_id) {
+            self.sync_group_member_access(group_id, member, cx);
+        }
+        self.save();
+        cx.notify();
+    }
+
+    /// Bring a member's access in line with its group's. A change of mode
+    /// reaches a live runtime at once. Becoming read-only, or ceasing to be,
+    /// changes how the runtime launches, so it waits until the member is not
+    /// replying and then relaunches on its next turn.
+    fn sync_group_member_access(&mut self, group_id: Uuid, member_id: Uuid, cx: &mut Context<Self>) {
+        let Some(group) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+        else {
+            return;
+        };
+        let Some((mode, read_only)) = Self::member_access(group, member_id) else {
+            return;
+        };
+        let busy = self.member_is_busy(member_id);
+        let Some(member) = self.state.session_mut(member_id) else {
+            return;
+        };
+        let Some(origin) = member.group_member.as_mut() else {
+            return;
+        };
+        let launch_changed = origin.read_only != read_only;
+        if launch_changed && busy {
+            return;
+        }
+        let mode_changed = member.runtime_mode != mode;
+        origin.read_only = read_only;
+        member.runtime_mode = mode;
+        if launch_changed {
+            self.reset_session_runtime(member_id);
+        } else if mode_changed {
+            self.apply_session_options(member_id, cx);
+        }
+    }
+
     /// The main composer says how to address a group while one is selected.
     pub(super) fn sync_group_composer_placeholder(&self, group: bool, cx: &mut App) {
         if self.group_chat.group_placeholder.get() == group {
@@ -724,18 +830,36 @@ impl Raku {
             .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
     }
 
-    /// Where a task's model picker sits, a group's composer says its members
-    /// read the project but cannot change it.
-    pub(super) fn render_group_composer_note(&self, cx: &App) -> AnyElement {
+    /// Where a task's model picker sits, a group's composer says whether its
+    /// members can change the project. With read & write members it also
+    /// carries the access picker they run under.
+    pub(super) fn render_group_composer_note(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
-        div()
+        let writers = self
+            .selected_session()
+            .and_then(|group| group.group_chat.as_ref())
+            .map_or(0, |spec| spec.active_members().filter(|member| member.writer).count());
+        let note = div()
             .flex()
             .items_center()
             .gap(px(5.0))
             .px(px(4.0))
             .text_color(theme.text_tertiary)
             .child(icon("icons/ant/users.svg", 12.0, theme.text_tertiary))
-            .child(tr_cow!("group.read_only"))
+            .child(if writers == 0 {
+                tr!("group.read_only")
+            } else {
+                tr!("group.can_edit", count = writers)
+            });
+        if writers == 0 {
+            return note.into_any_element();
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(note)
+            .child(self.render_access_control(cx))
             .into_any_element()
     }
 
@@ -858,6 +982,10 @@ fn render_group_member_row(
                     icon("icons/hourglass-bold.svg", 10.0, theme.text_tertiary).into_any_element(),
                     tr!("group.status_waiting"),
                 ),
+                MemberRoundStatus::NeedsApproval => (
+                    icon("icons/alert-bold.svg", 10.0, theme.warning).into_any_element(),
+                    tr!("group.status_needs_approval"),
+                ),
             };
             element.child(
                 div()
@@ -886,6 +1014,49 @@ mod tests {
         }
         session.finish_active_turn(status);
         session
+    }
+
+    #[test]
+    fn a_read_and_write_member_takes_the_groups_access_only_when_its_provider_can() {
+        let mut group = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        group.runtime_mode = RuntimeMode::Ask;
+        let member = |name: &str, read_only: bool, provider: ProviderKind| {
+            let agent = SubagentDefinition {
+                name: name.into(),
+                provider: Some(provider),
+                read_only,
+                ..SubagentDefinition::builtins().remove(0)
+            };
+            GroupMember {
+                session_id: Uuid::new_v4(),
+                writer: !agent.read_only,
+                agent,
+                removed: false,
+            }
+        };
+        let writer = member("writer", false, ProviderKind::Claude);
+        let pi_writer = member("pi-writer", false, ProviderKind::Pi);
+        let reader = member("reader", true, ProviderKind::Claude);
+        let ids = [writer.session_id, pi_writer.session_id, reader.session_id];
+        group.group_chat = Some(GroupSpec {
+            members: vec![writer, pi_writer, reader],
+            ..GroupSpec::default()
+        });
+
+        assert_eq!(
+            Raku::member_access(&group, ids[0]),
+            Some((RuntimeMode::Ask, false))
+        );
+        // Pi runs only Full access, so under Ask it reads instead of
+        // running wider than the group allows.
+        assert_eq!(Raku::member_access(&group, ids[1]).map(|(_, ro)| ro), Some(true));
+        assert_eq!(Raku::member_access(&group, ids[2]).map(|(_, ro)| ro), Some(true));
+
+        group.runtime_mode = RuntimeMode::FullAccess;
+        assert_eq!(
+            Raku::member_access(&group, ids[1]),
+            Some((RuntimeMode::FullAccess, false))
+        );
     }
 
     #[test]

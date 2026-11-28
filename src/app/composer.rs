@@ -3,6 +3,7 @@ use super::*;
 
 use anyhow::Context as _;
 use base64::Engine as _;
+use crate::ui::ActivationExt as _;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ComposerSubmitAction {
@@ -25,17 +26,30 @@ impl Raku {
     // ── Permission ─────────────────────────────────────────────────────────
 
     pub(super) fn render_permission(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if let Some(input) = self.selected_runtime()?.pending_user_input.clone() {
+        let selected = self.state.selected_session?;
+        let selected_runtime = self.selected_runtime();
+        if let Some(input) = selected_runtime.and_then(|runtime| runtime.pending_user_input.clone())
+        {
             return Some(self.render_user_input(input, cx));
         }
-        let Some(permission) = self
-            .selected_runtime()
-            .and_then(|runtime| runtime.pending_permission.as_ref())
-        else {
-            return self.render_pending_plan(cx);
+        // The selected session's own requests and those of the subagents or
+        // members working for it, oldest first.
+        let queue = self.pending_approvals(selected);
+        let Some(&target) = queue.first() else {
+            return selected_runtime.and_then(|_| self.render_pending_plan(cx));
         };
+        let permission = self.runtimes.get(&target)?.pending_permission.as_ref()?;
+        let requester = (target != selected)
+            .then(|| self.approval_requester_name(target))
+            .flatten();
         let theme = Theme::current(cx);
         let request_id = permission.request_id.clone();
+        // Escape declines, like dismissing a sheet.
+        let deny_option = permission
+            .options
+            .iter()
+            .find(|option| !option.allow)
+            .map(|option| option.id.clone());
         let mut buttons = div().flex().items_center().gap(px(8.0)).mt(px(10.0));
         for option in &permission.options {
             let request_id = request_id.clone();
@@ -47,6 +61,8 @@ impl Raku {
                         "permission-{}-{}",
                         permission.request_id, option.id
                     )))
+                    .tab_index(0)
+                    .focus_visible(|style| style.border_color(theme.accent))
                     .h(px(28.0))
                     .px(px(13.0))
                     .rounded(px(7.0))
@@ -57,6 +73,8 @@ impl Raku {
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(allow, |element| {
                         element
+                            .border_1()
+                            .border_color(theme.inverse)
                             .bg(theme.inverse)
                             .text_color(theme.on_inverse)
                             .hover(|element| element.opacity(0.9))
@@ -70,14 +88,40 @@ impl Raku {
                     })
                     .active(|element| element.opacity(0.8))
                     .child(SharedString::from(option.label.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.respond_permission(request_id.clone(), option_id.clone(), cx);
-                    })),
+                    .on_activation(cx, move |this, _, cx| {
+                        this.respond_permission(target, request_id.clone(), option_id.clone(), cx);
+                    }),
             );
         }
+        let escape_request = request_id.clone();
+        let requester_row = requester.map(|name| {
+            let icon_path = if self.group_of_member(target).is_some() {
+                "icons/ant/users.svg"
+            } else {
+                "icons/bot.svg"
+            };
+            div()
+                .mb(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .line_height(sp(14.0))
+                .text_color(theme.text_secondary)
+                .child(icon(icon_path, 12.0, theme.text_tertiary))
+                .child(tr!("permission.requested_by", name = name))
+        });
+        let position = (queue.len() > 1).then(|| {
+            div()
+                .flex_none()
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .text_color(theme.text_tertiary)
+                .child(tr!("permission.queue_position", count = queue.len()))
+        });
         Some(
             div().px(px(20.0)).pb(px(8.0)).child(
                 div()
+                    .id("permission-card")
                     .w_full()
                     .max_w(px(CONTENT_MAX_WIDTH))
                     .mx_auto()
@@ -87,6 +131,16 @@ impl Raku {
                     .border_color(theme.border_strong)
                     .bg(theme.raised)
                     .shadow_md()
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape"
+                            && !event.keystroke.modifiers.modified()
+                            && let Some(deny) = deny_option.clone()
+                        {
+                            this.respond_permission(target, escape_request.clone(), deny, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .children(requester_row)
                     .child(
                         div()
                             .flex()
@@ -95,11 +149,14 @@ impl Raku {
                             .child(icon("icons/alert.svg", 13.0, theme.warning))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(sp(SMALL_UI_FONT_SIZE))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(SharedString::from(permission.title.clone())),
-                            ),
+                            )
+                            .children(position),
                     )
                     .child(
                         div()
@@ -1372,8 +1429,11 @@ impl Raku {
             .selected_session()
             .map(|session| session.runtime_mode)
             .unwrap_or_default();
+        // A group's access applies to members on several providers; each
+        // one that can't run it is read-only instead.
         let access_modes = self
             .selected_session()
+            .filter(|session| !session.is_group())
             .map(|session| session.provider.capabilities().access_modes)
             .unwrap_or(&RuntimeMode::ACCESS_OPTIONS);
         let label = if access_modes.contains(&selected_mode) {
@@ -1919,12 +1979,18 @@ impl Raku {
             self.restore_unsent_composer_prompt(prompt, tokens, cx);
             return None;
         }
-        if let Some(error) = self.selected_session().and_then(|session| {
-            session
-                .provider
-                .validate_access_mode(session.runtime_mode)
-                .err()
-        }) {
+        // A group runs no provider of its own. Its access applies to members
+        // on several providers, each checked when it starts.
+        if let Some(error) = self
+            .selected_session()
+            .filter(|session| !session.is_group())
+            .and_then(|session| {
+                session
+                    .provider
+                    .validate_access_mode(session.runtime_mode)
+                    .err()
+            })
+        {
             self.restore_unsent_composer_prompt(prompt, tokens, cx);
             self.show_toast(error.to_string());
             return None;

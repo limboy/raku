@@ -1124,6 +1124,14 @@ impl Raku {
     }
 
     pub(super) fn set_runtime_mode(&mut self, mode: RuntimeMode, cx: &mut Context<Self>) {
+        if let Some(group_id) = self
+            .selected_session()
+            .filter(|session| session.is_group())
+            .map(|session| session.id)
+        {
+            self.set_group_access_mode(group_id, mode, cx);
+            return;
+        }
         let Some((session_id, session_changed)) = self
             .selected_session()
             .filter(|session| session.provider.capabilities().supports_access_mode(mode))
@@ -1497,15 +1505,15 @@ impl Raku {
         cx.notify();
     }
 
+    /// Answer `session_id`'s permission request: the selected session's own,
+    /// or one from a subagent or group member working for it.
     pub(super) fn respond_permission(
         &mut self,
+        session_id: Uuid,
         request_id: String,
         option_id: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(session_id) = self.state.selected_session else {
-            return;
-        };
         let provider = self
             .state
             .sessions
@@ -1540,7 +1548,9 @@ impl Raku {
                     decision,
                 });
         }
-        if let Some(session) = self.selected_session_mut() {
+        if decision.is_some()
+            && let Some(session) = self.state.session_mut(session_id)
+        {
             session.status = SessionStatus::Working;
         }
         cx.notify();

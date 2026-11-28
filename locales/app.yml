@@ -887,6 +887,10 @@ plan.implement_prompt:
   en: Implement the plan.
 common.deny:
   en: Deny
+permission.requested_by:
+  en: "%{name} is asking"
+permission.queue_position:
+  en: "1 of %{count}"
 permission.allow_once:
   en: Allow once
 permission.allow_for_session:
@@ -2247,16 +2251,14 @@ subagent.description:
   en: "Description"
 subagent.description_placeholder:
   en: "When the task agent should delegate to this agent…"
-subagent.same_as_task:
-  en: "Same as task"
 subagent.default_model:
   en: "Default"
 subagent.access:
   en: "Access"
 subagent.access_read_only:
   en: "Read-only"
-subagent.access_same_as_task:
-  en: "Same as task"
+subagent.access_read_write:
+  en: "Read & write"
 subagent.instructions:
   en: "Instructions"
 subagent.instructions_placeholder:
@@ -2647,6 +2649,8 @@ group.member_failed:
   en: "Couldn't reply."
 group.member_removed:
   en: "Left the group."
+group.status_needs_approval:
+  en: "Needs approval"
 group.status_waiting:
   en: "Waiting"
 group.status_replying:
@@ -2659,6 +2663,8 @@ group.composer_placeholder:
   en: "Message the group — @ to address a member"
 group.members_button:
   en: "Group members"
+group.can_edit:
+  en: "%{count} can edit"
 group.read_only:
   en: "Read-only"
 group.open_member:

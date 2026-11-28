@@ -686,6 +686,35 @@ impl PersistedState {
         }
     }
 
+    /// The provider a subagent runs on when it has none of its own: the one
+    /// new tasks start on, if it can run subagents, otherwise the first
+    /// enabled provider that can.
+    pub fn default_subagent_provider(&self) -> ProviderKind {
+        let capable = |provider: &ProviderKind| {
+            provider.capabilities().subagent_target && !self.disabled_providers.contains(provider)
+        };
+        Some(self.new_session_provider(None))
+            .filter(capable)
+            .or_else(|| ProviderKind::ALL.into_iter().find(capable))
+            .unwrap_or(ProviderKind::Pi)
+    }
+
+    /// Every agent names its provider. Agents saved while "Same as task" was
+    /// an option, and the built-ins, have none until this runs. Reports
+    /// whether any agent changed.
+    pub fn resolve_subagent_providers(&mut self) -> bool {
+        let fallback = self.default_subagent_provider();
+        let mut changed = false;
+        for agent in self.subagents.iter_mut().filter(|agent| agent.provider.is_none()) {
+            agent.provider = Some(fallback);
+            // A model chosen with no provider was never applied.
+            agent.model = None;
+            agent.reasoning_effort = None;
+            changed = true;
+        }
+        changed
+    }
+
     pub fn new_session(&self, project_id: Uuid) -> AgentSession {
         let provider = self.new_session_provider(Some(project_id));
         let mut session = AgentSession::new(project_id, provider);
@@ -1455,6 +1484,7 @@ impl StateStore {
             Err(_) if cwd.parent().is_none() => PersistedState::empty(),
             Err(_) => PersistedState::fresh(cwd),
         };
+        state.resolve_subagent_providers();
         if state.projects.is_empty()
             && let Some(cwd) = self.remote_default_cwd.lock().clone()
             && cwd.parent().is_some()
@@ -1516,6 +1546,9 @@ impl StateStore {
             state.apply_app_state(app_state);
         }
         state.migrate_loaded();
+        if state.resolve_subagent_providers() && !app_settings_missing {
+            let _ = self.write_app_settings(&state.app_settings());
+        }
         if app_settings_missing {
             let _ = self.write_app_settings(&state.app_settings());
         }
@@ -1705,6 +1738,25 @@ fn restore_task_state_skeletons(sessions: &mut [AgentSession]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_without_a_provider_take_the_default_subagent_provider() {
+        let mut state = PersistedState::empty();
+        state.last_provider = ProviderKind::Claude;
+        state.subagents[0].provider = None;
+        state.subagents[0].model = Some("stale".into());
+        state.subagents[1].provider = Some(ProviderKind::Codex);
+        assert!(state.resolve_subagent_providers());
+        assert_eq!(state.subagents[0].provider, Some(ProviderKind::Claude));
+        assert_eq!(state.subagents[0].model, None);
+        assert_eq!(state.subagents[1].provider, Some(ProviderKind::Codex));
+        assert!(!state.resolve_subagent_providers());
+
+        // A provider that cannot run subagents is passed over.
+        state.last_provider = ProviderKind::Antigravity;
+        state.disabled_providers = vec![ProviderKind::Claude];
+        assert_eq!(state.default_subagent_provider(), ProviderKind::Codex);
+    }
 
     #[test]
     fn transcript_font_size_falls_back_without_rejecting_settings() {

@@ -2237,7 +2237,7 @@ impl Raku {
                             .child(tr_cow!("group.status_waiting")),
                     );
                 }
-                MemberRoundStatus::Replying => {
+                MemberRoundStatus::Replying | MemberRoundStatus::NeedsApproval => {
                     // The member's reply so far: the newest assistant text of
                     // its running turn. Parsed only while the row is visible.
                     let reply = member.and_then(|member| {
@@ -2270,9 +2270,14 @@ impl Raku {
                             &ctx,
                         ));
                     }
-                    let label = member
-                        .and_then(live_activity_label)
-                        .unwrap_or_else(|| tr!("group.status_replying"));
+                    // Blocked on the approval card above the composer.
+                    let label = if self.awaits_approval(member_id) {
+                        tr!("group.status_needs_approval")
+                    } else {
+                        member
+                            .and_then(live_activity_label)
+                            .unwrap_or_else(|| tr!("group.status_replying"))
+                    };
                     let elapsed = member
                         .and_then(|member| member.turns.last())
                         .filter(|turn| turn.status == TurnStatus::Running)

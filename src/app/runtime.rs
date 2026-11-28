@@ -2864,6 +2864,7 @@ impl Raku {
                 park_announced: false,
                 stream_remeasure_pending: false,
                 pending_permission: None,
+                permission_at: Instant::now(),
                 pending_user_input: None,
                 last_driver_error: None,
                 last_active_at: Instant::now(),

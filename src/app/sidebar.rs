@@ -1266,6 +1266,13 @@ impl Raku {
         else {
             return div().into_any_element();
         };
+        // A subagent or group member waiting for approval is answered from
+        // this row's task, so the row says it is waiting.
+        let status = if session.is_busy() && self.awaits_child_approval(session_id) {
+            SessionStatus::Waiting
+        } else {
+            session.status
+        };
         let selected = sidebar_session_selected(
             self.state.selected_session,
             self.pending_session_activation
@@ -1273,7 +1280,7 @@ impl Raku {
             session_id,
         );
         let working = matches!(
-            session.status,
+            status,
             SessionStatus::Connecting | SessionStatus::Working
         );
         let pinned = self.state.pinned_session_ids.contains(&session_id);
@@ -1289,19 +1296,19 @@ impl Raku {
         let finished_indicator = sidebar_session_indicates_finished(
             &self.finished_session_ids,
             selected,
-            session.status,
+            status,
             session_id,
         );
         let show_routine_indicator = (routine_checking || routine_active)
             && !working
             && !matches!(
-                session.status,
+                status,
                 SessionStatus::Background | SessionStatus::Waiting | SessionStatus::Failed
             );
         let has_trailing_indicator = pinned
             || working
             || matches!(
-                session.status,
+                status,
                 SessionStatus::Background | SessionStatus::Waiting | SessionStatus::Failed
             )
             || show_routine_indicator
@@ -1434,28 +1441,28 @@ impl Raku {
                         element.child(motion::spin_slow(icon(
                             "icons/loader-circle-bold.svg",
                             12.0,
-                            status_color(&theme, session.status),
+                            status_color(&theme, status),
                         )))
                     })
-                    .when(session.status == SessionStatus::Background, |element| {
+                    .when(status == SessionStatus::Background, |element| {
                         element.child(icon(
                             "icons/hourglass-bold.svg",
                             12.0,
-                            status_color(&theme, session.status),
+                            status_color(&theme, status),
                         ))
                     })
-                    .when(session.status == SessionStatus::Waiting, |element| {
+                    .when(status == SessionStatus::Waiting, |element| {
                         element.child(icon(
                             "icons/alert-bold.svg",
                             12.0,
-                            status_color(&theme, session.status),
+                            status_color(&theme, status),
                         ))
                     })
-                    .when(session.status == SessionStatus::Failed, |element| {
+                    .when(status == SessionStatus::Failed, |element| {
                         element.child(icon(
                             "icons/x-bold.svg",
                             12.0,
-                            status_color(&theme, session.status),
+                            status_color(&theme, status),
                         ))
                     })
                     .when(show_routine_indicator, |element| {

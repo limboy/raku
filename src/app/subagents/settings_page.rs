@@ -194,7 +194,7 @@ impl Raku {
         self.state.subagents.push(SubagentDefinition {
             name: unused_agent_name(&self.state.subagents),
             description: String::new(),
-            provider: None,
+            provider: Some(self.state.default_subagent_provider()),
             model: None,
             reasoning_effort: None,
             read_only: false,
@@ -549,10 +549,11 @@ impl Raku {
         let weak = cx.entity().downgrade();
         let provider_selector = dropdown_menu(
             MenuChip::new("subagent-provider-selector")
-                .label(match selected_provider {
-                    Some(provider) => provider.display_name().to_owned(),
-                    None => tr!("subagent.same_as_task"),
-                })
+                .label(
+                    selected_provider
+                        .map(|provider| provider.display_name().to_owned())
+                        .unwrap_or_default(),
+                )
                 .outlined()
                 .selected(provider_handle.is_open())
                 .w(px(220.0))
@@ -561,30 +562,28 @@ impl Raku {
             &provider_handle,
             MenuAlign::BelowRight,
             move |_| {
-                let choose = |label: String, provider: Option<ProviderKind>| {
-                    let weak = weak.clone();
-                    MenuItem::new(label, move |_, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.update_subagent(index, cx, |agent| {
-                                if agent.provider != provider {
-                                    agent.provider = provider;
-                                    agent.model = None;
-                                    agent.reasoning_effort = None;
-                                }
+                providers
+                    .iter()
+                    .map(|&provider| {
+                        let weak = weak.clone();
+                        MenuItem::new(provider.display_name(), move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.update_subagent(index, cx, |agent| {
+                                    if agent.provider != Some(provider) {
+                                        agent.provider = Some(provider);
+                                        agent.model = None;
+                                        agent.reasoning_effort = None;
+                                    }
+                                });
                             });
-                        });
+                        })
+                        .selected(selected_provider == Some(provider))
                     })
-                    .selected(selected_provider == provider)
-                };
-                std::iter::once(choose(tr!("subagent.same_as_task"), None))
-                    .chain(providers.iter().map(|provider| {
-                        choose(provider.display_name().to_owned(), Some(*provider))
-                    }))
                     .collect()
             },
         );
 
-        // Model: only a fixed provider has a catalog to choose from.
+        // Model: from the selected provider's catalog.
         let model_probe = selected_provider.and_then(|provider| self.provider_probe(provider));
         let models = model_probe
             .map(|probe| {
@@ -604,8 +603,7 @@ impl Raku {
         let selected_model = agent.model.clone();
         let model_label = match (&selected_model, selected_provider) {
             (Some(model), Some(provider)) => self.model_display_name(provider, Some(model)),
-            (_, None) => tr!("subagent.same_as_task"),
-            (None, Some(_)) => tr!("subagent.default_model"),
+            _ => tr!("subagent.default_model"),
         };
         let model_handle = self.menu_handle("subagent-model-selector", cx);
         let weak = cx.entity().downgrade();
@@ -704,7 +702,7 @@ impl Raku {
                 .label(if read_only {
                     tr!("subagent.access_read_only")
                 } else {
-                    tr!("subagent.access_same_as_task")
+                    tr!("subagent.access_read_write")
                 })
                 .outlined()
                 .selected(access_handle.is_open())
@@ -716,7 +714,7 @@ impl Raku {
             move |_| {
                 [
                     (tr!("subagent.access_read_only"), true),
-                    (tr!("subagent.access_same_as_task"), false),
+                    (tr!("subagent.access_read_write"), false),
                 ]
                 .into_iter()
                 .map(|(label, value)| {

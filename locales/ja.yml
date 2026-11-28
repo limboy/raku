@@ -454,6 +454,8 @@ plan.implement_prompt: プランを実装してください。
 
 common.deny: 拒否
 
+permission.requested_by: "%{name} からのリクエスト"
+permission.queue_position: "1 / %{count}"
 permission.allow_once: 1 回だけ許可
 permission.allow_for_session: このセッションで許可
 permission.always_allow: 常に許可
@@ -1146,11 +1148,10 @@ subagent.name_hint: "英小文字、数字、-、_（先頭は英小文字）。
 subagent.name_invalid: "有効で重複しない小文字の名前を入力してください。"
 subagent.description: "説明"
 subagent.description_placeholder: "タスクのエージェントがいつこのエージェントに委任するか…"
-subagent.same_as_task: "タスクと同じ"
 subagent.default_model: "デフォルト"
 subagent.access: "アクセス"
 subagent.access_read_only: "読み取り専用"
-subagent.access_same_as_task: "タスクと同じ"
+subagent.access_read_write: "読み書き"
 subagent.instructions: "指示"
 subagent.instructions_placeholder: "このサブエージェントに渡す任意の指示…"
 subagent.unavailable: "プロバイダー利用不可"
@@ -1347,12 +1348,14 @@ group.member_no_reply: "返信なしで終了しました。"
 group.member_stopped: "返信の前に停止しました。"
 group.member_failed: "返信できませんでした。"
 group.member_removed: "グループを抜けました。"
+group.status_needs_approval: "承認待ち"
 group.status_waiting: "待機中"
 group.status_replying: "返信中"
 group.status_idle: "待機"
 group.status_failed: "失敗"
 group.composer_placeholder: "グループにメッセージ — @ でメンバーを指名"
 group.members_button: "グループのメンバー"
+group.can_edit: "%{count} 件が編集可能"
 group.read_only: "読み取り専用"
 group.open_member: "%{name} の記録を開く"
 group.member_tag: "グループメンバー"

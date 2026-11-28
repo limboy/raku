@@ -23,14 +23,14 @@ who speaks, and its members exist to see and answer each other.
 ## Scope
 
 - **For discussion first.** Getting second opinions, design debates, review,
-  comparing models. Members are read-only by default, and at most one member
-  may edit the workspace ([Access](#access)).
+  comparing models. A member edits the workspace only if its agent is set to
+  "Read & write" in Settings → Subagents ([Access](#access)).
 - **The user directs.** In v1 members never prompt each other. Every round
   starts with a user message ([Turn-taking](#turn-taking)).
 - **Any provider that can run as a child.** Members may run on different
   providers. The group itself has no runtime.
-- **Not in v1:** members prompting each other, several writers, new worktrees,
-  a worktree per member, Edit & resend inside a group. See [Later](#later).
+- **Not in v1:** members prompting each other, new worktrees, a worktree per
+  member, Edit & resend inside a group. See [Later](#later).
 
 ## Model
 
@@ -49,7 +49,7 @@ pub struct GroupSpec {
 pub struct GroupMember {
     session_id: Uuid,            // the member's hidden child session
     agent: SubagentDefinition,   // copied when added, provider and model resolved
-    writer: bool,                // at most one per group
+    writer: bool,                // from a "Read & write" agent
     removed: bool,               // left the group; its replies stay
 }
 
@@ -68,11 +68,10 @@ pub struct MessageSpeaker {
 }
 ```
 
-- **Providers are resolved when a member is added.** Both built-in agents, and
-  any custom agent set to "Same as task", have `provider: None`, and a group
-  has no task provider to inherit. The creation dialog shows a provider and
-  model picker for each member, filled in from the agent and falling back to
-  the project's most recently used provider. The member stores the concrete
+- **Providers are resolved when a member is added.** Every agent names its
+  provider (see [subagents.md](subagents.md)), and a group has no task
+  provider to inherit. The creation dialog shows a provider and model picker
+  for each member, filled in from the agent. The member stores the concrete
   choice. The group's required `AgentSession.provider` field holds the default
   member's provider, and nothing reads it as a runtime choice.
 - **A copy of the agent.** A member keeps the definition it was added with.
@@ -272,15 +271,17 @@ How they answer depends on `reply_order`:
 
 ## Access
 
-| Role | Runs as | Count |
+| Role | Comes from | Runs as |
 | --- | --- | --- |
-| Reader (default) | The read-only launch policy (`DriverStartOptions::read_only`, see [side-chat.md](side-chat.md#read-only-tool-policy)) | Any |
-| Writer | The group's access mode. If the member's provider cannot run under it, the writer runs read-only instead, never wider | At most one |
+| Reader | An agent set to "Read-only" | The read-only launch policy (`DriverStartOptions::read_only`, see [side-chat.md](side-chat.md#read-only-tool-policy)) |
+| Writer | An agent set to "Read & write" | The group's access mode. If the member's provider cannot run under it, the member runs read-only instead, never wider |
 
+- Access is the agent's own setting, copied when the member is added
+  (`GroupMember.writer`). A group may have several writers.
 - The writer rule is the subagent rule (`subagent_access` in
   [subagents.rs](../src/app/subagents.rs)). Falling back to whatever mode the
   provider supports would widen access: Pi supports only Full access. A writer
-  that fell back shows the read-only badge, and its chip says so.
+  that fell back shows the read-only badge in its panel.
 - **Provider support.** A provider must allow child launches. Antigravity
   rejects both read-only and child launches today (`side_chat` and
   `subagent_target` are false in
@@ -288,22 +289,36 @@ How they answer depends on `reply_order`:
   dialog lists Antigravity agents as unavailable, with an icon and text saying
   why.
 - **Access-mode picker.** The composer has no provider or model picker, since
-  those belong to members. It keeps the access-mode picker only while the
-  group has a writer.
-- One writer means no two agents ever edit the same files at once. In a
-  parallel round, readers may read files while the writer is changing them.
-  The round UI says so the first time a group with a writer runs in parallel.
+  those belong to members. While the group has a writer it shows how many
+  members can edit and the access-mode picker, which lists every mode. A new
+  group starts from the access last chosen for a task; changing it is not
+  remembered as the default for tasks.
+  - A mode change reaches a live member at once.
+  - A change that makes a member read-only, or no longer read-only, changes how
+    its runtime launches. It waits until the member is not replying, then the
+    member relaunches on its next turn.
+- **Writers take turns.** Writers never run at the same time, even in a
+  parallel round, so no two agents edit the same files at once. A waiting
+  reader may start ahead of a writer that is held back. Readers may read files
+  while a writer is changing them.
 - **Checkpoints.** Each round is a `Turn` on the group session. Round start
   captures the pre-turn baseline (`CaptureTurnStart`), and round settle or Stop
   calls `capture_latest_turn_checkpoint_for(group_id)`. The capture needs no
   runtime, only a settled turn and a workspace. The baseline does need a
   round-start path of its own, because today it runs only inside
   `prepare_submission` ([runtime.rs](../src/app/runtime.rs)).
-- **Approvals.** Approval routing from a child to its parent does not exist
-  yet. `render_permission` and `respond_permission` read only the selected
-  session's runtime, which a group never has. The writer phase adds a target
-  session to both, so the writer's request shows in the group, labelled with
-  the member.
+- **Approvals.** A member's permission request stays on its own runtime, whose
+  driver is waiting for the answer, and is answered from the group
+  ([approvals.rs](../src/app/approvals.rs)). Subagents work the same way with
+  their task.
+  - The approval card above the group's composer shows the oldest waiting
+    request, labelled with the member's name, and "1 of N" when several
+    wait. `respond_permission` answers the session the card names.
+  - The buttons are Tab-focusable and answer to Enter and Space. Escape
+    declines.
+  - The group's sidebar row shows Waiting, the members menu and the round row
+    say "Needs approval", and the system notification names the group.
+  - "Always allow" covers only the member that asked.
 - **Questions.** A child's blocking question is declined at once. The app does
   this for every side chat and subagent ([streaming.rs](../src/app/streaming.rs)),
   so a member never hangs on a card nobody can see. Members ask in their reply
@@ -317,7 +332,6 @@ How they answer depends on `reply_order`:
   - name the group,
   - check members from the enabled agents, each with a provider and model
     picker,
-  - mark at most one member as writer, and
   - set reply order and the default reply.
 
   It is fully operable by keyboard: arrows, Space toggles, Enter creates,
@@ -408,7 +422,7 @@ members, or hide the control.
    - The runtime-path gates above, and the two streaming changes.
 2. **Reach.**
    - Parallel order.
-   - The writer role, with approval routing and round checkpoints.
+   - The writer role, with approval routing (done) and round checkpoints.
    - Adding and removing members mid-conversation.
    - Activity summaries and usage totals.
 3. **Polish.**
@@ -422,8 +436,7 @@ members, or hide the control.
 - **Discussion mode.** Members may address each other. A round continues while
   replies mention other members, up to a hard round cap the user sets, and
   Stop halts everyone. Cost and loop risk are why this waits.
-- **Several writers,** each in its own worktree, with the group showing their
-  diffs side by side.
+- **A worktree per writer,** with the group showing their diffs side by side.
 - **New worktrees for groups,** created by the round-start path.
 - **Edit & resend** with consistent rollback of every member.
 - **Saved rosters** to start a new group from a template.

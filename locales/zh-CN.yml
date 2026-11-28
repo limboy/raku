@@ -434,6 +434,8 @@ plan.ready_detail: "以“%{mode}”实施，或在下方回复以修改计划�
 plan.implement: 实施计划
 plan.implement_prompt: 请实施该计划。
 common.deny: 拒绝
+permission.requested_by: "%{name} 请求"
+permission.queue_position: "第 1 个，共 %{count} 个"
 permission.allow_once: 仅允许一次
 permission.allow_for_session: 本次任务允许
 permission.always_allow: 始终允许
@@ -1098,11 +1100,10 @@ subagent.name_hint: "小写字母、数字、- 和 _，以字母开头。"
 subagent.name_invalid: "请输入有效且唯一的小写名称。"
 subagent.description: "描述"
 subagent.description_placeholder: "主智能体何时应将工作委派给此智能体…"
-subagent.same_as_task: "跟随任务"
 subagent.default_model: "默认"
 subagent.access: "权限"
 subagent.access_read_only: "只读"
-subagent.access_same_as_task: "跟随任务"
+subagent.access_read_write: "读写"
 subagent.instructions: "系统指令"
 subagent.instructions_placeholder: "传给此子智能体的可选指令…"
 subagent.unavailable: "提供方不可用"
@@ -1299,12 +1300,14 @@ group.member_no_reply: "已结束但没有回复。"
 group.member_stopped: "在回复前已停止。"
 group.member_failed: "无法回复。"
 group.member_removed: "已离开群聊。"
+group.status_needs_approval: "等待批准"
 group.status_waiting: "等待中"
 group.status_replying: "回复中"
 group.status_idle: "空闲"
 group.status_failed: "失败"
 group.composer_placeholder: "发消息给群聊，@ 可指定成员"
 group.members_button: "群聊成员"
+group.can_edit: "%{count} 个可编辑"
 group.read_only: "只读"
 group.open_member: "打开 %{name} 的记录"
 group.member_tag: "群聊成员"
