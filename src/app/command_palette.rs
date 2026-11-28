@@ -97,6 +97,7 @@ enum PaletteAction {
     ResumeProviderSession(ProviderSessionSummary),
     SelectTask(Uuid),
     OpenSettings,
+    NewGroupChat,
     OpenRoutinesSettings,
     ConfigureSessionRoutine(Uuid),
     RunSessionRoutineNow(Uuid),
@@ -909,6 +910,11 @@ impl Raku {
                 PaletteAction::OpenSettings,
             ),
             (
+                "menu.new_group_chat",
+                "group chat agents members multi team",
+                PaletteAction::NewGroupChat,
+            ),
+            (
                 "routine.command_open_settings",
                 "routines schedule timer cron automation",
                 PaletteAction::OpenRoutinesSettings,
@@ -1309,6 +1315,10 @@ impl Raku {
             PaletteAction::OpenSettings => {
                 self.close_command_palette(window, cx);
                 self.open_settings_action(&OpenSettings, window, cx);
+            }
+            PaletteAction::NewGroupChat => {
+                self.close_command_palette(window, cx);
+                self.open_group_dialog(window, cx);
             }
             PaletteAction::OpenRoutinesSettings => {
                 self.close_command_palette(window, cx);

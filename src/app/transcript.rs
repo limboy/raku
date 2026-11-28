@@ -371,6 +371,10 @@ impl Raku {
         session: &AgentSession,
         message_index: usize,
     ) -> Option<SharedString> {
+        // A group's replies each name their own member and model.
+        if session.is_group() {
+            return None;
+        }
         let turn_id = session.messages.get(message_index)?.turn_id?;
         let turn = session.turns.iter().find(|turn| turn.id == turn_id)?;
         let model = turn.model.as_deref()?;

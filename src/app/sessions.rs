@@ -156,8 +156,13 @@ impl Raku {
                             raku.reset_transcript_rows(raku.transcript_row_count());
                             raku.refresh_composer_sources(cx);
                         }
+                        // A group round may be waiting on this member.
+                        if raku.group_chat.has_work() {
+                            raku.reconcile_group_rounds(cx);
+                        }
                     }
                     Err(error) => {
+                        raku.group_member_load_failed(session_id, cx);
                         if raku
                             .pending_session_activation
                             .is_some_and(|pending| pending.session_id == session_id)
@@ -292,6 +297,10 @@ impl Raku {
         for side_chat_id in self.side_chat_ids_for(session_id) {
             self.remove_side_chat(side_chat_id, cx);
         }
+        for member_id in self.group_member_ids_for(session_id) {
+            self.remove_side_chat(member_id, cx);
+        }
+        self.forget_group(session_id);
         self.finished_session_ids.remove(&session_id);
         self.cancel_routine_check(session_id);
         if self
@@ -1018,7 +1027,9 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() {
+        // A group's models belong to its members.
+        if self.settings_page.is_some() || self.selected_session().is_some_and(AgentSession::is_group)
+        {
             return;
         }
         if !self
@@ -1170,7 +1181,11 @@ impl Raku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(enabled) = self.selected_session().map(|session| !session.plan_mode) {
+        if let Some(enabled) = self
+            .selected_session()
+            .filter(|session| !session.is_group())
+            .map(|session| !session.plan_mode)
+        {
             self.set_plan_mode(enabled, cx);
         }
     }
@@ -1375,6 +1390,11 @@ impl Raku {
     /// Stop `session_id`'s running turn, whether or not it is the selected
     /// task. Side chats stop through here from their own panel.
     pub(super) fn cancel_session_turn(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        // A group has no runtime: stopping it stops its round.
+        if self.is_group_session(session_id) {
+            self.stop_group_round(session_id, cx);
+            return;
+        }
         // Worktree/checkpoint preparation has no safe interrupt contract. The
         // composer deliberately shows a spinner rather than Stop until the
         // provider runtime exists, and the keyboard action follows the same
@@ -1472,6 +1492,8 @@ impl Raku {
         // Stopping a task stops the subagents it is waiting on, and stopping
         // a subagent answers the call that is waiting on it.
         self.reconcile_subagents(cx);
+        // Stopping a member from its panel settles its place in the round.
+        self.reconcile_group_rounds(cx);
         cx.notify();
     }
 

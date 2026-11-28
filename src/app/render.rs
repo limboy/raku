@@ -230,11 +230,13 @@ impl Render for Raku {
         let commit_dialog = self.render_commit_dialog(cx);
         let goal_dialog = self.render_goal_dialog(window, cx);
         let routine_dialog = self.render_routine_dialog(window, cx);
+        let group_dialog = self.render_group_dialog(window, cx);
         let toast = self.render_active_toast(cx);
         let content = div()
             .key_context("Raku")
             .on_action(cx.listener(Self::close_window_or_right_panel_tab_action))
             .on_action(cx.listener(Self::new_session_action))
+            .on_action(cx.listener(Self::new_group_chat_action))
             .on_action(cx.listener(Self::new_project_action))
             .on_action(cx.listener(Self::export_conversation_action))
             .on_action(cx.listener(Self::export_all_action))
@@ -391,6 +393,7 @@ impl Render for Raku {
             .children(commit_dialog)
             .children(goal_dialog)
             .children(routine_dialog)
+            .children(group_dialog)
             .children(image_preview)
             .children(task_switcher)
             .into_any_element();

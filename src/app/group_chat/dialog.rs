@@ -1,0 +1,695 @@
+//! The New Group Chat dialog: name the group, pick its members, and choose
+//! how they answer. Each member runs on its agent's own provider.
+
+use gpui::{
+    AnyElement, App, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton, Subscription,
+    Window, actions,
+};
+
+use super::super::*;
+use crate::model::{GroupReplyOrder, SubagentDefinition};
+use crate::ui::ActivationExt as _;
+use crate::ui::menu::dropdown_menu_with_priority;
+use raku_protocol::group::MAX_GROUP_MEMBERS;
+
+actions!(raku_group_dialog, [ConfirmGroupDialog, DismissGroupDialog]);
+
+const DIALOG_CONTEXT: &str = "GroupDialog";
+const DIALOG_INPUT_CONTEXT: &str = "GroupDialog > TextInput";
+/// Same layer as the other modal dialogs.
+const GROUP_DIALOG_PRIORITY: usize = 4;
+/// The dialog's dropdowns paint above the dialog itself.
+const GROUP_DIALOG_MENU_PRIORITY: usize = GROUP_DIALOG_PRIORITY + 1;
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(
+            "secondary-enter",
+            ConfirmGroupDialog,
+            Some(DIALOG_INPUT_CONTEXT),
+        ),
+        KeyBinding::new("secondary-enter", ConfirmGroupDialog, Some(DIALOG_CONTEXT)),
+        KeyBinding::new("escape", DismissGroupDialog, Some(DIALOG_CONTEXT)),
+    ]);
+}
+
+/// One agent the dialog offers as a member.
+struct MemberOption {
+    agent: SubagentDefinition,
+    selected: bool,
+    /// The provider the member runs on: the agent's own, or the project's for
+    /// an agent set to "Same as task", since a group has no task to follow.
+    provider: ProviderKind,
+}
+
+pub(in crate::app) struct GroupDialogState {
+    project_id: Uuid,
+    name: Entity<TextInput>,
+    options: Vec<MemberOption>,
+    reply_order: GroupReplyOrder,
+    /// The option the user chose to answer unaddressed messages.
+    default_member: Option<usize>,
+    /// Everyone answers unaddressed messages instead of one member.
+    reply_all: bool,
+    create_focus: FocusHandle,
+    cancel_focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl GroupDialogState {
+    fn selected_count(&self) -> usize {
+        self.options.iter().filter(|option| option.selected).count()
+    }
+
+    /// The option that answers unaddressed messages: the chosen one while
+    /// it is still selected, else the first selected; `None` when everyone
+    /// answers or no one is selected.
+    fn effective_default(&self) -> Option<usize> {
+        if self.reply_all {
+            return None;
+        }
+        self.default_member
+            .filter(|index| self.options.get(*index).is_some_and(|option| option.selected))
+            .or_else(|| self.options.iter().position(|option| option.selected))
+    }
+}
+
+/// Providers that can run a member: installed, enabled, and able to launch
+/// as a read-only child session.
+fn member_capable(provider: ProviderKind) -> bool {
+    let capabilities = provider.capabilities();
+    capabilities.side_chat && capabilities.subagent_target
+}
+
+impl Raku {
+    pub(in crate::app) fn new_group_chat_action(
+        &mut self,
+        _: &NewGroupChat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_group_dialog(window, cx);
+    }
+
+    pub(in crate::app) fn open_group_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_id) = self
+            .selected_project()
+            .map(|project| project.id)
+            .or_else(|| self.state.projects.first().map(|project| project.id))
+        else {
+            self.show_toast(tr!("group.needs_project"));
+            cx.notify();
+            return;
+        };
+        let default_provider = self.state.new_session(project_id).provider;
+        let fallback = if member_capable(default_provider) {
+            default_provider
+        } else {
+            ProviderKind::ALL
+                .into_iter()
+                .find(|provider| member_capable(*provider) && self.provider_is_available(*provider))
+                .unwrap_or(ProviderKind::Pi)
+        };
+        let options = self
+            .state
+            .subagents
+            .iter()
+            .filter(|agent| agent.enabled)
+            .map(|agent| MemberOption {
+                agent: agent.clone(),
+                selected: false,
+                provider: agent.provider.unwrap_or(fallback),
+            })
+            .collect();
+        let name = cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("group.name_placeholder")));
+        let name_focus = name.read(cx).focus_handle(cx);
+        let subscriptions = vec![cx.subscribe_in(
+            &name,
+            window,
+            |raku, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Submit(_)) {
+                    raku.confirm_group_dialog(window, cx);
+                }
+            },
+        )];
+        self.group_chat.dialog = Some(GroupDialogState {
+            project_id,
+            name,
+            options,
+            reply_order: GroupReplyOrder::InTurn,
+            default_member: None,
+            reply_all: false,
+            create_focus: cx.focus_handle(),
+            cancel_focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        });
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| window.focus(&name_focus, cx));
+        });
+        cx.notify();
+    }
+
+    pub(in crate::app) fn close_group_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.group_chat.dialog.take().is_none() {
+            return;
+        }
+        let focus = self.composer_focus(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn update_group_dialog(
+        &mut self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut GroupDialogState),
+    ) {
+        if let Some(dialog) = self.group_chat.dialog.as_mut() {
+            update(dialog);
+            cx.notify();
+        }
+    }
+
+    /// Whether the dialog's choices can make a group: at least one member,
+    /// each on a provider that can run it.
+    fn group_dialog_can_create(&self) -> bool {
+        let Some(dialog) = self.group_chat.dialog.as_ref() else {
+            return false;
+        };
+        let selected: Vec<&MemberOption> =
+            dialog.options.iter().filter(|option| option.selected).collect();
+        !selected.is_empty()
+            && selected.len() <= MAX_GROUP_MEMBERS
+            && selected.iter().all(|option| {
+                member_capable(option.provider) && self.provider_is_available(option.provider)
+            })
+    }
+
+    fn confirm_group_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.group_dialog_can_create() {
+            return;
+        }
+        let Some(dialog) = self.group_chat.dialog.take() else {
+            return;
+        };
+        let name = dialog.name.read(cx).content().to_string();
+        // Members keep their option order, so the default's index among the
+        // selected options is its index in the group.
+        let default_member = dialog.effective_default().map(|default| {
+            dialog.options[..default]
+                .iter()
+                .filter(|option| option.selected)
+                .count()
+        });
+        let agents = dialog
+            .options
+            .into_iter()
+            .filter(|option| option.selected)
+            .map(|option| {
+                let mut agent = option.agent;
+                // The agent's own model and effort hold only on its own
+                // provider; elsewhere the provider's default applies.
+                if agent.provider != Some(option.provider) {
+                    agent.model = None;
+                    agent.reasoning_effort = None;
+                }
+                agent.provider = Some(option.provider);
+                agent
+            })
+            .collect();
+        if self
+            .create_group_chat(
+                super::NewGroup {
+                    project_id: dialog.project_id,
+                    name,
+                    agents,
+                    reply_order: dialog.reply_order,
+                    default_member,
+                },
+                window,
+                cx,
+            )
+            .is_none()
+        {
+            self.show_toast(tr!("group.create_failed"));
+        }
+        cx.notify();
+    }
+
+    /// "Model · Effort" for an agent on `provider`: its own model, or the
+    /// provider's default when it names none. Reads only the cached probe.
+    fn member_model_label(&self, agent: &SubagentDefinition, provider: ProviderKind) -> String {
+        let probe = self.provider_probe(provider);
+        let model = agent.model.as_deref().or_else(|| {
+            probe
+                .and_then(ProviderProbe::preferred_model)
+                .map(|model| model.id.as_str())
+        });
+        let name = self.model_display_name(provider, model);
+        let effort = agent.reasoning_effort.as_deref().map(|effort| {
+            probe
+                .and_then(|probe| probe.model(model?))
+                .and_then(|model| {
+                    model
+                        .reasoning_efforts
+                        .iter()
+                        .find(|option| option.id == effort)
+                })
+                .map(|option| option.label.clone())
+                .unwrap_or_else(|| effort.to_owned())
+        });
+        match effort {
+            Some(effort) => format!("{name} · {effort}"),
+            None => name,
+        }
+    }
+
+    pub(in crate::app) fn render_group_dialog(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.group_chat.dialog.as_ref()?;
+        let theme = Theme::current(cx);
+        let weak = cx.entity().downgrade();
+        let can_create = self.group_dialog_can_create();
+        let full = dialog.selected_count() >= MAX_GROUP_MEMBERS;
+        let reply_order = dialog.reply_order;
+        let reply_all = dialog.reply_all;
+        let default_member = dialog.effective_default();
+
+        // One row per enabled agent: a switch to include it, its name and
+        // description, and the provider it runs on.
+        let mut members = div()
+            .mx(px(16.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col();
+        if dialog.options.is_empty() {
+            members = members.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .text_size(sp(13.0))
+                    .text_color(theme.text_tertiary)
+                    .child(tr!("group.no_agents")),
+            );
+        }
+        for (index, option) in dialog.options.iter().enumerate() {
+            if index > 0 {
+                members = members.child(div().mx(px(12.0)).h(px(1.0)).bg(theme.border));
+            }
+            let available =
+                member_capable(option.provider) && self.provider_is_available(option.provider);
+            let selected = option.selected;
+            let toggle = toggle_switch(
+                SharedString::from(format!("group-member-toggle-{index}")),
+                selected,
+                !selected && full,
+                theme,
+                cx,
+                move |raku, _, cx| {
+                    raku.update_group_dialog(cx, |dialog| {
+                        if let Some(option) = dialog.options.get_mut(index) {
+                            option.selected = !option.selected;
+                        }
+                    });
+                },
+            );
+            let provider = option.provider;
+            // What the member runs, read-only: the agent's own settings
+            // change it.
+            let model_label = self.member_model_label(&option.agent, provider);
+            let description = option.agent.description.trim().to_owned();
+            members = members.child(
+                div()
+                    .min_h(px(48.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(toggle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .text_size(sp(13.0))
+                            .line_height(sp(16.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(theme.text)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(SharedString::from(option.agent.name.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(sp(11.5))
+                                            .text_color(theme.text_tertiary)
+                                            .child(crate::ui::provider_mark(
+                                                provider,
+                                                11.0,
+                                                crate::ui::provider_color(&theme, provider),
+                                            ))
+                                            .child(div().min_w_0().truncate().child(model_label)),
+                                    ),
+                            )
+                            .when(!description.is_empty(), |column| {
+                                column.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(sp(11.5))
+                                        .text_color(theme.text_tertiary)
+                                        .child(SharedString::from(description)),
+                                )
+                            })
+                            .when(selected && !available, |column| {
+                                column.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(sp(11.5))
+                                        .text_color(theme.danger)
+                                        .child(icon("icons/alert-bold.svg", 11.0, theme.danger))
+                                        .child(tr!(
+                                            "group.provider_unavailable",
+                                            provider = provider.short_name()
+                                        )),
+                                )
+                            }),
+                    )
+            );
+        }
+
+        let order_handle = self.menu_handle("group-reply-order-menu", cx);
+        let order_weak = weak.clone();
+        let order_label = |order: GroupReplyOrder| match order {
+            GroupReplyOrder::InTurn => tr!("group.order_in_turn"),
+            GroupReplyOrder::Parallel => tr!("group.order_parallel"),
+        };
+        let order_field = dropdown_menu_with_priority(
+            MenuChip::new("group-reply-order")
+                .label(order_label(reply_order))
+                .selected(order_handle.is_open())
+                .caret(true),
+            "group-reply-order-dropdown",
+            &order_handle,
+            MenuAlign::BelowRight,
+            GROUP_DIALOG_MENU_PRIORITY,
+            move |_| {
+                [GroupReplyOrder::InTurn, GroupReplyOrder::Parallel]
+                    .into_iter()
+                    .map(|order| {
+                        let weak = order_weak.clone();
+                        MenuItem::new(order_label(order), move |_, cx| {
+                            let _ = weak.update(cx, |raku, cx| {
+                                raku.update_group_dialog(cx, |dialog| dialog.reply_order = order);
+                            });
+                        })
+                        .selected(order == reply_order)
+                    })
+                    .collect()
+            },
+        );
+        // Who answers a message that @-mentions no one: one selected member,
+        // or everyone.
+        let default_handle = self.menu_handle("group-default-reply-menu", cx);
+        let default_weak = weak.clone();
+        let candidates: Vec<(usize, String)> = dialog
+            .options
+            .iter()
+            .enumerate()
+            .filter(|(_, option)| option.selected)
+            .map(|(index, option)| (index, option.agent.name.clone()))
+            .collect();
+        let default_label = if reply_all {
+            tr!("group.default_everyone")
+        } else {
+            default_member
+                .and_then(|index| dialog.options.get(index))
+                .map(|option| tr!("group.default_member", name = option.agent.name.clone()))
+                .unwrap_or_else(|| tr!("group.default_none"))
+        };
+        let default_field = dropdown_menu_with_priority(
+            MenuChip::new("group-default-reply")
+                .label(default_label)
+                .selected(default_handle.is_open())
+                .caret(true),
+            "group-default-reply-dropdown",
+            &default_handle,
+            MenuAlign::BelowRight,
+            GROUP_DIALOG_MENU_PRIORITY,
+            move |_| {
+                let mut items: Vec<MenuItem> = candidates
+                    .iter()
+                    .map(|(index, name)| {
+                        let weak = default_weak.clone();
+                        let index = *index;
+                        MenuItem::new(name.clone(), move |_, cx| {
+                            let _ = weak.update(cx, |raku, cx| {
+                                raku.update_group_dialog(cx, |dialog| {
+                                    dialog.default_member = Some(index);
+                                    dialog.reply_all = false;
+                                });
+                            });
+                        })
+                        .selected(!reply_all && default_member == Some(index))
+                    })
+                    .collect();
+                let weak = default_weak.clone();
+                items.push(
+                    MenuItem::new(tr!("group.default_everyone"), move |_, cx| {
+                        let _ = weak.update(cx, |raku, cx| {
+                            raku.update_group_dialog(cx, |dialog| dialog.reply_all = true);
+                        });
+                    })
+                    .selected(reply_all),
+                );
+                items
+            },
+        );
+        let row = |label: String, control: AnyElement| {
+            div()
+                .min_h(px(40.0))
+                .px(px(12.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(sp(13.0))
+                        .text_color(theme.text_secondary)
+                        .child(label),
+                )
+                .child(div().min_w_0().flex().justify_end().child(control))
+        };
+        let settings = div()
+            .mx(px(16.0))
+            .mt(px(12.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .child(row(tr!("group.order_label"), order_field.into_any_element()))
+            .child(div().mx(px(12.0)).h(px(1.0)).bg(theme.border))
+            .child(row(tr!("group.default_label"), default_field.into_any_element()));
+
+        let button = |id: &'static str, focus: &FocusHandle, primary: bool, enabled: bool| {
+            div()
+                .id(id)
+                .track_focus(focus)
+                .when(enabled, |button| button.tab_index(0))
+                .h(px(28.0))
+                .px(px(12.0))
+                .rounded(px(7.0))
+                .border_1()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_default()
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .focus_visible(|style| style.border_color(theme.accent))
+                .when(primary, |button| {
+                    button
+                        .border_color(theme.inverse)
+                        .bg(theme.inverse)
+                        .text_color(theme.on_inverse)
+                })
+                .when(!primary, |button| {
+                    button.border_color(theme.border_strong).text_color(theme.text)
+                })
+                .when(!enabled, |button| button.opacity(0.45))
+                .when(enabled, |button| {
+                    button
+                        .hover(|style| style.opacity(0.9))
+                        .active(|style| style.opacity(0.8))
+                })
+        };
+        let cancel = button("group-dialog-cancel", &dialog.cancel_focus, false, true)
+            .child(tr!("group.cancel"))
+            .on_activation(cx, |raku, window, cx| raku.close_group_dialog(window, cx));
+        let create = button("group-dialog-create", &dialog.create_focus, true, can_create)
+            .child(tr!("group.create"))
+            .child(
+                div()
+                    .text_size(sp(11.0))
+                    .opacity(0.6)
+                    .child(crate::platform::primary_shortcut("⌘↩", "Ctrl+Enter")),
+            )
+            .when(can_create, |button| {
+                button.on_activation(cx, |raku, window, cx| raku.confirm_group_dialog(window, cx))
+            });
+
+        let card = div()
+            .id("group-dialog-card")
+            .key_context(DIALOG_CONTEXT)
+            .on_action(cx.listener(|raku, _: &ConfirmGroupDialog, window, cx| {
+                raku.confirm_group_dialog(window, cx);
+            }))
+            .on_action(cx.listener(|raku, _: &DismissGroupDialog, window, cx| {
+                raku.close_group_dialog(window, cx);
+            }))
+            .tab_group()
+            .tab_stop(false)
+            .w_full()
+            .max_w(px(468.0))
+            .max_h(px(640.0))
+            .overflow_hidden()
+            .rounded(px(18.0))
+            .bg(theme.composer)
+            .shadow_xl()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(px(48.0))
+                    .px(px(16.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .text_size(sp(14.0))
+                    .text_color(theme.text)
+                    .child(icon("icons/ant/users.svg", 15.0, theme.text))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(tr!("group.title"))),
+            )
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pb(px(6.0))
+                    .text_size(sp(12.0))
+                    .text_color(theme.text_tertiary)
+                    .child(tr!("group.name_label")),
+            )
+            .child(
+                // A single-line field takes no padding of its own; the box
+                // insets it so the text clears the rounded border.
+                div()
+                    .mx(px(16.0))
+                    .h(px(34.0))
+                    .px(px(11.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(theme.inset)
+                    .flex()
+                    .items_center()
+                    .text_size(sp(13.0))
+                    .line_height(sp(16.0))
+                    .text_color(theme.text)
+                    .child(dialog.name.clone()),
+            )
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pt(px(14.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .justify_between()
+                    .text_size(sp(12.0))
+                    .text_color(theme.text_tertiary)
+                    .child(tr!("group.members_label"))
+                    .child(tr!(
+                        "group.members_count",
+                        count = dialog.selected_count(),
+                        max = MAX_GROUP_MEMBERS
+                    )),
+            )
+            .child(
+                div()
+                    .id("group-dialog-members")
+                    .flex_shrink(1.0)
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(members),
+            )
+            .child(settings)
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pt(px(10.0))
+                    .text_size(sp(11.5))
+                    .line_height(sp(15.0))
+                    .text_color(theme.text_tertiary)
+                    .child(tr!("group.read_only_note")),
+            )
+            .child(div().mt(px(14.0)).h(px(1.0)).bg(theme.border))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(cancel)
+                    .child(create),
+            );
+
+        let scrim = if theme.is_dark {
+            gpui::hsla(0.0, 0.0, 0.0, 0.34)
+        } else {
+            gpui::hsla(0.0, 0.0, 0.0, 0.16)
+        };
+        let layer = div()
+            .id("group-dialog-layer")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(scrim)
+            .p(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|raku, _, window, cx| raku.close_group_dialog(window, cx)),
+            )
+            .child(card);
+        Some(
+            gpui::deferred(layer)
+                .with_priority(GROUP_DIALOG_PRIORITY)
+                .into_any_element(),
+        )
+    }
+}

@@ -115,6 +115,8 @@ pub enum MenuItem {
         render: Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>,
         #[allow(clippy::type_complexity)]
         on_click: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+        /// Space above the row, outside its highlight.
+        margin_top: f32,
     },
     /// A non-interactive caption grouping the rows beneath it.
     Header(SharedString),
@@ -141,7 +143,17 @@ impl MenuItem {
         Self::Custom {
             render: Rc::new(render),
             on_click: None,
+            margin_top: 0.0,
         }
+    }
+
+    /// Space above a custom row that sits outside its hover and keyboard
+    /// highlight, so the highlight keeps the row's own height.
+    pub fn margin_top(mut self, value: f32) -> Self {
+        if let Self::Custom { margin_top, .. } = &mut self {
+            *margin_top = value;
+        }
+        self
     }
 
     pub fn submenu(
@@ -1447,9 +1459,8 @@ impl RenderOnce for MenuCard {
                 .map(|item| match item {
                     MenuItem::Separator => SEPARATOR_HEIGHT,
                     MenuItem::Header(_) => 22.0,
-                    MenuItem::Entry { .. } | MenuItem::Submenu { .. } | MenuItem::Custom { .. } => {
-                        ROW_HEIGHT
-                    }
+                    MenuItem::Custom { margin_top, .. } => ROW_HEIGHT + margin_top,
+                    MenuItem::Entry { .. } | MenuItem::Submenu { .. } => ROW_HEIGHT,
                 })
                 .sum::<f32>()
         });
@@ -1697,18 +1708,24 @@ fn render_menu_item(
                 .child(icon("icons/chevron-right.svg", 10.0, theme.text_tertiary))
                 .into_any_element()
         }
-        MenuItem::Custom { render, on_click } => {
+        MenuItem::Custom {
+            render,
+            on_click,
+            margin_top,
+        } => {
             let body = render(window, cx);
             match on_click {
                 Some(on_click) => {
-                    let entry =
-                        row(index, highlighted, theme, handle.clone(), Some(on_click)).child(body);
+                    let entry = row(index, highlighted, theme, handle.clone(), Some(on_click))
+                        .mt(px(margin_top))
+                        .child(body);
                     track_pointer_highlight(entry, index, in_submenu, false, handle)
                         .into_any_element()
                 }
                 // Non-interactive rows still need the row's insets so they
                 // line up with the entries around them.
                 None => div()
+                    .mt(px(margin_top))
                     .mx(px(CARD_PADDING))
                     .px(px(ROW_PADDING))
                     .child(body)

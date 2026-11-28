@@ -96,12 +96,42 @@ pub(crate) const SUBAGENT_READ_ONLY_INSTRUCTIONS: &str = concat!(
     "answer, and the file paths and line numbers that matter."
 );
 
+/// System instructions for a member of a group chat that may edit the
+/// workspace. Its turns arrive as `<group from="…">` blocks, explained in its
+/// first prompt; this only sets how it works and what it may not do.
+pub(crate) const GROUP_MEMBER_INSTRUCTIONS: &str = concat!(
+    "You are a member of a group chat inside Raku: the user and several AI agents share one ",
+    "conversation. Each message you receive holds what was said since your last turn. Answer ",
+    "the user as yourself, in plain Markdown, concisely. You may read and change project files ",
+    "and run commands when the user asks for it. Nobody can answer interactive questions or ",
+    "approve follow-up cards here, so ask in your reply if you need something."
+);
+
+/// [`GROUP_MEMBER_INSTRUCTIONS`] for a member under the read-only execution
+/// policy.
+pub(crate) const GROUP_MEMBER_READ_ONLY_INSTRUCTIONS: &str = concat!(
+    "You are a member of a group chat inside Raku: the user and several AI agents share one ",
+    "conversation. Each message you receive holds what was said since your last turn. Answer ",
+    "the user as yourself, in plain Markdown, concisely. You can read and search project files, ",
+    "and search and fetch the web when your tools allow it. You cannot modify files or run ",
+    "commands; if a change is needed, say what to change instead. Nobody can answer interactive ",
+    "questions here, so ask in your reply if you need something."
+);
+
 /// The system instructions a runtime launches with, by its role: a task's
-/// own agent, a read-only side chat, or a subagent of either access.
+/// own agent, a read-only side chat, a subagent or a group member of either
+/// access.
 pub(crate) fn system_instructions(
     read_only: bool,
     subagent: &crate::model::SubagentLaunch,
 ) -> &'static str {
+    if subagent.group_member {
+        return if read_only {
+            GROUP_MEMBER_READ_ONLY_INSTRUCTIONS
+        } else {
+            GROUP_MEMBER_INSTRUCTIONS
+        };
+    }
     match (subagent.child, read_only) {
         (true, true) => SUBAGENT_READ_ONLY_INSTRUCTIONS,
         (true, false) => SUBAGENT_INSTRUCTIONS,
@@ -360,6 +390,25 @@ pub(crate) fn start_local(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_member_answers_the_user_rather_than_reporting_to_an_agent() {
+        let member = crate::model::SubagentLaunch {
+            child: true,
+            group_member: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            system_instructions(true, &member),
+            GROUP_MEMBER_READ_ONLY_INSTRUCTIONS
+        );
+        assert_eq!(system_instructions(false, &member), GROUP_MEMBER_INSTRUCTIONS);
+        let subagent = crate::model::SubagentLaunch {
+            child: true,
+            ..Default::default()
+        };
+        assert_eq!(system_instructions(false, &subagent), SUBAGENT_INSTRUCTIONS);
+    }
 
     #[test]
     fn unsupported_access_modes_fail_before_opening_a_transport() {

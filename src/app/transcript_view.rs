@@ -1,3 +1,4 @@
+use super::group_chat::MemberRoundStatus;
 use super::right_panel::{DiffRowStyle, render_diff_code_row};
 use super::*;
 
@@ -1193,7 +1194,9 @@ impl Raku {
     ) -> Option<UserMessageAction> {
         let session = self.selected_session()?;
         let message = session.messages.get(message_index)?;
+        // Rewinding a group would mean rewinding every member's own thread.
         if message.role != MessageRole::User
+            || session.is_group()
             || !matches!(session.status, SessionStatus::Idle | SessionStatus::Failed)
         {
             return None;
@@ -1646,6 +1649,9 @@ impl Raku {
                                 format!("message-error-details-{}", message.id),
                                 cx,
                             ),
+                            speaker_detail: message.speaker.as_ref().and_then(|speaker| {
+                                self.group_member_detail(speaker.member_session_id)
+                            }),
                         },
                         window,
                         cx,
@@ -2188,12 +2194,129 @@ impl Raku {
     /// single chunk — and stays below whatever streams in until the turn
     /// settles into its "Worked for N" fold. While a live activity group sits
     /// directly above, the row also folds and unfolds that group.
+    /// A group round's live row: each member still answering, in reply
+    /// order, with its streaming reply and what it is doing, and each member
+    /// still waiting its turn.
+    fn render_group_round_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(group) = self.selected_session() else {
+            return div().into_any_element();
+        };
+        let Some(spec) = group.group_chat.as_ref() else {
+            return div().into_any_element();
+        };
+        let metrics = self.transcript_markdown_metrics(MarkdownMetrics::BODY);
+        let row_height = metrics.line_height.max(28.0);
+        let palette = MarkdownPalette::from_theme(theme);
+        let mut column = div().w_full().flex().flex_col().gap(px(14.0));
+        for (member_id, status) in self.group_round_members(group.id) {
+            let Some(definition) = spec.member(member_id) else {
+                continue;
+            };
+            let header = speaker_header(
+                theme,
+                definition.name(),
+                self.group_member_detail(member_id),
+            );
+            let member = self
+                .state
+                .sessions
+                .iter()
+                .find(|session| session.id == member_id);
+            let mut block = div().w_full().min_w_0().flex().flex_col().gap(px(3.0)).child(header);
+            match status {
+                MemberRoundStatus::Waiting => {
+                    block = block.child(
+                        div()
+                            .h(px(row_height))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(metrics.text_size))
+                            .text_color(theme.text_tertiary)
+                            .child(icon("icons/hourglass-bold.svg", 12.0, theme.text_tertiary))
+                            .child(tr_cow!("group.status_waiting")),
+                    );
+                }
+                MemberRoundStatus::Replying => {
+                    // The member's reply so far: the newest assistant text of
+                    // its running turn. Parsed only while the row is visible.
+                    let reply = member.and_then(|member| {
+                        member
+                            .messages
+                            .iter()
+                            .rev()
+                            .take_while(|message| message.role != MessageRole::User)
+                            .find(|message| {
+                                message.role == MessageRole::Assistant
+                                    && message.error.is_none()
+                                    && !message.visible_content().trim().is_empty()
+                            })
+                    });
+                    if let Some(reply) = reply {
+                        let animate = reply.streaming && !cx.reduce_motion();
+                        let ctx = self.markdown_ctx(
+                            format!("group-live-{}", reply.id),
+                            &palette,
+                            metrics,
+                            animate,
+                        );
+                        let mut markdown = self.message_markdown.borrow_mut();
+                        let view = markdown.entry(reply.id).or_default();
+                        view.set_text(reply.visible_content(), reply.streaming);
+                        block = block.child(render_markdown_message_body(
+                            reply.visible_content(),
+                            Some(&*view),
+                            theme,
+                            &ctx,
+                        ));
+                    }
+                    let label = member
+                        .and_then(live_activity_label)
+                        .unwrap_or_else(|| tr!("group.status_replying"));
+                    let elapsed = member
+                        .and_then(|member| member.turns.last())
+                        .filter(|turn| turn.status == TurnStatus::Running)
+                        .map(|turn| unix_time().saturating_sub(turn.started_at))
+                        .unwrap_or(0);
+                    block = block.child(
+                        div()
+                            .h(px(row_height))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(metrics.text_size))
+                            .line_height(px(metrics.line_height))
+                            .child(shimmer_text(
+                                SharedString::from(label),
+                                theme.text_tertiary,
+                                theme.text,
+                                theme.canvas,
+                            ))
+                            .child(
+                                div()
+                                    .text_color(theme.text_tertiary)
+                                    .font_features(gpui::FontFeatures(std::sync::Arc::new(
+                                        vec![("tnum".into(), 1)],
+                                    )))
+                                    .child(SharedString::from(format_working_elapsed(elapsed))),
+                            ),
+                    );
+                }
+            }
+            column = column.child(block);
+        }
+        column.into_any_element()
+    }
+
     fn render_working_indicator_row(
         &self,
         theme: &Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.selected_session().is_some_and(AgentSession::is_group) {
+            return self.render_group_round_row(theme, cx);
+        }
         let session = self.selected_session();
         let elapsed = session
             .and_then(|session| session.turns.last())

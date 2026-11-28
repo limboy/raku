@@ -3392,6 +3392,7 @@ mod tests {
                         }],
                         child: false,
                         delegates: true,
+                        ..Default::default()
                     },
                 },
                 events,
@@ -4099,6 +4100,7 @@ mod tests {
                         agents,
                         child: false,
                         delegates: true,
+                        ..Default::default()
                     },
                 },
                 events,
@@ -4199,6 +4201,7 @@ mod tests {
                     }],
                     child: false,
                     delegates: true,
+                    ..Default::default()
                 },
             },
             events,

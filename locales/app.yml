@@ -2595,3 +2595,75 @@ routine.runner_missing:
   en: "Routine runner \"%{name}\" is not available. Enable it in Settings → Subagents or choose another runner."
 routine.runner_via:
   en: "via %{name}"
+menu.new_group_chat:
+  en: "New Group Chat"
+group.title:
+  en: "New Group Chat"
+group.name_label:
+  en: "Name"
+group.name_placeholder:
+  en: "Optional — defaults to the member names"
+group.members_label:
+  en: "Members"
+group.members_count:
+  en: "%{count} of %{max}"
+group.no_agents:
+  en: "Enable agents in Settings → Subagents to add them here."
+group.provider_unavailable:
+  en: "%{provider} isn't available"
+group.order_label:
+  en: "Reply order"
+group.order_in_turn:
+  en: "In turn"
+group.order_parallel:
+  en: "All at once"
+group.default_label:
+  en: "When no one is @-mentioned"
+group.default_member:
+  en: "%{name} answers"
+group.default_none:
+  en: "Choose members first"
+group.default_everyone:
+  en: "Everyone answers"
+group.read_only_note:
+  en: "Members can read the project but not change it. @-mention a member to address it."
+group.cancel:
+  en: "Cancel"
+group.create:
+  en: "Create"
+group.needs_project:
+  en: "Open a project to start a group chat."
+group.create_failed:
+  en: "Couldn't create the group chat."
+group.no_members:
+  en: "This group has no members to answer."
+group.member_not_started:
+  en: "Couldn't start this member."
+group.member_no_reply:
+  en: "Finished without a reply."
+group.member_stopped:
+  en: "Stopped before replying."
+group.member_failed:
+  en: "Couldn't reply."
+group.member_removed:
+  en: "Left the group."
+group.status_waiting:
+  en: "Waiting"
+group.status_replying:
+  en: "Replying"
+group.status_idle:
+  en: "Idle"
+group.status_failed:
+  en: "Failed"
+group.composer_placeholder:
+  en: "Message the group — @ to address a member"
+group.members_button:
+  en: "Group members"
+group.read_only:
+  en: "Read-only"
+group.open_member:
+  en: "Open %{name}'s transcript"
+group.member_tag:
+  en: "Group member"
+group.unsupported:
+  en: "Not available in a group chat"

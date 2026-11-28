@@ -510,16 +510,22 @@ impl Raku {
             return;
         };
         let title = SharedString::from(side_chat_display_title(session));
+        let member = session.is_group_member();
         if let Some(parent) = session.parent_session()
             && self.state.selected_session != Some(parent)
         {
             self.select_session(parent, cx);
         }
         self.ensure_session_loaded(id, cx);
-        self.switch_side_chat_composer(Some(id), cx);
+        // A group member's panel has no composer to switch to or focus.
+        if !member {
+            self.switch_side_chat_composer(Some(id), cx);
+        }
         self.open_right_panel_surface(RightPanelSurface::SideChat { id, title }, cx);
-        let focus = self.side_chat.composer.read(cx).focus();
-        window.focus(&focus, cx);
+        if !member {
+            let focus = self.side_chat.composer.read(cx).focus();
+            window.focus(&focus, cx);
+        }
         cx.notify();
     }
 
@@ -980,12 +986,29 @@ impl Raku {
         };
         let loaded = session.detail_loaded;
         let busy = session.is_busy() || self.submission_preparations.contains(&id);
-        let subagent_header = session.subagent.as_ref().map(|origin| {
+        // A group member is spoken to through its group, never directly: its
+        // panel shows its transcript and Stop, but no composer.
+        let member = session.is_group_member();
+        let header_origin = session
+            .subagent
+            .as_ref()
+            .map(|origin| (origin.agent.clone(), origin.read_only, "icons/bot.svg"))
+            .or_else(|| {
+                session
+                    .group_member
+                    .as_ref()
+                    .map(|origin| (origin.name.clone(), origin.read_only, "icons/ant/users.svg"))
+            });
+        let subagent_header = header_origin.map(|(agent_name, read_only, agent_icon)| {
             // Status pairs its color with an icon and a word.
             let (status_icon, status_color, status) = if busy {
                 (None, theme.accent, tr!("activity.status_running"))
             } else {
                 match session.turns.last().map(|turn| turn.status) {
+                    // A group member exists before anyone addresses it; a
+                    // subagent always starts with a task, so for it no turn
+                    // means its launch failed.
+                    None if member => (None, theme.text_tertiary, tr!("group.status_idle")),
                     Some(TurnStatus::Completed) => (
                         Some("icons/check.svg"),
                         theme.text_secondary,
@@ -1036,8 +1059,8 @@ impl Raku {
                         .items_center()
                         .gap(px(4.0))
                         .text_color(theme.text_secondary)
-                        .child(icon("icons/bot.svg", 12.0, theme.text_tertiary))
-                        .child(origin.agent.clone()),
+                        .child(icon(agent_icon, 12.0, theme.text_tertiary))
+                        .child(agent_name),
                 )
                 .child(
                     div()
@@ -1045,7 +1068,7 @@ impl Raku {
                         .truncate()
                         .child(format!("{} · {model}", session.provider.short_name())),
                 )
-                .when(origin.read_only, |header| {
+                .when(read_only, |header| {
                     header.child(
                         div()
                             .flex_none()
@@ -1070,7 +1093,7 @@ impl Raku {
         if !loaded {
             self.ensure_session_loaded(id, cx);
         }
-        if self.side_chat.composer_target != Some(id) {
+        if !member && self.side_chat.composer_target != Some(id) {
             self.switch_side_chat_composer(Some(id), cx);
         }
         let can_send = loaded
@@ -1145,7 +1168,7 @@ impl Raku {
                 .into_any_element()
         };
 
-        let action = if busy {
+        let stop_button = |cx: &mut Context<Self>| {
             div()
                 .id(SharedString::from(format!("side-chat-stop-{id}")))
                 .track_focus(&self.transcript_control_focus(format!("side-chat-stop-{id}"), cx))
@@ -1168,6 +1191,10 @@ impl Raku {
                         cx.stop_propagation();
                     }
                 }))
+        };
+        let member_stop = stop_button(cx);
+        let action = if busy {
+            stop_button(cx)
         } else {
             div()
                 .id(SharedString::from(format!("side-chat-send-{id}")))
@@ -1276,7 +1303,18 @@ impl Raku {
             // Escape from the composer is routed by `cancel_turn_action`.
             .children(subagent_header)
             .child(body)
-            .child(composer)
+            .when(!member, |surface| surface.child(composer))
+            .when(member && busy, |surface| {
+                surface.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .p(px(10.0))
+                        .flex()
+                        .justify_end()
+                        .child(member_stop),
+                )
+            })
             .into_any_element()
     }
 

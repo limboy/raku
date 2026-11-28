@@ -407,16 +407,33 @@ impl Raku {
             .is_some_and(|session| !session.is_child())
     }
 
+    /// The agents `@` offers: a group's own members, or the agents a task
+    /// may delegate to.
+    fn composer_agents(&self) -> Vec<crate::model::SubagentToolAgent> {
+        let Some(session) = self.selected_session() else {
+            return Vec::new();
+        };
+        if let Some(group) = session.group_chat.as_ref() {
+            return group
+                .active_members()
+                .map(|member| crate::model::SubagentToolAgent {
+                    name: member.name().to_owned(),
+                    description: member.agent.description.clone(),
+                })
+                .collect();
+        }
+        if !self.composer_offers_subagents() {
+            return Vec::new();
+        }
+        self.subagent_tool_agents(session.provider)
+    }
+
     pub(super) fn composer_prompt_tokens(
         &self,
         prompt: &str,
         tokens: &[PromptToken],
     ) -> Vec<PromptToken> {
-        let agents = self
-            .selected_session()
-            .filter(|_| self.composer_offers_subagents())
-            .map(|session| self.subagent_tool_agents(session.provider))
-            .unwrap_or_default();
+        let agents = self.composer_agents();
         composer_complete::reference_tokens(
             prompt,
             tokens,
@@ -438,10 +455,23 @@ impl Raku {
             // bit, so switching to a task that cannot drops the agent rows.
             // Agent edits clear the memo; see `invalidate_agent_completions`.
             TriggerKind::File => {
-                Arc::as_ptr(&self.mention_file_index) as usize
-                    | usize::from(self.composer_offers_subagents())
+                // A group offers its own members, so its rows differ from a
+                // task's with the same file index.
+                let group = self
+                    .selected_session()
+                    .filter(|session| session.is_group())
+                    .map_or(0, |session| session.id.as_u128() as usize);
+                (Arc::as_ptr(&self.mention_file_index) as usize
+                    | usize::from(self.composer_offers_subagents()))
+                    ^ group.rotate_left(1)
             }
         };
+        // A group has no provider of its own, so no provider commands.
+        if trigger.kind == TriggerKind::Command
+            && self.selected_session().is_some_and(AgentSession::is_group)
+        {
+            return Rc::new(Vec::new());
+        }
         {
             let memo = self.composer_autocomplete.results.borrow();
             if let Some(memo) = memo.as_ref().filter(|memo| {
@@ -462,11 +492,7 @@ impl Raku {
             .collect::<Vec<_>>(),
             TriggerKind::File => {
                 // Reached on a keystroke, not a frame: the rows are memoized.
-                let agents = self
-                    .selected_session()
-                    .filter(|_| self.composer_offers_subagents())
-                    .map(|session| self.subagent_tool_agents(session.provider))
-                    .unwrap_or_default();
+                let agents = self.composer_agents();
                 let skills =
                     composer_complete::filter_skills(&self.slash_command_index, &trigger.query);
                 composer_complete::filter_subagents(&agents, &trigger.query, &mut matcher)

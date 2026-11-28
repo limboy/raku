@@ -70,7 +70,8 @@ use crate::ui::{
 };
 use crate::{
     CancelTaskSwitch, CancelTurn, CloseFind, CloseWindow, ConfirmTaskSwitch, CopySelection,
-    FindNext, FindPrevious, FocusComposer, NavigateBack, NavigateForward, NewProject, NewSession,
+    FindNext, FindPrevious, FocusComposer, NavigateBack, NavigateForward, NewGroupChat, NewProject,
+    NewSession,
     OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings, ReplaceAllMatches, SaveFile,
     SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward, ToggleCommandPalette,
     ToggleFindCaseSensitive, ToggleFindRegex, ToggleFindWholeWord, ToggleFpsCounter,
@@ -1747,6 +1748,9 @@ pub struct Raku {
     side_chat: side_chat::SideChatState,
     /// Delegations in flight, the subagent index, and the settings editor.
     subagents: subagents::SubagentsState,
+    /// Group chat rounds in flight, the member index, and the New Group
+    /// Chat dialog.
+    group_chat: group_chat::GroupChatState,
     /// Programmatic focus for the transcript canvas. Clicking the transcript
     /// moves focus here so the shared find action can distinguish it from the
     /// right-panel file editor without putting the canvas in the tab order.
@@ -1809,6 +1813,7 @@ mod routines;
 mod runtime;
 mod save_status;
 mod session_export;
+mod group_chat;
 mod session_links;
 mod sessions;
 mod settings;
@@ -1838,6 +1843,7 @@ pub use composer_history::init as init_composer_history;
 pub use goal_dialog::init as init_goal_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
 use project_picker::ProjectPickerSite;
+pub use group_chat::dialog::init as init_group_dialog_keys;
 pub use routine_dialog::init as init_routine_dialog_keys;
 pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;
@@ -3202,6 +3208,7 @@ impl Raku {
                 transcript_selection: TranscriptSelection::default(),
                 side_chat: side_chat::SideChatState::new(side_chat_composer),
                 subagents,
+                group_chat: group_chat::GroupChatState::default(),
                 transcript_focus: cx.focus_handle(),
                 transcript_search: None,
                 toast_selection: TranscriptSelection::default(),

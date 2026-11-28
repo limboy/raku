@@ -1344,6 +1344,10 @@ impl Raku {
                 )))
                 .into_any_element()
         };
+        let group_members = session
+            .group_chat
+            .as_ref()
+            .map(|group| group.active_members().count());
         let raku = cx.entity().downgrade();
         // The sidebar is a cached pane, so the row's open-menu highlight needs
         // a notify on toggle; a window refresh alone keeps the stale frame.
@@ -1407,6 +1411,21 @@ impl Raku {
                     .gap(px(6.0))
                     .overflow_hidden()
                     .line_height(sp(18.0))
+                    // A group chat leads with its people icon; the tooltip
+                    // and the member count keep it from resting on the glyph.
+                    .when_some(group_members, |element, count| {
+                        element.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .text_size(sp(11.5))
+                                .text_color(theme.text_tertiary)
+                                .child(icon("icons/ant/users.svg", 13.0, theme.text_tertiary))
+                                .child(SharedString::from(count.to_string())),
+                        )
+                    })
                     .child(title)
                     .when(pinned, |element| {
                         element.child(icon("icons/pin.svg", 12.0, theme.text_tertiary))

@@ -42,6 +42,10 @@ export const sessions = sqliteTable(
     sideChat: text("side_chat"),
     /** Subagent origin JSON (parent task, tool call, agent); null for tasks. Needed before hydration. */
     subagent: text("subagent"),
+    /** Group chat JSON (members, reply order, default reply); null unless a group. Needed before hydration. */
+    groupChat: text("group_chat"),
+    /** Group member origin JSON (group task, member name, delta cursor); null unless a member. Needed before hydration. */
+    groupMember: text("group_member"),
     /** Scheduled routine JSON (schedule, prompt, snapshot, run log); null when unscheduled. Needed before hydration. */
     routine: text("routine"),
     /** Session creation time, unix seconds. */
@@ -85,6 +89,8 @@ export const messages = sqliteTable(
     streaming: integer("streaming", { mode: "boolean" }).notNull(),
     /** JSON MessageError when the reply reports a failed turn; null otherwise. */
     error: text("error"),
+    /** JSON MessageSpeaker for a group member's reply; null otherwise. */
+    speaker: text("speaker"),
   },
   (table) => [index("messages_by_session").on(table.sessionId, table.position)],
 );

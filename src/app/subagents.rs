@@ -337,7 +337,7 @@ impl Raku {
         self.invalidate_subagent_index();
     }
 
-    fn provider_is_available(&self, provider: ProviderKind) -> bool {
+    pub(super) fn provider_is_available(&self, provider: ProviderKind) -> bool {
         provider.capabilities().subagent_target
             && !self.state.disabled_providers.contains(&provider)
             && self
@@ -375,11 +375,12 @@ impl Raku {
 
     /// A session's part in delegation, decided when its runtime starts.
     pub(super) fn subagent_launch_for(&self, session: &AgentSession) -> SubagentLaunch {
-        if session.is_subagent() {
+        if session.is_subagent() || session.is_group_member() {
             return SubagentLaunch {
                 agents: Vec::new(),
                 child: true,
                 delegates: false,
+                group_member: session.is_group_member(),
             };
         }
         if session.is_side_chat() {
@@ -394,6 +395,7 @@ impl Raku {
             delegates: session.provider != ProviderKind::Antigravity,
             agents,
             child: false,
+            group_member: false,
         }
     }
 
@@ -700,7 +702,7 @@ impl Raku {
     ) -> bool {
         let Some(parent) = self
             .selected_session()
-            .filter(|session| !session.is_child())
+            .filter(|session| !session.is_child() && !session.is_group())
             .map(|session| (session.id, session.provider))
         else {
             return false;
@@ -746,7 +748,7 @@ impl Raku {
     ) -> Vec<crate::composer_complete::SlashCommand> {
         let Some(provider) = self
             .selected_session()
-            .filter(|session| !session.is_child())
+            .filter(|session| !session.is_child() && !session.is_group())
             .map(|session| session.provider)
         else {
             return Vec::new();

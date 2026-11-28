@@ -6,6 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use crate::group::{
+    GroupDefaultReply, GroupMember, GroupMemberOrigin, GroupReplyOrder, GroupSpec, MessageSpeaker,
+};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProviderKind {
@@ -813,6 +817,17 @@ pub struct AgentSession {
     /// column so a skeleton knows it is a subagent before hydration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<SubagentOrigin>,
+    /// Set when this session is a group chat: a listed task whose members
+    /// answer in a shared conversation. A group runs no provider of its own.
+    /// Stored as a list column so the sidebar knows it is a group before
+    /// hydration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_chat: Option<GroupSpec>,
+    /// Set when this session is a member of a group chat. Like subagents,
+    /// members never appear in task lists. Stored as a list column so a
+    /// skeleton knows it is a member before hydration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_member: Option<GroupMemberOrigin>,
     /// Scheduled background check attached to this session. Stored as a list
     /// column so the scheduler and sidebar see it before transcript hydration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1297,11 +1312,17 @@ pub struct SubagentLaunch {
     /// thread through [`subagent_agents_note`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegates: bool,
+    /// This runtime is a member of a group chat: it answers the user in a
+    /// shared conversation. Always set together with `child`, so it gets no
+    /// delegation, title or question tools; only its instructions differ.
+    /// Protocol 21.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_member: bool,
 }
 
 impl SubagentLaunch {
     pub fn is_default(&self) -> bool {
-        self.agents.is_empty() && !self.child && !self.delegates
+        self.agents.is_empty() && !self.child && !self.delegates && !self.group_member
     }
 }
 
@@ -1575,15 +1596,29 @@ impl AgentSession {
     /// unread markers of its own (a wait for the user is announced as its
     /// parent's), and is deleted with its parent.
     pub fn is_child(&self) -> bool {
-        self.is_side_chat() || self.is_subagent()
+        self.is_side_chat() || self.is_subagent() || self.is_group_member()
     }
 
-    /// The task a side chat or subagent belongs to.
+    /// A group chat: a listed task with no provider runtime of its own.
+    pub fn is_group(&self) -> bool {
+        self.group_chat.is_some()
+    }
+
+    pub fn is_group_member(&self) -> bool {
+        self.group_member.is_some()
+    }
+
+    /// The task a side chat, subagent or group member belongs to.
     pub fn parent_session(&self) -> Option<Uuid> {
         self.subagent
             .as_ref()
             .map(|origin| origin.parent_session_id)
             .or_else(|| self.side_chat_parent())
+            .or_else(|| {
+                self.group_member
+                    .as_ref()
+                    .map(|origin| origin.group_session_id)
+            })
     }
 
     /// A started task that belongs in task lists: sidebar, task switcher,
@@ -1635,6 +1670,8 @@ impl AgentSession {
             runtime_event_cursor: None,
             side_chat: None,
             subagent: None,
+            group_chat: None,
+            group_member: None,
             routine: None,
             provider_session_id: None,
             messages: Vec::new(),
@@ -1677,6 +1714,8 @@ impl AgentSession {
             runtime_event_cursor: None,
             side_chat: self.side_chat.clone(),
             subagent: self.subagent.clone(),
+            group_chat: self.group_chat.clone(),
+            group_member: self.group_member.clone(),
             routine: self.routine.clone(),
             provider_session_id: None,
             messages: Vec::new(),
@@ -1733,6 +1772,10 @@ impl AgentSession {
             || !self.messages.is_empty()
             || self.provider_cursor.is_some()
             || self.routine.is_some()
+            // A group is a task from the moment it is created, and its members
+            // must be stored before they first speak: the group names them.
+            || self.group_chat.is_some()
+            || self.group_member.is_some()
     }
 
     /// Drops the loaded transcript so the session returns to its skeleton
@@ -2339,6 +2382,9 @@ pub struct Message {
     /// turn"); the error carries the provider's raw reason, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<MessageError>,
+    /// The group member that wrote this reply, in a group chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<MessageSpeaker>,
 }
 
 /// What went wrong behind a failed turn's reply.
@@ -2362,6 +2408,7 @@ impl Message {
             created_at: unix_time(),
             streaming: false,
             error: None,
+            speaker: None,
         }
     }
 

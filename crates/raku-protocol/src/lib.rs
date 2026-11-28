@@ -36,6 +36,7 @@ pub mod composer;
 pub mod context_inspection;
 mod driver_wire;
 pub mod git;
+pub mod group;
 pub mod i18n;
 pub mod identity;
 pub mod model;

@@ -1092,6 +1092,7 @@ impl Raku {
             .flex()
             .items_center()
             .gap(px(8.0))
+            .children(self.render_group_members_trigger(cx))
             .child(info)
             .child(self.render_right_panel_toggle(cx))
             .children(self.render_side_chat_trigger(cx))

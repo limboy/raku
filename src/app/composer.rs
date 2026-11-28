@@ -2015,6 +2015,12 @@ impl Raku {
         prompt: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        // A group has no provider of its own: `/resume`, `/agent`, `/plan`,
+        // `/fast` and `/goal` would act on a runtime it never starts, so the
+        // text goes to its members as written.
+        if self.selected_session().is_some_and(AgentSession::is_group) {
+            return false;
+        }
         self.execute_resume_composer_command(prompt, cx)
             || self.execute_agent_command(prompt, cx)
             || self.execute_plan_mode_toggle(prompt, cx)
@@ -2730,6 +2736,10 @@ impl Raku {
         });
         let submit_action =
             composer_submit_action(session.is_some_and(AgentSession::is_busy), preparing);
+        let group = session.is_some_and(AgentSession::is_group);
+        self.sync_group_composer_placeholder(group, cx);
+        let group_note = group.then(|| self.render_group_composer_note(cx));
+        let group_note_absent = group_note.is_none();
         let escape_stop_armed = session.is_some_and(|session| {
             self.escape_stop_confirmation
                 .is_armed_for_session(session, Instant::now())
@@ -2852,11 +2862,16 @@ impl Raku {
                         .gap(px(4.0))
                         .text_size(sp(SMALL_UI_FONT_SIZE))
                         .line_height(sp(14.0))
-                        .child(self.render_provider_model_control(cx))
-                        .children(self.render_model_traits_control(cx))
-                        .child(self.render_access_control(cx))
-                        .children(self.render_plan_mode_control(cx))
-                        .children(self.render_goal_control(cx))
+                        // A group's provider, model and access belong to its
+                        // members; its composer only addresses them.
+                        .when_some(group_note, |row, note| row.child(note))
+                        .when(group_note_absent, |row| {
+                            row.child(self.render_provider_model_control(cx))
+                                .children(self.render_model_traits_control(cx))
+                                .child(self.render_access_control(cx))
+                                .children(self.render_plan_mode_control(cx))
+                                .children(self.render_goal_control(cx))
+                        })
                         .child(div().flex_1())
                         .child(match submit_action {
                             ComposerSubmitAction::Preparing => div()

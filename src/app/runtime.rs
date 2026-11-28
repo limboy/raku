@@ -849,6 +849,12 @@ impl Raku {
     }
 
     pub(super) fn start_runtime_attachment(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        // A group has no provider runtime to attach. One restored busy lost
+        // its round with the app; settle it instead of waiting forever.
+        if self.is_group_session(session_id) {
+            self.interrupt_stale_group(session_id);
+            return;
+        }
         if self.runtimes.contains_key(&session_id)
             || !self.runtime_attach_pending.insert(session_id)
         {
@@ -2651,6 +2657,10 @@ impl Raku {
                     || session
                         .subagent
                         .as_ref()
+                        .is_some_and(|origin| origin.read_only)
+                    || session
+                        .group_member
+                        .as_ref()
                         .is_some_and(|origin| origin.read_only),
                 subagent: self.subagent_launch_for(session),
             },
@@ -3115,7 +3125,7 @@ impl Raku {
 
     /// Start the next queued follow-up as a fresh turn. Only called once a
     /// settled turn has been fully closed, so the session is Idle.
-    fn drain_queued_message(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn drain_queued_message(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         if self.response_fork_preparations.contains_key(&session_id) {
             return;
         }
@@ -3158,6 +3168,11 @@ impl Raku {
         cx: &mut Context<Self>,
     ) {
         if let Some(submission) = self.begin_submission_turn(session_id, submission, cx) {
+            // A group runs no provider: its members answer instead.
+            if self.is_group_session(session_id) {
+                self.start_group_round(session_id, submission, cx);
+                return;
+            }
             self.start_submission_preparation(session_id, submission, cx);
         }
     }
@@ -3184,6 +3199,7 @@ impl Raku {
             .iter()
             .find(|session| session.id == session_id)?;
         if session.provider.capabilities().compaction.manual
+            && !session.is_group()
             && !submission.tokens.iter().any(|token| {
                 token.start == 0 && token.kind == crate::composer_complete::PromptTokenKind::Skill
             })
@@ -3392,9 +3408,10 @@ impl Raku {
                 .await;
             let _ = raku.update(cx, move |raku, cx| {
                 raku.finish_submission_preparation(session_id, submission, prepared, cx);
-                // A subagent whose start failed has settled without a single
-                // driver event to say so.
+                // A subagent or group member whose start failed has settled
+                // without a single driver event to say so.
                 raku.reconcile_subagents(cx);
+                raku.reconcile_group_rounds(cx);
             });
         })
         .detach();
@@ -3725,7 +3742,9 @@ impl Raku {
             }
             changed |= runtime_changed || background_changed;
             persisted_state_changed |= runtime_changed;
-            if self.state.selected_session == Some(session_id)
+            // A member's stream is drawn in its group's transcript.
+            if (self.state.selected_session == Some(session_id)
+                || self.selected_group_has_member(session_id))
                 && (runtime_changed || follow_up_remeasure)
             {
                 selected_changed = true;
@@ -3748,6 +3767,10 @@ impl Raku {
         // parent's driver and its child's.
         if self.subagents.has_work() {
             self.reconcile_subagents(cx);
+            changed = true;
+        }
+        if self.group_chat.has_work() {
+            self.reconcile_group_rounds(cx);
             changed = true;
         }
 

@@ -1,0 +1,922 @@
+//! Group chats: a listed task where the user talks with several agents.
+//!
+//! A group runs no provider of its own. Its members are hidden child
+//! sessions, launched and observed the way subagents are. A user message
+//! starts a round: the addressed members answer in turn (or in parallel),
+//! each brought up to date with one message holding what was said since its
+//! last turn, and each settled reply is appended to the group with its
+//! speaker. See [docs/group-chat.md](../../docs/group-chat.md).
+
+use std::collections::VecDeque;
+
+
+use super::*;
+use crate::model::{
+    GroupMember, GroupMemberOrigin, GroupReplyOrder, GroupSpec, MessageError, MessageSpeaker,
+    SubagentDefinition,
+};
+use raku_protocol::group::{
+    MAX_LIVE_GROUP_MEMBERS, format_group_delta, group_delta, group_member_preamble,
+};
+
+pub(super) mod dialog;
+
+/// A round in progress. Rounds live only in memory: replies that settled are
+/// already group messages, and a member cut off by a quit is interrupted like
+/// any orphaned runtime, so nothing needs repairing on relaunch.
+struct ActiveRound {
+    /// The group turn the round answers.
+    turn_id: Uuid,
+    /// Members still to start, in reply order.
+    waiting: VecDeque<Uuid>,
+    /// Members started and not yet settled.
+    live: Vec<Uuid>,
+    /// Each started member's turn count before its turn began, so a turn
+    /// that never started is not mistaken for its previous one.
+    started_after: HashMap<Uuid, usize>,
+    order: GroupReplyOrder,
+    /// The round's user attachments, handed to every member it addresses.
+    attachments: Vec<MessageAttachment>,
+    /// Stop was pressed: start nobody else, and cancel live members as soon
+    /// as their runtime can be stopped.
+    stopped: bool,
+}
+
+/// What the New Group Chat dialog asks for.
+pub(super) struct NewGroup {
+    pub(super) project_id: Uuid,
+    pub(super) name: String,
+    /// Members in roster order, each with its provider resolved.
+    pub(super) agents: Vec<SubagentDefinition>,
+    pub(super) reply_order: GroupReplyOrder,
+    /// The index in `agents` of the member that answers a message that
+    /// mentions no one; `None` means everyone answers.
+    pub(super) default_member: Option<usize>,
+}
+
+/// What a member's row shows while a round runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MemberRoundStatus {
+    Waiting,
+    Replying,
+}
+
+#[derive(Default)]
+pub(super) struct GroupChatState {
+    rounds: HashMap<Uuid, ActiveRound>,
+    /// Member → group, rebuilt only when groups or members change.
+    index: RefCell<Option<Rc<HashMap<Uuid, Uuid>>>>,
+    /// Settling a member can stop sessions, which reconciles again.
+    reconciling: bool,
+    pub(super) dialog: Option<dialog::GroupDialogState>,
+    /// Whether the main composer currently shows the group placeholder.
+    group_placeholder: Cell<bool>,
+    /// Waiting members whose saved transcript failed to load; the round
+    /// reports them instead of waiting on them.
+    unloadable: HashSet<Uuid>,
+}
+
+impl GroupChatState {
+    /// Whether a drain has rounds to advance.
+    pub(super) fn has_work(&self) -> bool {
+        !self.rounds.is_empty()
+    }
+}
+
+/// A member's final reply, or why there is none.
+fn member_reply(session: &AgentSession) -> Result<String, (String, Option<String>)> {
+    let Some(turn) = session.turns.last() else {
+        return Err((tr!("group.member_not_started"), None));
+    };
+    let last_reply = session
+        .messages
+        .iter()
+        .rev()
+        .take_while(|message| message.role != MessageRole::User)
+        .find(|message| {
+            message.role == MessageRole::Assistant && !message.visible_content().trim().is_empty()
+        });
+    match turn.status {
+        TurnStatus::Completed => last_reply
+            .filter(|message| message.error.is_none())
+            .map(|message| message.visible_content().trim().to_owned())
+            .ok_or_else(|| (tr!("group.member_no_reply"), None)),
+        TurnStatus::Interrupted | TurnStatus::Running => Err((tr!("group.member_stopped"), None)),
+        TurnStatus::Failed => Err((
+            tr!("group.member_failed"),
+            last_reply.and_then(|message| {
+                message
+                    .error
+                    .as_ref()
+                    .and_then(|error| error.detail.clone())
+                    .or_else(|| Some(message.visible_content().trim().to_owned()))
+            }),
+        )),
+    }
+}
+
+impl Raku {
+    fn group_index(&self) -> Rc<HashMap<Uuid, Uuid>> {
+        if let Some(index) = self.group_chat.index.borrow().as_ref() {
+            return index.clone();
+        }
+        let index: Rc<HashMap<Uuid, Uuid>> = Rc::new(
+            self.state
+                .sessions
+                .iter()
+                .filter_map(|session| {
+                    let origin = session.group_member.as_ref()?;
+                    Some((session.id, origin.group_session_id))
+                })
+                .collect(),
+        );
+        *self.group_chat.index.borrow_mut() = Some(index.clone());
+        index
+    }
+
+    pub(super) fn invalidate_group_index(&self) {
+        self.group_chat.index.borrow_mut().take();
+    }
+
+    /// The group `member` belongs to.
+    pub(super) fn group_of_member(&self, member: Uuid) -> Option<Uuid> {
+        self.group_index().get(&member).copied()
+    }
+
+    pub(super) fn group_member_ids_for(&self, group: Uuid) -> Vec<Uuid> {
+        self.group_index()
+            .iter()
+            .filter(|(_, owner)| **owner == group)
+            .map(|(member, _)| *member)
+            .collect()
+    }
+
+    pub(super) fn is_group_session(&self, session_id: Uuid) -> bool {
+        self.state
+            .sessions
+            .iter()
+            .any(|session| session.id == session_id && session.is_group())
+    }
+
+    /// Whether events on `session_id` change what the selected view shows:
+    /// a member's stream is drawn in its group's transcript.
+    pub(super) fn selected_group_has_member(&self, session_id: Uuid) -> bool {
+        self.state
+            .selected_session
+            .is_some_and(|selected| self.group_of_member(session_id) == Some(selected))
+    }
+
+    /// "Provider · Model" for a member of the selected group, read from the
+    /// group's own roster so a row never scans other sessions.
+    pub(super) fn group_member_detail(&self, member: Uuid) -> Option<SharedString> {
+        let spec = self.selected_session()?.group_chat.as_ref()?;
+        let agent = &spec.member(member)?.agent;
+        let provider = agent.provider?;
+        let model = agent.model.as_deref().or_else(|| {
+            self.provider_probe(provider)
+                .and_then(ProviderProbe::preferred_model)
+                .map(|model| model.id.as_str())
+        });
+        Some(
+            format!(
+                "{} · {}",
+                provider.short_name(),
+                self.model_display_name(provider, model)
+            )
+            .into(),
+        )
+    }
+
+    /// A member's place in its group's current round, if it has one.
+    pub(super) fn member_round_status(
+        &self,
+        group: Uuid,
+        member: Uuid,
+    ) -> Option<MemberRoundStatus> {
+        let round = self.group_chat.rounds.get(&group)?;
+        if round.live.contains(&member) {
+            Some(MemberRoundStatus::Replying)
+        } else if round.waiting.contains(&member) {
+            Some(MemberRoundStatus::Waiting)
+        } else {
+            None
+        }
+    }
+
+    /// The current round's members in the order they answer: live ones
+    /// first, then those still waiting.
+    pub(super) fn group_round_members(&self, group: Uuid) -> Vec<(Uuid, MemberRoundStatus)> {
+        let Some(round) = self.group_chat.rounds.get(&group) else {
+            return Vec::new();
+        };
+        round
+            .live
+            .iter()
+            .map(|member| (*member, MemberRoundStatus::Replying))
+            .chain(
+                round
+                    .waiting
+                    .iter()
+                    .map(|member| (*member, MemberRoundStatus::Waiting)),
+            )
+            .collect()
+    }
+
+    /// Creates a group and its members, selects it, and focuses the composer.
+    pub(super) fn create_group_chat(
+        &mut self,
+        new: NewGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        let NewGroup {
+            project_id,
+            name,
+            agents,
+            reply_order,
+            default_member,
+        } = new;
+        let first_provider = agents.first().and_then(|agent| agent.provider)?;
+        let mut group = AgentSession::new(project_id, first_provider);
+        let group_id = group.id;
+        let mut members = Vec::new();
+        let mut member_sessions = Vec::new();
+        for agent in agents {
+            let provider = agent.provider?;
+            let mut member = AgentSession::new(project_id, provider);
+            member.model = agent.model.clone();
+            member.reasoning_effort = agent.reasoning_effort.clone();
+            // Phase 1 members are readers; the read-only policy picks the
+            // narrowest access mode the provider supports.
+            member.runtime_mode = side_chat::side_chat_runtime_mode(provider);
+            member.set_title(&agent.name);
+            member.group_member = Some(GroupMemberOrigin {
+                group_session_id: group_id,
+                name: agent.name.clone(),
+                read_only: true,
+                seen_through: None,
+            });
+            members.push(GroupMember {
+                session_id: member.id,
+                agent,
+                writer: false,
+                removed: false,
+            });
+            member_sessions.push(member);
+        }
+        if members.is_empty() {
+            return None;
+        }
+        group.model = members[0].agent.model.clone();
+        group.runtime_mode = side_chat::side_chat_runtime_mode(first_provider);
+        let title = name.trim();
+        if !title.is_empty() {
+            group.set_title(title);
+        } else {
+            let names: Vec<&str> = members.iter().map(GroupMember::name).collect();
+            group.set_title(names.join(", "));
+        }
+        let default_reply = match default_member.and_then(|index| members.get(index)) {
+            Some(member) => crate::model::GroupDefaultReply::Member(member.session_id),
+            None => crate::model::GroupDefaultReply::All,
+        };
+        group.group_chat = Some(GroupSpec {
+            members,
+            reply_order,
+            default_reply,
+        });
+        for member in member_sessions {
+            self.state.push_session(member);
+        }
+        self.state.push_session(group);
+        self.invalidate_group_index();
+        self.select_session(group_id, cx);
+        window.focus(&self.composer_focus(cx), cx);
+        self.save();
+        cx.notify();
+        Some(group_id)
+    }
+
+    /// Answer a group message the composer or queue submitted: its turn has
+    /// begun, so start the members it addresses.
+    pub(super) fn start_group_round(
+        &mut self,
+        group_id: Uuid,
+        submission: ComposerSubmission,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+        else {
+            return;
+        };
+        let (Some(spec), Some(turn_id)) = (group.group_chat.clone(), group.active_turn_id()) else {
+            return;
+        };
+        let text = submission.human_prompt();
+        let addressed = spec.addressed_members(&text, &submission.tokens);
+        if addressed.is_empty() {
+            if let Some(session) = self.state.session_mut(group_id) {
+                session.push_error_message(tr!("group.no_members"), None);
+                session.status = SessionStatus::Idle;
+            }
+            self.finish_active_turn_with_analytics(
+                group_id,
+                TurnStatus::Failed,
+                crate::analytics::TurnOutcome::Failed,
+            );
+            self.save();
+            cx.notify();
+            return;
+        }
+        if let Some(session) = self.state.session_mut(group_id) {
+            session.status = SessionStatus::Working;
+            if let Some(turn) = session.turns.last_mut() {
+                turn.provider_turn_started = true;
+            }
+        }
+        self.group_chat.rounds.insert(
+            group_id,
+            ActiveRound {
+                turn_id,
+                waiting: addressed.into(),
+                live: Vec::new(),
+                started_after: HashMap::new(),
+                order: spec.reply_order,
+                attachments: submission.attachments,
+                stopped: false,
+            },
+        );
+        self.advance_group_round(group_id, cx);
+        self.save();
+        cx.notify();
+    }
+
+    /// Start as many waiting members as the round's order allows, and finish
+    /// the round once nobody is left.
+    /// Start waiting members up to the round's limit, and finish the round
+    /// once everyone has answered. Returns whether it settled a member.
+    fn advance_group_round(&mut self, group_id: Uuid, cx: &mut Context<Self>) -> bool {
+        // After a restart a member is only its list row. Its turn must run on
+        // the full transcript: the store saves only loaded sessions, and the
+        // member's turns and catch-up point live in that transcript. Fetch
+        // every waiting member at once so in-turn rounds don't load serially.
+        let unloaded: Vec<Uuid> = self
+            .group_chat
+            .rounds
+            .get(&group_id)
+            .into_iter()
+            .flat_map(|round| round.waiting.iter().copied())
+            .filter(|member| self.member_needs_load(*member))
+            .collect();
+        for member in unloaded {
+            self.ensure_session_loaded(member, cx);
+        }
+        let mut settled = false;
+        loop {
+            let Some(round) = self.group_chat.rounds.get(&group_id) else {
+                return settled;
+            };
+            let limit = match round.order {
+                GroupReplyOrder::InTurn => 1,
+                GroupReplyOrder::Parallel => MAX_LIVE_GROUP_MEMBERS,
+            };
+            if round.stopped || round.live.len() >= limit {
+                break;
+            }
+            let Some(member) = round.waiting.front().copied() else {
+                break;
+            };
+            let failed = self.group_chat.unloadable.remove(&member);
+            if !failed && self.member_needs_load(member) {
+                // Loading resumes the round when it lands.
+                break;
+            }
+            let Some(round) = self.group_chat.rounds.get_mut(&group_id) else {
+                return settled;
+            };
+            round.waiting.pop_front();
+            round.live.push(member);
+            let attachments = round.attachments.clone();
+            let turns_before = self
+                .state
+                .sessions
+                .iter()
+                .find(|session| session.id == member)
+                .map_or(0, |session| session.turns.len());
+            if let Some(round) = self.group_chat.rounds.get_mut(&group_id) {
+                round.started_after.insert(member, turns_before);
+            }
+            if failed {
+                // Its transcript is out of reach, so it never starts.
+                self.settle_member(group_id, member);
+                settled = true;
+                continue;
+            }
+            self.start_member_turn(group_id, member, attachments, cx);
+        }
+        if self
+            .group_chat
+            .rounds
+            .get(&group_id)
+            .is_some_and(|round| round.live.is_empty() && round.waiting.is_empty())
+        {
+            self.finish_group_round(group_id, cx);
+        }
+        settled
+    }
+
+    /// Whether `member` exists but only as its startup list row.
+    fn member_needs_load(&self, member: Uuid) -> bool {
+        self.state
+            .sessions
+            .iter()
+            .find(|session| session.id == member)
+            .is_some_and(|session| !session.detail_loaded)
+    }
+
+    /// A member's transcript failed to load: if a round is waiting on it,
+    /// report it there rather than wait forever.
+    pub(super) fn group_member_load_failed(&mut self, member: Uuid, cx: &mut Context<Self>) {
+        let waiting = self
+            .group_chat
+            .rounds
+            .values()
+            .any(|round| round.waiting.contains(&member));
+        if waiting {
+            self.group_chat.unloadable.insert(member);
+            self.reconcile_group_rounds(cx);
+        }
+    }
+
+    /// Bring `member` up to date and start its turn.
+    fn start_member_turn(
+        &mut self,
+        group_id: Uuid,
+        member_id: Uuid,
+        attachments: Vec<MessageAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+        else {
+            return;
+        };
+        let Some(spec) = group.group_chat.as_ref() else {
+            return;
+        };
+        let Some(member) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == member_id)
+        else {
+            return;
+        };
+        let Some(origin) = member.group_member.as_ref() else {
+            return;
+        };
+        let delta = group_delta(&group.messages, member_id, origin.seen_through);
+        let mut prompt = String::new();
+        if member.turns.is_empty()
+            && let Some(definition) = spec.member(member_id)
+        {
+            prompt.push_str(&group_member_preamble(spec, definition));
+        }
+        prompt.push_str(&format_group_delta(&delta));
+        let newest = group
+            .messages
+            .iter()
+            .rev()
+            .find(|message| !message.streaming)
+            .map(|message| message.id);
+        let display = group
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == MessageRole::User)
+            .map(|message| message.visible_content().to_owned())
+            .unwrap_or_default();
+        if let Some(member) = self.state.session_mut(member_id)
+            && let Some(origin) = member.group_member.as_mut()
+        {
+            origin.seen_through = newest;
+        }
+        self.submit_submission_for_session(
+            member_id,
+            ComposerSubmission {
+                prompt,
+                display_content: Some(display),
+                attachments,
+                tokens: Vec::new(),
+            },
+            cx,
+        );
+    }
+
+    /// Settle members whose turn ended, append their replies, and move each
+    /// round on. Runs after every drain while a round is open.
+    pub(super) fn reconcile_group_rounds(&mut self, cx: &mut Context<Self>) {
+        if self.group_chat.reconciling || self.group_chat.rounds.is_empty() {
+            return;
+        }
+        self.group_chat.reconciling = true;
+        let groups: Vec<Uuid> = self.group_chat.rounds.keys().copied().collect();
+        let mut settled_any = false;
+        for group_id in groups.iter().copied() {
+            let Some(round) = self.group_chat.rounds.get(&group_id) else {
+                continue;
+            };
+            let stopped = round.stopped;
+            let live = round.live.clone();
+            for member_id in live {
+                let preparing = self.submission_preparations.contains(&member_id);
+                let busy = preparing
+                    || self
+                        .state
+                        .sessions
+                        .iter()
+                        .find(|session| session.id == member_id)
+                        .is_some_and(AgentSession::is_busy);
+                if busy {
+                    // A stopped round cancels a member as soon as its runtime
+                    // exists; preparation has no safe interrupt.
+                    if stopped && !preparing {
+                        self.cancel_session_turn(member_id, cx);
+                    }
+                    if self.member_is_busy(member_id) {
+                        continue;
+                    }
+                }
+                self.settle_member(group_id, member_id);
+                settled_any = true;
+            }
+            settled_any |= self.advance_group_round(group_id, cx);
+        }
+        self.group_chat.reconciling = false;
+        if settled_any {
+            if self
+                .state
+                .selected_session
+                .is_some_and(|selected| groups.contains(&selected))
+            {
+                self.sync_transcript_rows();
+                self.remeasure_transcript_tail();
+            }
+            self.save();
+            cx.notify();
+        }
+    }
+
+    fn member_is_busy(&self, member_id: Uuid) -> bool {
+        self.submission_preparations.contains(&member_id)
+            || self
+                .state
+                .sessions
+                .iter()
+                .find(|session| session.id == member_id)
+                .is_some_and(AgentSession::is_busy)
+    }
+
+    /// Append `member`'s reply (or why there is none) to the group, and take
+    /// it out of the round.
+    fn settle_member(&mut self, group_id: Uuid, member_id: Uuid) {
+        let Some(round) = self.group_chat.rounds.get_mut(&group_id) else {
+            return;
+        };
+        round.live.retain(|id| *id != member_id);
+        let turn_id = round.turn_id;
+        let turns_before = round.started_after.get(&member_id).copied().unwrap_or(0);
+        let member = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == member_id);
+        let name = member
+            .and_then(|session| session.group_member.as_ref())
+            .map(|origin| origin.name.clone())
+            .unwrap_or_default();
+        let reply = match member {
+            None => Err((tr!("group.member_removed"), None)),
+            Some(session) if session.turns.len() <= turns_before => {
+                Err((tr!("group.member_not_started"), None))
+            }
+            Some(session) => member_reply(session),
+        };
+        let mut message = match reply {
+            Ok(text) => Message::new_for_turn(MessageRole::Assistant, text, turn_id),
+            Err((headline, detail)) => {
+                let mut message = Message::new_for_turn(MessageRole::Assistant, headline, turn_id);
+                message.error = Some(MessageError { detail });
+                message
+            }
+        };
+        message.speaker = Some(MessageSpeaker {
+            member_session_id: member_id,
+            name,
+        });
+        if let Some(group) = self.state.session_mut(group_id) {
+            group.messages.push(message);
+            group.updated_at = unix_time();
+        }
+    }
+
+    fn finish_group_round(&mut self, group_id: Uuid, cx: &mut Context<Self>) {
+        let Some(round) = self.group_chat.rounds.remove(&group_id) else {
+            return;
+        };
+        let answered = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+            .is_some_and(|session| {
+                session.messages.iter().any(|message| {
+                    message.turn_id == Some(round.turn_id)
+                        && message.speaker.is_some()
+                        && message.error.is_none()
+                })
+            });
+        let (status, outcome) = if round.stopped {
+            (TurnStatus::Interrupted, crate::analytics::TurnOutcome::Cancelled)
+        } else if answered {
+            (TurnStatus::Completed, crate::analytics::TurnOutcome::Completed)
+        } else {
+            (TurnStatus::Failed, crate::analytics::TurnOutcome::Failed)
+        };
+        if let Some(group) = self.state.session_mut(group_id) {
+            group.status = if status == TurnStatus::Failed {
+                SessionStatus::Failed
+            } else {
+                SessionStatus::Idle
+            };
+            group.last_reply_at = Some(unix_time());
+        }
+        let previous_kinds = self.snapshot_selected_transcript_rows(group_id);
+        self.finish_active_turn_with_analytics(group_id, status, outcome);
+        if let Some(previous_kinds) = previous_kinds.as_deref() {
+            self.splice_active_transcript_rows_after_visibility_change(previous_kinds);
+        }
+        // A finished round has no provider event to drain the follow-up
+        // queue, so the group drains its own.
+        if !round.stopped {
+            self.drain_queued_message(group_id, cx);
+        }
+        self.save();
+        cx.notify();
+    }
+
+    /// Stop a group's round: nobody else starts, and live members stop.
+    pub(super) fn stop_group_round(&mut self, group_id: Uuid, cx: &mut Context<Self>) {
+        let Some(round) = self.group_chat.rounds.get_mut(&group_id) else {
+            // A busy group without a round lost it to a quit: settle it.
+            self.interrupt_stale_group(group_id);
+            cx.notify();
+            return;
+        };
+        round.stopped = true;
+        round.waiting.clear();
+        let live = round.live.clone();
+        for member in live {
+            self.cancel_session_turn(member, cx);
+        }
+        self.reconcile_group_rounds(cx);
+    }
+
+    /// A group restored busy has no round to settle it: the round was lost
+    /// with the app, and its members were interrupted as orphaned runtimes.
+    pub(super) fn interrupt_stale_group(&mut self, group_id: Uuid) {
+        if self.group_chat.rounds.contains_key(&group_id) {
+            return;
+        }
+        let Some(group) = self.state.session_mut(group_id) else {
+            return;
+        };
+        if !group.is_group() {
+            return;
+        }
+        if group.status.is_busy() {
+            group.status = SessionStatus::Idle;
+        }
+        if group.active_turn_id().is_some() {
+            group.finish_active_turn(TurnStatus::Interrupted);
+        }
+    }
+
+    /// The main composer says how to address a group while one is selected.
+    pub(super) fn sync_group_composer_placeholder(&self, group: bool, cx: &mut App) {
+        if self.group_chat.group_placeholder.get() == group {
+            return;
+        }
+        self.group_chat.group_placeholder.set(group);
+        let placeholder = if group {
+            tr!("group.composer_placeholder")
+        } else {
+            tr!("input.do_anything")
+        };
+        self.composer
+            .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+    }
+
+    /// Where a task's model picker sits, a group's composer says its members
+    /// read the project but cannot change it.
+    pub(super) fn render_group_composer_note(&self, cx: &App) -> AnyElement {
+        let theme = Theme::current(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(4.0))
+            .text_color(theme.text_tertiary)
+            .child(icon("icons/ant/users.svg", 12.0, theme.text_tertiary))
+            .child(tr_cow!("group.read_only"))
+            .into_any_element()
+    }
+
+    /// The header button for a selected group: opens a menu of its members
+    /// and, during a round, where each stands. Choosing
+    /// a member opens its transcript in the right panel.
+    pub(super) fn render_group_members_trigger(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let group = self.selected_session().filter(|session| session.is_group())?;
+        let group_id = group.id;
+        let theme = Theme::current(cx);
+        let handle = self.menu_handle("group-members-menu", cx);
+        let open = handle.is_open();
+        let trigger = div()
+            .id("group-members-trigger")
+            .size(px(28.0))
+            .rounded(px(7.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .when(!open, |style| style.hover(|style| style.bg(theme.overlay)))
+            .when(open, |style| style.bg(theme.overlay_strong))
+            .child(icon("icons/ant/users.svg", 20.0, theme.text))
+            .tooltip(Tooltip::text(tr!("group.members_button")));
+        let weak = cx.entity().downgrade();
+        Some(crate::ui::menu::dropdown_menu(
+            trigger,
+            "group-members-dropdown",
+            &handle,
+            MenuAlign::BelowRight,
+            move |cx| {
+                let Some(raku) = weak.upgrade() else {
+                    return Vec::new();
+                };
+                let rows = raku.read(cx).group_member_rows(group_id);
+                let mut items = vec![MenuItem::Header(tr!("group.members_label").into())];
+                for (index, (member_id, name)) in rows.into_iter().enumerate() {
+                    let status_weak = weak.clone();
+                    let open_weak = weak.clone();
+                    items.push(
+                        MenuItem::custom(move |_, cx| {
+                            // Read live so the status keeps up while open.
+                            let status = status_weak.upgrade().and_then(|raku| {
+                                raku.read(cx).member_round_status(group_id, member_id)
+                            });
+                            render_group_member_row(&name, status, cx)
+                        })
+                        // Clear of the "Members" caption, outside the highlight.
+                        .margin_top(if index == 0 { 4.0 } else { 0.0 })
+                        .on_click(move |window, cx| {
+                            let _ = open_weak.update(cx, |raku, cx| {
+                                raku.open_side_chat(member_id, window, cx);
+                            });
+                        }),
+                    );
+                }
+                items
+            },
+        ))
+    }
+
+    /// What the members menu shows for each member still in `group_id`.
+    fn group_member_rows(&self, group_id: Uuid) -> Vec<(Uuid, String)> {
+        let Some(spec) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == group_id)
+            .and_then(|session| session.group_chat.as_ref())
+        else {
+            return Vec::new();
+        };
+        spec.active_members()
+            .map(|member| (member.session_id, member.name().to_owned()))
+            .collect()
+    }
+
+    /// Forget a deleted group's round.
+    pub(super) fn forget_group(&mut self, group_id: Uuid) {
+        self.group_chat.rounds.remove(&group_id);
+        self.invalidate_group_index();
+    }
+}
+
+fn render_group_member_row(
+    name: &str,
+    status: Option<MemberRoundStatus>,
+    cx: &mut App,
+) -> AnyElement {
+    let theme = Theme::current(cx);
+    div()
+        .min_w(px(220.0))
+        .max_w(px(320.0))
+        .py(px(4.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(sp(14.0))
+                .line_height(sp(19.0))
+                .text_color(theme.text)
+                .child(SharedString::from(name.to_owned())),
+        )
+        // Status pairs an icon with a word, never color alone.
+        .when_some(status, |element, status| {
+            let (status_icon, word) = match status {
+                MemberRoundStatus::Replying => {
+                    (pulse_dot(6.0, theme.accent), tr!("group.status_replying"))
+                }
+                MemberRoundStatus::Waiting => (
+                    icon("icons/hourglass-bold.svg", 10.0, theme.text_tertiary).into_any_element(),
+                    tr!("group.status_waiting"),
+                ),
+            };
+            element.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(sp(11.5))
+                    .text_color(theme.text_tertiary)
+                    .child(status_icon)
+                    .child(word),
+            )
+        })
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member_with_turn(status: TurnStatus, reply: Option<&str>) -> AgentSession {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Pi);
+        session.begin_turn("<group from=\"user\">hi</group>");
+        if let Some(reply) = reply {
+            session.push_message(MessageRole::Assistant, reply);
+        }
+        session.finish_active_turn(status);
+        session
+    }
+
+    #[test]
+    fn a_settled_round_shows_every_members_reply() {
+        let mut group = AgentSession::new(Uuid::new_v4(), ProviderKind::Pi);
+        let turn = group.begin_turn("What do you think?");
+        for name in ["architect", "reviewer", "pi"] {
+            let mut reply = Message::new_for_turn(MessageRole::Assistant, format!("{name} says"), turn);
+            reply.speaker = Some(MessageSpeaker {
+                member_session_id: Uuid::new_v4(),
+                name: name.into(),
+            });
+            group.messages.push(reply);
+        }
+        group.finish_active_turn(TurnStatus::Completed);
+        let (rows, _) = super::super::folded_transcript_rows(&group, &HashSet::new());
+        let shown = rows
+            .iter()
+            .filter(|row| matches!(row, TranscriptRowKind::Message(_)))
+            .count();
+        assert_eq!(shown, 4, "the prompt and all three replies stay visible");
+    }
+
+    #[test]
+    fn a_member_reply_is_its_final_text_or_a_reason() {
+        assert_eq!(
+            member_reply(&member_with_turn(TurnStatus::Completed, Some(" Hello \n"))),
+            Ok("Hello".to_owned())
+        );
+        assert!(member_reply(&member_with_turn(TurnStatus::Completed, None)).is_err());
+        assert!(member_reply(&member_with_turn(TurnStatus::Interrupted, Some("par"))).is_err());
+        assert!(member_reply(&AgentSession::new(Uuid::new_v4(), ProviderKind::Pi)).is_err());
+    }
+}

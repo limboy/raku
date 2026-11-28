@@ -783,6 +783,7 @@ fn search_session_messages(
                     -- text from using up the LIMIT.
                     AND sessions.side_chat IS NULL
                     AND sessions.subagent IS NULL
+                    AND sessions.group_member IS NULL
                     AND messages.role IN ('user', 'assistant')
                     AND instr(lower(messages.content), lower(?1)) > 0
              )
@@ -1168,7 +1169,7 @@ impl StateStore {
             .prepare(
                 "SELECT id, project_id, title, auto_title, provider, model, status,
                         created_at, updated_at, last_reply_at, active_compaction, side_chat,
-                        subagent, routine
+                        subagent, routine, group_chat, group_member
                  FROM sessions ORDER BY updated_at",
             )
             .map_err(to_io_error)?;
@@ -1190,6 +1191,8 @@ impl StateStore {
                     row.get::<_, Option<String>>(11)?,
                     row.get::<_, Option<String>>(12)?,
                     row.get::<_, Option<String>>(13)?,
+                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<String>>(15)?,
                 ))
             })
             .map_err(to_io_error)?
@@ -1306,7 +1309,7 @@ impl StateStore {
         let mut statement = connection
             .prepare(
                 "SELECT id, turn_id, role, content, display_content, attachments,
-                        created_at, streaming, error, tokens
+                        created_at, streaming, error, tokens, speaker
                  FROM messages WHERE session_id = ?1 ORDER BY position",
             )
             .map_err(to_io_error)?;
@@ -1323,6 +1326,7 @@ impl StateStore {
                     row.get::<_, i64>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, String>(9)?,
+                    row.get::<_, Option<String>>(10)?,
                 ))
             })
             .map_err(to_io_error)?
@@ -1577,6 +1581,8 @@ type SessionColumns = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
+    Option<String>,
 );
 
 /// Builds a list-only session from its columns. `messages`,
@@ -1600,6 +1606,8 @@ fn session_skeleton(row: SessionColumns) -> Option<AgentSession> {
         side_chat,
         subagent,
         routine,
+        group_chat,
+        group_member,
     ) = row;
     Some(AgentSession {
         id: Uuid::parse_str(&id).ok()?,
@@ -1630,6 +1638,8 @@ fn session_skeleton(row: SessionColumns) -> Option<AgentSession> {
         side_chat: side_chat.and_then(|json| serde_json::from_str(&json).ok()),
         subagent: subagent.and_then(|json| serde_json::from_str(&json).ok()),
         routine: routine.and_then(|json| serde_json::from_str(&json).ok()),
+        group_chat: group_chat.and_then(|json| serde_json::from_str(&json).ok()),
+        group_member: group_member.and_then(|json| serde_json::from_str(&json).ok()),
         provider_session_id: None,
         messages: Vec::new(),
         transcript_blocks: Vec::new(),
@@ -1650,6 +1660,7 @@ type MessageColumns = (
     i64,
     Option<String>,
     String,
+    Option<String>,
 );
 
 fn message_from_row(row: MessageColumns) -> Option<Message> {
@@ -1664,6 +1675,7 @@ fn message_from_row(row: MessageColumns) -> Option<Message> {
         streaming,
         error,
         tokens,
+        speaker,
     ) = row;
     Some(Message {
         id: Uuid::parse_str(&id).ok()?,
@@ -1677,6 +1689,7 @@ fn message_from_row(row: MessageColumns) -> Option<Message> {
         created_at: created_at as u64,
         streaming: streaming != 0,
         error: error.and_then(|error| serde_json::from_str(&error).ok()),
+        speaker: speaker.and_then(|speaker| serde_json::from_str(&speaker).ok()),
     })
 }
 
@@ -1778,8 +1791,8 @@ fn read_transcript_blocks(
 
 const UPSERT_MESSAGE: &str = "INSERT INTO messages(
          id, session_id, turn_id, position, role, content, display_content,
-         attachments, created_at, streaming, error, tokens
-     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         attachments, created_at, streaming, error, tokens, speaker
+     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
      ON CONFLICT(id) DO UPDATE SET
          session_id = excluded.session_id,
          turn_id    = excluded.turn_id,
@@ -1791,7 +1804,8 @@ const UPSERT_MESSAGE: &str = "INSERT INTO messages(
          created_at = excluded.created_at,
          streaming  = excluded.streaming,
          error      = excluded.error,
-         tokens     = excluded.tokens";
+         tokens     = excluded.tokens,
+         speaker    = excluded.speaker";
 
 /// Replaces a session's messages with the given list.
 ///
@@ -1864,6 +1878,11 @@ fn write_messages(
                         .and_then(|error| serde_json::to_string(error).ok())
                         .map_or(Value::Null, Value::Text),
                     Value::Text(serde_json::to_string(&message.tokens).map_err(to_io_error)?),
+                    message
+                        .speaker
+                        .as_ref()
+                        .and_then(|speaker| serde_json::to_string(speaker).ok())
+                        .map_or(Value::Null, Value::Text),
                 ]),
             )
             .map_err(to_io_error)?;
@@ -1937,6 +1956,14 @@ fn message_fingerprint(message: &Message, position: usize) -> u64 {
     } else {
         fold(0);
     }
+    match &message.speaker {
+        Some(speaker) => {
+            fold(4);
+            fold(fingerprint(&speaker.member_session_id.to_string()));
+            fold(fingerprint(&speaker.name));
+        }
+        None => fold(5),
+    }
     fold(message.tokens.len() as u64);
     for token in &message.tokens {
         fold(token.start as u64);
@@ -1971,8 +1998,9 @@ fn message_fingerprint(message: &Message, position: usize) -> u64 {
 /// listing sessions never has to deserialize a transcript.
 const UPSERT_SESSION: &str = "INSERT INTO sessions(
          id, project_id, title, auto_title, provider, model, status,
-         created_at, updated_at, last_reply_at, active_compaction, side_chat, subagent, routine
-     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         created_at, updated_at, last_reply_at, active_compaction, side_chat, subagent, routine,
+         group_chat, group_member
+     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
      ON CONFLICT(id) DO UPDATE SET
          project_id    = excluded.project_id,
          title         = excluded.title,
@@ -1986,7 +2014,9 @@ const UPSERT_SESSION: &str = "INSERT INTO sessions(
          active_compaction = excluded.active_compaction,
          side_chat     = excluded.side_chat,
          subagent      = excluded.subagent,
-         routine       = excluded.routine";
+         routine       = excluded.routine,
+         group_chat    = excluded.group_chat,
+         group_member  = excluded.group_member";
 
 const INSERT_PROJECT: &str = "INSERT INTO projects(id, name, path, position, created_at)
      VALUES(?1, ?2, ?3, ?4, ?5)
@@ -2043,6 +2073,16 @@ fn session_params(session: &AgentSession) -> Vec<rusqlite::types::Value> {
             .routine
             .as_ref()
             .and_then(|routine| serde_json::to_string(routine).ok())
+            .map_or(Value::Null, Value::Text),
+        session
+            .group_chat
+            .as_ref()
+            .and_then(|group| serde_json::to_string(group).ok())
+            .map_or(Value::Null, Value::Text),
+        session
+            .group_member
+            .as_ref()
+            .and_then(|origin| serde_json::to_string(origin).ok())
             .map_or(Value::Null, Value::Text),
     ]
 }
@@ -2263,6 +2303,71 @@ mod tests {
         assert!(!session.detail_loaded);
         assert_eq!(session.side_chat.as_ref(), Some(&origin));
         assert_eq!(session.list_projection().side_chat.as_ref(), Some(&origin));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_group_and_its_members_survive_a_reload_before_anyone_speaks() {
+        use raku_protocol::model::{
+            GroupMember, GroupMemberOrigin, GroupSpec, MessageSpeaker, SubagentDefinition,
+        };
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let project_id = state.projects[0].id;
+        let mut member = AgentSession::new(project_id, ProviderKind::Pi);
+        let origin = GroupMemberOrigin {
+            group_session_id: Uuid::new_v4(),
+            name: "explore".into(),
+            read_only: true,
+            seen_through: None,
+        };
+        member.group_member = Some(origin.clone());
+        let mut group = AgentSession::new(project_id, ProviderKind::Pi);
+        let spec = GroupSpec {
+            members: vec![GroupMember {
+                session_id: member.id,
+                agent: SubagentDefinition::builtins().remove(0),
+                writer: false,
+                removed: false,
+            }],
+            ..GroupSpec::default()
+        };
+        group.group_chat = Some(spec.clone());
+        let (group_id, member_id) = (group.id, member.id);
+        state.sessions.push(group);
+        state.sessions.push(member);
+        store.save(&mut state).unwrap();
+
+        let loaded = store_in(&directory).load().unwrap();
+        let group = loaded.sessions.iter().find(|s| s.id == group_id).unwrap();
+        let member = loaded.sessions.iter().find(|s| s.id == member_id).unwrap();
+        assert_eq!(group.group_chat.as_ref(), Some(&spec));
+        assert!(group.is_listed_task() && !group.is_task_draft());
+        assert_eq!(member.group_member.as_ref(), Some(&origin));
+        assert!(member.is_child() && !member.is_listed_task());
+
+        // A member's reply keeps its speaker through a hydrate.
+        let mut state = loaded;
+        let reopened = store_in(&directory);
+        reopened
+            .hydrate(state.sessions.iter_mut().find(|s| s.id == group_id).unwrap())
+            .unwrap();
+        let group = state.session_mut(group_id).unwrap();
+        group.begin_turn("hello");
+        let reply = group.push_message(MessageRole::Assistant, "hi");
+        let speaker = MessageSpeaker {
+            member_session_id: member_id,
+            name: "explore".into(),
+        };
+        group.messages.last_mut().unwrap().speaker = Some(speaker.clone());
+        group.finish_active_turn(crate::model::TurnStatus::Completed);
+        reopened.save(&mut state).unwrap();
+        let mut loaded = store_in(&directory).load().unwrap();
+        let group = loaded.sessions.iter_mut().find(|s| s.id == group_id).unwrap();
+        store_in(&directory).hydrate(group).unwrap();
+        let message = group.messages.iter().find(|m| m.id == reply).unwrap();
+        assert_eq!(message.speaker.as_ref(), Some(&speaker));
         fs::remove_dir_all(directory).unwrap();
     }
 

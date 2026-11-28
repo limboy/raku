@@ -591,6 +591,58 @@ pub(super) struct MessageRender<'a> {
     /// handle of its disclosure control.
     pub(super) error_expanded: bool,
     pub(super) error_focus: FocusHandle,
+    /// Provider and model of the group member that wrote this reply.
+    pub(super) speaker_detail: Option<SharedString>,
+}
+
+/// The header above a group member's reply: a monogram and the member's name
+/// (always shown, so identity never rests on colour), then its provider and
+/// model.
+pub(super) fn speaker_header(theme: &Theme, name: &str, detail: Option<SharedString>) -> Div {
+    let monogram: String = name
+        .chars()
+        .next()
+        .map(|first| first.to_uppercase().collect())
+        .unwrap_or_default();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .min_w_0()
+        .child(
+            div()
+                .flex_none()
+                .size(px(18.0))
+                .rounded_full()
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text_secondary)
+                .child(monogram),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(13.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child(SharedString::from(name.to_owned())),
+        )
+        .when_some(detail, |header, detail| {
+            header.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_tertiary)
+                    .child(detail),
+            )
+        })
 }
 
 /// The one-line chip a pasted text attachment renders as: a document icon and
@@ -924,7 +976,7 @@ fn render_sent_message_attachments(
     Some(row.into_any_element())
 }
 
-fn render_markdown_message_body<'a>(
+pub(super) fn render_markdown_message_body<'a>(
     content: &str,
     markdown: Option<&'a MarkdownView>,
     theme: &Theme,
@@ -1084,6 +1136,7 @@ pub(super) fn render_message(
         raku,
         error_expanded,
         error_focus,
+        speaker_detail,
     } = params;
 
     let content = message.visible_content().to_owned();
@@ -1431,6 +1484,11 @@ pub(super) fn render_message(
                 .py(px(4.0))
                 .gap(px(3.0))
                 .group(group_name.clone())
+                .when_some(message.speaker.as_ref(), |column, speaker| {
+                    column.child(
+                        speaker_header(theme, &speaker.name, speaker_detail.clone()).mb(px(2.0)),
+                    )
+                })
                 .child(body);
             // Turn-backed responses render one footer after every ordered row
             // in the turn. Only legacy/unkeyed assistant messages retain an

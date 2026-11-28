@@ -1681,6 +1681,7 @@ mod tests {
             created_at: 120,
             streaming: false,
             error: None,
+            speaker: None,
         });
         session.messages.push(Message {
             id: Uuid::new_v4(),
@@ -1693,6 +1694,7 @@ mod tests {
             created_at: 200,
             streaming: false,
             error: None,
+            speaker: None,
         });
         session.messages.push(Message {
             id: Uuid::new_v4(),
@@ -1705,6 +1707,7 @@ mod tests {
             created_at: 200,
             streaming: false,
             error: None,
+            speaker: None,
         });
 
         let submission = ComposerSubmission {

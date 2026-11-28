@@ -65,6 +65,7 @@ actions!(
         About,
         CloseWindow,
         NewSession,
+        NewGroupChat,
         NewProject,
         ExportConversation,
         ExportAll,
@@ -253,6 +254,7 @@ pub fn run() {
             crate::app::init_commit_dialog_keys(cx);
             crate::app::init_goal_dialog_keys(cx);
             crate::app::init_routine_dialog_keys(cx);
+            crate::app::init_group_dialog_keys(cx);
             crate::app::init_image_preview_keys(cx);
             crate::app::init_sidebar_keys(cx);
             crate::app::init_skills_keys(cx);
@@ -277,6 +279,7 @@ pub fn run() {
                 KeyBinding::new("secondary-q", Quit, None),
                 KeyBinding::new("secondary-w", CloseWindow, None),
                 KeyBinding::new("secondary-n", NewSession, None),
+                KeyBinding::new("secondary-shift-n", NewGroupChat, None),
                 KeyBinding::new("secondary-o", NewProject, None),
                 KeyBinding::new("secondary-,", OpenSettings, None),
                 KeyBinding::new("secondary-b", ToggleSidebar, None),
@@ -503,6 +506,7 @@ pub(crate) fn set_app_menus(cx: &mut App, updater_available: bool) {
             disabled: false,
             items: vec![
                 MenuItem::action(tr!("menu.new_task"), NewSession),
+                MenuItem::action(tr!("menu.new_group_chat"), NewGroupChat),
                 MenuItem::action(tr!("menu.new_project"), NewProject),
                 MenuItem::separator(),
                 MenuItem::action(tr!("session.export_conversation"), ExportConversation),

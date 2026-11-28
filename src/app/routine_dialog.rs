@@ -167,7 +167,7 @@ impl Raku {
         else {
             return;
         };
-        if session.is_child() {
+        if session.is_child() || session.is_group() {
             return;
         }
         let existing = session.routine.clone();
@@ -406,7 +406,7 @@ impl Raku {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let session = self.selected_session()?;
-        if session.is_child() {
+        if session.is_child() || session.is_group() {
             return None;
         }
         let session_id = session.id;
@@ -1168,7 +1168,7 @@ impl Raku {
             .sessions
             .iter()
             .filter_map(|session| {
-                if session.is_child() {
+                if session.is_child() || session.is_group() {
                     return None;
                 }
                 let routine = session.routine.as_ref()?;

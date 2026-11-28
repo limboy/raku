@@ -51,6 +51,10 @@ impl Raku {
         else {
             return;
         };
+        // A group has no provider context of its own; members compact theirs.
+        if session.is_group() {
+            return;
+        }
         if let Err(error) = validate_compaction_request(
             session,
             self.runtimes.contains_key(&session_id),
