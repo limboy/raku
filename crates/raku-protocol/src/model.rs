@@ -476,12 +476,12 @@ pub enum SessionStatus {
     Connecting,
     Working,
     Waiting,
-    /// The turn is parked: the provider's reply ended, but detached work it
-    /// will wake the session for is still running — Claude Code re-enters the
-    /// model with a task notification once a backgrounded command, subagent
-    /// or monitor settles. The turn stays open for that wake. Busy, but the
-    /// provider is idle, so a new message steers straight in rather than
-    /// waiting in the follow-up queue.
+    /// The turn is parked: the provider's reply ended while a detached
+    /// subagent it will wake the session for is still running. The turn stays
+    /// open for that wake. (Long-lived background processes and monitors let
+    /// the turn finish and open a provider turn if they later wake the model.)
+    /// Busy, but the provider is idle, so a new message steers straight in
+    /// rather than waiting in the follow-up queue.
     Background,
     Failed,
 }

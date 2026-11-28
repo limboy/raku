@@ -1331,12 +1331,13 @@ struct ClaudeStreamState {
     /// the command, so keep it here until the matching tool result arrives.
     tools: HashMap<String, (ActivityKind, String, String, Option<String>)>,
     background_task_kinds: HashMap<String, BackgroundWorkKind>,
-    /// Detached, non-ambient tasks the CLI will wake this session for when
-    /// they settle. Replaced wholesale by each `background_tasks_changed`
-    /// level signal and kept current by the task bookends between them.
+    /// Detached, non-ambient tasks currently running in the CLI. Replaced
+    /// wholesale by each `background_tasks_changed` level signal and kept
+    /// current by the task bookends and stop responses between them.
     live_tasks: HashSet<String>,
-    /// The prompted turn's reply ended while `live_tasks` was non-empty: the
-    /// turn is held open for the wake instead of being reported finished.
+    /// The prompted turn's reply ended while a detached subagent was still
+    /// running: the turn is held open for the wake instead of being reported
+    /// finished.
     parked: bool,
     /// Task tool-use id → task id, so a subagent's own messages — they arrive
     /// on the main channel with `parent_tool_use_id` set — can be routed into
@@ -1369,6 +1370,21 @@ struct ClaudeStreamState {
     last_assistant_model: Option<String>,
     /// Last title received from Claude's control response or native metadata.
     last_auto_title: Option<String>,
+}
+
+impl ClaudeStreamState {
+    /// Whether any live detached task should hold a completed reply parked.
+    ///
+    /// Background shell processes (such as dev servers or watchers) and
+    /// monitors may run indefinitely across turns without ever exiting, so
+    /// only detached subagents park the turn. Finite background processes and
+    /// monitors still wake the session cleanly through `begin_unprompted_turn`
+    /// if they later report back.
+    fn has_live_parking_task(&self) -> bool {
+        self.live_tasks.iter().any(|task_id| {
+            self.background_task_kinds.get(task_id) == Some(&BackgroundWorkKind::Subagent)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -1706,6 +1722,8 @@ fn claude_task_item(
     item.background = value
         .get("is_backgrounded")
         .or_else(|| value.get("isBackgrounded"))
+        .or_else(|| value.pointer("/patch/is_backgrounded"))
+        .or_else(|| value.pointer("/patch/isBackgrounded"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     item.can_stop = status.is_live();
@@ -1882,43 +1900,73 @@ fn handle_claude_system(
                     .or_else(|| claude_task_id(entry).map(str::to_owned))
             })
             .collect();
-        let items = tasks
-            .iter()
-            .filter_map(|entry| {
-                if claude_task_is_ambient(entry) {
-                    return None;
-                }
-                let bare_id = entry.as_str();
-                let task_id = bare_id
-                    .map(str::to_owned)
-                    .or_else(|| claude_task_id(entry).map(str::to_owned))?;
-                let known_kind = state.background_task_kinds.get(&task_id).copied();
-                // The level signal normally precedes task_started. Bare IDs
-                // carry no kind, so wait for that edge instead of briefly
-                // inventing a Process entry beside the real Subagent entry.
-                let kind = known_kind
-                    .or_else(|| bare_id.is_none().then(|| claude_task_kind(entry, state)))?;
-                let mut item = BackgroundWorkItem::new(
-                    kind,
-                    task_id.clone(),
-                    match kind {
-                        BackgroundWorkKind::Subagent => tr!("background.subagent"),
-                        BackgroundWorkKind::Monitor => tr!("background.monitor"),
-                        BackgroundWorkKind::Process => tr!("background.process"),
-                    },
-                    match kind {
-                        BackgroundWorkKind::Monitor => BackgroundWorkStatus::Monitoring,
-                        BackgroundWorkKind::Process | BackgroundWorkKind::Subagent => {
-                            BackgroundWorkStatus::Running
+        let mut items = Vec::new();
+        for entry in &tasks {
+            if claude_task_is_ambient(entry) {
+                continue;
+            }
+            let bare_id = entry.as_str();
+            let Some(task_id) = bare_id
+                .map(str::to_owned)
+                .or_else(|| claude_task_id(entry).map(str::to_owned))
+            else {
+                continue;
+            };
+            let known_kind = state.background_task_kinds.get(&task_id).copied();
+            // The level signal normally precedes task_started. Bare IDs
+            // carry no kind, so wait for that edge instead of briefly
+            // inventing a Process entry beside the real Subagent entry.
+            let Some(kind) =
+                known_kind.or_else(|| bare_id.is_none().then(|| claude_task_kind(entry, state)))
+            else {
+                continue;
+            };
+            state.background_task_kinds.insert(task_id.clone(), kind);
+            let wire_description = entry
+                .get("description")
+                .or_else(|| entry.get("subject"))
+                .or_else(|| entry.get("workflow_name"))
+                .or_else(|| entry.get("workflowName"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty());
+            if let Some(description) = wire_description {
+                state
+                    .task_descriptions
+                    .entry(task_id.clone())
+                    .or_insert_with(|| description.to_owned());
+            }
+            let title = wire_description
+                .map(str::to_owned)
+                .or_else(|| state.task_descriptions.get(&task_id).cloned())
+                .unwrap_or_else(|| {
+                    if known_kind.is_some() {
+                        // Preserve the stored title on upsert rather than
+                        // replacing it with a generic kind label.
+                        String::new()
+                    } else {
+                        match kind {
+                            BackgroundWorkKind::Subagent => tr!("background.subagent"),
+                            BackgroundWorkKind::Monitor => tr!("background.monitor"),
+                            BackgroundWorkKind::Process => tr!("background.process"),
                         }
-                    },
-                );
-                item.background = true;
-                item.can_stop = true;
-                item.control_id = Some(task_id);
-                Some(item)
-            })
-            .collect();
+                    }
+                });
+            let mut item = BackgroundWorkItem::new(
+                kind,
+                task_id.clone(),
+                title,
+                match kind {
+                    BackgroundWorkKind::Monitor => BackgroundWorkStatus::Monitoring,
+                    BackgroundWorkKind::Process | BackgroundWorkKind::Subagent => {
+                        BackgroundWorkStatus::Running
+                    }
+                },
+            );
+            item.background = true;
+            item.can_stop = true;
+            item.control_id = Some(task_id);
+            items.push(item);
+        }
         let _ = events.send(DriverEvent::BackgroundWork(
             BackgroundWorkEvent::ReconcileLive { items },
         ));
@@ -2243,6 +2291,12 @@ fn handle_message(
                 .and_then(Value::as_str);
             if subtype == Some("error") || matches!(stop_status, Some("not_found" | "not_running"))
             {
+                if matches!(stop_status, Some("not_found" | "not_running")) {
+                    state.live_tasks.remove(&key.provider_id);
+                    if let Some(stop) = state.task_output_tails.0.remove(&key.provider_id) {
+                        stop.store(true, Ordering::Release);
+                    }
+                }
                 let message = value
                     .pointer("/response/error")
                     .or_else(|| value.pointer("/response/response/message"))
@@ -2253,6 +2307,10 @@ fn handle_message(
                     BackgroundWorkEvent::StopFailed { key, message },
                 ));
             } else {
+                state.live_tasks.remove(&key.provider_id);
+                if let Some(stop) = state.task_output_tails.0.remove(&key.provider_id) {
+                    stop.store(true, Ordering::Release);
+                }
                 let mut item = BackgroundWorkItem::new(
                     key.kind,
                     key.provider_id.clone(),
@@ -2583,11 +2641,13 @@ fn handle_message(
                     });
                 }
             }
-            // "I'll report back when it finishes" is not the end of the turn:
-            // the CLI wakes the model itself once the detached work settles,
-            // so the turn is parked and its wake continues it. Only a reply
-            // with nothing left to wait for settles it.
-            if !failed && !state.live_tasks.is_empty() {
+            // "I'll report back when it finishes" is not the end of the turn
+            // when a detached subagent is still running: the CLI wakes the
+            // model once it settles, so the turn is parked and its wake
+            // continues it. Background shell processes (like dev watchers or
+            // servers) and monitors may run indefinitely, so they settle the
+            // turn normally and still wake via an unprompted turn if they exit.
+            if !failed && state.has_live_parking_task() {
                 state.parked = true;
                 let _ = events.send(DriverEvent::TurnParked);
                 return;
@@ -4684,18 +4744,18 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_with_detached_work_parks_the_turn_and_the_wake_continues_it() {
+    fn a_reply_with_detached_subagent_parks_the_turn_and_the_wake_continues_it() {
         let (events, event_rx, commands, _command_rx, turn, mut state) = harness();
         // Shapes captured from a live 2.1.258 stream: the reply ends while a
-        // backgrounded command still runs, and its settle wakes the model
+        // backgrounded subagent still runs, and its settle wakes the model
         // without any prompt from the host.
         let reply = [
             json!({"type":"system","subtype":"background_tasks_changed","tasks":[
-                {"task_id":"bkbum265v","task_type":"local_bash","description":"Sleep then print"}
+                {"task_id":"agent_1","task_type":"local_agent","description":"Inspect parser"}
             ]}),
-            json!({"type":"system","subtype":"task_started","task_id":"bkbum265v",
-                "tool_use_id":"toolu_1","description":"Sleep then print",
-                "is_backgrounded":true,"task_type":"local_bash"}),
+            json!({"type":"system","subtype":"task_started","task_id":"agent_1",
+                "tool_use_id":"toolu_1","description":"Inspect parser",
+                "is_backgrounded":true,"task_type":"local_agent"}),
             json!({"type":"result","is_error":false,"stop_reason":"end_turn","num_turns":2}),
         ];
         for message in reply {
@@ -4713,7 +4773,7 @@ mod tests {
         assert!(
             seen.iter()
                 .any(|event| matches!(event, DriverEvent::TurnParked)),
-            "a reply with live detached work parks the turn"
+            "a reply with a live detached subagent parks the turn"
         );
         assert!(
             !seen
@@ -4725,7 +4785,7 @@ mod tests {
 
         let prelude = [
             json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}),
-            json!({"type":"system","subtype":"task_notification","task_id":"bkbum265v",
+            json!({"type":"system","subtype":"task_notification","task_id":"agent_1",
                 "tool_use_id":"toolu_1","status":"completed","output_file":"","summary":""}),
             json!({"type":"system","subtype":"init","session_id":"s","tools":[]}),
             json!({"type":"system","subtype":"status","status":"requesting"}),
@@ -4788,6 +4848,170 @@ mod tests {
         );
         assert!(!*turn.lock());
         assert!(!state.parked);
+    }
+
+    #[test]
+    fn background_process_and_monitor_finish_the_turn_and_still_accept_later_wakes() {
+        let (events, event_rx, commands, _command_rx, turn, mut state) = harness();
+        // A dev watcher (`local_bash`) or monitor may run indefinitely across
+        // turns: the reply must finish normally instead of parking forever in
+        // "Waiting for background tasks".
+        let reply = [
+            json!({"type":"system","subtype":"background_tasks_changed","tasks":[
+                {"task_id":"dev_watcher","task_type":"local_bash","description":"Restart the dev watcher"},
+                {"task_id":"mon_1","task_type":"monitor","description":"Watch build output"}
+            ]}),
+            json!({"type":"system","subtype":"task_started","task_id":"dev_watcher",
+                "tool_use_id":"toolu_1","description":"Restart the dev watcher",
+                "is_backgrounded":true,"task_type":"local_bash"}),
+            json!({"type":"system","subtype":"task_started","task_id":"mon_1",
+                "tool_use_id":"toolu_2","description":"Watch build output",
+                "is_backgrounded":true,"task_type":"monitor"}),
+            json!({"type":"result","is_error":false,"stop_reason":"end_turn","num_turns":2}),
+        ];
+        for message in reply {
+            handle_message(
+                &message,
+                "s",
+                &events,
+                &commands,
+                &turn,
+                PermissionPolicy::AutoApprove,
+                &mut state,
+            );
+        }
+        let seen: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, DriverEvent::TurnParked)),
+            "background processes and monitors must not park the turn"
+        );
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, DriverEvent::TurnFinished { success: true, .. })),
+            "a reply with only background processes/monitors settles cleanly"
+        );
+        assert!(!*turn.lock());
+        assert!(!state.parked);
+
+        // If a finite background process later finishes and Claude wakes up,
+        // `begin_unprompted_turn` still opens a provider turn for its report.
+        let wake = [
+            json!({"type":"system","subtype":"background_tasks_changed","tasks":[
+                {"task_id":"dev_watcher","task_type":"local_bash"}
+            ]}),
+            json!({"type":"system","subtype":"task_notification","task_id":"mon_1",
+                "tool_use_id":"toolu_2","status":"completed","output_file":"","summary":""}),
+            json!({"type":"stream_event","parent_tool_use_id":null,
+                "event":{"type":"message_start","message":{"role":"assistant"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,
+                "event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Monitor settled."}}}),
+            json!({"type":"assistant","parent_tool_use_id":null,
+                "message":{"content":[{"type":"text","text":"Monitor settled."}]}}),
+            json!({"type":"result","is_error":false,"stop_reason":"end_turn","num_turns":1}),
+        ];
+        for message in wake {
+            handle_message(
+                &message,
+                "s",
+                &events,
+                &commands,
+                &turn,
+                PermissionPolicy::AutoApprove,
+                &mut state,
+            );
+        }
+        let seen: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+        let reconcile = seen.iter().find_map(|event| match event {
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::ReconcileLive { items }) => {
+                Some(items)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            reconcile.and_then(|items| items.first()).map(|item| item.title.as_str()),
+            Some("Restart the dev watcher"),
+            "subsequent level signals should preserve the task's description"
+        );
+        assert!(seen.iter().any(|event| matches!(event, DriverEvent::TurnStarted)));
+        assert!(seen
+            .iter()
+            .any(|event| matches!(event, DriverEvent::TextDelta(text) if text == "Monitor settled.")));
+        assert!(matches!(
+            seen.last(),
+            Some(DriverEvent::TurnFinished { success: true, .. })
+        ));
+        assert!(!*turn.lock());
+        assert!(!state.parked);
+    }
+
+    #[test]
+    fn stop_task_clears_live_tasks_and_patch_backgrounding_marks_item_background() {
+        let (events, event_rx, commands, _command_rx, turn, mut state) = harness();
+        handle_message(
+            &json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "agent_patch",
+                "task_type": "local_agent",
+                "description": "Long research",
+                "is_backgrounded": false
+            }),
+            "s",
+            &events,
+            &commands,
+            &turn,
+            PermissionPolicy::AutoApprove,
+            &mut state,
+        );
+        let _ = event_rx.try_recv().unwrap();
+
+        handle_message(
+            &json!({
+                "type": "system",
+                "subtype": "task_updated",
+                "task_id": "agent_patch",
+                "patch": {"is_backgrounded": true}
+            }),
+            "s",
+            &events,
+            &commands,
+            &turn,
+            PermissionPolicy::AutoApprove,
+            &mut state,
+        );
+        let DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(patched)) =
+            event_rx.try_recv().unwrap()
+        else {
+            panic!("task_updated should upsert the background item");
+        };
+        assert!(patched.background);
+        assert!(state.has_live_parking_task());
+
+        let key = BackgroundWorkKey::new(BackgroundWorkKind::Subagent, "agent_patch");
+        state
+            .pending_task_stops
+            .lock()
+            .insert("raku-9".into(), key);
+        handle_message(
+            &json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "raku-9",
+                    "response": {"status": "stopped"}
+                }
+            }),
+            "s",
+            &events,
+            &commands,
+            &turn,
+            PermissionPolicy::AutoApprove,
+            &mut state,
+        );
+        assert!(!state.live_tasks.contains("agent_patch"));
+        assert!(!state.has_live_parking_task());
     }
 
     #[test]

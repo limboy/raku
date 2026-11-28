@@ -488,6 +488,17 @@ impl BackgroundWorkRegistry {
             .any(|item| item.background && item.status.is_live())
     }
 
+    /// Detached work that can hold a turn parked (`SessionStatus::Background`).
+    /// Background shell processes (such as dev servers or watchers) and
+    /// monitors may run indefinitely and never park a turn.
+    fn has_live_parking_work(&self) -> bool {
+        self.items.values().any(|item| {
+            item.background
+                && item.status.is_live()
+                && item.key.kind == BackgroundWorkKind::Subagent
+        })
+    }
+
     fn counts(&self) -> (usize, usize) {
         self.items
             .values()
@@ -729,6 +740,12 @@ impl Raku {
             .is_some_and(BackgroundWorkRegistry::has_live_detached)
     }
 
+    pub(super) fn session_has_live_parking_work(&self, session_id: Uuid) -> bool {
+        self.background_work
+            .get(&session_id)
+            .is_some_and(BackgroundWorkRegistry::has_live_parking_work)
+    }
+
     /// Live processes and agents for the header badge. Agents include the
     /// subagents Raku is running for this task.
     pub(super) fn background_work_counts(&self, session_id: Uuid) -> (usize, usize) {
@@ -783,16 +800,17 @@ impl Raku {
         }
 
         // A parked turn waits for its provider to wake it, which Claude does
-        // within seconds of a settle. Past that grace with no detached work
-        // left there is nothing to wait for, so the held turn settles the way
-        // its result would have — through the ordinary finish path.
+        // within seconds of a settle. Past that grace with no detached
+        // subagents left there is nothing holding the turn open (a dev watcher
+        // or monitor may keep running indefinitely), so the held turn settles
+        // the way its result would have — through the ordinary finish path.
         let unparked = self
             .runtimes
             .iter()
             .filter(|(_, runtime)| runtime.last_active_at.elapsed() >= BACKGROUND_RESUME_GRACE)
             .map(|(session_id, _)| *session_id)
             .filter(|session_id| {
-                !self.session_has_live_detached_work(*session_id)
+                !self.session_has_live_parking_work(*session_id)
                     && self
                         .state
                         .sessions
@@ -2320,5 +2338,31 @@ mod tests {
                 .status,
             BackgroundWorkStatus::Running
         );
+    }
+
+    #[test]
+    fn parking_work_excludes_background_processes_and_monitors() {
+        let mut registry = BackgroundWorkRegistry::default();
+        registry.upsert(item("dev-watcher", BackgroundWorkStatus::Running, true));
+        let mut monitor = BackgroundWorkItem::new(
+            BackgroundWorkKind::Monitor,
+            "mon-1",
+            "Watch logs",
+            BackgroundWorkStatus::Monitoring,
+        );
+        monitor.background = true;
+        registry.upsert(monitor);
+        assert!(registry.has_live_detached());
+        assert!(!registry.has_live_parking_work());
+
+        let mut subagent = BackgroundWorkItem::new(
+            BackgroundWorkKind::Subagent,
+            "agent-1",
+            "Investigate",
+            BackgroundWorkStatus::Running,
+        );
+        subagent.background = true;
+        registry.upsert(subagent);
+        assert!(registry.has_live_parking_work());
     }
 }

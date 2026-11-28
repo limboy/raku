@@ -233,7 +233,12 @@ impl Raku {
         allow_queue_drain: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        runtime.last_active_at = Instant::now();
+        if !matches!(
+            event,
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { .. })
+        ) {
+            runtime.last_active_at = Instant::now();
+        }
         match event {
             DriverEvent::RuntimeEventCursorAdvanced(cursor) => {
                 if let Some(session) = self.state.session_mut(session_id) {
