@@ -223,7 +223,10 @@ fn remote_task_catalog_keeps_newer_local_routine_and_preparing_status() {
     let mut catalog = vec![local];
     merge_remote_session_catalog(&mut catalog, vec![stale_remote], |id| id == local_id);
 
-    let merged = catalog.iter().find(|session| session.id == local_id).unwrap();
+    let merged = catalog
+        .iter()
+        .find(|session| session.id == local_id)
+        .unwrap();
     assert_eq!(merged.status, SessionStatus::Connecting);
     assert_eq!(merged.routine, Some(routine));
 }
@@ -437,6 +440,7 @@ fn submission_tokens_follow_visible_text_through_queueing_and_hidden_context() {
         display_content: Some("@deploy".into()),
         attachments: Vec::new(),
         tokens: tokens.clone(),
+        reply_to: None,
     };
     assert_eq!(
         submission.transport_tokens(),

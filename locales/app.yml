@@ -2707,3 +2707,9 @@ group.member_will_skip:
   en: "Waiting — will be skipped"
 group.member_rejoins:
   en: "Left earlier — rejoins with its context"
+group.reply_to_member:
+  en: "Reply to %{name}"
+group.replying_to:
+  en: "Replying to %{name}"
+group.cancel_reply:
+  en: "Cancel reply"

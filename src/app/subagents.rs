@@ -496,6 +496,7 @@ impl Raku {
                 display_content: Some(prompt),
                 attachments: Vec::new(),
                 tokens: Vec::new(),
+                reply_to: None,
             },
             cx,
         );
@@ -842,6 +843,7 @@ impl Raku {
             display_content: Some(label),
             attachments: Vec::new(),
             tokens: Vec::new(),
+            reply_to: None,
         };
         let Some(session) = self
             .state

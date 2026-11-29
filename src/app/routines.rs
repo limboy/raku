@@ -1895,6 +1895,7 @@ mod tests {
             streaming: false,
             error: None,
             speaker: None,
+            reply_to: None,
         });
         session.messages.push(Message {
             id: Uuid::new_v4(),
@@ -1908,6 +1909,7 @@ mod tests {
             streaming: false,
             error: None,
             speaker: None,
+            reply_to: None,
         });
         session.messages.push(Message {
             id: Uuid::new_v4(),
@@ -1921,6 +1923,7 @@ mod tests {
             streaming: false,
             error: None,
             speaker: None,
+            reply_to: None,
         });
 
         let submission = ComposerSubmission {
@@ -1928,6 +1931,7 @@ mod tests {
             display_content: None,
             attachments: Vec::new(),
             tokens: Vec::new(),
+            reply_to: None,
         };
         let enriched = attach_unseen_routine_updates(&session, submission);
         assert_eq!(
@@ -1944,6 +1948,7 @@ mod tests {
             display_content: None,
             attachments: Vec::new(),
             tokens: Vec::new(),
+            reply_to: None,
         };
         let untouched = attach_unseen_routine_updates(&session, command);
         assert_eq!(untouched.prompt, "/review the release");

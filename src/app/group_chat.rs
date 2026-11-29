@@ -9,11 +9,10 @@
 
 use std::collections::VecDeque;
 
-
 use super::*;
 use crate::model::{
     GroupDefaultReply, GroupMember, GroupMemberOrigin, GroupMembershipEvent, GroupReplyOrder,
-    GroupSpec, MessageError, MessageSpeaker, SubagentDefinition,
+    GroupSpec, MessageError, MessageReply, MessageSpeaker, SubagentDefinition,
 };
 use raku_protocol::group::{
     MAX_GROUP_MEMBERS, MAX_LIVE_GROUP_MEMBERS, format_group_delta,
@@ -78,8 +77,7 @@ impl ActiveRound {
         // Members that edit take turns even in a parallel round, so two never
         // change the same files at once, and none edits before the baseline
         // exists. Readers may pass a writer that is held back.
-        let writer_held =
-            self.baseline_pending || self.live.iter().any(|member| writable(*member));
+        let writer_held = self.baseline_pending || self.live.iter().any(|member| writable(*member));
         self.waiting
             .iter()
             .position(|member| !writer_held || !writable(*member))
@@ -265,6 +263,8 @@ pub(super) struct GroupChatState {
     /// Waiting members whose saved transcript failed to load; the round
     /// reports them instead of waiting on them.
     unloadable: HashSet<Uuid>,
+    /// Per group, the member reply the composer's next message answers.
+    reply_targets: HashMap<Uuid, MessageReply>,
 }
 
 impl GroupChatState {
@@ -368,6 +368,14 @@ impl Raku {
             name: SharedString::from(name.to_owned()),
             detail: self.group_member_detail(member),
         }
+    }
+
+    /// Whether a reply by `member` in the selected group can be answered:
+    /// the member is still in the group.
+    pub(super) fn group_member_can_be_answered(&self, member: Uuid) -> bool {
+        self.selected_session()
+            .and_then(|group| group.group_chat.as_ref()?.member(member))
+            .is_some_and(|member| !member.removed)
     }
 
     /// Name and detail for a settled reply of the selected group.
@@ -589,7 +597,14 @@ impl Raku {
             return;
         };
         let text = submission.human_prompt();
-        let addressed = spec.addressed_members(&text, &submission.tokens);
+        let addressed = spec.addressed_members_replying(
+            &text,
+            &submission.tokens,
+            submission
+                .reply_to
+                .as_ref()
+                .map(|reply| reply.member_session_id),
+        );
         if addressed.is_empty() {
             if let Some(session) = self.state.session_mut(group_id) {
                 session.push_error_message(tr!("group.no_members"), None);
@@ -658,7 +673,8 @@ impl Raku {
         trigger_label: String,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.group_chat.rounds.contains_key(&group_id) || self.ending_checkpoint_pending(group_id)
+        if self.group_chat.rounds.contains_key(&group_id)
+            || self.ending_checkpoint_pending(group_id)
         {
             return false;
         }
@@ -955,6 +971,7 @@ impl Raku {
                 display_content: Some(display),
                 attachments,
                 tokens: Vec::new(),
+                reply_to: None,
             },
             cx,
         );
@@ -1131,13 +1148,22 @@ impl Raku {
         // A round whose every addressed member was removed before answering
         // has neither a reply nor a failure: it was cut short, not failed.
         let (status, outcome) = if round.stopped {
-            (TurnStatus::Interrupted, crate::analytics::TurnOutcome::Cancelled)
+            (
+                TurnStatus::Interrupted,
+                crate::analytics::TurnOutcome::Cancelled,
+            )
         } else if replies.iter().any(|ok| *ok) {
-            (TurnStatus::Completed, crate::analytics::TurnOutcome::Completed)
+            (
+                TurnStatus::Completed,
+                crate::analytics::TurnOutcome::Completed,
+            )
         } else if !replies.is_empty() {
             (TurnStatus::Failed, crate::analytics::TurnOutcome::Failed)
         } else {
-            (TurnStatus::Interrupted, crate::analytics::TurnOutcome::Cancelled)
+            (
+                TurnStatus::Interrupted,
+                crate::analytics::TurnOutcome::Cancelled,
+            )
         };
         if let Some(group) = self.state.session_mut(group_id) {
             group.status = if status == TurnStatus::Failed {
@@ -1206,13 +1232,9 @@ impl Raku {
                 EditedMember::Existing(id) if spec.member(id).is_some() => keep.push(id),
                 EditedMember::Existing(_) => {}
                 EditedMember::New(agent) => {
-                    let Some((member, session)) = new_member_session(
-                        project_id,
-                        group_id,
-                        group_mode,
-                        spec.read_only,
-                        agent,
-                    ) else {
+                    let Some((member, session)) =
+                        new_member_session(project_id, group_id, group_mode, spec.read_only, agent)
+                    else {
                         continue;
                     };
                     keep.push(member.session_id);
@@ -1302,7 +1324,25 @@ impl Raku {
         if let Some(round) = self.group_chat.rounds.get_mut(&group_id) {
             let left_ids: Vec<Uuid> = left.iter().map(|member| member.session_id).collect();
             round.waiting.retain(|id| !left_ids.contains(id));
-            stop.extend(round.live.iter().copied().filter(|id| left_ids.contains(id)));
+            stop.extend(
+                round
+                    .live
+                    .iter()
+                    .copied()
+                    .filter(|id| left_ids.contains(id)),
+            );
+        }
+        // A staged reply to a member who left has no one to answer it.
+        if self
+            .group_chat
+            .reply_targets
+            .get(&group_id)
+            .is_some_and(|reply| {
+                left.iter()
+                    .any(|member| member.session_id == reply.member_session_id)
+            })
+        {
+            self.group_chat.reply_targets.remove(&group_id);
         }
         for member in stop {
             self.cancel_session_turn(member, cx);
@@ -1401,7 +1441,11 @@ impl Raku {
         mode: Option<RuntimeMode>,
         cx: &mut Context<Self>,
     ) {
-        let Some(group) = self.state.session_mut(group_id).filter(|group| group.is_group()) else {
+        let Some(group) = self
+            .state
+            .session_mut(group_id)
+            .filter(|group| group.is_group())
+        else {
             return;
         };
         let Some(spec) = group.group_chat.as_mut() else {
@@ -1447,8 +1491,8 @@ impl Raku {
                 }
                 let (target_agent, allow_rename) = match renamed {
                     Some((old_name, new_name)) if member.name() == old_name => {
-                        let collides =
-                            old_name != new_name && active_names.iter().any(|name| name == new_name);
+                        let collides = old_name != new_name
+                            && active_names.iter().any(|name| name == new_name);
                         (
                             agents.iter().find(|agent| agent.name == new_name),
                             !collides,
@@ -1573,6 +1617,166 @@ impl Raku {
         };
         self.composer
             .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+    }
+
+    /// Make the selected group's next message answer `message_id`, a
+    /// member's settled reply, so only that member responds to it.
+    pub(super) fn reply_to_group_message(
+        &mut self,
+        message_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self.selected_session().filter(|session| session.is_group()) else {
+            return;
+        };
+        let group_id = group.id;
+        let Some(reply) = group
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.id == message_id)
+            .and_then(MessageReply::to)
+        else {
+            return;
+        };
+        // A member that left answers nobody.
+        if self.member_is_removed(group_id, reply.member_session_id) {
+            return;
+        }
+        self.group_chat.reply_targets.insert(group_id, reply);
+        let focus = self.composer_focus(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Drop the selected group's staged reply and return focus to the
+    /// composer, whose next message goes to the group as usual. Returns
+    /// whether there was a reply to drop.
+    pub(super) fn cancel_selected_group_reply(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(group_id) = self
+            .selected_session()
+            .filter(|session| session.is_group())
+            .map(|session| session.id)
+        else {
+            return false;
+        };
+        if self.group_chat.reply_targets.remove(&group_id).is_none() {
+            return false;
+        }
+        let focus = self.composer_focus(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+        true
+    }
+
+    /// The reply the selected group's composer is answering, consumed by the
+    /// message being sent.
+    pub(super) fn take_group_reply_target(&mut self) -> Option<MessageReply> {
+        let group_id = self
+            .selected_session()
+            .filter(|session| session.is_group())?
+            .id;
+        self.group_chat.reply_targets.remove(&group_id)
+    }
+
+    /// Make the selected group's staged reply match a message restored to
+    /// the composer: its reply, or none. A reply to a member that has since
+    /// left is dropped.
+    pub(super) fn restore_group_reply_target(&mut self, reply: Option<MessageReply>) {
+        let Some(group_id) = self
+            .selected_session()
+            .filter(|session| session.is_group())
+            .map(|session| session.id)
+        else {
+            return;
+        };
+        match reply.filter(|reply| !self.member_is_removed(group_id, reply.member_session_id)) {
+            Some(reply) => {
+                self.group_chat.reply_targets.insert(group_id, reply);
+            }
+            None => {
+                self.group_chat.reply_targets.remove(&group_id);
+            }
+        }
+    }
+
+    /// The "Replying to …" row above the selected group's composer field.
+    pub(super) fn render_group_reply_target(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let group_id = self
+            .selected_session()
+            .filter(|session| session.is_group())?
+            .id;
+        let reply = self.group_chat.reply_targets.get(&group_id)?;
+        let theme = Theme::current(cx);
+        let cancel = div()
+            .id("group-reply-cancel")
+            .size(px(20.0))
+            .flex_none()
+            .tab_index(0)
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .hover(|element| element.bg(theme.overlay_strong))
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .child(icon("icons/x.svg", 10.0, theme.text_tertiary))
+            .tooltip(Tooltip::text(tr!("group.cancel_reply")))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.cancel_selected_group_reply(window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space" | "escape")
+                {
+                    this.cancel_selected_group_reply(window, cx);
+                    cx.stop_propagation();
+                }
+            }));
+        Some(
+            div()
+                .px(px(14.0))
+                .pb(px(8.0))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .h(px(30.0))
+                        .pl(px(10.0))
+                        .pr(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(theme.overlay)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .line_height(sp(16.0))
+                        .child(icon("icons/ant/reply.svg", 12.0, theme.text_secondary))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_secondary)
+                                .child(tr!("group.replying_to", name = reply.name)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.text_tertiary)
+                                .child(reply.excerpt.clone()),
+                        )
+                        .child(cancel),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Where a task's model picker sits, a group's composer says whether its
@@ -1720,7 +1924,9 @@ impl Raku {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let group = self.selected_session().filter(|session| session.is_group())?;
+        let group = self
+            .selected_session()
+            .filter(|session| session.is_group())?;
         let group_id = group.id;
         let theme = Theme::current(cx);
         let handle = self.menu_handle("group-members-menu", cx);
@@ -1795,6 +2001,7 @@ impl Raku {
     /// Forget a deleted group's round and close any open edit dialog for it.
     pub(super) fn forget_group(&mut self, group_id: Uuid) {
         self.group_chat.rounds.remove(&group_id);
+        self.group_chat.reply_targets.remove(&group_id);
         if self
             .group_chat
             .dialog
@@ -1950,7 +2157,8 @@ mod tests {
         let mut group = AgentSession::new(Uuid::new_v4(), ProviderKind::Pi);
         let turn = group.begin_turn("What do you think?");
         for name in ["architect", "reviewer", "pi"] {
-            let mut reply = Message::new_for_turn(MessageRole::Assistant, format!("{name} says"), turn);
+            let mut reply =
+                Message::new_for_turn(MessageRole::Assistant, format!("{name} says"), turn);
             reply.speaker = Some(MessageSpeaker::member(Uuid::new_v4(), name));
             group.messages.push(reply);
         }
@@ -2003,7 +2211,10 @@ mod tests {
     fn a_round_stopped_before_its_baseline_settles_after_it() {
         let mut stopped = round(GroupReplyOrder::InTurn, &[]);
         stopped.stopped = true;
-        assert!(!stopped.is_done(), "the ending snapshot must not race the baseline");
+        assert!(
+            !stopped.is_done(),
+            "the ending snapshot must not race the baseline"
+        );
         stopped.baseline_pending = false;
         assert!(stopped.is_done());
     }
@@ -2045,7 +2256,12 @@ mod tests {
             .collect();
         assert_eq!(
             summary,
-            vec![(ids.1, false), (ids.2, false), (ids.3, false), (ids.0, true)]
+            vec![
+                (ids.1, false),
+                (ids.2, false),
+                (ids.3, false),
+                (ids.0, true)
+            ]
         );
     }
 
@@ -2068,9 +2284,14 @@ mod tests {
         assert!(member_ro.writer);
         assert!(session_ro.group_member.as_ref().unwrap().read_only);
 
-        let (member_rw, session_rw) =
-            new_member_session(Uuid::new_v4(), Uuid::new_v4(), RuntimeMode::Ask, false, agent)
-                .unwrap();
+        let (member_rw, session_rw) = new_member_session(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            RuntimeMode::Ask,
+            false,
+            agent,
+        )
+        .unwrap();
         assert!(member_rw.writer);
         assert!(!session_rw.group_member.as_ref().unwrap().read_only);
     }
@@ -2091,7 +2312,10 @@ mod tests {
             instructions_updated: false,
         };
         let mut reply = Message::new_for_turn(MessageRole::Assistant, "Looks good", turn);
-        reply.speaker = Some(MessageSpeaker::member(architect.session_id, architect.name()));
+        reply.speaker = Some(MessageSpeaker::member(
+            architect.session_id,
+            architect.name(),
+        ));
         group.messages.push(reply);
         group.finish_active_turn(TurnStatus::Completed);
         group
@@ -2109,7 +2333,10 @@ mod tests {
             .iter()
             .filter(|row| matches!(row, TranscriptRowKind::Message(_)))
             .count();
-        assert_eq!(shown, 4, "prompt, reply, left notice, and joined notice all stay visible");
+        assert_eq!(
+            shown, 4,
+            "prompt, reply, left notice, and joined notice all stay visible"
+        );
     }
 
     #[test]

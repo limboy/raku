@@ -2057,6 +2057,7 @@ impl Raku {
                 display_content,
                 attachments,
                 tokens,
+                reply_to: None,
             },
             cx,
         );
@@ -2089,6 +2090,7 @@ impl Raku {
                 display_content: message.display_content.clone(),
                 attachments: message.attachments.clone(),
                 tokens: message.tokens.clone(),
+                reply_to: message.reply_to.clone(),
             });
         let Some(submission) = submission else {
             self.show_toast(tr!("session.message_unavailable"));
@@ -3298,6 +3300,18 @@ impl Raku {
                 submission.attachments.clone(),
                 submission.tokens.clone(),
             );
+            // A reply to a member that has since left is sent as an ordinary
+            // message, so it must not claim to answer that member.
+            let reply_to = submission.reply_to.clone().filter(|reply| {
+                session
+                    .group_chat
+                    .as_ref()
+                    .and_then(|spec| spec.member(reply.member_session_id))
+                    .is_some_and(|member| !member.removed)
+            });
+            if let Some(message) = session.messages.last_mut() {
+                message.reply_to = reply_to;
+            }
             if let Some(turn) = session.turns.last_mut() {
                 turn.model = turn_model;
                 turn.reasoning_effort = turn_effort;

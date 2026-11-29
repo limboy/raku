@@ -321,9 +321,8 @@ pub(super) fn render_message_footer(
         .child(format_message_time(footer_time));
     // Group rounds pass no copy content: each member reply carries its own
     // copy control, so a copy-everything action would only duplicate them.
-    let leads_with_button = copy_content.is_some()
-        || retry_action.is_some()
-        || assistant_message_action.is_some();
+    let leads_with_button =
+        copy_content.is_some() || retry_action.is_some() || assistant_message_action.is_some();
     let copy_button = copy_content.map(|copy_content| {
         let key_copy_content = copy_content.clone();
         let key_copy_raku = copy_raku.clone();
@@ -607,6 +606,9 @@ pub(super) struct MessageRender<'a> {
     /// Copied feedback and focus for the reply's own copy control.
     pub(super) speaker_copied: bool,
     pub(super) speaker_copy_focus: Option<FocusHandle>,
+    /// Focus for the reply's Reply control; `None` when it can't be answered
+    /// (its member left, or it is not a group reply).
+    pub(super) speaker_reply_focus: Option<FocusHandle>,
 }
 
 /// Who wrote a group member's reply: the name shown under it, and the
@@ -628,6 +630,55 @@ pub(super) struct SpeakerCopy {
     pub(super) copied: bool,
     pub(super) focus: FocusHandle,
     pub(super) raku: gpui::WeakEntity<Raku>,
+    /// Focus for a Reply control beside the copy control, when the reply
+    /// can be answered.
+    pub(super) reply_focus: Option<FocusHandle>,
+    pub(super) name: SharedString,
+}
+
+/// Answer this reply: the composer's next message goes to its member only.
+fn speaker_reply_button(
+    theme: &Theme,
+    message_id: Uuid,
+    name: SharedString,
+    focus: FocusHandle,
+    raku: gpui::WeakEntity<Raku>,
+) -> impl IntoElement {
+    let key_raku = raku.clone();
+    div()
+        .id(SharedString::from(format!(
+            "reply-speaker-reply-{message_id}"
+        )))
+        .flex_none()
+        .size(px(22.0))
+        .my(px(-3.0))
+        .mx(px(-3.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_default()
+        .track_focus(&focus)
+        .tab_index(0)
+        .focus_visible(|element| element.bg(theme.overlay_strong))
+        .hover(|element| element.bg(theme.overlay_strong))
+        .child(icon("icons/ant/reply.svg", 13.0, theme.text_tertiary))
+        .tooltip(Tooltip::text(tr!("group.reply_to_member", name = name)))
+        .on_click(move |_, window, cx| {
+            let _ = raku.update(cx, |this, cx| {
+                this.reply_to_group_message(message_id, window, cx)
+            });
+        })
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+            {
+                let _ = key_raku.update(cx, |this, cx| {
+                    this.reply_to_group_message(message_id, window, cx)
+                });
+                cx.stop_propagation();
+            }
+        })
 }
 
 fn speaker_copy_button(theme: &Theme, copy: SpeakerCopy) -> impl IntoElement {
@@ -637,6 +688,7 @@ fn speaker_copy_button(theme: &Theme, copy: SpeakerCopy) -> impl IntoElement {
         copied,
         focus,
         raku,
+        ..
     } = copy;
     let copy_now = {
         let raku = raku.clone();
@@ -648,7 +700,9 @@ fn speaker_copy_button(theme: &Theme, copy: SpeakerCopy) -> impl IntoElement {
     let key_copy = copy_now.clone();
     let color = theme.text_tertiary;
     div()
-        .id(SharedString::from(format!("copy-speaker-reply-{message_id}")))
+        .id(SharedString::from(format!(
+            "copy-speaker-reply-{message_id}"
+        )))
         .flex_none()
         // The hit area extends past the 12px glyph; negative margins keep
         // the byline's height and line the glyph up with the reply's edge.
@@ -690,6 +744,35 @@ fn speaker_copy_button(theme: &Theme, copy: SpeakerCopy) -> impl IntoElement {
         })
 }
 
+/// The member reply a sent group message answers, as a quiet line above
+/// its bubble: the reply glyph, the member's name, and the excerpt.
+fn render_sent_reply_reference(
+    theme: &Theme,
+    reply: &crate::model::MessageReply,
+) -> impl IntoElement {
+    div()
+        .max_w(px(540.0))
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(4.0))
+        .text_size(px(12.0))
+        .line_height(px(16.0))
+        .text_color(theme.text_tertiary)
+        .child(icon("icons/ant/reply.svg", 11.0, theme.text_tertiary))
+        .child(
+            div()
+                .flex_none()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .child(reply.name.clone()),
+        )
+        .when(!reply.excerpt.is_empty(), |line| {
+            line.child(div().min_w_0().truncate().child(reply.excerpt.clone()))
+        })
+}
+
 /// A group member's reply: a monogram tile in a left gutter, its top level
 /// with the first line's glyphs, and beside it `content` followed by a quiet
 /// byline — an optional copy control, the member's name, and its provider
@@ -716,7 +799,18 @@ pub(super) fn speaker_layout(
         .text_size(px(12.0))
         .line_height(px(16.0))
         .when_some(copy, |byline, copy| {
-            byline.child(speaker_copy_button(theme, copy))
+            let reply = copy.reply_focus.clone().map(|focus| {
+                speaker_reply_button(
+                    theme,
+                    copy.message_id,
+                    copy.name.clone(),
+                    focus,
+                    copy.raku.clone(),
+                )
+            });
+            byline
+                .child(speaker_copy_button(theme, copy))
+                .children(reply)
         })
         .child(
             div()
@@ -1268,6 +1362,7 @@ pub(super) fn render_message(
         speaker,
         speaker_copied,
         speaker_copy_focus,
+        speaker_reply_focus,
     } = params;
 
     let content = message.visible_content().to_owned();
@@ -1291,6 +1386,9 @@ pub(super) fn render_message(
                 .items_end()
                 .gap(px(3.0))
                 .group(group_name.clone());
+            if let Some(reply) = message.reply_to.as_ref() {
+                column = column.child(render_sent_reply_reference(theme, reply));
+            }
             if let Some(attachments) = render_sent_message_attachments(
                 message_id,
                 &message.attachments,
@@ -1629,6 +1727,8 @@ pub(super) fn render_message(
                                 copied: speaker_copied,
                                 focus,
                                 raku: raku.clone(),
+                                reply_focus: speaker_reply_focus.clone(),
+                                name: speaker.name.clone(),
                             });
                         speaker_layout(
                             theme,

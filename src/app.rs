@@ -71,12 +71,11 @@ use crate::ui::{
 use crate::{
     CancelTaskSwitch, CancelTurn, CloseFind, CloseWindow, ConfirmTaskSwitch, CopySelection,
     FindNext, FindPrevious, FocusComposer, NavigateBack, NavigateForward, NewGroupChat, NewProject,
-    NewSession,
-    OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings, ReplaceAllMatches, SaveFile,
-    SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward, ToggleCommandPalette,
-    ToggleFindCaseSensitive, ToggleFindRegex, ToggleFindWholeWord, ToggleFpsCounter,
-    ToggleModelPicker, TogglePlanMode, ToggleProjectPicker, ToggleRightPanel, ToggleSidebar,
-    ToggleUsagePanel,
+    NewSession, OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings, ReplaceAllMatches,
+    SaveFile, SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward,
+    ToggleCommandPalette, ToggleFindCaseSensitive, ToggleFindRegex, ToggleFindWholeWord,
+    ToggleFpsCounter, ToggleModelPicker, TogglePlanMode, ToggleProjectPicker, ToggleRightPanel,
+    ToggleSidebar, ToggleUsagePanel,
 };
 
 #[cfg(target_os = "macos")]
@@ -307,6 +306,8 @@ struct ComposerSubmission {
     display_content: Option<String>,
     attachments: Vec<MessageAttachment>,
     tokens: Vec<crate::composer_complete::PromptToken>,
+    /// The group member reply this message answers.
+    reply_to: Option<crate::model::MessageReply>,
 }
 
 impl ComposerSubmission {
@@ -316,12 +317,14 @@ impl ComposerSubmission {
             display_content: None,
             attachments: Vec::new(),
             tokens: Vec::new(),
+            reply_to: None,
         }
     }
 
     fn into_queued_message(self) -> QueuedMessage {
         QueuedMessage::with_presentation(self.prompt, self.display_content, self.attachments)
             .with_tokens(self.tokens)
+            .with_reply_to(self.reply_to)
     }
 
     fn from_queued_message(message: QueuedMessage) -> Self {
@@ -330,6 +333,7 @@ impl ComposerSubmission {
             display_content: message.display_content,
             attachments: message.attachments,
             tokens: message.tokens,
+            reply_to: message.reply_to,
         }
     }
 
@@ -1807,6 +1811,7 @@ mod drafts;
 mod file_search;
 mod follow_up;
 mod goal_dialog;
+mod group_chat;
 mod image_preview;
 mod project_picker;
 mod quit;
@@ -1817,7 +1822,6 @@ mod routines;
 mod runtime;
 mod save_status;
 mod session_export;
-mod group_chat;
 mod session_links;
 mod sessions;
 mod settings;
@@ -1845,9 +1849,9 @@ pub use commit_dialog::init as init_commit_dialog_keys;
 use components::*;
 pub use composer_history::init as init_composer_history;
 pub use goal_dialog::init as init_goal_dialog_keys;
+pub use group_chat::dialog::init as init_group_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
 use project_picker::ProjectPickerSite;
-pub use group_chat::dialog::init as init_group_dialog_keys;
 pub use routine_dialog::init as init_routine_dialog_keys;
 pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;

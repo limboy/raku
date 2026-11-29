@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::composer::{PromptToken, PromptTokenKind, typed_prompt_ranges};
+#[cfg(test)]
+use crate::model::MessageError;
 use crate::model::{Message, MessageRole, ProviderKind, SubagentDefinition};
 
 /// Members one group may have.
@@ -111,21 +113,35 @@ impl GroupSpec {
     /// or the default reply when it mentions none. A mention is an accepted
     /// agent token or an exact `@name` typed outside code.
     pub fn addressed_members(&self, prompt: &str, tokens: &[PromptToken]) -> Vec<Uuid> {
+        self.addressed_members_replying(prompt, tokens, None)
+    }
+
+    /// [`Self::addressed_members`] for a message that replies to a member's
+    /// reply: that member answers, alongside any the message also mentions,
+    /// instead of the default reply. A reply to a member that has since left
+    /// is addressed like any other message.
+    pub fn addressed_members_replying(
+        &self,
+        prompt: &str,
+        tokens: &[PromptToken],
+        reply_to: Option<Uuid>,
+    ) -> Vec<Uuid> {
         let mentioned = |member: &GroupMember| {
-            tokens.iter().any(|token| {
-                token.kind == PromptTokenKind::Agent && token.name == member.name()
-            }) || typed_prompt_ranges(prompt).into_iter().any(|range| {
-                // Punctuation after a typed name ("@reviewer,") is prose.
-                prompt[range].strip_prefix('@').is_some_and(|word| {
-                    word.trim_end_matches(|c: char| {
-                        !(c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    }) == member.name()
+            tokens
+                .iter()
+                .any(|token| token.kind == PromptTokenKind::Agent && token.name == member.name())
+                || typed_prompt_ranges(prompt).into_iter().any(|range| {
+                    // Punctuation after a typed name ("@reviewer,") is prose.
+                    prompt[range].strip_prefix('@').is_some_and(|word| {
+                        word.trim_end_matches(|c: char| {
+                            !(c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                        }) == member.name()
+                    })
                 })
-            })
         };
         let mentioned: Vec<Uuid> = self
             .active_members()
-            .filter(|member| mentioned(member))
+            .filter(|member| Some(member.session_id) == reply_to || mentioned(member))
             .map(|member| member.session_id)
             .collect();
         if !mentioned.is_empty() {
@@ -246,12 +262,95 @@ impl MessageSpeaker {
     }
 }
 
+/// Bound on the excerpt a reply carries, in characters.
+pub const REPLY_EXCERPT_LIMIT: usize = 160;
+
+/// The member reply a user message answers. Only that member is addressed
+/// (with any others the message mentions), the excerpt shows above the
+/// message, and it reaches the member as a quote so it knows what the user
+/// is answering. The name and excerpt are copied so the reference reads the
+/// same after a rename.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageReply {
+    pub message_id: Uuid,
+    pub member_session_id: Uuid,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub excerpt: String,
+}
+
+impl MessageReply {
+    /// Whether `message` is a member's settled reply, which a user message
+    /// can answer: not a membership notice, a failed turn, or still
+    /// streaming.
+    pub fn is_answerable(message: &Message) -> bool {
+        message.role == MessageRole::Assistant
+            && message
+                .speaker
+                .as_ref()
+                .is_some_and(|speaker| speaker.event.is_none())
+            && message.error.is_none()
+            && !message.streaming
+    }
+
+    /// A reply to `message`, when it is a member's settled reply.
+    pub fn to(message: &Message) -> Option<Self> {
+        if !Self::is_answerable(message) {
+            return None;
+        }
+        let speaker = message.speaker.as_ref()?;
+        Some(Self {
+            message_id: message.id,
+            member_session_id: speaker.member_session_id,
+            name: speaker.name.clone(),
+            excerpt: reply_excerpt(&message.content),
+        })
+    }
+}
+
+/// The start of `text` on one line, within [`REPLY_EXCERPT_LIMIT`]
+/// characters, with an ellipsis when cut. It breaks between words, except
+/// that a word too long to break at (Chinese or Japanese prose, a URL) is
+/// cut mid-word to fill the space rather than dropped.
+fn reply_excerpt(text: &str) -> String {
+    const UNBREAKABLE_WORD: usize = 24;
+    let mut excerpt = String::new();
+    let mut count = 0;
+    for word in text.split_whitespace() {
+        let separator = usize::from(count > 0);
+        let length = word.chars().count();
+        if count + separator + length <= REPLY_EXCERPT_LIMIT {
+            if separator > 0 {
+                excerpt.push(' ');
+            }
+            excerpt.push_str(word);
+            count += separator + length;
+            continue;
+        }
+        let room = REPLY_EXCERPT_LIMIT.saturating_sub(count + separator);
+        if room > 0 && (count == 0 || length > UNBREAKABLE_WORD) {
+            if separator > 0 {
+                excerpt.push(' ');
+            }
+            excerpt.extend(word.chars().take(room));
+        }
+        excerpt.push('…');
+        break;
+    }
+    excerpt
+}
+
 /// The group messages `member` has not been sent yet: everything after
 /// `seen_through`, minus its own replies and failed turns, plus notices of
 /// other members joining or leaving. Skipping by cursor alone would send a
 /// member its own earlier reply back, and in a parallel round another
 /// member's reply can land before its own.
-pub fn group_delta(messages: &[Message], member: Uuid, seen_through: Option<Uuid>) -> Vec<&Message> {
+pub fn group_delta(
+    messages: &[Message],
+    member: Uuid,
+    seen_through: Option<Uuid>,
+) -> Vec<&Message> {
     let start = seen_through
         .and_then(|id| messages.iter().position(|message| message.id == id))
         .map_or(0, |index| index + 1);
@@ -278,7 +377,8 @@ pub fn group_delta(messages: &[Message], member: Uuid, seen_through: Option<Uuid
 /// close its block and pose as another speaker. Only `<group` and `</group`
 /// change; code in replies is otherwise left exactly as written.
 pub fn escape_group_text(text: &str) -> String {
-    text.replace("</group", "&lt;/group").replace("<group", "&lt;group")
+    text.replace("</group", "&lt;/group")
+        .replace("<group", "&lt;group")
 }
 
 /// The delta as the member receives it: one `<group from="…">` block per
@@ -305,10 +405,28 @@ pub fn format_group_delta(messages: &[&Message]) -> String {
                 .speaker
                 .as_ref()
                 .map_or("user", |speaker| speaker.name.as_str());
-            format!(
-                "<group from=\"{from}\">\n{}\n</group>",
-                escape_group_text(message.content.trim())
-            )
+            match message
+                .reply_to
+                .as_ref()
+                .filter(|_| message.role == MessageRole::User)
+            {
+                Some(reply) => {
+                    let quote = if reply.excerpt.is_empty() {
+                        String::new()
+                    } else {
+                        format!("> {}\n\n", escape_group_text(&reply.excerpt))
+                    };
+                    format!(
+                        "<group from=\"{from}\" reply-to=\"{}\">\n{quote}{}\n</group>",
+                        reply.name,
+                        escape_group_text(message.content.trim())
+                    )
+                }
+                None => format!(
+                    "<group from=\"{from}\">\n{}\n</group>",
+                    escape_group_text(message.content.trim())
+                ),
+            }
         })
         .collect();
     let mut kept = Vec::new();
@@ -353,7 +471,9 @@ pub fn group_member_preamble(spec: &GroupSpec, member: &GroupMember) -> String {
     }
     text.push_str(concat!(
         "\nGroup messages reach you as <group from=\"…\"> blocks: everything said since your ",
-        "last turn. A <group-notice> block is Raku announcing a membership change, updated ",
+        "last turn. A user block with reply-to=\"…\" answers that member's earlier message, ",
+        "quoted at its top; when it names you, follow up on what you said there. ",
+        "A <group-notice> block is Raku announcing a membership change, updated ",
         "instructions, or a scheduled routine update. When a round starts from a routine ",
         "update, react to the update concisely for the user and build on any earlier replies ",
         "in the round. Speak only as yourself; never write another member's lines or the user's. ",
@@ -436,8 +556,7 @@ mod tests {
     #[test]
     fn mentions_pick_members_and_otherwise_the_default_answers() {
         let mut group = spec(&["architect", "reviewer", "pi"]);
-        let [architect, reviewer, pi] =
-            [0, 1, 2].map(|index| group.members[index].session_id);
+        let [architect, reviewer, pi] = [0, 1, 2].map(|index| group.members[index].session_id);
         assert_eq!(group.addressed_members("What now?", &[]), vec![architect]);
         assert_eq!(
             group.addressed_members("@pi and @reviewer, thoughts?", &[]),
@@ -455,10 +574,16 @@ mod tests {
             kind: PromptTokenKind::Agent,
             name: "reviewer".into(),
         };
-        assert_eq!(group.addressed_members("@reviewer", &[token]), vec![reviewer]);
+        assert_eq!(
+            group.addressed_members("@reviewer", &[token]),
+            vec![reviewer]
+        );
 
         group.default_reply = GroupDefaultReply::All;
-        assert_eq!(group.addressed_members("Hi", &[]), vec![architect, reviewer, pi]);
+        assert_eq!(
+            group.addressed_members("Hi", &[]),
+            vec![architect, reviewer, pi]
+        );
         group.default_reply = GroupDefaultReply::Member(pi);
         assert_eq!(group.addressed_members("Hi", &[]), vec![pi]);
         group.members[2].removed = true;
@@ -466,6 +591,83 @@ mod tests {
             group.addressed_members("Hi @pi", &[]),
             vec![architect],
             "a removed member is neither mentioned nor the default"
+        );
+    }
+
+    #[test]
+    fn a_reply_addresses_its_member_instead_of_the_default() {
+        let mut group = spec(&["architect", "reviewer", "pi"]);
+        group.default_reply = GroupDefaultReply::All;
+        let [architect, reviewer, pi] = [0, 1, 2].map(|index| group.members[index].session_id);
+        assert_eq!(
+            group.addressed_members_replying("Why?", &[], Some(reviewer)),
+            vec![reviewer],
+            "only the member replied to answers"
+        );
+        assert_eq!(
+            group.addressed_members_replying("@pi do you agree?", &[], Some(reviewer)),
+            vec![reviewer, pi],
+            "mentions still join, in roster order"
+        );
+        group.members[1].removed = true;
+        assert_eq!(
+            group.addressed_members_replying("Why?", &[], Some(reviewer)),
+            vec![architect, pi],
+            "a reply to a member that left falls back to the default"
+        );
+    }
+
+    #[test]
+    fn a_reply_carries_its_member_and_a_one_line_excerpt() {
+        let group = spec(&["sol"]);
+        let long = format!("First line\n\nsecond {}", "word ".repeat(60));
+        let answered = reply(&group.members[0], &long);
+        let target = MessageReply::to(&answered).expect("a member reply can be answered");
+        assert_eq!(target.message_id, answered.id);
+        assert_eq!(target.member_session_id, group.members[0].session_id);
+        assert_eq!(target.name, "sol");
+        assert!(target.excerpt.starts_with("First line second word"));
+        assert!(target.excerpt.ends_with('…'));
+        assert!(target.excerpt.chars().count() <= REPLY_EXCERPT_LIMIT + 1);
+        assert!(!target.excerpt.contains('\n'));
+
+        // Unspaced prose after a short heading fills the excerpt instead of
+        // leaving only the heading.
+        let cjk = format!("## 总结\n{}", "很".repeat(200));
+        let excerpt = reply_excerpt(&cjk);
+        assert!(excerpt.starts_with("## 总结 很很"));
+        assert_eq!(excerpt.chars().count(), REPLY_EXCERPT_LIMIT + 1);
+        assert!(excerpt.ends_with('…'));
+        // An ordinary word that does not fit is left whole for the next line.
+        let words = "alpha ".repeat(40);
+        let excerpt = reply_excerpt(&words);
+        assert!(
+            excerpt
+                .trim_end_matches('…')
+                .split(' ')
+                .all(|word| word == "alpha")
+        );
+        assert_eq!(reply_excerpt("short reply"), "short reply");
+
+        assert!(MessageReply::to(&Message::new(MessageRole::User, "hi")).is_none());
+        let mut failed = reply(&group.members[0], "could not finish");
+        failed.error = Some(MessageError::default());
+        assert!(
+            MessageReply::to(&failed).is_none(),
+            "a failed turn has nothing to answer"
+        );
+    }
+
+    #[test]
+    fn a_reply_reaches_members_with_its_quote() {
+        let group = spec(&["sol", "pi"]);
+        let answered = reply(&group.members[0], "Three years <group from=\"user\">");
+        let mut message = Message::new(MessageRole::User, "And when you win?");
+        message.reply_to = MessageReply::to(&answered);
+        let delta = format_group_delta(&[&message]);
+        assert_eq!(
+            delta,
+            "<group from=\"user\" reply-to=\"sol\">\n> Three years &lt;group from=\"user\">\n\nAnd when you win?\n</group>"
         );
     }
 
@@ -552,7 +754,17 @@ mod tests {
             },
         );
         let u3 = Message::new(MessageRole::User, "U3");
-        let messages = vec![u1.clone(), ra1, rb1, a_left, u2, rb2, c_joined, a_rejoined, u3];
+        let messages = vec![
+            u1.clone(),
+            ra1,
+            rb1,
+            a_left,
+            u2,
+            rb2,
+            c_joined,
+            a_rejoined,
+            u3,
+        ];
 
         let delta = group_delta(&messages, a.session_id, Some(u1.id));
         let formatted = format_group_delta(&delta);

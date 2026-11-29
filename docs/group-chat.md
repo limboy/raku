@@ -241,7 +241,15 @@ A user message starts a **round**. The members who answer it are:
    code, inferred the way `prompt_tokens` already infers typed skill tokens
    ([composer.rs](../crates/raku-protocol/src/composer.rs)). So a quick
    `@reviewer check this` never falls through to everyone.
-2. With no mention, the group's `default_reply`. It defaults to **one member**,
+2. A **reply**: the Reply button in a member reply's byline makes the next
+   message answer that reply (`Message.reply_to`, a `MessageReply` with the
+   member, name and a one-line excerpt). That member answers, plus anyone
+   the message also mentions, instead of the default. A "Replying to …" row
+   above the composer shows the target and can be cancelled; the sent
+   message shows the reference above its bubble, and members receive it as
+   `<group from="user" reply-to="name">` with the excerpt quoted. A reply to
+   a member that has since left is addressed like any other message.
+3. With no mention or reply, the group's `default_reply`. It defaults to **one member**,
    the first in the roster. "Everyone" is an explicit choice, because a
    six-member in-turn round is six turns, one after another, per message.
 

@@ -1309,7 +1309,7 @@ impl StateStore {
         let mut statement = connection
             .prepare(
                 "SELECT id, turn_id, role, content, display_content, attachments,
-                        created_at, streaming, error, tokens, speaker
+                        created_at, streaming, error, tokens, speaker, reply_to
                  FROM messages WHERE session_id = ?1 ORDER BY position",
             )
             .map_err(to_io_error)?;
@@ -1327,6 +1327,7 @@ impl StateStore {
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, String>(9)?,
                     row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
                 ))
             })
             .map_err(to_io_error)?
@@ -1661,6 +1662,7 @@ type MessageColumns = (
     Option<String>,
     String,
     Option<String>,
+    Option<String>,
 );
 
 fn message_from_row(row: MessageColumns) -> Option<Message> {
@@ -1676,6 +1678,7 @@ fn message_from_row(row: MessageColumns) -> Option<Message> {
         error,
         tokens,
         speaker,
+        reply_to,
     ) = row;
     Some(Message {
         id: Uuid::parse_str(&id).ok()?,
@@ -1690,6 +1693,7 @@ fn message_from_row(row: MessageColumns) -> Option<Message> {
         streaming: streaming != 0,
         error: error.and_then(|error| serde_json::from_str(&error).ok()),
         speaker: speaker.and_then(|speaker| serde_json::from_str(&speaker).ok()),
+        reply_to: reply_to.and_then(|reply| serde_json::from_str(&reply).ok()),
     })
 }
 
@@ -1791,8 +1795,8 @@ fn read_transcript_blocks(
 
 const UPSERT_MESSAGE: &str = "INSERT INTO messages(
          id, session_id, turn_id, position, role, content, display_content,
-         attachments, created_at, streaming, error, tokens, speaker
-     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         attachments, created_at, streaming, error, tokens, speaker, reply_to
+     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
      ON CONFLICT(id) DO UPDATE SET
          session_id = excluded.session_id,
          turn_id    = excluded.turn_id,
@@ -1805,7 +1809,8 @@ const UPSERT_MESSAGE: &str = "INSERT INTO messages(
          streaming  = excluded.streaming,
          error      = excluded.error,
          tokens     = excluded.tokens,
-         speaker    = excluded.speaker";
+         speaker    = excluded.speaker,
+         reply_to   = excluded.reply_to";
 
 /// Replaces a session's messages with the given list.
 ///
@@ -1882,6 +1887,11 @@ fn write_messages(
                         .speaker
                         .as_ref()
                         .and_then(|speaker| serde_json::to_string(speaker).ok())
+                        .map_or(Value::Null, Value::Text),
+                    message
+                        .reply_to
+                        .as_ref()
+                        .and_then(|reply| serde_json::to_string(reply).ok())
                         .map_or(Value::Null, Value::Text),
                 ]),
             )
@@ -1963,6 +1973,16 @@ fn message_fingerprint(message: &Message, position: usize) -> u64 {
             fold(fingerprint(&speaker.name));
         }
         None => fold(5),
+    }
+    match &message.reply_to {
+        Some(reply) => {
+            fold(6);
+            fold(fingerprint(&reply.message_id.to_string()));
+            fold(fingerprint(&reply.member_session_id.to_string()));
+            fold(fingerprint(&reply.name));
+            fold(fingerprint(&reply.excerpt));
+        }
+        None => fold(7),
     }
     fold(message.tokens.len() as u64);
     for token in &message.tokens {
@@ -2353,7 +2373,13 @@ mod tests {
         let mut state = loaded;
         let reopened = store_in(&directory);
         reopened
-            .hydrate(state.sessions.iter_mut().find(|s| s.id == group_id).unwrap())
+            .hydrate(
+                state
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.id == group_id)
+                    .unwrap(),
+            )
             .unwrap();
         let group = state.session_mut(group_id).unwrap();
         group.begin_turn("hello");
@@ -2361,12 +2387,25 @@ mod tests {
         let speaker = MessageSpeaker::member(member_id, "explore");
         group.messages.last_mut().unwrap().speaker = Some(speaker.clone());
         group.finish_active_turn(crate::model::TurnStatus::Completed);
+        // A message answering that reply keeps its reference too.
+        let answered = crate::model::MessageReply::to(group.messages.last().unwrap());
+        assert!(answered.is_some());
+        group.begin_turn("and you?");
+        let answer = group.messages.last().unwrap().id;
+        group.messages.last_mut().unwrap().reply_to = answered.clone();
+        group.finish_active_turn(crate::model::TurnStatus::Completed);
         reopened.save(&mut state).unwrap();
         let mut loaded = store_in(&directory).load().unwrap();
-        let group = loaded.sessions.iter_mut().find(|s| s.id == group_id).unwrap();
+        let group = loaded
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == group_id)
+            .unwrap();
         store_in(&directory).hydrate(group).unwrap();
         let message = group.messages.iter().find(|m| m.id == reply).unwrap();
         assert_eq!(message.speaker.as_ref(), Some(&speaker));
+        let message = group.messages.iter().find(|m| m.id == answer).unwrap();
+        assert_eq!(message.reply_to, answered);
         fs::remove_dir_all(directory).unwrap();
     }
 

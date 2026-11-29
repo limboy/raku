@@ -1660,6 +1660,20 @@ impl Raku {
                                     cx,
                                 )
                             }),
+                            speaker_reply_focus: crate::model::MessageReply::is_answerable(
+                                &message,
+                            )
+                            .then_some(message.speaker.as_ref())
+                            .flatten()
+                            .filter(|speaker| {
+                                self.group_member_can_be_answered(speaker.member_session_id)
+                            })
+                            .map(|_| {
+                                self.transcript_control_focus(
+                                    format!("speaker-reply-answer-{}", message.id),
+                                    cx,
+                                )
+                            }),
                         },
                         window,
                         cx,
@@ -2310,9 +2324,10 @@ impl Raku {
                             .child(
                                 div()
                                     .text_color(theme.text_tertiary)
-                                    .font_features(gpui::FontFeatures(std::sync::Arc::new(
-                                        vec![("tnum".into(), 1)],
-                                    )))
+                                    .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
+                                        "tnum".into(),
+                                        1,
+                                    )])))
                                     .child(SharedString::from(format_working_elapsed(elapsed))),
                             ),
                     );

@@ -790,6 +790,7 @@ impl Raku {
                 display_content: Some(prompt),
                 attachments: Vec::new(),
                 tokens,
+                reply_to: None,
             }
         } else {
             ComposerSubmission {

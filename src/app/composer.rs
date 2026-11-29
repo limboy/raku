@@ -1,9 +1,9 @@
 use super::composer_history::{HistoryNext, HistoryPrevious};
 use super::*;
 
+use crate::ui::ActivationExt as _;
 use anyhow::Context as _;
 use base64::Engine as _;
-use crate::ui::ActivationExt as _;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ComposerSubmitAction {
@@ -2016,11 +2016,13 @@ impl Raku {
         let display_content = (!attachments.is_empty()).then(|| prompt.trim().to_owned());
         self.composer_attachments.clear();
         self.discard_current_composer_draft(cx);
+        let reply_to = self.take_group_reply_target();
         Some(ComposerSubmission {
             prompt: submission,
             display_content,
             attachments,
             tokens,
+            reply_to,
         })
     }
 
@@ -2196,6 +2198,7 @@ impl Raku {
             .into_iter()
             .map(ComposerAttachment::from)
             .collect();
+        self.restore_group_reply_target(submission.reply_to);
         let content = submission.display_content.unwrap_or(submission.prompt);
         self.composer.update(cx, |input, cx| {
             input.set_content_with_atoms(content, submission.tokens, cx)
@@ -2663,6 +2666,21 @@ impl Raku {
                     .hover(|element| element.bg(theme.overlay))
                     .tooltip(Tooltip::text(tr!("composer.edit_in_composer")))
                     .child(icon("icons/queue.svg", 12.0, theme.text_tertiary))
+                    // A queued group reply names the one member it goes to.
+                    .when_some(message.reply_to.as_ref(), |row, reply| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(sp(SMALL_UI_FONT_SIZE))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_secondary)
+                                .child(icon("icons/ant/reply.svg", 11.0, theme.text_tertiary))
+                                .child(SharedString::from(reply.name.clone())),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -2876,6 +2894,7 @@ impl Raku {
                             total = total
                         ))
                 }))
+                .children(group.then(|| self.render_group_reply_target(cx)).flatten())
                 .when(!self.composer_attachments.is_empty(), |card| {
                     card.child(self.render_composer_attachments(cx))
                 })

@@ -884,6 +884,12 @@ impl Raku {
             window.focus(&focus, cx);
             return;
         }
+        // Escape first backs out of a staged group reply, the newest
+        // transient state on screen, so it never arms a stop the user did
+        // not mean.
+        if self.cancel_selected_group_reply(window, cx) {
+            return;
+        }
         let Some(target) = self.selected_escape_stop_target() else {
             self.cancel_turn(cx);
             return;
@@ -1072,7 +1078,8 @@ impl Raku {
         cx: &mut Context<Self>,
     ) {
         // A group's models belong to its members.
-        if self.settings_page.is_some() || self.selected_session().is_some_and(AgentSession::is_group)
+        if self.settings_page.is_some()
+            || self.selected_session().is_some_and(AgentSession::is_group)
         {
             return;
         }

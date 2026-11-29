@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use crate::group::{
-    GroupDefaultReply, GroupMember, GroupMemberOrigin, GroupMembershipEvent, GroupReplyOrder, GroupSpec,
-    MessageSpeaker,
+    GroupDefaultReply, GroupMember, GroupMemberOrigin, GroupMembershipEvent, GroupReplyOrder,
+    GroupSpec, MessageReply, MessageSpeaker,
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -510,6 +510,9 @@ pub struct QueuedMessage {
     /// Accepted completions in the visible text; see [`Message::tokens`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<crate::composer::PromptToken>,
+    /// The group member reply it answers; see [`Message::reply_to`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MessageReply>,
     pub created_at: u64,
 }
 
@@ -521,12 +524,18 @@ impl QueuedMessage {
             display_content: None,
             attachments: Vec::new(),
             tokens: Vec::new(),
+            reply_to: None,
             created_at: unix_time(),
         }
     }
 
     pub fn with_tokens(mut self, tokens: Vec<crate::composer::PromptToken>) -> Self {
         self.tokens = tokens;
+        self
+    }
+
+    pub fn with_reply_to(mut self, reply_to: Option<MessageReply>) -> Self {
+        self.reply_to = reply_to;
         self
     }
 
@@ -2393,6 +2402,9 @@ pub struct Message {
     /// The group member that wrote this reply, in a group chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<MessageSpeaker>,
+    /// The member reply this user message answers, in a group chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MessageReply>,
 }
 
 /// What went wrong behind a failed turn's reply.
@@ -2417,6 +2429,7 @@ impl Message {
             streaming: false,
             error: None,
             speaker: None,
+            reply_to: None,
         }
     }
 

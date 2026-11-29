@@ -210,6 +210,7 @@ impl Raku {
                     display_content: Some(tr!("code_run.queued_output")),
                     attachments: Vec::new(),
                     tokens: Vec::new(),
+                    reply_to: None,
                 },
                 cx,
             );

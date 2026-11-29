@@ -91,6 +91,8 @@ export const messages = sqliteTable(
     error: text("error"),
     /** JSON MessageSpeaker for a group member's reply; null otherwise. */
     speaker: text("speaker"),
+    /** JSON MessageReply for a group message answering a member; null otherwise. */
+    replyTo: text("reply_to"),
   },
   (table) => [index("messages_by_session").on(table.sessionId, table.position)],
 );
