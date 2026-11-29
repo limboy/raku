@@ -671,6 +671,9 @@ impl Raku {
                     })
                     .collect();
                 let weak = default_weak.clone();
+                if !items.is_empty() {
+                    items.push(MenuItem::Separator);
+                }
                 items.push(
                     MenuItem::new(tr!("group.default_everyone"), move |_, cx| {
                         let _ = weak.update(cx, |raku, cx| {
