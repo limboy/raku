@@ -591,62 +591,183 @@ pub(super) struct MessageRender<'a> {
     /// handle of its disclosure control.
     pub(super) error_expanded: bool,
     pub(super) error_focus: FocusHandle,
-    /// Provider and model of the group member that wrote this reply.
-    pub(super) speaker_detail: Option<SharedString>,
+    /// The group member that wrote this reply, with its provider and model.
+    pub(super) speaker: Option<SpeakerIdentity>,
+    /// Copied feedback and focus for the reply's own copy control.
+    pub(super) speaker_copied: bool,
+    pub(super) speaker_copy_focus: Option<FocusHandle>,
 }
 
-/// The header above a group member's reply: a monogram and the member's name
-/// (always shown, so identity never rests on colour), then its provider and
-/// model.
-pub(super) fn speaker_header(theme: &Theme, name: &str, detail: Option<SharedString>) -> Div {
-    let monogram: String = name
+/// Who wrote a group member's reply: the name shown under it, and the
+/// provider and model beside the name.
+#[derive(Clone)]
+pub(super) struct SpeakerIdentity {
+    pub(super) name: SharedString,
+    pub(super) detail: Option<SharedString>,
+}
+
+const SPEAKER_AVATAR_SIZE: f32 = 24.0;
+const SPEAKER_GUTTER_GAP: f32 = 10.0;
+const SPEAKER_TEXT_DROP: f32 = 2.0;
+
+/// The copy control at the end of a settled reply's byline.
+pub(super) struct SpeakerCopy {
+    pub(super) message_id: Uuid,
+    pub(super) content: SharedString,
+    pub(super) copied: bool,
+    pub(super) focus: FocusHandle,
+    pub(super) raku: gpui::WeakEntity<Raku>,
+}
+
+/// The copied-feedback key of a reply's own copy control. Distinct from the
+/// message id, which the round's footer uses for copying the whole round.
+pub(super) fn speaker_copy_feedback_id(message_id: Uuid) -> Uuid {
+    Uuid::from_u128(message_id.as_u128() ^ 0x5be4_c0de_5be4_c0de_5be4_c0de_5be4_c0de)
+}
+
+fn speaker_copy_button(theme: &Theme, copy: SpeakerCopy) -> impl IntoElement {
+    let SpeakerCopy {
+        message_id,
+        content,
+        copied,
+        focus,
+        raku,
+    } = copy;
+    let feedback_id = speaker_copy_feedback_id(message_id);
+    let copy_now = {
+        let raku = raku.clone();
+        move |cx: &mut App| {
+            cx.write_to_clipboard(ClipboardItem::new_string(content.to_string()));
+            let _ = raku.update(cx, |this, cx| this.show_message_copied(feedback_id, cx));
+        }
+    };
+    let key_copy = copy_now.clone();
+    let color = theme.text_tertiary;
+    div()
+        .id(SharedString::from(format!("copy-speaker-reply-{message_id}")))
+        .flex_none()
+        // The hit area extends past the 12px glyph; negative margins keep
+        // the byline's height and line the glyph up with the reply's edge.
+        .size(px(22.0))
+        .my(px(-3.0))
+        .ml(px(-5.0))
+        .mr(px(-3.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_default()
+        .track_focus(&focus)
+        .tab_index(0)
+        .focus_visible(|element| element.bg(theme.overlay_strong))
+        .hover(|element| element.bg(theme.overlay_strong))
+        .child(icon(
+            if copied {
+                "icons/check.svg"
+            } else {
+                "icons/copy.svg"
+            },
+            12.0,
+            color,
+        ))
+        .tooltip(Tooltip::text(if copied {
+            tr!("common.copied")
+        } else {
+            tr!("common.copy_message")
+        }))
+        .on_click(move |_, _, cx| copy_now(cx))
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+            {
+                key_copy(cx);
+                cx.stop_propagation();
+            }
+        })
+}
+
+/// A group member's reply: a monogram tile in a left gutter, its top level
+/// with the first line's glyphs, and beside it `content` followed by a quiet
+/// byline — an optional copy control, the member's name, and its provider
+/// and model.
+/// `first_line` is the content's first-line height and text size.
+pub(super) fn speaker_layout(
+    theme: &Theme,
+    speaker: &SpeakerIdentity,
+    first_line: (f32, f32),
+    copy: Option<SpeakerCopy>,
+    content: impl IntoElement,
+) -> Div {
+    let monogram: String = speaker
+        .name
         .chars()
         .next()
         .map(|first| first.to_uppercase().collect())
         .unwrap_or_default();
-    div()
-        .h(px(18.0))
+    let byline = div()
         .flex()
         .items_center()
-        .gap(px(7.0))
+        .gap(px(6.0))
         .min_w_0()
+        .text_size(px(12.0))
+        .line_height(px(16.0))
+        .when_some(copy, |byline, copy| {
+            byline.child(speaker_copy_button(theme, copy))
+        })
         .child(
             div()
                 .flex_none()
-                .size(px(18.0))
-                .rounded_full()
-                .bg(theme.inset)
-                .border_1()
-                .border_color(theme.border)
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .child(speaker.name.clone()),
+        )
+        .when_some(speaker.detail.clone(), |byline, detail| {
+            byline.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_tertiary)
+                    .child(detail),
+            )
+        });
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(SPEAKER_GUTTER_GAP))
+        .child(
+            div()
+                .flex_none()
+                // Line up with the top of the first line's glyphs, which sit
+                // in the middle of its line box.
+                .mt(px(((first_line.0 - first_line.1) / 2.0).max(0.0)))
+                .size(px(SPEAKER_AVATAR_SIZE))
+                .rounded(px(7.0))
+                .bg(theme.overlay_strong)
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.0))
-                .line_height(px(10.0))
+                .text_size(px(11.5))
+                .line_height(px(11.5))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text_secondary)
                 .child(monogram),
         )
         .child(
             div()
-                .flex_none()
-                .text_size(px(13.0))
-                .line_height(px(18.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text)
-                .child(SharedString::from(name.to_owned())),
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                // Text level with the avatar's top reads as riding high;
+                // settling it a few points lower balances the pair.
+                .pt(px(SPEAKER_TEXT_DROP))
+                .child(content)
+                .child(byline),
         )
-        .when_some(detail, |header, detail| {
-            header.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.0))
-                    .line_height(px(18.0))
-                    .text_color(theme.text_tertiary)
-                    .child(detail),
-            )
-        })
 }
 
 /// The one-line chip a pasted text attachment renders as: a document icon and
@@ -1140,7 +1261,9 @@ pub(super) fn render_message(
         raku,
         error_expanded,
         error_focus,
-        speaker_detail,
+        speaker,
+        speaker_copied,
+        speaker_copy_focus,
     } = params;
 
     let content = message.visible_content().to_owned();
@@ -1488,12 +1611,32 @@ pub(super) fn render_message(
                 .py(px(4.0))
                 .gap(px(3.0))
                 .group(group_name.clone())
-                .when_some(message.speaker.as_ref(), |column, speaker| {
-                    column.child(
-                        speaker_header(theme, &speaker.name, speaker_detail.clone()).mb(px(2.0)),
-                    )
-                })
-                .child(body);
+                .child(match speaker.as_ref() {
+                    Some(speaker) => {
+                        let metrics = ctx.metrics();
+                        let copy = speaker_copy_focus
+                            .clone()
+                            .filter(|_| !message.streaming)
+                            .map(|focus| SpeakerCopy {
+                                message_id,
+                                content: SharedString::from(
+                                    super::follow_up::split_follow_up(&content).0.to_owned(),
+                                ),
+                                copied: speaker_copied,
+                                focus,
+                                raku: raku.clone(),
+                            });
+                        speaker_layout(
+                            theme,
+                            speaker,
+                            (metrics.line_height, metrics.text_size),
+                            copy,
+                            body,
+                        )
+                        .into_any_element()
+                    }
+                    None => body,
+                });
             // Turn-backed responses render one footer after every ordered row
             // in the turn. Only legacy/unkeyed assistant messages retain an
             // inline footer because they have no turn boundary to target.

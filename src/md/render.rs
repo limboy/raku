@@ -798,6 +798,11 @@ pub struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    /// Paragraph metrics at this context's scale.
+    pub fn metrics(&self) -> Metrics {
+        self.metrics
+    }
+
     pub fn new(
         row: impl Into<Rc<str>>,
         palette: &'a Palette,

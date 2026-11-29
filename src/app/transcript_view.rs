@@ -1649,10 +1649,19 @@ impl Raku {
                                 format!("message-error-details-{}", message.id),
                                 cx,
                             ),
-                            speaker_detail: message
+                            speaker: message
                                 .speaker
                                 .as_ref()
-                                .and_then(|speaker| self.group_speaker_detail(speaker)),
+                                .map(|speaker| self.group_speaker_identity(speaker)),
+                            speaker_copied: self
+                                .copied_message_feedback
+                                .contains_key(&speaker_copy_feedback_id(message.id)),
+                            speaker_copy_focus: message.speaker.is_some().then(|| {
+                                self.transcript_control_focus(
+                                    format!("speaker-reply-copy-{}", message.id),
+                                    cx,
+                                )
+                            }),
                         },
                         window,
                         cx,
@@ -2208,22 +2217,21 @@ impl Raku {
         let metrics = self.transcript_markdown_metrics(MarkdownMetrics::BODY);
         let row_height = metrics.line_height.max(28.0);
         let palette = MarkdownPalette::from_theme(theme);
-        let mut column = div().w_full().flex().flex_col().gap(px(14.0));
+        let mut column = div().w_full().flex().flex_col().gap(px(20.0));
         for (member_id, status) in self.group_round_members(group.id) {
             let Some(definition) = spec.member(member_id).filter(|member| !member.removed) else {
                 continue;
             };
-            let header = speaker_header(
-                theme,
-                definition.name(),
-                self.group_member_detail(member_id),
-            );
+            let speaker = self.group_member_identity(member_id, definition.name());
             let member = self
                 .state
                 .sessions
                 .iter()
                 .find(|session| session.id == member_id);
-            let mut block = div().w_full().min_w_0().flex().flex_col().gap(px(3.0)).child(header);
+            let mut block = div().w_full().min_w_0().flex().flex_col().gap(px(3.0));
+            // The avatar centres on the first line: reply text once there is
+            // some, otherwise the status line.
+            let mut first_line = (row_height, metrics.text_size);
             match status {
                 MemberRoundStatus::Waiting => {
                     block = block.child(
@@ -2264,6 +2272,7 @@ impl Raku {
                         let mut markdown = self.message_markdown.borrow_mut();
                         let view = markdown.entry(reply.id).or_default();
                         view.set_text(reply.visible_content(), reply.streaming);
+                        first_line = (metrics.line_height, metrics.text_size);
                         block = block.child(render_markdown_message_body(
                             reply.visible_content(),
                             Some(&*view),
@@ -2309,7 +2318,7 @@ impl Raku {
                     );
                 }
             }
-            column = column.child(block);
+            column = column.child(speaker_layout(theme, &speaker, first_line, None, block));
         }
         column.into_any_element()
     }

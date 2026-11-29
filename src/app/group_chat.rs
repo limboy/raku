@@ -362,9 +362,25 @@ impl Raku {
             .is_some_and(|selected| self.group_of_member(session_id) == Some(selected))
     }
 
+    /// Name and detail for a live member row of the selected group.
+    pub(super) fn group_member_identity(&self, member: Uuid, name: &str) -> SpeakerIdentity {
+        SpeakerIdentity {
+            name: SharedString::from(name.to_owned()),
+            detail: self.group_member_detail(member),
+        }
+    }
+
+    /// Name and detail for a settled reply of the selected group.
+    pub(super) fn group_speaker_identity(&self, speaker: &MessageSpeaker) -> SpeakerIdentity {
+        SpeakerIdentity {
+            name: SharedString::from(speaker.name.clone()),
+            detail: self.group_speaker_detail(speaker),
+        }
+    }
+
     /// "Provider · Model · Effort" for a live member row of the selected group,
     /// read from the group's own roster so a row never scans other sessions.
-    pub(super) fn group_member_detail(&self, member: Uuid) -> Option<SharedString> {
+    fn group_member_detail(&self, member: Uuid) -> Option<SharedString> {
         let spec = self.selected_session()?.group_chat.as_ref()?;
         let member = spec.member(member)?;
         let provider = member.agent.provider?;
@@ -380,7 +396,7 @@ impl Raku {
     /// model, and effort snapshotted on `speaker` when the reply settled so
     /// later Settings edits don't rewrite past headers, falling back to the
     /// roster for older rows.
-    pub(super) fn group_speaker_detail(&self, speaker: &MessageSpeaker) -> Option<SharedString> {
+    fn group_speaker_detail(&self, speaker: &MessageSpeaker) -> Option<SharedString> {
         let spec = self.selected_session()?.group_chat.as_ref()?;
         let member = spec.member(speaker.member_session_id);
         let (provider, model, reasoning_effort) = match speaker.provider {
