@@ -365,9 +365,9 @@ impl Raku {
             }));
             let header = div()
                 .w_full()
-                .min_h(px(60.0))
+                .min_h(px(52.0))
                 .px(px(20.0))
-                .py(px(12.0))
+                .py(px(10.0))
                 .flex()
                 .items_center()
                 .gap(px(12.0))
@@ -396,7 +396,6 @@ impl Raku {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
                         .child(
                             div()
                                 .flex()
@@ -407,6 +406,7 @@ impl Raku {
                                         .min_w_0()
                                         .truncate()
                                         .text_size(sp(13.5))
+                                        .line_height(sp(17.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.text)
                                         .child(format!("@{}", agent.name)),
@@ -419,6 +419,7 @@ impl Raku {
                                             .rounded(px(5.0))
                                             .bg(theme.overlay)
                                             .text_size(sp(11.0))
+                                            .line_height(sp(15.0))
                                             .text_color(theme.text_tertiary)
                                             .child(tr!("subagent.builtin")),
                                     )
@@ -433,6 +434,7 @@ impl Raku {
                                             .items_center()
                                             .gap(px(4.0))
                                             .text_size(sp(11.5))
+                                            .line_height(sp(15.0))
                                             .text_color(theme.danger)
                                             .child(icon("icons/alert.svg", 11.0, theme.danger))
                                             .child(tr!("subagent.unavailable")),
@@ -444,6 +446,7 @@ impl Raku {
                                 div()
                                     .truncate()
                                     .text_size(sp(SMALL_UI_FONT_SIZE))
+                                    .line_height(sp(16.0))
                                     .text_color(theme.text_tertiary)
                                     .child(single_line_label(&agent.description)),
                             )

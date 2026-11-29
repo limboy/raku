@@ -871,19 +871,6 @@ impl Raku {
                     .child(members),
             )
             .child(settings)
-            .child(
-                div()
-                    .px(px(16.0))
-                    .pt(px(10.0))
-                    .text_size(sp(11.5))
-                    .line_height(sp(15.0))
-                    .text_color(theme.text_tertiary)
-                    .child(if editing {
-                        tr!("group.edit_note")
-                    } else {
-                        tr!("group.read_only_note")
-                    }),
-            )
             .child(div().mt(px(14.0)).h(px(1.0)).bg(theme.border))
             .child(
                 div()

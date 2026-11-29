@@ -2624,7 +2624,7 @@ group.name_placeholder:
 group.members_label:
   en: "Members"
 group.members_count:
-  en: "%{count} of %{max}"
+  en: "%{count} selected · up to %{max}"
 group.no_agents:
   en: "Enable agents in Settings → Subagents to add them here."
 group.provider_unavailable:
@@ -2643,8 +2643,6 @@ group.default_none:
   en: "Choose members first"
 group.default_everyone:
   en: "Everyone answers"
-group.read_only_note:
-  en: "Members can read the project but not change it. @-mention a member to address it."
 group.cancel:
   en: "Cancel"
 group.create:
@@ -2709,5 +2707,3 @@ group.member_will_skip:
   en: "Waiting — will be skipped"
 group.member_rejoins:
   en: "Left earlier — rejoins with its context"
-group.edit_note:
-  en: "Added members join from the next round with recent context. Reply settings apply from the next round."
