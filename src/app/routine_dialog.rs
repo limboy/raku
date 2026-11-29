@@ -750,6 +750,7 @@ impl Raku {
                     .px(px(8.0))
                     .rounded(px(6.0))
                     .border_1()
+                    .bg(theme.field)
                     .border_color(if interval_valid {
                         theme.border_strong
                     } else {
@@ -1219,6 +1220,7 @@ impl Raku {
                     .rounded(px(10.0))
                     .border_1()
                     .border_color(theme.border_strong)
+                    .bg(theme.field)
                     .child(dialog.prompt.clone()),
             )
             .child(settings)

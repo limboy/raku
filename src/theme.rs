@@ -178,6 +178,9 @@ pub struct Theme {
     pub menu: Hsla,
     pub composer: Hsla,
     pub inset: Hsla,
+    /// Text input and textarea fill: clear in light mode so a field shows
+    /// its surface, a faint white wash in dark mode.
+    pub field: Hsla,
     /// Terminal screen surface: paper-white in light mode, near-black in dark.
     pub terminal: Hsla,
     pub overlay: Hsla,
@@ -237,6 +240,7 @@ impl Theme {
             menu: rgb(0x232323).into(),
             composer: rgb(0x212121).into(),
             inset: rgb(0x151515).into(),
+            field: hsla(0.0, 0.0, 1.0, 0.033),
             terminal: rgb(0x151515).into(),
             overlay: hsla(220.0 / 360.0, 0.10, 0.90, 0.05),
             overlay_strong: hsla(220.0 / 360.0, 0.10, 0.90, 0.09),
@@ -279,6 +283,7 @@ impl Theme {
             menu: rgb(0xFEFEFE).into(),
             composer: rgb(0xFFFFFF).into(),
             inset: rgb(0xE5E5E5).into(),
+            field: hsla(0.0, 0.0, 1.0, 0.0),
             terminal: rgb(0xFFFFFF).into(),
             overlay: hsla(220.0 / 360.0, 0.10, 0.12, 0.05),
             overlay_strong: hsla(220.0 / 360.0, 0.10, 0.12, 0.09),

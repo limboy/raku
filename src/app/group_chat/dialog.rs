@@ -823,6 +823,7 @@ impl Raku {
                     .rounded(px(10.0))
                     .border_1()
                     .border_color(theme.border_strong)
+                    .bg(theme.field)
                     .flex()
                     .items_center()
                     .text_size(sp(13.0))

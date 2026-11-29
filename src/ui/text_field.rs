@@ -69,6 +69,7 @@ impl RenderOnce for TextField {
             .px(px(8.0))
             .rounded(px(6.0))
             .border_1()
+            .bg(theme.field)
             .border_color(if focused {
                 theme.accent
             } else {
