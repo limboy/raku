@@ -90,6 +90,11 @@ impl Raku {
         &self,
         session: &AgentSession,
     ) -> Option<PlanUsageKey> {
+        // A group's own provider is only its first member's at creation; the
+        // members' sessions are what spend quota.
+        if session.is_group() {
+            return None;
+        }
         match session.provider {
             provider if PLAN_USAGE_PROVIDERS.contains(&provider) => {
                 Some(PlanUsageKey::Provider(provider))
@@ -117,7 +122,10 @@ impl Raku {
         // usage panel still owes the account meters. Without this the panel
         // would show its loading skeleton forever: fetchable provider, no
         // snapshot, and no fetch ever allowed to start.
-        let selected_provider = self.selected_session().map(|session| session.provider);
+        let selected_provider = self
+            .selected_session()
+            .filter(|session| !session.is_group())
+            .map(|session| session.provider);
         let mut keys = Vec::with_capacity(PLAN_USAGE_PROVIDERS.len() + 1);
         for provider in PLAN_USAGE_PROVIDERS {
             if self.provider_enabled(provider) || selected_provider == Some(provider) {
@@ -242,11 +250,14 @@ impl Raku {
         changed
     }
 
-    /// Whether the footer shows the gauge. Always true with a session
+    /// Whether the footer shows the gauge. Always true with a task
     /// selected — an empty ring is the honest "nothing measured yet" state,
-    /// and hiding it would make the control feel intermittent.
+    /// and hiding it would make the control feel intermittent. A group chat
+    /// has no gauge: its members each run their own context and may spend
+    /// different accounts, so no single ring or plan describes the group.
     pub(super) fn usage_meter_available(&self) -> bool {
-        self.selected_session().is_some()
+        self.selected_session()
+            .is_some_and(|session| !session.is_group())
     }
 
     /// Primary modifier + U: toggle the usage panel as if its footer trigger were clicked.
