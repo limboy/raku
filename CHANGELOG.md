@@ -16,6 +16,14 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.1.0] - 2026-11-29
+
+- Reply to one group member's message so only that member answers, with the quoted reply shown above your message
+- Show each group reply beside its member's monogram with the model underneath and its own copy button
+- Let routine runners edit files and run commands when their agent is set to Read & write
+- Blur text fields when you click outside them, and give fields a subtle fill in dark mode
+- Hide the usage meter in group chats, where each member spends its own context
+
 ## [3.0.0] - 2026-11-29
 
 - Add group chat: put several models in one conversation, edit membership with notices in the transcript, and let members edit files or answer approvals from their owner
