@@ -1653,9 +1653,7 @@ impl Raku {
                                 .speaker
                                 .as_ref()
                                 .map(|speaker| self.group_speaker_identity(speaker)),
-                            speaker_copied: self
-                                .copied_message_feedback
-                                .contains_key(&speaker_copy_feedback_id(message.id)),
+                            speaker_copied: copied,
                             speaker_copy_focus: message.speaker.is_some().then(|| {
                                 self.transcript_control_focus(
                                     format!("speaker-reply-copy-{}", message.id),
@@ -1777,6 +1775,7 @@ impl Raku {
             return div().into_any_element();
         };
         let copied = self.copied_message_feedback.contains_key(&message.id);
+        let is_group = self.selected_session().is_some_and(AgentSession::is_group);
         let action = self.assistant_message_action_for_message(message_index);
         let retry = self.retry_action_for_message(message_index);
         let controls = MessageFooterControls {
@@ -1814,7 +1813,8 @@ impl Raku {
                 theme,
                 &message,
                 footer.time.unwrap_or(message.created_at),
-                copy_content,
+                // Each member reply in a group round copies on its own.
+                (!is_group).then_some(copy_content),
                 copied,
                 group_name,
                 force_visible,

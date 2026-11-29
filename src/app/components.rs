@@ -289,7 +289,7 @@ pub(super) fn render_message_footer(
     theme: &Theme,
     message: &Message,
     footer_time: u64,
-    copy_content: SharedString,
+    copy_content: Option<SharedString>,
     copied: bool,
     group_name: SharedString,
     force_visible: bool,
@@ -319,54 +319,61 @@ pub(super) fn render_message_footer(
         .line_height(sp(14.0))
         .text_color(footer_color)
         .child(format_message_time(footer_time));
-    let key_copy_content = copy_content.clone();
-    let key_copy_raku = copy_raku.clone();
-    let copy_button = div()
-        .id(SharedString::from(format!("copy-message-{message_id}")))
-        .w(px(27.0))
-        .h(px(27.0))
-        .flex_none()
-        .rounded(px(8.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_default()
-        .when_some(controls.as_ref(), |element, controls| {
-            element.track_focus(&controls.copy).tab_group().tab_index(0)
-        })
-        .focus_visible(|element| element.bg(theme.overlay_strong))
-        .hover(|element| element.bg(theme.overlay_strong))
-        .child(icon(
-            if copied {
-                "icons/check.svg"
+    // Group rounds pass no copy content: each member reply carries its own
+    // copy control, so a copy-everything action would only duplicate them.
+    let leads_with_button = copy_content.is_some()
+        || retry_action.is_some()
+        || assistant_message_action.is_some();
+    let copy_button = copy_content.map(|copy_content| {
+        let key_copy_content = copy_content.clone();
+        let key_copy_raku = copy_raku.clone();
+        div()
+            .id(SharedString::from(format!("copy-message-{message_id}")))
+            .w(px(27.0))
+            .h(px(27.0))
+            .flex_none()
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .when_some(controls.as_ref(), |element, controls| {
+                element.track_focus(&controls.copy).tab_group().tab_index(0)
+            })
+            .focus_visible(|element| element.bg(theme.overlay_strong))
+            .hover(|element| element.bg(theme.overlay_strong))
+            .child(icon(
+                if copied {
+                    "icons/check.svg"
+                } else {
+                    "icons/copy.svg"
+                },
+                14.0,
+                footer_color,
+            ))
+            .tooltip(Tooltip::text(if copied {
+                tr!("common.copied")
             } else {
-                "icons/copy.svg"
-            },
-            14.0,
-            footer_color,
-        ))
-        .tooltip(Tooltip::text(if copied {
-            tr!("common.copied")
-        } else {
-            tr!("common.copy_message")
-        }))
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy_content.to_string()));
-            let _ = copy_raku.update(cx, |this, cx| {
-                this.show_message_copied(message_id, cx);
-            });
-        })
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            if !event.keystroke.modifiers.modified()
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                cx.write_to_clipboard(ClipboardItem::new_string(key_copy_content.to_string()));
-                let _ = key_copy_raku.update(cx, |this, cx| {
+                tr!("common.copy_message")
+            }))
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_content.to_string()));
+                let _ = copy_raku.update(cx, |this, cx| {
                     this.show_message_copied(message_id, cx);
                 });
-                cx.stop_propagation();
-            }
-        });
+            })
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(key_copy_content.to_string()));
+                    let _ = key_copy_raku.update(cx, |this, cx| {
+                        this.show_message_copied(message_id, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            })
+    });
     let mut footer = div()
         .w_full()
         .min_w_0()
@@ -381,13 +388,17 @@ pub(super) fn render_message_footer(
                 .opacity(0.0)
                 .group_hover(group_name, |element| element.opacity(1.0))
         })
-        .when(!align_right, |element| element.ml(-px(7.0)))
+        // Pull a leading 27px button left so its glyph meets the text edge;
+        // a leading timestamp only needs its own padding undone.
+        .when(!align_right, |element| {
+            element.ml(-px(if leads_with_button { 7.0 } else { 4.0 }))
+        })
         .when(align_right, |element| element.justify_end());
 
     if align_right {
-        footer = footer.child(timestamp).child(copy_button);
+        footer = footer.child(timestamp).children(copy_button);
     } else {
-        footer = footer.child(copy_button);
+        footer = footer.children(copy_button);
         if let Some(target) = retry_action {
             let retry_raku = raku.clone();
             let key_retry_raku = raku.clone();
@@ -619,12 +630,6 @@ pub(super) struct SpeakerCopy {
     pub(super) raku: gpui::WeakEntity<Raku>,
 }
 
-/// The copied-feedback key of a reply's own copy control. Distinct from the
-/// message id, which the round's footer uses for copying the whole round.
-pub(super) fn speaker_copy_feedback_id(message_id: Uuid) -> Uuid {
-    Uuid::from_u128(message_id.as_u128() ^ 0x5be4_c0de_5be4_c0de_5be4_c0de_5be4_c0de)
-}
-
 fn speaker_copy_button(theme: &Theme, copy: SpeakerCopy) -> impl IntoElement {
     let SpeakerCopy {
         message_id,
@@ -633,12 +638,11 @@ fn speaker_copy_button(theme: &Theme, copy: SpeakerCopy) -> impl IntoElement {
         focus,
         raku,
     } = copy;
-    let feedback_id = speaker_copy_feedback_id(message_id);
     let copy_now = {
         let raku = raku.clone();
         move |cx: &mut App| {
             cx.write_to_clipboard(ClipboardItem::new_string(content.to_string()));
-            let _ = raku.update(cx, |this, cx| this.show_message_copied(feedback_id, cx));
+            let _ = raku.update(cx, |this, cx| this.show_message_copied(message_id, cx));
         }
     };
     let key_copy = copy_now.clone();
@@ -1565,7 +1569,7 @@ pub(super) fn render_message(
                     theme,
                     message,
                     message.created_at,
-                    SharedString::from(content.clone()),
+                    Some(SharedString::from(content.clone())),
                     copied,
                     group_name,
                     user_footer_focused,
@@ -1647,7 +1651,7 @@ pub(super) fn render_message(
                     theme,
                     message,
                     assistant_footer_time.unwrap_or(message.created_at),
-                    copy_content,
+                    Some(copy_content),
                     copied,
                     group_name,
                     false,
