@@ -120,6 +120,9 @@ pub(super) struct RoutineDialogState {
     /// For a group chat: whether delivering an update starts a read-only
     /// group round automatically.
     auto_reply: bool,
+    /// Held by the card itself, so a press on its body leaves a field
+    /// without sending focus out of the dialog.
+    card_focus: FocusHandle,
     save_focus: FocusHandle,
     check_now_focus: FocusHandle,
     toggle_focus: FocusHandle,
@@ -361,6 +364,7 @@ impl Raku {
             runner,
             runner_options,
             auto_reply,
+            card_focus: cx.focus_handle(),
             save_focus: cx.focus_handle(),
             check_now_focus: cx.focus_handle(),
             toggle_focus: cx.focus_handle(),
@@ -1157,6 +1161,7 @@ impl Raku {
         let card = div()
             .id("routine-dialog-card")
             .key_context(DIALOG_CONTEXT)
+            .track_focus(&dialog.card_focus)
             .on_action(cx.listener(|raku, _: &ConfirmRoutineDialog, window, cx| {
                 raku.confirm_routine_dialog(window, cx);
             }))
@@ -1173,7 +1178,17 @@ impl Raku {
             .shadow_xl()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, {
+                // A press on the card's body ends a field's edit; park focus on
+                // the card so its keys (Escape, the confirm chord) still land.
+                let card_focus = dialog.card_focus.clone();
+                move |_, window, cx| {
+                    if !window.default_prevented() {
+                        window.focus(&card_focus, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .child(
                 div()
                     .h(px(48.0))

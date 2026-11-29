@@ -2141,21 +2141,25 @@ impl Raku {
         let command_palette_search = cx.new(|cx| {
             TextInput::new(window, cx)
                 .clear_on_escape()
+                .keep_focus_on_outside_click()
                 .placeholder(tr!("session_search.placeholder"))
         });
         let model_search = cx.new(|cx| {
             TextInput::new(window, cx)
                 .clear_on_escape()
+                .keep_focus_on_outside_click()
                 .placeholder(tr!("input.search_models"))
         });
         let branch_search = cx.new(|cx| {
             TextInput::new(window, cx)
                 .clear_on_escape()
+                .keep_focus_on_outside_click()
                 .placeholder(tr!("input.search_branches"))
         });
         let project_search = cx.new(|cx| {
             TextInput::new(window, cx)
                 .clear_on_escape()
+                .keep_focus_on_outside_click()
                 .placeholder(tr!("input.search_projects"))
         });
         let skills_search = cx.new(|cx| {

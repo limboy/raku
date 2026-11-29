@@ -738,6 +738,10 @@ pub struct TextInput {
     /// Escape clears the field when it has content; an empty field lets the
     /// keystroke fall through to the surface's own escape.
     clear_on_escape: bool,
+    /// Keep focus when a press lands outside the field. Off by default: an
+    /// editable field gives up focus to a click elsewhere, the way a web
+    /// form's background click ends the edit.
+    keep_focus_on_outside_click: bool,
     /// The focusing click selects the whole content on release, the way a
     /// browser address bar arms its URL for retyping.
     select_all_on_focus_click: bool,
@@ -868,6 +872,7 @@ impl TextInput {
             accepts_text_snippet_paste: false,
             accepts_session_link_paste: false,
             clear_on_escape: false,
+            keep_focus_on_outside_click: false,
             select_all_on_focus_click: false,
             focus_click_select_all: false,
             language: None,
@@ -1061,6 +1066,14 @@ impl TextInput {
     /// (dismissing the popover or palette around it).
     pub fn clear_on_escape(mut self) -> Self {
         self.clear_on_escape = true;
+        self
+    }
+
+    /// Keep focus when a press lands outside the field — for the composer,
+    /// which is focus's home, and for fields inside a popover or bar whose
+    /// non-focusable controls act on the field's text.
+    pub fn keep_focus_on_outside_click(mut self) -> Self {
+        self.keep_focus_on_outside_click = true;
         self
     }
 
@@ -2206,6 +2219,16 @@ impl TextInput {
         self.pause_blink_cursor(cx);
         cx.emit(InputEvent::Edited);
         cx.notify();
+    }
+
+    /// A press outside an editable field ends the edit. This runs in the
+    /// capture pass, so whatever the press lands on can still take focus in
+    /// its own bubble pass; a press on nothing focusable leaves the window's
+    /// focus-lost fallback to pick the next home.
+    fn on_mouse_down_out(&mut self, _: &MouseDownEvent, window: &mut Window, _: &mut Context<Self>) {
+        if self.focus_handle.is_focused(window) {
+            window.blur();
+        }
     }
 
     fn on_mouse_down(
@@ -3400,6 +3423,9 @@ impl Render for TextInput {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_context_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .when(!self.keep_focus_on_outside_click && !self.read_only, |field| {
+                field.on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
+            })
             .w_full()
             .text_color(theme.text)
             // An auto-height field owns its metrics; any other multi-line
@@ -3599,6 +3625,7 @@ impl ComposerInput {
                 .submit_on_enter()
                 .auto_height()
                 .media_paste()
+                .keep_focus_on_outside_click()
                 .placeholder(tr!("input.do_anything"))
         });
         input.update(cx, |input, _| input.accepts_atoms = true);

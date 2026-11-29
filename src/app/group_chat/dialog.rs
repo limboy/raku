@@ -78,6 +78,9 @@ pub(in crate::app) struct GroupDialogState {
     default_member: Option<usize>,
     /// Everyone answers unaddressed messages instead of one member.
     reply_all: bool,
+    /// Held by the card itself, so a press on its body leaves a field
+    /// without sending focus out of the dialog.
+    card_focus: FocusHandle,
     create_focus: FocusHandle,
     cancel_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -271,6 +274,7 @@ impl Raku {
             reply_order,
             default_member,
             reply_all,
+            card_focus: cx.focus_handle(),
             create_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -762,6 +766,7 @@ impl Raku {
         let card = div()
             .id("group-dialog-card")
             .key_context(DIALOG_CONTEXT)
+            .track_focus(&dialog.card_focus)
             .on_action(cx.listener(|raku, _: &ConfirmGroupDialog, window, cx| {
                 raku.confirm_group_dialog(window, cx);
             }))
@@ -779,7 +784,17 @@ impl Raku {
             .shadow_xl()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, {
+                // A press on the card's body ends a field's edit; park focus on
+                // the card so its keys (Escape, the confirm chord) still land.
+                let card_focus = dialog.card_focus.clone();
+                move |_, window, cx| {
+                    if !window.default_prevented() {
+                        window.focus(&card_focus, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .child(
                 div()
                     .h(px(48.0))

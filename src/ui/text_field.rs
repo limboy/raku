@@ -1,5 +1,6 @@
 use gpui::{
-    AnyElement, App, Div, ElementId, InteractiveElement, Interactivity, ParentElement, RenderOnce,
+    AnyElement, App, Div, ElementId, InteractiveElement, Interactivity, MouseButton, ParentElement,
+    RenderOnce,
     Stateful, StyleRefinement, Styled, Window, div, prelude::*, px,
 };
 
@@ -64,6 +65,7 @@ impl RenderOnce for TextField {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::current(cx);
         let focused = self.input.read(cx).is_visually_focused(window);
+        let input_focus = self.input.read(cx).focus();
         self.base
             .h(px(28.0))
             .px(px(8.0))
@@ -80,6 +82,15 @@ impl RenderOnce for TextField {
             .gap(px(6.0))
             .text_size(sp(SMALL_UI_FONT_SIZE))
             .line_height(sp(16.0))
+            // The shell counts as the field: a press on its padding, icon, or a
+            // trailing control that takes no focus of its own keeps (or gives)
+            // the input focus instead of reading as an outside click.
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if !window.default_prevented() {
+                    window.focus(&input_focus, cx);
+                    window.prevent_default();
+                }
+            })
             .when_some(self.icon, |element, (path, size)| {
                 element.child(icon(path, size, theme.text_tertiary))
             })

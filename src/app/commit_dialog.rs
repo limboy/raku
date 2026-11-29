@@ -72,6 +72,9 @@ pub(super) struct CommitDialogState {
     snapshot: crate::git_commit::Snapshot,
     snapshot_loading: bool,
     error: Option<String>,
+    /// Held by the card itself, so a press on its body leaves a field
+    /// without sending focus out of the dialog.
+    card_focus: FocusHandle,
     include_focus: FocusHandle,
     commit_focus: FocusHandle,
     commit_push_focus: FocusHandle,
@@ -178,6 +181,7 @@ impl Raku {
             snapshot,
             snapshot_loading: true,
             error: None,
+            card_focus: cx.focus_handle(),
             include_focus: cx.focus_handle(),
             commit_focus: cx.focus_handle(),
             commit_push_focus: cx.focus_handle(),
@@ -700,6 +704,7 @@ impl Raku {
         let card = div()
             .id("commit-dialog-card")
             .key_context(DIALOG_CONTEXT)
+            .track_focus(&dialog.card_focus)
             .on_action(cx.listener(|raku, _: &ConfirmCommitDialog, window, cx| {
                 raku.request_commit_action(CommitAction::Commit, window, cx)
             }))
@@ -716,7 +721,17 @@ impl Raku {
             .shadow_xl()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, {
+                // A press on the card's body ends a field's edit; park focus on
+                // the card so its keys (Escape, the confirm chord) still land.
+                let card_focus = dialog.card_focus.clone();
+                move |_, window, cx| {
+                    if !window.default_prevented() {
+                        window.focus(&card_focus, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .child(
                 div()
                     .h(px(48.0))

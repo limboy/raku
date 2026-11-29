@@ -876,6 +876,18 @@ impl Raku {
             .child(
                 div()
                     .id("subagent-instructions-field")
+                    // The box is taller than its text: a press below the last
+                    // line still edits rather than reading as an outside click.
+                    .on_mouse_down(MouseButton::Left, {
+                        let focus = settings.instructions.read(cx).focus();
+                        move |_, window, cx| {
+                            if !window.default_prevented() {
+                                window.focus(&focus, cx);
+                                window.prevent_default();
+                            }
+                        }
+                    })
+                    .cursor_text()
                     .w_full()
                     .h(px(112.0))
                     .px(px(10.0))
