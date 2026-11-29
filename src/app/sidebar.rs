@@ -1332,7 +1332,6 @@ impl Raku {
                 .rounded(px(4.0))
                 .border_1()
                 .border_color(theme.accent)
-                .bg(theme.inset)
                 .flex()
                 .items_center()
                 .text_size(sp(13.5))

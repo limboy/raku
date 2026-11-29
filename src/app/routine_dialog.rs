@@ -755,7 +755,6 @@ impl Raku {
                     } else {
                         theme.danger
                     })
-                    .bg(theme.inset)
                     .flex()
                     .items_center()
                     .text_size(sp(13.0))
@@ -1220,7 +1219,6 @@ impl Raku {
                     .rounded(px(10.0))
                     .border_1()
                     .border_color(theme.border_strong)
-                    .bg(theme.inset)
                     .child(dialog.prompt.clone()),
             )
             .child(settings)

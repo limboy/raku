@@ -1081,7 +1081,6 @@ impl Raku {
             } else {
                 theme.border_strong
             })
-            .bg(theme.inset)
             .flex()
             .items_center()
             .gap(px(2.0))

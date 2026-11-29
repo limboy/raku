@@ -883,7 +883,6 @@ impl Raku {
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(theme.border_strong)
-                    .bg(theme.inset)
                     .text_size(sp(SMALL_UI_FONT_SIZE))
                     .line_height(sp(18.0))
                     .text_color(theme.text)
