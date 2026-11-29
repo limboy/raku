@@ -6,7 +6,8 @@ use gpui::{
 };
 
 use super::routines::{
-    format_routine_timestamp, routine_schedule_label, routine_time_label, routine_weekday_label,
+    RoutineAccess, format_routine_timestamp, group_routine_access, routine_schedule_label,
+    routine_time_label, routine_weekday_label,
 };
 use super::sidebar::localized_session_title;
 use super::*;
@@ -95,6 +96,8 @@ struct RoutineRunnerOption {
     /// False for a saved runner that was since deleted, disabled, or lost
     /// its provider. Shown so the problem is visible, not selectable.
     available: bool,
+    /// What a check on this runner may do; `None` when it is unavailable.
+    access: Option<RoutineAccess>,
 }
 
 pub(super) struct RoutineDialogState {
@@ -301,10 +304,16 @@ impl Raku {
                     provider.short_name(),
                     self.model_display_name(provider, resolved_model),
                 );
+                let access = RoutineAccess::resolve(
+                    agent.read_only,
+                    group_routine_access(session, Some(&agent.name)),
+                    provider,
+                );
                 RoutineRunnerOption {
                     name: Some(agent.name.clone()),
                     label,
                     available: true,
+                    access: Some(access),
                 }
             })
             .collect::<Vec<_>>();
@@ -320,7 +329,11 @@ impl Raku {
                         .and_then(|option| option.name.clone())
                 })
             })
-            .or_else(|| runner_options.first().and_then(|option| option.name.clone()));
+            .or_else(|| {
+                runner_options
+                    .first()
+                    .and_then(|option| option.name.clone())
+            });
         if let Some(current) = runner.as_ref()
             && !runner_options
                 .iter()
@@ -330,6 +343,7 @@ impl Raku {
                 name: Some(current.clone()),
                 label: tr!("routine.runner_unavailable", name = current),
                 available: false,
+                access: None,
             });
         }
 
@@ -907,7 +921,19 @@ impl Raku {
                 rows.push(row(tr!("routine.time_label"), None, time_field));
             }
         }
-        rows.push(row(tr!("routine.runner_label"), None, runner_field));
+        // What the chosen runner may do, so picking a read & write agent is
+        // never a silent permission change.
+        let runner_access = dialog
+            .runner_options
+            .iter()
+            .find(|option| option.name == dialog.runner && option.available)
+            .and_then(|option| option.access)
+            .map(RoutineAccess::hint);
+        rows.push(row(
+            tr!("routine.runner_label"),
+            runner_access.map(|hint| (hint, theme.text_tertiary)),
+            runner_field,
+        ));
         if is_group {
             let auto_reply_toggle = toggle_switch(
                 "routine-dialog-auto-reply",

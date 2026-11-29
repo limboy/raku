@@ -2589,6 +2589,16 @@ routine.settings_error_banner:
   en: "Last error: %{error}"
 routine.runner_label:
   en: "Run with"
+routine.access_read_only:
+  en: "Read-only agent: reads files and the web"
+routine.access_read_write:
+  en: "Read & write: runs commands and edits files without asking (%{mode})"
+routine.access_group_read_only:
+  en: "Read-only: this group chat is locked to read-only"
+routine.access_not_writer:
+  en: "Read-only: in a group chat only the writer member can edit"
+routine.access_no_unattended_mode:
+  en: "Read-only: %{provider} can't edit without asking for approval"
 routine.runner_none:
   en: "No available agents"
 routine.runner_unavailable:

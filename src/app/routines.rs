@@ -1,6 +1,7 @@
 //! Scheduled session routines: silent background checks that run in an
-//! isolated read-only context and post to their session only when new
-//! progress is found.
+//! isolated context and post to their session only when new progress is
+//! found. A check runs with its runner agent's access — read-only, or the
+//! task's own mode for a read & write agent — and never waits for approval.
 
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
@@ -18,8 +19,11 @@ use crate::model::{
 
 /// How often the in-app scheduler wakes to check for due routines.
 const ROUTINE_SCHEDULER_TICK_INTERVAL: Duration = Duration::from_secs(15);
-/// Hard upper bound for a single isolated routine check.
+/// Hard upper bound for a single isolated read-only routine check.
 const ROUTINE_CHECK_TIMEOUT: Duration = Duration::from_secs(180);
+/// Upper bound for a check that may act: a CLI it runs (a sync, a build, a
+/// report) can legitimately take minutes.
+const ROUTINE_ACTING_CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Maximum simultaneous routine probes running across all sessions.
 const MAX_CONCURRENT_ROUTINE_CHECKS: usize = 2;
 /// Deferral window when a session is actively streaming a user turn.
@@ -175,6 +179,100 @@ struct RoutineRunnerConfig {
     on_task_model: bool,
     /// The runner's extra instructions, empty without one.
     instructions: String,
+    /// The runner agent is read-only. Otherwise the check takes the task's
+    /// access, the way a delegated subagent does.
+    read_only: bool,
+}
+
+/// What a check on a given runner may do, and why it is read-only when it
+/// is. The runner agent decides, not the task the routine sits on: nobody
+/// watches a check, so a supervised mode could only make it fail. Group
+/// chats keep their own locks — the read-only switch and the single writer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RoutineAccess {
+    /// The runner agent is read-only (or no agent is chosen).
+    ReadOnlyAgent,
+    /// The group chat is set to read-only.
+    ReadOnlyGroup,
+    /// In a group chat, only the writer member may edit.
+    NotGroupWriter,
+    /// The runner's provider has no mode that can act without asking.
+    NoUnattendedMode(ProviderKind),
+    /// May run commands and edit files under this mode.
+    Acting(RuntimeMode),
+}
+
+/// Modes a read & write check may run under, most capable first. An
+/// unattended run cannot answer approvals, so it takes the widest one.
+const ROUTINE_ACTING_MODES: [RuntimeMode; 3] = [
+    RuntimeMode::FullAccess,
+    RuntimeMode::Auto,
+    RuntimeMode::AutoAcceptEdits,
+];
+
+impl RoutineAccess {
+    /// `group` is `Some((group is read-only, runner is the writer))` for a
+    /// group chat.
+    pub(super) fn resolve(
+        agent_read_only: bool,
+        group: Option<(bool, bool)>,
+        provider: ProviderKind,
+    ) -> Self {
+        if agent_read_only {
+            return Self::ReadOnlyAgent;
+        }
+        match group {
+            Some((true, _)) => return Self::ReadOnlyGroup,
+            Some((false, false)) => return Self::NotGroupWriter,
+            _ => {}
+        }
+        ROUTINE_ACTING_MODES
+            .into_iter()
+            .find(|mode| provider.validate_access_mode(*mode).is_ok())
+            .map_or(Self::NoUnattendedMode(provider), Self::Acting)
+    }
+
+    /// The mode the check launches under and whether it is read-only.
+    pub(super) fn launch(self, provider: ProviderKind) -> (RuntimeMode, bool) {
+        match self {
+            Self::Acting(mode) => (mode, false),
+            _ => (side_chat::side_chat_runtime_mode(provider), true),
+        }
+    }
+
+    /// One line for the routine dialog's runner row.
+    pub(super) fn hint(self) -> String {
+        match self {
+            Self::ReadOnlyAgent => tr!("routine.access_read_only"),
+            Self::ReadOnlyGroup => tr!("routine.access_group_read_only"),
+            Self::NotGroupWriter => tr!("routine.access_not_writer"),
+            Self::NoUnattendedMode(provider) => tr!(
+                "routine.access_no_unattended_mode",
+                provider = provider.display_name()
+            ),
+            Self::Acting(mode) => tr!("routine.access_read_write", mode = mode.label()),
+        }
+    }
+}
+
+/// For a group chat: `(group is read-only, runner is the writer member)`.
+/// The runner is the named member, else the group's default member.
+pub(super) fn group_routine_access(
+    session: &AgentSession,
+    runner: Option<&str>,
+) -> Option<(bool, bool)> {
+    let spec = session.group_chat.as_ref()?;
+    let name = runner.map(str::to_owned).or_else(|| {
+        spec.default_member()
+            .and_then(|id| spec.member(id))
+            .or_else(|| spec.active_members().next())
+            .map(|member| member.name().to_owned())
+    });
+    let is_writer = name.is_some_and(|name| {
+        spec.active_members()
+            .any(|member| member.writer && member.name() == name)
+    });
+    Some((spec.read_only, is_writer))
 }
 
 /// Resolves a runner the way a delegated subagent is launched: the agent's
@@ -194,6 +292,8 @@ fn resolve_routine_runner(
             reasoning_effort: task_effort,
             on_task_model: true,
             instructions: String::new(),
+            // No agent chosen: the original, observe-only check.
+            read_only: true,
         };
     };
     let provider = agent.provider.unwrap_or(task_provider);
@@ -210,6 +310,7 @@ fn resolve_routine_runner(
             .or_else(|| on_task_model.then_some(task_effort).flatten()),
         on_task_model,
         instructions: agent.instructions.trim().to_owned(),
+        read_only: agent.read_only,
     }
 }
 
@@ -238,11 +339,15 @@ fn resolve_group_routine_runner(
         reasoning_effort: agent.reasoning_effort.clone(),
         on_task_model: false,
         instructions: agent.instructions.trim().to_owned(),
+        read_only: agent.read_only,
     })
 }
 
-/// Builds the isolated probe prompt sent to the read-only routine runner.
+/// Builds the isolated probe prompt sent to the routine runner. `can_act`
+/// is false under the read-only execution policy.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_routine_probe_prompt(
+    can_act: bool,
     runner_instructions: &str,
     reply_language: &str,
     goal: &str,
@@ -257,10 +362,18 @@ pub(super) fn build_routine_probe_prompt(
         .map(|dt| dt.format("%Y-%m-%d %H:%M %Z").to_string())
         .unwrap_or_else(|| now_secs.to_string());
     let mut prompt = String::new();
+    prompt.push_str("You are running a scheduled background routine check inside Raku.\n");
+    prompt.push_str(if can_act {
+        "Do what the monitoring target below asks with your available tools: run the commands \
+         or CLIs it names, change files when it asks for that, and fetch fresh, current \
+         information. Nobody is watching this run, so never wait for input; anything that \
+         would need approval is declined, so report it instead of retrying.\n"
+    } else {
+        "Use your available read-only or web tools to fetch fresh, current information for the \
+         monitoring target below.\n"
+    });
     prompt.push_str(
-        "You are running a scheduled background routine check inside Raku.\n\
-         Use your available read-only or web tools to fetch fresh, current information for the monitoring target below.\n\
-         Compare what you find against the previous baseline snapshot (if provided) and decide whether there is genuinely new, meaningful progress worth notifying the user about.\n\n",
+        "Compare what you find against the previous baseline snapshot (if provided) and decide whether there is genuinely new, meaningful progress worth notifying the user about.\n\n",
     );
     if !runner_instructions.is_empty() {
         prompt.push_str("<agent_instructions>\n");
@@ -681,6 +794,7 @@ fn execute_routine_probe(
     provider: ProviderKind,
     options: DriverStartOptions,
     probe_prompt: String,
+    timeout: Duration,
     cancel: Arc<AtomicBool>,
     driver_slot: Arc<Mutex<Option<DriverHandle>>>,
 ) -> RoutineCheckOutcome {
@@ -712,7 +826,7 @@ fn execute_routine_probe(
         }
         handle.prompt(probe_prompt);
 
-        let deadline = Instant::now() + ROUTINE_CHECK_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut response_text = String::new();
         let mut last_error: Option<String> = None;
         let mut finished = false;
@@ -1124,6 +1238,7 @@ impl Raku {
             reasoning_effort,
             on_task_model,
             instructions,
+            read_only: runner_read_only,
         } = if is_group {
             let Some(config) = resolve_group_routine_runner(session, runner.as_ref()) else {
                 self.record_routine_failure(session_id, 0, tr!("group.no_members"), manual, cx);
@@ -1171,10 +1286,16 @@ impl Raku {
             .map(std::path::Path::to_path_buf)
             .or_else(crate::projectless::workspace_root)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let (mode, read_only) = RoutineAccess::resolve(
+            runner_read_only,
+            group_routine_access(session, runner.as_ref().map(|agent| agent.name.as_str())),
+            provider,
+        )
+        .launch(provider);
         let options = DriverStartOptions {
             binary,
             cwd,
-            mode: side_chat::side_chat_runtime_mode(provider),
+            mode,
             plan_mode: false,
             model,
             reasoning_effort,
@@ -1186,13 +1307,26 @@ impl Raku {
                 .flatten(),
             agent_preset: None,
             provider_cursor: None,
-            // Always, even for an agent with write access: nobody watches an
-            // unattended check.
-            read_only: true,
-            subagent: Default::default(),
+            read_only,
+            // A check that may act runs as a child: nobody can answer it, and
+            // it gets no question, title, or delegation tools.
+            subagent: if read_only {
+                Default::default()
+            } else {
+                crate::model::SubagentLaunch {
+                    child: true,
+                    ..Default::default()
+                }
+            },
+        };
+        let timeout = if read_only {
+            ROUTINE_CHECK_TIMEOUT
+        } else {
+            ROUTINE_ACTING_CHECK_TIMEOUT
         };
         let now = unix_time();
         let probe_prompt = build_routine_probe_prompt(
+            !read_only,
             &instructions,
             routine_reply_language(self.state.language),
             &routine.prompt,
@@ -1241,6 +1375,7 @@ impl Raku {
                         provider,
                         options,
                         probe_prompt,
+                        timeout,
                         cancel,
                         driver_slot,
                     )
@@ -1895,6 +2030,7 @@ mod tests {
     #[test]
     fn probe_prompt_carries_runner_instructions_only_when_set() {
         let with = build_routine_probe_prompt(
+            false,
             "Cite URLs.",
             "English",
             "watch x",
@@ -1906,6 +2042,7 @@ mod tests {
         assert!(with.contains("<agent_instructions>\nCite URLs.\n</agent_instructions>"));
         assert!(!with.contains("Group mentions:"));
         let without = build_routine_probe_prompt(
+            false,
             "",
             "English",
             "watch x",
@@ -1921,6 +2058,7 @@ mod tests {
     #[test]
     fn probe_prompt_names_the_reply_language() {
         let prompt = build_routine_probe_prompt(
+            false,
             "",
             routine_reply_language(crate::i18n::AppLanguage::SimplifiedChinese),
             "say hello to me.",
@@ -2017,7 +2155,11 @@ mod tests {
                 model: Some("claude-opus".into()),
                 reasoning_effort: Some("high".into()),
                 instructions: "  Focus on architecture.  ".into(),
-                ..agent(Some(ProviderKind::Claude), Some("claude-opus"), Some("high"))
+                ..agent(
+                    Some(ProviderKind::Claude),
+                    Some("claude-opus"),
+                    Some("high"),
+                )
             },
             writer: false,
             removed: false,
@@ -2092,5 +2234,71 @@ mod tests {
         assert!(encoded_true.contains("\"autoReply\":true"));
         let decoded_true: SessionRoutine = serde_json::from_str(&encoded_true).unwrap();
         assert!(decoded_true.auto_reply);
+    }
+
+    #[test]
+    fn routine_runner_access_follows_the_agent() {
+        // No agent chosen keeps the observe-only check.
+        assert!(resolve_routine_runner(ProviderKind::Claude, None, None, None).read_only);
+        let writer = agent(None, None, None);
+        assert!(!resolve_routine_runner(ProviderKind::Claude, None, None, Some(&writer)).read_only);
+        let reader = SubagentDefinition {
+            read_only: true,
+            ..writer
+        };
+        assert!(resolve_routine_runner(ProviderKind::Claude, None, None, Some(&reader)).read_only);
+
+        // A read & write runner acts in Full access whatever the host task's
+        // mode: Pi, which has no other mode, included.
+        for provider in [ProviderKind::Pi, ProviderKind::Claude, ProviderKind::Codex] {
+            assert_eq!(
+                RoutineAccess::resolve(false, None, provider),
+                RoutineAccess::Acting(RuntimeMode::FullAccess)
+            );
+            assert_eq!(
+                RoutineAccess::resolve(false, None, provider).launch(provider),
+                (RuntimeMode::FullAccess, false)
+            );
+        }
+        let read_only = RoutineAccess::resolve(true, None, ProviderKind::Pi);
+        assert_eq!(read_only, RoutineAccess::ReadOnlyAgent);
+        assert!(read_only.launch(ProviderKind::Pi).1);
+
+        // In a group, only the writer acts, and only while edits are allowed.
+        assert_eq!(
+            RoutineAccess::resolve(false, Some((true, true)), ProviderKind::Claude),
+            RoutineAccess::ReadOnlyGroup
+        );
+        assert_eq!(
+            RoutineAccess::resolve(false, Some((false, false)), ProviderKind::Claude),
+            RoutineAccess::NotGroupWriter
+        );
+        assert_eq!(
+            RoutineAccess::resolve(false, Some((false, true)), ProviderKind::Claude),
+            RoutineAccess::Acting(RuntimeMode::FullAccess)
+        );
+    }
+
+    #[test]
+    fn probe_prompt_invites_commands_only_when_the_check_can_act() {
+        let build = |can_act| {
+            build_routine_probe_prompt(
+                can_act,
+                "",
+                "English",
+                "Run `my-cli sync` and report",
+                None,
+                None,
+                1_700_000_000,
+                false,
+            )
+        };
+        let acting = build(true);
+        assert!(acting.contains("run the commands or CLIs it names"));
+        assert!(acting.contains("anything that would need approval is declined"));
+        assert!(!acting.contains("read-only or web tools"));
+        let observing = build(false);
+        assert!(observing.contains("read-only or web tools"));
+        assert!(!observing.contains("run the commands"));
     }
 }
