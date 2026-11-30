@@ -163,6 +163,30 @@ fn session_search_candidates(
         .collect()
 }
 
+fn palette_matcher() -> Matcher {
+    Matcher::new(nucleo_matcher::Config::DEFAULT)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum SearchMatchTier {
+    FuzzyTitle,
+    AssistantContent,
+    UserContent,
+    TitleSubstring,
+}
+
+fn contains_all_terms_case_insensitive(haystack: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let lowered = haystack.to_lowercase();
+    terms.iter().all(|term| lowered.contains(term))
+}
+
+fn contains_phrase_case_insensitive(haystack: &str, normalized_phrase: &str) -> bool {
+    !normalized_phrase.is_empty() && haystack.to_lowercase().contains(normalized_phrase)
+}
+
 fn session_search_results(
     candidates: Vec<CommandPaletteItem>,
     query: &str,
@@ -185,31 +209,54 @@ fn session_search_results(
         return recent;
     }
 
+    let terms = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    let normalized_phrase = terms.join(" ");
     let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
     let mut utf32 = Vec::new();
     let mut scored = candidates
         .into_iter()
         .filter_map(|mut item| {
             let title_score = pattern.score(Utf32Str::new(&item.search_text, &mut utf32), matcher);
-            let content_score = item.content_match.as_ref().and_then(|matched| {
-                pattern.score(Utf32Str::new(&matched.snippet, &mut utf32), matcher)
+            let title_substring = contains_all_terms_case_insensitive(&item.search_text, &terms);
+            let snippet_matches = item.content_match.as_ref().is_some_and(|matched| {
+                contains_all_terms_case_insensitive(&matched.snippet, &terms)
             });
             let current_content_match = message_matches_are_current && item.content_match.is_some();
-            if content_score.is_none() && !current_content_match {
+            if !snippet_matches && !current_content_match {
                 item.content_match = None;
             }
-            title_score
-                .into_iter()
-                .chain(content_score)
-                .max()
-                .or_else(|| current_content_match.then_some(0))
-                .map(|score| ScoredPaletteItem { score, item })
+
+            let (tier, score) = if title_substring {
+                (SearchMatchTier::TitleSubstring, title_score.unwrap_or(0))
+            } else if let Some(matched) = item.content_match.as_ref() {
+                let tier = match matched.source {
+                    MessageRole::User => SearchMatchTier::UserContent,
+                    MessageRole::Assistant | MessageRole::System => {
+                        SearchMatchTier::AssistantContent
+                    }
+                };
+                let score = u32::from(contains_phrase_case_insensitive(
+                    &matched.snippet,
+                    &normalized_phrase,
+                ));
+                (tier, score)
+            } else if let Some(score) = title_score {
+                (SearchMatchTier::FuzzyTitle, score)
+            } else {
+                return None;
+            };
+
+            Some(ScoredPaletteItem { tier, score, item })
         })
         .collect::<Vec<_>>();
     scored.sort_by(|left, right| {
         right
-            .score
-            .cmp(&left.score)
+            .tier
+            .cmp(&left.tier)
+            .then(right.score.cmp(&left.score))
             .then(right.item.recency.cmp(&left.item.recency))
             .then(left.item.order.cmp(&right.item.order))
     });
@@ -218,6 +265,7 @@ fn session_search_results(
 }
 
 struct ScoredPaletteItem {
+    tier: SearchMatchTier,
     score: u32,
     item: CommandPaletteItem,
 }
@@ -236,6 +284,123 @@ fn next_selection_index(selected: usize, len: usize, delta: isize) -> Option<usi
     } else {
         (selected as isize + delta).rem_euclid(len as isize) as usize
     })
+}
+
+fn find_highlight_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let query = query.trim();
+    if query.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let lowered = text.to_ascii_lowercase();
+    let mut terms = query.split_whitespace().collect::<Vec<_>>();
+    terms.sort_by_key(|term| std::cmp::Reverse(term.len()));
+    let mut ranges = Vec::new();
+    for term in terms {
+        let needle = term.to_ascii_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        let mut offset = 0;
+        while let Some(found) = lowered[offset..].find(&needle) {
+            let start = offset + found;
+            let end = start + needle.len();
+            if text.is_char_boundary(start) && text.is_char_boundary(end) {
+                ranges.push(start..end);
+            }
+            offset = end;
+        }
+    }
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+fn push_highlighted_runs(
+    runs: &mut Vec<TextRun>,
+    text: &str,
+    query: &str,
+    normal_font: gpui::Font,
+    normal_color: gpui::Hsla,
+    emphasized_font: gpui::Font,
+    emphasized_color: gpui::Hsla,
+) {
+    let mut push = |len: usize, font, color| {
+        if len > 0 {
+            runs.push(TextRun {
+                len,
+                font,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+    };
+    let ranges = find_highlight_ranges(text, query);
+    if ranges.is_empty() {
+        push(text.len(), normal_font, normal_color);
+        return;
+    }
+    let mut cursor = 0;
+    for range in ranges {
+        push(
+            range.start.saturating_sub(cursor),
+            normal_font.clone(),
+            normal_color,
+        );
+        push(range.len(), emphasized_font.clone(), emphasized_color);
+        cursor = range.end;
+    }
+    push(
+        text.len().saturating_sub(cursor),
+        normal_font,
+        normal_color,
+    );
+}
+
+fn palette_title_text(
+    title: &str,
+    query: &str,
+    highlighted: bool,
+    window: &Window,
+    theme: Theme,
+) -> StyledText {
+    let mut normal_font = window.text_style().font();
+    normal_font.weight = if highlighted {
+        FontWeight::MEDIUM
+    } else {
+        DEFAULT_FONT_WEIGHT
+    };
+    let mut emphasized_font = normal_font.clone();
+    emphasized_font.weight = FontWeight::SEMIBOLD;
+    let normal_color = if highlighted {
+        theme.text
+    } else {
+        theme.text_secondary
+    };
+    let mut runs = Vec::new();
+    push_highlighted_runs(
+        &mut runs,
+        title,
+        query,
+        normal_font,
+        normal_color,
+        emphasized_font,
+        theme.text,
+    );
+    StyledText::new(title.to_owned()).with_runs(runs)
 }
 
 fn palette_content_match_text(
@@ -268,39 +433,15 @@ fn palette_content_match_text(
         strikethrough: None,
     }];
 
-    let query = query.trim();
-    let match_range = (!query.is_empty())
-        .then(|| {
-            matched
-                .snippet
-                .to_ascii_lowercase()
-                .find(&query.to_ascii_lowercase())
-                .map(|start| start..start + query.len())
-        })
-        .flatten();
-    let mut push = |len: usize, font, color| {
-        if len > 0 {
-            runs.push(TextRun {
-                len,
-                font,
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
-        }
-    };
-    if let Some(range) = match_range {
-        push(range.start, normal_font.clone(), theme.text_tertiary);
-        push(range.len(), emphasized_font, theme.text_secondary);
-        push(
-            matched.snippet.len().saturating_sub(range.end),
-            normal_font,
-            theme.text_tertiary,
-        );
-    } else {
-        push(matched.snippet.len(), normal_font, theme.text_tertiary);
-    }
+    push_highlighted_runs(
+        &mut runs,
+        &matched.snippet,
+        query,
+        normal_font,
+        theme.text_tertiary,
+        emphasized_font,
+        theme.text_secondary,
+    );
     StyledText::new(text).with_runs(runs)
 }
 
@@ -411,7 +552,7 @@ impl CommandPaletteUi {
             provider_session_generation: 0,
             selected: 0,
             scroll: ScrollHandle::new(),
-            matcher: crate::composer_complete::matcher(),
+            matcher: palette_matcher(),
         }
     }
 
@@ -791,7 +932,11 @@ impl Raku {
                             Utf32Str::new(&item.search_text, &mut utf32),
                             &mut self.command_palette.matcher,
                         )
-                        .map(|score| ScoredPaletteItem { score, item })
+                        .map(|score| ScoredPaletteItem {
+                        tier: SearchMatchTier::TitleSubstring,
+                        score,
+                        item,
+                    })
                 })
                 .collect::<Vec<_>>();
             scored.sort_by(|a, b| {
@@ -842,7 +987,11 @@ impl Raku {
                             Utf32Str::new(&item.search_text, &mut utf32),
                             &mut self.command_palette.matcher,
                         )
-                        .map(|score| ScoredPaletteItem { score, item })
+                        .map(|score| ScoredPaletteItem {
+                        tier: SearchMatchTier::TitleSubstring,
+                        score,
+                        item,
+                    })
                 })
                 .collect::<Vec<_>>();
             scored.sort_by(|left, right| {
@@ -1677,7 +1826,18 @@ impl Raku {
                                                 } else {
                                                     theme.text_secondary
                                                 })
-                                                .child(item.label.clone()),
+                                                .child(if search_view && !search_query.is_empty() {
+                                                    palette_title_text(
+                                                        &item.label,
+                                                        &search_query,
+                                                        highlighted,
+                                                        window,
+                                                        theme,
+                                                    )
+                                                    .into_any_element()
+                                                } else {
+                                                    item.label.clone().into_any_element()
+                                                }),
                                         )
                                         .when_some(detail, |row, detail| {
                                             row.child(
@@ -1826,7 +1986,7 @@ mod tests {
             session_search_candidates(sessions, projects, matches),
             query,
             true,
-            &mut crate::composer_complete::matcher(),
+            &mut palette_matcher(),
         )
     }
 
@@ -1941,9 +2101,95 @@ mod tests {
             session_search_candidates(&[session], &[], &matches),
             "SQLite",
             false,
-            &mut crate::composer_complete::matcher(),
+            &mut palette_matcher(),
         );
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn title_substring_matches_outrank_newer_content_only_matches() {
+        let project = Uuid::nil();
+        let title_hit = started_session(project, "评估道歉信写得怎么样", 10);
+        let content_only_newer = started_session(project, "黄仁勋事件走向及英伟达股价影响", 100);
+        let content_only_older = started_session(project, "英伟达股价相关新闻跟进", 50);
+        let assistant_only = started_session(project, "市场复盘", 200);
+        let fuzzy_title_only = started_session(project, "一道令人遗憾的致歉声明", 300);
+
+        let matches = HashMap::from([
+            (
+                title_hit.id,
+                SessionMessageMatch {
+                    session_id: title_hit.id,
+                    source: MessageRole::User,
+                    snippet: "你觉得这封道歉信写得怎么样？".into(),
+                },
+            ),
+            (
+                content_only_newer.id,
+                SessionMessageMatch {
+                    session_id: content_only_newer.id,
+                    source: MessageRole::User,
+                    snippet: "…公开 **道歉** 后的股价表现…".into(),
+                },
+            ),
+            (
+                content_only_older.id,
+                SessionMessageMatch {
+                    session_id: content_only_older.id,
+                    source: MessageRole::User,
+                    snippet: "…让他做个大道歉…".into(),
+                },
+            ),
+            (
+                assistant_only.id,
+                SessionMessageMatch {
+                    session_id: assistant_only.id,
+                    source: MessageRole::Assistant,
+                    snippet: "…官方发布了 **道歉** 声明…".into(),
+                },
+            ),
+        ]);
+
+        let results = search(
+            &[
+                fuzzy_title_only.clone(),
+                assistant_only.clone(),
+                content_only_older.clone(),
+                content_only_newer.clone(),
+                title_hit.clone(),
+            ],
+            &[],
+            &matches,
+            "道歉",
+        );
+        let ids = results
+            .iter()
+            .map(|item| match item.action {
+                PaletteAction::SelectTask(id) => id,
+                _ => panic!("expected task result"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec![
+                title_hit.id,
+                content_only_newer.id,
+                content_only_older.id,
+                assistant_only.id,
+                fuzzy_title_only.id,
+            ]
+        );
+    }
+
+    #[test]
+    fn highlight_ranges_cover_multi_term_cjk_and_ascii_matches() {
+        let text = "Fix Native sidebar 评估道歉信";
+        let ranges = find_highlight_ranges(text, "native 道歉");
+        let matched = ranges
+            .into_iter()
+            .map(|range| &text[range])
+            .collect::<Vec<_>>();
+        assert_eq!(matched, vec!["Native", "道歉"]);
     }
 
     #[test]

@@ -709,35 +709,106 @@ fn to_io_error(error: impl std::fmt::Display) -> io::Error {
 }
 
 const SESSION_SEARCH_SNIPPET_CHARS: usize = 240;
-const SESSION_SEARCH_CONTEXT_BEFORE_CHARS: usize = 72;
+/// Display-column budget before the matched phrase so CJK snippets keep the
+/// keyword inside the palette's single-line viewport instead of pushing it off
+/// the right edge.
+const SESSION_SEARCH_CONTEXT_BEFORE_COLUMNS: usize = 28;
+const SESSION_SEARCH_MAX_TERMS: usize = 16;
 
-fn build_session_search_snippet(text: &str, query: &str) -> String {
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let char_count = normalized.chars().count();
-    if char_count <= SESSION_SEARCH_SNIPPET_CHARS {
-        return normalized;
+fn session_search_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    for term in query.split_whitespace() {
+        if seen.insert(term.to_lowercase()) {
+            terms.push(term.to_owned());
+            if terms.len() >= SESSION_SEARCH_MAX_TERMS {
+                break;
+            }
+        }
     }
+    terms
+}
 
+fn char_display_width(ch: char) -> usize {
+    match ch as u32 {
+        0x1100..=0x115F
+        | 0x2329..=0x232A
+        | 0x2E80..=0x303E
+        | 0x3040..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE10..=0xFE19
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+fn find_snippet_match_byte(normalized: &str, query: &str) -> usize {
     // ASCII folding preserves UTF-8 byte offsets while covering the provider
     // and source-code text people search most often. Non-ASCII queries still
     // match exactly, including Simplified Chinese.
-    let match_byte = normalized
-        .to_ascii_lowercase()
-        .find(&query.to_ascii_lowercase())
-        .unwrap_or(0);
+    let lowered = normalized.to_ascii_lowercase();
+    let terms = session_search_terms(query);
+    if terms.is_empty() {
+        return 0;
+    }
+    let phrase = terms.join(" ").to_ascii_lowercase();
+    if let Some(pos) = lowered.find(&phrase) {
+        return pos;
+    }
+    terms
+        .iter()
+        .filter_map(|term| lowered.find(&term.to_ascii_lowercase()))
+        .min()
+        .unwrap_or(0)
+}
+
+fn build_session_search_snippet(text: &str, query: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars = normalized.chars().collect::<Vec<_>>();
+    let char_count = chars.len();
+    let match_byte = find_snippet_match_byte(&normalized, query);
     let match_char = normalized[..match_byte].chars().count();
-    let body_chars = SESSION_SEARCH_SNIPPET_CHARS.saturating_sub(4);
-    let ideal_start = match_char.saturating_sub(SESSION_SEARCH_CONTEXT_BEFORE_CHARS);
-    let start = ideal_start.min(char_count.saturating_sub(body_chars));
+
+    let mut start = match_char;
+    let mut columns_before = 0usize;
+    while start > 0 {
+        let width = char_display_width(chars[start - 1]);
+        if columns_before + width > SESSION_SEARCH_CONTEXT_BEFORE_COLUMNS {
+            break;
+        }
+        columns_before += width;
+        start -= 1;
+    }
+    if start == 0 && char_count <= SESSION_SEARCH_SNIPPET_CHARS {
+        return normalized;
+    }
+    // Avoid starting an ASCII excerpt mid-word when a word boundary is nearby.
+    if start > 0 && chars[start].is_ascii_alphanumeric() && chars[start - 1].is_ascii_alphanumeric()
+    {
+        if let Some(offset) = chars[start..match_char]
+            .iter()
+            .take(8)
+            .position(|ch| ch.is_whitespace())
+        {
+            let next_start = start + offset + 1;
+            if next_start < match_char {
+                start = next_start;
+            }
+        }
+    }
+
+    let leading_ellipsis = start > 0;
+    let body_chars = SESSION_SEARCH_SNIPPET_CHARS.saturating_sub(usize::from(leading_ellipsis) + 1);
     let end = (start + body_chars).min(char_count);
-    let body = normalized
-        .chars()
-        .skip(start)
-        .take(end - start)
-        .collect::<String>();
+    let body = chars[start..end].iter().collect::<String>();
     format!(
         "{}{}{}",
-        if start > 0 { "…" } else { "" },
+        if leading_ellipsis { "…" } else { "" },
         body,
         if end < char_count { "…" } else { "" }
     )
@@ -748,10 +819,11 @@ fn search_session_messages(
     query: &str,
     limit: usize,
 ) -> io::Result<Vec<SessionMessageMatch>> {
-    let query = query.trim();
-    if query.is_empty() || limit == 0 {
+    let terms = session_search_terms(query);
+    if terms.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    let normalized_phrase = terms.join(" ");
 
     // The writer uses WAL, so an independent read-only connection can scan
     // history without taking the StateStore mutex or delaying a streaming save.
@@ -760,43 +832,63 @@ fn search_session_messages(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(to_io_error)?;
-    let mut statement = connection
-        .prepare(
-            "WITH ranked AS (
-                 SELECT messages.session_id,
-                        messages.role,
-                        messages.content,
-                        messages.created_at,
-                        sessions.updated_at AS session_updated_at,
-                        CASE messages.role WHEN 'user' THEN 0 ELSE 1 END AS source_rank,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY messages.session_id
-                            ORDER BY CASE messages.role WHEN 'user' THEN 0 ELSE 1 END,
-                                     messages.created_at DESC,
-                                     messages.position DESC
-                        ) AS session_match_rank
-                   FROM messages
-                   INNER JOIN sessions ON sessions.id = messages.session_id
-                  WHERE messages.streaming = 0
-                    -- Side chats and subagents are never listed as tasks;
-                    -- excluding them here keeps their copies of a task's
-                    -- text from using up the LIMIT.
-                    AND sessions.side_chat IS NULL
-                    AND sessions.subagent IS NULL
-                    AND sessions.group_member IS NULL
-                    AND messages.role IN ('user', 'assistant')
-                    AND instr(lower(messages.content), lower(?1)) > 0
-             )
-             SELECT session_id, role, content
-               FROM ranked
-              WHERE session_match_rank = 1
-              ORDER BY source_rank, session_updated_at DESC, session_id
-              LIMIT ?2",
-        )
-        .map_err(to_io_error)?;
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut sql = String::from(
+        "WITH ranked AS (
+             SELECT messages.session_id,
+                    messages.role,
+                    messages.content,
+                    messages.created_at,
+                    sessions.updated_at AS session_updated_at,
+                    CASE messages.role WHEN 'user' THEN 0 ELSE 1 END AS source_rank,
+                    CASE WHEN instr(lower(messages.content), lower(?1)) > 0 THEN 0 ELSE 1 END AS phrase_rank,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY messages.session_id
+                        ORDER BY CASE messages.role WHEN 'user' THEN 0 ELSE 1 END,
+                                 CASE WHEN instr(lower(messages.content), lower(?1)) > 0 THEN 0 ELSE 1 END,
+                                 messages.created_at DESC,
+                                 messages.position DESC
+                    ) AS session_match_rank
+               FROM messages
+               INNER JOIN sessions ON sessions.id = messages.session_id
+              WHERE messages.streaming = 0
+                -- Side chats and subagents are never listed as tasks;
+                -- excluding them here keeps their copies of a task's
+                -- text from using up the LIMIT.
+                AND sessions.side_chat IS NULL
+                AND sessions.subagent IS NULL
+                AND sessions.group_member IS NULL
+                AND messages.role IN ('user', 'assistant')",
+    );
+    let mut values = Vec::with_capacity(terms.len() + 2);
+    values.push(rusqlite::types::Value::Text(normalized_phrase));
+    if terms.len() == 1 {
+        sql.push_str("\n                AND instr(lower(messages.content), lower(?1)) > 0");
+    } else {
+        for term in &terms {
+            let param_index = values.len() + 1;
+            sql.push_str(&format!(
+                "\n                AND instr(lower(messages.content), lower(?{param_index})) > 0"
+            ));
+            values.push(rusqlite::types::Value::Text(term.clone()));
+        }
+    }
+    let limit_param = values.len() + 1;
+    values.push(rusqlite::types::Value::Integer(
+        i64::try_from(limit).unwrap_or(i64::MAX),
+    ));
+    sql.push_str(&format!(
+        "
+         )
+         SELECT session_id, role, content
+           FROM ranked
+          WHERE session_match_rank = 1
+          ORDER BY source_rank, phrase_rank, session_updated_at DESC, session_id
+          LIMIT ?{limit_param}"
+    ));
+
+    let mut statement = connection.prepare(&sql).map_err(to_io_error)?;
     let rows = statement
-        .query_map(params![query, limit], |row| {
+        .query_map(rusqlite::params_from_iter(values), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -4242,6 +4334,68 @@ mod tests {
         assert!(snippet.ends_with('…'));
         assert!(snippet.contains("100%_needle"));
         assert!(snippet.chars().count() <= SESSION_SEARCH_SNIPPET_CHARS);
+    }
+
+    #[test]
+    fn message_search_snippets_keep_cjk_matches_near_the_visible_start() {
+        let prefix = "英伟达资本开支周期与市场情绪分析".repeat(5); // 80 CJK chars (160 columns)
+        let text = format!("{prefix}此时丑闻尚未爆发，后来才发布道歉声明。");
+        assert!(text.chars().count() < SESSION_SEARCH_SNIPPET_CHARS);
+        let snippet = build_session_search_snippet(&text, "道歉");
+        assert!(snippet.starts_with('…'));
+        let match_byte = snippet.find("道歉").expect("keyword must stay in snippet");
+        let cols_before: usize = snippet[..match_byte]
+            .chars()
+            .skip(1) // leading ellipsis
+            .map(char_display_width)
+            .sum();
+        assert!(
+            cols_before <= SESSION_SEARCH_CONTEXT_BEFORE_COLUMNS,
+            "expected at most {SESSION_SEARCH_CONTEXT_BEFORE_COLUMNS} columns before match, got {cols_before} in {snippet:?}"
+        );
+    }
+
+    #[test]
+    fn message_search_supports_multi_term_queries_and_prefers_exact_phrase() {
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let project_id = state.projects[0].id;
+
+        let scattered_id = state.sessions[0].id;
+        state.sessions[0].begin_turn("英伟达股价大跌后，高管回应并发表道歉声明");
+        state.sessions[0].finish_active_turn(crate::model::TurnStatus::Completed);
+        state.sessions[0].updated_at = 200;
+
+        let mut phrase = AgentSession::new(project_id, ProviderKind::Codex);
+        let phrase_id = phrase.id;
+        phrase.begin_turn("讨论英伟达 道歉事件的后续影响");
+        phrase.finish_active_turn(crate::model::TurnStatus::Completed);
+        phrase.updated_at = 100;
+
+        let mut partial = AgentSession::new(project_id, ProviderKind::Codex);
+        partial.begin_turn("只提到了英伟达财报");
+        partial.finish_active_turn(crate::model::TurnStatus::Completed);
+        partial.updated_at = 300;
+
+        state.sessions.push(phrase);
+        state.sessions.push(partial);
+        store.save(&mut state).unwrap();
+
+        let matches = store_in(&directory)
+            .session_message_search("英伟达 道歉".into(), 50)()
+            .unwrap();
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| matched.session_id)
+                .collect::<Vec<_>>(),
+            vec![phrase_id, scattered_id]
+        );
+        assert!(matches[0].snippet.contains("英伟达 道歉"));
+        assert!(matches[1].snippet.contains("英伟达"));
+
+        fs::remove_dir_all(directory).ok();
     }
 
     #[test]
