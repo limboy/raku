@@ -320,14 +320,17 @@ How they answer depends on `reply_order`:
   - A change that makes a member read-only, or no longer read-only, changes how
     its runtime launches. It waits until the member is not replying, then the
     member relaunches on its next turn.
-- **Writers take turns.** Writers never run at the same time, even in a
-  parallel round, so no two agents edit the same files at once. A waiting
-  reader may start ahead of a writer that is held back. Readers may read files
-  while a writer is changing them.
-- **Checkpoints.** Each round is a `Turn` on the group session, and a round
-  that addresses a member from a "Read & write" agent is checkpointed like a
-  task's turn, so its edits show as one changed-files card under the round.
-  Rounds of readers only take no snapshots.
+- **Writers take turns in project checkouts.** In a project checkout, writers
+  never run at the same time, even in a parallel round, so no two agents edit
+  the same files at once. A waiting reader may start ahead of a writer that is
+  held back. Readers may read files while a writer is changing them. In **No
+  project** groups, parallel rounds may run multiple writers concurrently (up
+  to the 4-member concurrency cap).
+- **Checkpoints.** Each round is a `Turn` on the group session, and in a
+  project checkout a round that addresses a member from a "Read & write" agent
+  is checkpointed like a task's turn, so its edits show as one changed-files
+  card under the round. Rounds of readers only and **No project** groups take
+  no snapshots.
   - Round start captures the pre-turn baseline (`CaptureTurnStart`) on the
     background executor. Members run no preparation of their own, so the
     group's round owns it (`capture_group_round_baseline` in

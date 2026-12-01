@@ -52,6 +52,9 @@ struct ActiveRound {
     /// The baseline is still being captured. Members that may edit wait for
     /// it, an in-turn round waits entirely, and the round cannot settle.
     baseline_pending: bool,
+    /// Only one writable member may run at a time in a shared project
+    /// checkout. "No project" groups run writable members in parallel.
+    serialize_writers: bool,
     /// Set when a routine update kicked off this round automatically. Holds
     /// `(trigger_label, routine_prompt)` for each member's private transcript
     /// and reaction cue, and forces every member read-only for the round.
@@ -85,10 +88,13 @@ impl ActiveRound {
         {
             return None;
         }
-        // Members that edit take turns even in a parallel round, so two never
-        // change the same files at once, and none edits before the baseline
-        // exists. Readers may pass a writer that is held back.
-        let writer_held = self.baseline_pending || self.live.iter().any(|member| writable(*member));
+        // Members that edit take turns when `serialize_writers` is set (shared
+        // project checkouts), so two never change the same files at once;
+        // "No project" groups allow parallel writers. `baseline_pending` still
+        // gates any writer before the baseline exists, and readers may pass a
+        // writer that is held back.
+        let writer_held = self.baseline_pending
+            || (self.serialize_writers && self.live.iter().any(|member| writable(*member)));
         self.waiting
             .iter()
             .position(|member| !writer_held || !writable(*member))
@@ -633,9 +639,12 @@ impl Raku {
         // Only a member that may edit can change the workspace. Its agent's
         // access decides, not the group's current mode, so a group switched
         // out of Read-only mid-round still has a baseline to diff against.
-        let checkpointed = addressed
-            .iter()
-            .any(|member| spec.member(*member).is_some_and(|member| member.writer));
+        // "No project" groups have no Git checkpoints and allow parallel writers.
+        let projectless = self.project_is_projectless(group.project_id);
+        let checkpointed = !projectless
+            && addressed
+                .iter()
+                .any(|member| spec.member(*member).is_some_and(|member| member.writer));
         let baseline = checkpointed
             .then(|| {
                 let turn_count = group.turns.last()?.turn_count;
@@ -661,6 +670,7 @@ impl Raku {
                 stopped: false,
                 checkpointed,
                 baseline_pending: baseline.is_some(),
+                serialize_writers: !projectless,
                 routine_trigger: None,
                 retry: None,
             },
@@ -728,6 +738,7 @@ impl Raku {
                 stopped: false,
                 checkpointed: false,
                 baseline_pending: false,
+                serialize_writers: false,
                 routine_trigger: Some((trigger_label, routine_prompt.to_owned())),
                 retry: None,
             },
@@ -1452,6 +1463,15 @@ impl Raku {
         ))
     }
 
+    /// Whether `project_id` is a "No project" scratch workspace.
+    fn project_is_projectless(&self, project_id: Uuid) -> bool {
+        self.state
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .is_some_and(Project::is_projectless)
+    }
+
     /// Whether `member` would edit the workspace if it started now.
     fn member_is_writable(&self, group_id: Uuid, member: Uuid) -> bool {
         let force_read_only = self.group_round_is_read_only(group_id);
@@ -1743,9 +1763,11 @@ impl Raku {
         let turn_id = turn.id;
         let turn_started_at = turn.started_at;
         let order = spec.reply_order;
-        let checkpointed = spec
-            .member(member_id)
-            .is_some_and(|member| member.writer);
+        let projectless = self.project_is_projectless(group.project_id);
+        let checkpointed = !projectless
+            && spec
+                .member(member_id)
+                .is_some_and(|member| member.writer);
         let previous_id = index
             .checked_sub(1)
             .map(|previous| group.messages[previous].id);
@@ -1824,6 +1846,7 @@ impl Raku {
                 stopped: false,
                 checkpointed,
                 baseline_pending: false,
+                serialize_writers: !projectless,
                 routine_trigger: None,
                 retry: Some(MemberRetry { resend }),
             },
@@ -2368,9 +2391,17 @@ mod tests {
             stopped: false,
             checkpointed: true,
             baseline_pending: true,
+            serialize_writers: true,
             routine_trigger: None,
             retry: None,
         }
+    }
+
+    fn start_next(round: &mut ActiveRound, writable: impl Fn(Uuid) -> bool) -> Option<Uuid> {
+        let index = round.next_to_start(writable)?;
+        let member = round.waiting.remove(index)?;
+        round.live.push(member);
+        Some(member)
     }
 
     #[test]
@@ -2386,12 +2417,73 @@ mod tests {
 
         // In parallel, a reader may go ahead of the held writer.
         let mut parallel = round(GroupReplyOrder::Parallel, &[writer, reader]);
-        assert_eq!(parallel.next_to_start(writable), Some(1));
-        parallel.waiting.remove(1);
-        parallel.live.push(reader);
+        assert_eq!(start_next(&mut parallel, writable), Some(reader));
         assert_eq!(parallel.next_to_start(writable), None);
         parallel.baseline_pending = false;
         assert_eq!(parallel.next_to_start(writable), Some(0));
+    }
+
+    #[test]
+    fn serialized_parallel_rounds_run_one_writer_at_a_time_with_readers() {
+        let [writer_a, writer_b, reader] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let writable = |member: Uuid| member == writer_a || member == writer_b;
+
+        let mut parallel = round(GroupReplyOrder::Parallel, &[writer_a, writer_b, reader]);
+        parallel.baseline_pending = false;
+        parallel.serialize_writers = true;
+
+        assert_eq!(start_next(&mut parallel, writable), Some(writer_a));
+        // Second writer waits while `writer_a` is live, while `reader` can pass it.
+        assert_eq!(start_next(&mut parallel, writable), Some(reader));
+        assert_eq!(start_next(&mut parallel, writable), None);
+
+        // Once `writer_a` finishes, `writer_b` starts.
+        parallel.live.retain(|id| *id != writer_a);
+        assert_eq!(start_next(&mut parallel, writable), Some(writer_b));
+    }
+
+    #[test]
+    fn projectless_parallel_rounds_run_multiple_writers_up_to_concurrency_cap() {
+        let writers: Vec<Uuid> = (0..=MAX_LIVE_GROUP_MEMBERS).map(|_| Uuid::new_v4()).collect();
+        let writable = |_: Uuid| true;
+
+        let mut parallel = round(GroupReplyOrder::Parallel, &writers);
+        parallel.checkpointed = false;
+        parallel.baseline_pending = false;
+        parallel.serialize_writers = false;
+
+        let started: Vec<Uuid> = (0..MAX_LIVE_GROUP_MEMBERS)
+            .filter_map(|_| start_next(&mut parallel, writable))
+            .collect();
+        assert_eq!(started, writers[..MAX_LIVE_GROUP_MEMBERS]);
+        assert_eq!(
+            start_next(&mut parallel, writable),
+            None,
+            "the 5th writer waits for a slot under MAX_LIVE_GROUP_MEMBERS"
+        );
+
+        parallel.live.remove(0);
+        assert_eq!(
+            start_next(&mut parallel, writable),
+            Some(writers[MAX_LIVE_GROUP_MEMBERS])
+        );
+    }
+
+    #[test]
+    fn projectless_in_turn_rounds_still_run_writers_sequentially() {
+        let [writer_a, writer_b] = [Uuid::new_v4(), Uuid::new_v4()];
+        let writable = |_: Uuid| true;
+
+        let mut in_turn = round(GroupReplyOrder::InTurn, &[writer_a, writer_b]);
+        in_turn.checkpointed = false;
+        in_turn.baseline_pending = false;
+        in_turn.serialize_writers = false;
+
+        assert_eq!(start_next(&mut in_turn, writable), Some(writer_a));
+        assert_eq!(start_next(&mut in_turn, writable), None);
+
+        in_turn.live.clear();
+        assert_eq!(start_next(&mut in_turn, writable), Some(writer_b));
     }
 
     #[test]
