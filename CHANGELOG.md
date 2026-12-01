@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.0] - 2026-12-01
+
+- Improve session search ranking, with better snippets for CJK text and clearer match highlighting
+- Include pasted text when searching session messages
+- Match command palette entries by search aliases without changing their labels
+
 ## [3.1.0] - 2026-11-29
 
 - Reply to one group member's message so only that member answers, with the quoted reply shown above your message
