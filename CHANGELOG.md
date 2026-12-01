@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.3] - 2026-12-02
+
+- Allow multiple agents to write in parallel in group chats without a project
+
 ## [3.2.2] - 2026-12-01
 
 - Fix agy failed model calls and declined tool access being shown as successful replies
