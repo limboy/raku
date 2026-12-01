@@ -56,6 +56,17 @@ struct ActiveRound {
     /// `(trigger_label, routine_prompt)` for each member's private transcript
     /// and reaction cue, and forces every member read-only for the round.
     routine_trigger: Option<(String, String)>,
+    /// The round asks one member again after its reply failed. The group's
+    /// settled turn was reopened for it rather than begun anew.
+    retry: Option<MemberRetry>,
+}
+
+/// What a retry round sends its one member.
+struct MemberRetry {
+    /// The prompt the member's failed turn was sent, sent again unchanged.
+    /// `None` when it never received one; it is then brought up to date as
+    /// in any round.
+    resend: Option<ComposerSubmission>,
 }
 
 impl ActiveRound {
@@ -651,6 +662,7 @@ impl Raku {
                 checkpointed,
                 baseline_pending: baseline.is_some(),
                 routine_trigger: None,
+                retry: None,
             },
         );
         if let Some((turn_count, path)) = baseline {
@@ -717,6 +729,7 @@ impl Raku {
                 checkpointed: false,
                 baseline_pending: false,
                 routine_trigger: Some((trigger_label, routine_prompt.to_owned())),
+                retry: None,
             },
         );
         if let Some(previous_kinds) = previous_kinds.as_deref() {
@@ -890,6 +903,17 @@ impl Raku {
         // Any group-access or Settings change deferred while this member was
         // busy or unloaded lands now, before its next turn begins.
         self.sync_group_member_runtime_settings(group_id, member_id, cx);
+        if let Some(resend) = self
+            .group_chat
+            .rounds
+            .get(&group_id)
+            .and_then(|round| round.retry.as_ref()?.resend.clone())
+        {
+            // A retry repeats the failed turn's prompt; what the group said
+            // since reaches the member on its next round, as usual.
+            self.submit_submission_for_session(member_id, resend, cx);
+            return;
+        }
         let Some(group) = self
             .state
             .sessions
@@ -1174,7 +1198,14 @@ impl Raku {
             group.last_reply_at = Some(unix_time());
         }
         let previous_kinds = self.snapshot_selected_transcript_rows(group_id);
-        self.finish_active_turn_with_analytics(group_id, status, outcome);
+        if round.retry.is_some() {
+            // The turn was already counted when it first settled.
+            if let Some(group) = self.state.session_mut(group_id) {
+                group.finish_active_turn(status);
+            }
+        } else {
+            self.finish_active_turn_with_analytics(group_id, status, outcome);
+        }
         if let Some(previous_kinds) = previous_kinds.as_deref() {
             self.splice_active_transcript_rows_after_visibility_change(previous_kinds);
         }
@@ -1647,6 +1678,161 @@ impl Raku {
         self.group_chat.reply_targets.insert(group_id, reply);
         let focus = self.composer_focus(cx);
         window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Whether the failed member reply `message` in `group` can be asked
+    /// again now: it answers the group's latest turn, which the user opened,
+    /// and neither the group nor its member is busy.
+    pub(super) fn group_member_retry_available(
+        &self,
+        group: &AgentSession,
+        message: &Message,
+    ) -> bool {
+        let Some(speaker) = message
+            .speaker
+            .as_ref()
+            .filter(|_| message.error.is_some() && message.role == MessageRole::Assistant)
+        else {
+            return false;
+        };
+        let member = speaker.member_session_id;
+        let latest_turn = group.turns.last().map(|turn| turn.id);
+        message.turn_id.is_some()
+            && message.turn_id == latest_turn
+            && matches!(group.status, SessionStatus::Idle | SessionStatus::Failed)
+            && !self.group_chat.rounds.contains_key(&group.id)
+            && !self.ending_checkpoint_pending(group.id)
+            && !self.member_is_removed(group.id, member)
+            && !self.member_is_busy(member)
+            && self.state.sessions.iter().any(|session| session.id == member)
+            // A routine's automatic round has no user message and runs its
+            // members read-only; a retry would lose that guarantee.
+            && group.messages.iter().rev().any(|other| {
+                other.role == MessageRole::User && other.turn_id == message.turn_id
+            })
+    }
+
+    /// Ask the member behind the failed reply `message_id` again, alone, in
+    /// the selected group's latest turn. The failure gives way to the new
+    /// reply, which lands at the end of the turn when it settles.
+    pub(super) fn retry_group_member_reply(&mut self, message_id: Uuid, cx: &mut Context<Self>) {
+        let Some(group) = self.selected_session().filter(|session| session.is_group()) else {
+            return;
+        };
+        let group_id = group.id;
+        let Some(index) = group
+            .messages
+            .iter()
+            .rposition(|message| message.id == message_id)
+        else {
+            return;
+        };
+        let message = &group.messages[index];
+        if !self.group_member_retry_available(group, message) {
+            return;
+        }
+        let (Some(speaker), Some(spec), Some(turn)) = (
+            message.speaker.as_ref(),
+            group.group_chat.as_ref(),
+            group.turns.last(),
+        ) else {
+            return;
+        };
+        let member_id = speaker.member_session_id;
+        let turn_id = turn.id;
+        let turn_started_at = turn.started_at;
+        let order = spec.reply_order;
+        let checkpointed = spec
+            .member(member_id)
+            .is_some_and(|member| member.writer);
+        let previous_id = index
+            .checked_sub(1)
+            .map(|previous| group.messages[previous].id);
+        let attachments = group
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == MessageRole::User && message.turn_id == Some(turn_id))
+            .map(|message| message.attachments.clone())
+            .unwrap_or_default();
+        // The prompt the failed turn sent, when the member got that far.
+        let resend = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == member_id)
+            .and_then(|member| {
+                member
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == MessageRole::User)
+            })
+            .filter(|message| message.created_at >= turn_started_at)
+            .map(|message| ComposerSubmission {
+                prompt: message.content.clone(),
+                display_content: message.display_content.clone(),
+                attachments: message.attachments.clone(),
+                tokens: message.tokens.clone(),
+                reply_to: None,
+            });
+        // Members caught up through the failed reply stay caught up through
+        // what preceded it, so removing it neither hides nor repeats anything
+        // in their next catch-up.
+        let caught_up_through_failure: Vec<Uuid> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|session| {
+                session
+                    .group_member
+                    .as_ref()
+                    .is_some_and(|origin| origin.seen_through == Some(message_id))
+            })
+            .map(|session| session.id)
+            .collect();
+        let previous_kinds = self.snapshot_selected_transcript_rows(group_id);
+        for member in caught_up_through_failure {
+            if let Some(origin) = self
+                .state
+                .session_mut(member)
+                .and_then(|session| session.group_member.as_mut())
+            {
+                origin.seen_through = previous_id;
+            }
+        }
+        if let Some(group) = self.state.session_mut(group_id) {
+            group.messages.remove(index);
+            group.status = SessionStatus::Working;
+            if let Some(turn) = group.turns.last_mut() {
+                turn.status = TurnStatus::Running;
+                turn.completed_at = None;
+            }
+            group.updated_at = unix_time();
+        }
+        self.expanded_error_details.remove(&message_id);
+        self.group_chat.rounds.insert(
+            group_id,
+            ActiveRound {
+                turn_id,
+                waiting: VecDeque::from([member_id]),
+                live: Vec::new(),
+                started_after: HashMap::new(),
+                order,
+                attachments,
+                stopped: false,
+                checkpointed,
+                baseline_pending: false,
+                routine_trigger: None,
+                retry: Some(MemberRetry { resend }),
+            },
+        );
+        if let Some(previous_kinds) = previous_kinds.as_deref() {
+            self.splice_transcript_rows_after_visibility_change(previous_kinds);
+        }
+        self.advance_group_round(group_id, cx);
+        self.save();
         cx.notify();
     }
 
@@ -2183,6 +2369,7 @@ mod tests {
             checkpointed: true,
             baseline_pending: true,
             routine_trigger: None,
+            retry: None,
         }
     }
 

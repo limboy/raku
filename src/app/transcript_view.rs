@@ -1674,6 +1674,17 @@ impl Raku {
                                     cx,
                                 )
                             }),
+                            speaker_retry_focus: self
+                                .selected_session()
+                                .filter(|group| {
+                                    self.group_member_retry_available(group, &message)
+                                })
+                                .map(|_| {
+                                    self.transcript_control_focus(
+                                        format!("speaker-reply-retry-{}", message.id),
+                                        cx,
+                                    )
+                                }),
                         },
                         window,
                         cx,

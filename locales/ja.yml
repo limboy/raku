@@ -735,6 +735,8 @@ errors.provider_stopped_receiving: "%{provider} はメッセージの受信を�
 errors.provider_initialize_session: "%{provider} はこのセッションを初期化できませんでした"
 errors.provider_rejected_prompt: "%{provider} は実行前にプロンプトを拒否しました"
 errors.provider_complete_turn: "%{provider} はこのターンを完了できませんでした"
+errors.provider_turn_error_detail: "%{provider} からエラーが報告されました: %{error}"
+errors.agy_stopped_after_read_only_decline: "読み取り専用アクセスが「%{tool}」を拒否したため、%{provider} はターンを終了しました"
 errors.provider_reported_error: "%{provider} からエラーが報告されました"
 
 session.response_unavailable: その回答は利用できなくなりました
@@ -1383,5 +1385,6 @@ group.member_will_stop: "返信中 — 停止されます"
 group.member_will_skip: "待機中 — スキップされます"
 group.member_rejoins: "以前に退出 — コンテキストを保ったまま再参加します"
 group.reply_to_member: "%{name} に返信"
+group.retry_member: "%{name} にもう一度聞く"
 group.replying_to: "%{name} に返信中"
 group.cancel_reply: "返信をキャンセル"

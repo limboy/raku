@@ -1437,6 +1437,10 @@ errors.provider_rejected_prompt:
   en: "%{provider} rejected the prompt before it ran"
 errors.provider_complete_turn:
   en: "%{provider} could not complete this turn"
+errors.provider_turn_error_detail:
+  en: "%{provider} reported an error: %{error}"
+errors.agy_stopped_after_read_only_decline:
+  en: "%{provider} ended its turn after Read-only access declined “%{tool}”"
 errors.provider_reported_error:
   en: "%{provider} reported an error"
 
@@ -2719,6 +2723,8 @@ group.member_rejoins:
   en: "Left earlier — rejoins with its context"
 group.reply_to_member:
   en: "Reply to %{name}"
+group.retry_member:
+  en: "Ask %{name} again"
 group.replying_to:
   en: "Replying to %{name}"
 group.cancel_reply:

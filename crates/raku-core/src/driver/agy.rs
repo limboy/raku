@@ -140,6 +140,15 @@ struct AgyStreamState {
     /// plan mode, such as a clarifying question, is not a plan.
     saw_plan_artifact: bool,
     tool_calls: HashMap<String, AcpToolCallState>,
+    /// The turn streamed reply text, so it has an answer of its own.
+    saw_text: bool,
+    /// The error agy reported for this turn. agy reports a failed model call
+    /// (a backend 404, say) as a message chunk followed by a normal
+    /// `end_turn`, so without this the error reads as the agent's reply.
+    turn_error: Option<String>,
+    /// Tools Read-only access declined this turn. agy ends its whole turn on
+    /// a declined tool, often without a word, so an empty turn names them.
+    declined_tools: Vec<String>,
 }
 
 impl AgyStreamState {
@@ -181,7 +190,20 @@ impl AgyStreamState {
         self.close_reasoning(events);
         self.saw_plan_artifact = false;
         self.tool_calls.clear();
+        self.saw_text = false;
+        self.turn_error = None;
+        self.declined_tools.clear();
     }
+}
+
+/// The error in an agy turn-error chunk. agy's ACP server reports a failed
+/// model call as one `agent_message_chunk` formatted `"\n⚠ %s\n"`, then
+/// answers the prompt with `end_turn`.
+fn agy_turn_error(text: &str) -> Option<&str> {
+    text.strip_prefix("\n⚠ ")?
+        .strip_suffix('\n')
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
 }
 
 pub struct AgyDriver {
@@ -1216,6 +1238,7 @@ fn handle_acp_message(
                     state,
                     commands,
                     events,
+                    stream,
                     mode,
                     read_only,
                 );
@@ -1261,6 +1284,9 @@ fn handle_prompt_response(
         (guard.plan_mode, guard.read_only)
     };
     let saw_plan = stream.saw_plan_artifact;
+    let saw_text = stream.saw_text;
+    let turn_error = stream.turn_error.take();
+    let declined_tool = stream.declined_tools.first().cloned();
     stream.reset_turn(events);
 
     if let Some(error) = value.get("error") {
@@ -1300,6 +1326,37 @@ fn handle_prompt_response(
         .pointer("/result/stopReason")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if let Some(error) = turn_error {
+        // agy's model call failed but the prompt still ended normally: report
+        // the provider's reason as the turn's failure, not as its reply.
+        let provider = ProviderKind::Antigravity.display_name();
+        let _ = events.send(DriverEvent::Error(tr!(
+            "errors.provider_turn_error_detail",
+            provider = provider,
+            error = error
+        )));
+        let _ = events.send(DriverEvent::TurnFinished {
+            success: false,
+            summary: Some(tr!("errors.provider_complete_turn", provider = provider)),
+        });
+        return;
+    }
+    if stop_reason == "end_turn"
+        && !saw_text
+        && let Some(tool) = declined_tool
+    {
+        // agy treats a declined tool as the end of its turn, so the turn
+        // closes silently right after Read-only access refused one.
+        let _ = events.send(DriverEvent::TurnFinished {
+            success: false,
+            summary: Some(tr!(
+                "errors.agy_stopped_after_read_only_decline",
+                provider = ProviderKind::Antigravity.display_name(),
+                tool = tool
+            )),
+        });
+        return;
+    }
     if stop_reason == "end_turn" {
         if plan_mode && !read_only && saw_plan {
             let _ = events.send(DriverEvent::PlanProposed { request_id: None });
@@ -1324,12 +1381,14 @@ fn handle_prompt_response(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_permission_request(
     raw_id: Value,
     params: &Value,
     state: &Mutex<AgyRuntimeState>,
     commands: &Sender<CommandMessage>,
     events: &impl DriverEventSink,
+    stream: &mut AgyStreamState,
     mode: RuntimeMode,
     read_only: bool,
 ) {
@@ -1359,6 +1418,7 @@ fn handle_permission_request(
         .collect();
 
     if read_only {
+        stream.declined_tools.push(permission_title(params));
         let reject_id = options
             .iter()
             .find(|opt| matches!(opt.kind.as_str(), "reject_once" | "reject_always"))
@@ -1395,17 +1455,7 @@ fn handle_permission_request(
         other => other.to_string(),
     };
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-    let tool_name = tool_call
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("Tool");
-    let title = tool_call
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| tool_name.to_owned());
+    let title = permission_title(params);
     let detail = tool_call
         .get("rawInput")
         .or_else(|| tool_call.get("args"))
@@ -1432,6 +1482,20 @@ fn handle_permission_request(
         detail,
         options: driver_options,
     });
+}
+
+/// What a permission request asks to run: its tool call's title, or the
+/// tool's name.
+fn permission_title(params: &Value) -> String {
+    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .or_else(|| tool_call.get("name").and_then(Value::as_str))
+        .unwrap_or("Tool")
+        .to_owned()
 }
 
 fn handle_session_update(
@@ -1524,6 +1588,16 @@ fn handle_session_update(
             if let Some(text) = extract_chunk_text(update)
                 && !text.is_empty()
             {
+                if let Some(error) = agy_turn_error(text) {
+                    stream.turn_error = Some(error.to_owned());
+                    // A reply already under way keeps the error in its text,
+                    // where it was raised; a turn with no reply shows it as
+                    // the failure's detail instead.
+                    if !stream.saw_text {
+                        return;
+                    }
+                }
+                stream.saw_text = true;
                 let _ = events.send(DriverEvent::TextDelta(text.to_owned()));
             }
         }
@@ -2605,6 +2679,107 @@ mod tests {
             [DriverEvent::TurnFinished {
                 success: false,
                 summary: Some(_)
+            }]
+        ));
+    }
+
+    #[test]
+    fn turn_error_chunks_and_silent_read_only_declines_fail_the_turn() {
+        let fixtures = samples();
+        let state = Mutex::new(AgyRuntimeState {
+            active_prompt_id: Some(10),
+            ..Default::default()
+        });
+        let suppress = AtomicBool::new(false);
+        let (commands, _cmd_rx) = unbounded();
+        let (events, rx) = test_event_channel();
+        let mut stream = AgyStreamState::default();
+        let feed = |value: Value, stream: &mut AgyStreamState, read_only: bool| {
+            handle_acp_message(
+                value,
+                &state,
+                &suppress,
+                &commands,
+                &events,
+                stream,
+                RuntimeMode::FullAccess,
+                read_only,
+                false,
+            );
+        };
+
+        // agy's backend 404 arrives as a chunk, then a normal end_turn.
+        let mut error_chunk = fixtures["agent_message_chunk"].clone();
+        error_chunk["params"]["update"]["content"]["text"] =
+            json!("\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n");
+        feed(error_chunk.clone(), &mut stream, false);
+        feed(fixtures["prompt_end_turn"].clone(), &mut stream, false);
+        let emitted: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !emitted
+                .iter()
+                .any(|event| matches!(event, DriverEvent::TextDelta(_))),
+            "the error must not read as the reply"
+        );
+        assert!(matches!(
+            emitted.as_slice(),
+            [
+                DriverEvent::Error(error),
+                DriverEvent::TurnFinished {
+                    success: false,
+                    summary: Some(_)
+                }
+            ] if error.contains("NOT_FOUND (code 404)")
+        ));
+
+        // A reply under way keeps the error where it was raised.
+        state.lock().active_prompt_id = Some(11);
+        feed(fixtures["agent_message_chunk"].clone(), &mut stream, false);
+        feed(error_chunk, &mut stream, false);
+        let mut end = fixtures["prompt_end_turn"].clone();
+        end["id"] = json!(11);
+        feed(end, &mut stream, false);
+        let emitted: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            emitted
+                .iter()
+                .filter(|event| matches!(event, DriverEvent::TextDelta(_)))
+                .count(),
+            2
+        );
+        assert!(matches!(
+            emitted.last(),
+            Some(DriverEvent::TurnFinished { success: false, .. })
+        ));
+
+        // Read-only declines a command and agy ends the turn without a word.
+        state.lock().active_prompt_id = Some(12);
+        let mut request = fixtures["request_permission"].clone();
+        request["params"]["toolCall"]["title"] = json!("leo --help");
+        feed(request, &mut stream, true);
+        let mut end = fixtures["prompt_end_turn"].clone();
+        end["id"] = json!(12);
+        feed(end, &mut stream, true);
+        let emitted: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            emitted.as_slice(),
+            [DriverEvent::TurnFinished {
+                success: false,
+                summary: Some(summary)
+            }] if summary.contains("leo --help")
+        ));
+
+        // The next turn starts clean.
+        state.lock().active_prompt_id = Some(13);
+        let mut end = fixtures["prompt_end_turn"].clone();
+        end["id"] = json!(13);
+        feed(end, &mut stream, true);
+        let emitted: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            emitted.as_slice(),
+            [DriverEvent::TurnFinished {
+                success: true,
+                summary: None
             }]
         ));
     }

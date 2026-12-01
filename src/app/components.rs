@@ -609,6 +609,9 @@ pub(super) struct MessageRender<'a> {
     /// Focus for the reply's Reply control; `None` when it can't be answered
     /// (its member left, or it is not a group reply).
     pub(super) speaker_reply_focus: Option<FocusHandle>,
+    /// Focus for the Retry control of a failed member reply that can be
+    /// asked again.
+    pub(super) speaker_retry_focus: Option<FocusHandle>,
 }
 
 /// Who wrote a group member's reply: the name shown under it, and the
@@ -633,7 +636,55 @@ pub(super) struct SpeakerCopy {
     /// Focus for a Reply control beside the copy control, when the reply
     /// can be answered.
     pub(super) reply_focus: Option<FocusHandle>,
+    /// Focus for a Retry control, when the reply failed and its member can
+    /// be asked again.
+    pub(super) retry_focus: Option<FocusHandle>,
     pub(super) name: SharedString,
+}
+
+/// Ask a failed reply's member again, alone, in the same round.
+fn speaker_retry_button(
+    theme: &Theme,
+    message_id: Uuid,
+    name: SharedString,
+    focus: FocusHandle,
+    raku: gpui::WeakEntity<Raku>,
+) -> impl IntoElement {
+    let key_raku = raku.clone();
+    div()
+        .id(SharedString::from(format!(
+            "retry-speaker-reply-{message_id}"
+        )))
+        .flex_none()
+        .size(px(22.0))
+        .my(px(-3.0))
+        .mx(px(-3.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_default()
+        .track_focus(&focus)
+        .tab_index(0)
+        .focus_visible(|element| element.bg(theme.overlay_strong))
+        .hover(|element| element.bg(theme.overlay_strong))
+        .child(icon("icons/rotate-cw.svg", 12.0, theme.text_tertiary))
+        .tooltip(Tooltip::text(tr!("group.retry_member", name = name)))
+        .on_click(move |_, _, cx| {
+            let _ = raku.update(cx, |this, cx| {
+                this.retry_group_member_reply(message_id, cx)
+            });
+        })
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+            {
+                let _ = key_raku.update(cx, |this, cx| {
+                    this.retry_group_member_reply(message_id, cx)
+                });
+                cx.stop_propagation();
+            }
+        })
 }
 
 /// Answer this reply: the composer's next message goes to its member only.
@@ -808,8 +859,18 @@ pub(super) fn speaker_layout(
                     copy.raku.clone(),
                 )
             });
+            let retry = copy.retry_focus.clone().map(|focus| {
+                speaker_retry_button(
+                    theme,
+                    copy.message_id,
+                    copy.name.clone(),
+                    focus,
+                    copy.raku.clone(),
+                )
+            });
             byline
                 .child(speaker_copy_button(theme, copy))
+                .children(retry)
                 .children(reply)
         })
         .child(
@@ -1363,6 +1424,7 @@ pub(super) fn render_message(
         speaker_copied,
         speaker_copy_focus,
         speaker_reply_focus,
+        speaker_retry_focus,
     } = params;
 
     let content = message.visible_content().to_owned();
@@ -1728,6 +1790,7 @@ pub(super) fn render_message(
                                 focus,
                                 raku: raku.clone(),
                                 reply_focus: speaker_reply_focus.clone(),
+                                retry_focus: speaker_retry_focus.clone(),
                                 name: speaker.name.clone(),
                             });
                         speaker_layout(
