@@ -814,6 +814,81 @@ fn build_session_search_snippet(text: &str, query: &str) -> String {
     )
 }
 
+fn extract_pasted_texts(attachments_json: &str) -> Vec<String> {
+    if attachments_json == "[]" || !attachments_json.contains("\"pasted_text\"") {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<MessageAttachment>>(attachments_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|attachment| attachment.pasted_text)
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+fn text_matches_all_terms(text: &str, lowered_terms: &[String]) -> bool {
+    if lowered_terms.is_empty() {
+        return false;
+    }
+    let lowered = text.to_lowercase();
+    lowered_terms.iter().all(|term| lowered.contains(term))
+}
+
+fn text_matches_phrase(text: &str, lowered_phrase: &str) -> bool {
+    !lowered_phrase.is_empty() && text.to_lowercase().contains(lowered_phrase)
+}
+
+fn select_session_search_snippet_source(
+    content: &str,
+    display_content: Option<&str>,
+    attachments_json: &str,
+    query: &str,
+) -> String {
+    let terms = session_search_terms(query);
+    let lowered_terms = terms
+        .iter()
+        .map(|term| term.to_lowercase())
+        .collect::<Vec<_>>();
+    let lowered_phrase = lowered_terms.join(" ");
+    let visible_content = display_content.filter(|text| !text.trim().is_empty());
+    let pasted_texts = extract_pasted_texts(attachments_json);
+
+    let single_pieces = visible_content
+        .into_iter()
+        .chain(pasted_texts.iter().map(String::as_str))
+        .chain(std::iter::once(content));
+    if let Some(piece) = single_pieces
+        .clone()
+        .find(|piece| text_matches_phrase(piece, &lowered_phrase))
+    {
+        return piece.to_owned();
+    }
+    if let Some(piece) = single_pieces.into_iter().find(|piece| text_matches_all_terms(piece, &lowered_terms)) {
+        return piece.to_owned();
+    }
+
+    let clean_base = visible_content.or_else(|| {
+        display_content
+            .is_none()
+            .then_some(content)
+            .filter(|text| !text.is_empty())
+    });
+    let clean_combined = clean_base
+        .into_iter()
+        .chain(pasted_texts.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text_matches_all_terms(&clean_combined, &lowered_terms) {
+        return clean_combined;
+    }
+
+    std::iter::once(content)
+        .filter(|text| !text.is_empty())
+        .chain(pasted_texts.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn search_session_messages(
     path: &Path,
     query: &str,
@@ -833,21 +908,26 @@ fn search_session_messages(
     )
     .map_err(to_io_error)?;
     let mut sql = String::from(
-        "WITH ranked AS (
+        "WITH candidates AS (
              SELECT messages.session_id,
                     messages.role,
                     messages.content,
+                    messages.display_content,
+                    messages.attachments,
                     messages.created_at,
+                    messages.position,
                     sessions.updated_at AS session_updated_at,
-                    CASE messages.role WHEN 'user' THEN 0 ELSE 1 END AS source_rank,
-                    CASE WHEN instr(lower(messages.content), lower(?1)) > 0 THEN 0 ELSE 1 END AS phrase_rank,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY messages.session_id
-                        ORDER BY CASE messages.role WHEN 'user' THEN 0 ELSE 1 END,
-                                 CASE WHEN instr(lower(messages.content), lower(?1)) > 0 THEN 0 ELSE 1 END,
-                                 messages.created_at DESC,
-                                 messages.position DESC
-                    ) AS session_match_rank
+                    CASE
+                        WHEN messages.attachments != '[]'
+                         AND instr(messages.attachments, '\"pasted_text\"') > 0
+                         AND json_valid(messages.attachments)
+                        THEN (
+                            SELECT group_concat(json_extract(att.value, '$.pasted_text'), char(10))
+                              FROM json_each(messages.attachments) AS att
+                             WHERE json_type(att.value, '$.pasted_text') = 'text'
+                        )
+                        ELSE NULL
+                    END AS pasted_text
                FROM messages
                INNER JOIN sessions ON sessions.id = messages.session_id
               WHERE messages.streaming = 0
@@ -857,17 +937,52 @@ fn search_session_messages(
                 AND sessions.side_chat IS NULL
                 AND sessions.subagent IS NULL
                 AND sessions.group_member IS NULL
-                AND messages.role IN ('user', 'assistant')",
+                AND messages.role IN ('user', 'assistant')
+         ),
+         searchable AS (
+             SELECT session_id,
+                    role,
+                    content,
+                    display_content,
+                    attachments,
+                    created_at,
+                    position,
+                    session_updated_at,
+                    CASE
+                        WHEN pasted_text IS NOT NULL AND pasted_text != ''
+                        THEN content || char(10) || pasted_text
+                        ELSE content
+                    END AS search_text
+               FROM candidates
+         ),
+         ranked AS (
+             SELECT session_id,
+                    role,
+                    content,
+                    display_content,
+                    attachments,
+                    session_updated_at,
+                    CASE role WHEN 'user' THEN 0 ELSE 1 END AS source_rank,
+                    CASE WHEN instr(lower(search_text), lower(?1)) > 0 THEN 0 ELSE 1 END AS phrase_rank,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY session_id
+                        ORDER BY CASE role WHEN 'user' THEN 0 ELSE 1 END,
+                                 CASE WHEN instr(lower(search_text), lower(?1)) > 0 THEN 0 ELSE 1 END,
+                                 created_at DESC,
+                                 position DESC
+                    ) AS session_match_rank
+               FROM searchable
+              WHERE 1 = 1",
     );
     let mut values = Vec::with_capacity(terms.len() + 2);
     values.push(rusqlite::types::Value::Text(normalized_phrase));
     if terms.len() == 1 {
-        sql.push_str("\n                AND instr(lower(messages.content), lower(?1)) > 0");
+        sql.push_str("\n                AND instr(lower(search_text), lower(?1)) > 0");
     } else {
         for term in &terms {
             let param_index = values.len() + 1;
             sql.push_str(&format!(
-                "\n                AND instr(lower(messages.content), lower(?{param_index})) > 0"
+                "\n                AND instr(lower(search_text), lower(?{param_index})) > 0"
             ));
             values.push(rusqlite::types::Value::Text(term.clone()));
         }
@@ -879,7 +994,7 @@ fn search_session_messages(
     sql.push_str(&format!(
         "
          )
-         SELECT session_id, role, content
+         SELECT session_id, role, content, display_content, attachments
            FROM ranked
           WHERE session_match_rank = 1
           ORDER BY source_rank, phrase_rank, session_updated_at DESC, session_id
@@ -893,13 +1008,15 @@ fn search_session_messages(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })
         .map_err(to_io_error)?;
 
     let mut matches = Vec::new();
     for row in rows {
-        let (session_id, role, content) = row.map_err(to_io_error)?;
+        let (session_id, role, content, display_content, attachments) = row.map_err(to_io_error)?;
         let Ok(session_id) = Uuid::parse_str(&session_id) else {
             continue;
         };
@@ -908,10 +1025,16 @@ fn search_session_messages(
             "assistant" => MessageRole::Assistant,
             _ => continue,
         };
+        let snippet_source = select_session_search_snippet_source(
+            &content,
+            display_content.as_deref(),
+            &attachments,
+            query,
+        );
         matches.push(SessionMessageMatch {
             session_id,
             source,
-            snippet: build_session_search_snippet(&content, query),
+            snippet: build_session_search_snippet(&snippet_source, query),
         });
     }
     Ok(matches)
@@ -2099,6 +2222,12 @@ fn message_fingerprint(message: &Message, position: usize) -> u64 {
         if let Some(reference) = &attachment.blob_reference {
             fold(1);
             fold(fingerprint(reference));
+        } else {
+            fold(0);
+        }
+        if let Some(pasted_text) = &attachment.pasted_text {
+            fold(1);
+            fold(fingerprint(pasted_text));
         } else {
             fold(0);
         }
@@ -4394,6 +4523,179 @@ mod tests {
         );
         assert!(matches[0].snippet.contains("英伟达 道歉"));
         assert!(matches[1].snippet.contains("英伟达"));
+
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn message_search_finds_pasted_text_attachments_without_matching_json_keys() {
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let project_id = state.projects[0].id;
+
+        let paste_only_id = state.sessions[0].id;
+        state.sessions[0].begin_turn_with_presentation(
+            "@/attachments/pasted-text-1234.txt",
+            Some(String::new()),
+            vec![MessageAttachment {
+                path: PathBuf::from("/attachments/pasted-text-1234.txt"),
+                mention: "/attachments/pasted-text-1234.txt".into(),
+                name: "第一段背景".into(),
+                is_dir: false,
+                is_image: false,
+                blob_reference: Some("waku-attachment:11111111-1111-4111-8111-111111111111".into()),
+                pasted_text: Some("第一段背景\n关键引语：\"公开道歉\" 与 C:\\logs\\app.log".into()),
+                session_id: None,
+            }],
+        );
+        state.sessions[0].finish_active_turn(crate::model::TurnStatus::Completed);
+
+        let mut prompt_and_paste = AgentSession::new(project_id, ProviderKind::Codex);
+        let prompt_and_paste_id = prompt_and_paste.id;
+        prompt_and_paste.begin_turn_with_presentation(
+            "帮我分析 @/attachments/pasted-text-5678.txt",
+            Some("帮我分析".into()),
+            vec![
+                MessageAttachment {
+                    path: PathBuf::from("/attachments/pasted-text-5678.txt"),
+                    mention: "/attachments/pasted-text-5678.txt".into(),
+                    name: "财报摘要".into(),
+                    is_dir: false,
+                    is_image: false,
+                    blob_reference: Some(
+                        "waku-attachment:22222222-2222-4222-8222-222222222222".into(),
+                    ),
+                    pasted_text: Some("财报摘要：英伟达营收超预期".into()),
+                    session_id: None,
+                },
+                MessageAttachment {
+                    path: PathBuf::from("/attachments/chart.png"),
+                    mention: "/attachments/chart.png".into(),
+                    name: "chart.png".into(),
+                    is_dir: false,
+                    is_image: true,
+                    blob_reference: Some("waku-blob:abc".into()),
+                    pasted_text: None,
+                    session_id: None,
+                },
+            ],
+        );
+        prompt_and_paste.finish_active_turn(crate::model::TurnStatus::Completed);
+
+        state.sessions.push(prompt_and_paste);
+        store.save(&mut state).unwrap();
+
+        let reopened = store_in(&directory);
+
+        let quote_matches = reopened
+            .session_message_search("\"公开道歉\"".into(), 50)()
+            .unwrap();
+        assert_eq!(
+            quote_matches
+                .iter()
+                .map(|matched| matched.session_id)
+                .collect::<Vec<_>>(),
+            vec![paste_only_id]
+        );
+        assert!(quote_matches[0].snippet.contains("\"公开道歉\""));
+        assert!(!quote_matches[0].snippet.contains("pasted-text-1234.txt"));
+
+        let path_matches = reopened
+            .session_message_search("C:\\logs\\app.log".into(), 50)()
+            .unwrap();
+        assert_eq!(
+            path_matches
+                .iter()
+                .map(|matched| matched.session_id)
+                .collect::<Vec<_>>(),
+            vec![paste_only_id]
+        );
+
+        let cross_field_matches = reopened
+            .session_message_search("分析 英伟达".into(), 50)()
+            .unwrap();
+        assert_eq!(
+            cross_field_matches
+                .iter()
+                .map(|matched| matched.session_id)
+                .collect::<Vec<_>>(),
+            vec![prompt_and_paste_id]
+        );
+        assert!(cross_field_matches[0].snippet.contains("帮我分析"));
+        assert!(cross_field_matches[0].snippet.contains("英伟达"));
+        assert!(
+            !cross_field_matches[0]
+                .snippet
+                .contains("pasted-text-5678.txt")
+        );
+
+        for metadata_only in ["pasted_text", "is_image", "waku-blob"] {
+            assert!(
+                reopened
+                    .session_message_search(metadata_only.into(), 50)()
+                    .unwrap()
+                    .is_empty(),
+                "attachment metadata key `{metadata_only}` must not match"
+            );
+        }
+
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn message_search_handles_multiple_pasted_attachments_in_one_message() {
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let session_id = state.sessions[0].id;
+
+        state.sessions[0].begin_turn_with_presentation(
+            "@/attachments/pasted-1.txt @/attachments/pasted-2.txt",
+            Some(String::new()),
+            vec![
+                MessageAttachment {
+                    path: PathBuf::from("/attachments/pasted-1.txt"),
+                    mention: "/attachments/pasted-1.txt".into(),
+                    name: "第一份资料".into(),
+                    is_dir: false,
+                    is_image: false,
+                    blob_reference: None,
+                    pasted_text: Some("第一份资料：苹果供应链".into()),
+                    session_id: None,
+                },
+                MessageAttachment {
+                    path: PathBuf::from("/attachments/pasted-2.txt"),
+                    mention: "/attachments/pasted-2.txt".into(),
+                    name: "第二份资料".into(),
+                    is_dir: false,
+                    is_image: false,
+                    blob_reference: None,
+                    pasted_text: Some("第二份资料：台积电产能".into()),
+                    session_id: None,
+                },
+            ],
+        );
+        state.sessions[0].finish_active_turn(crate::model::TurnStatus::Completed);
+        store.save(&mut state).unwrap();
+
+        let reopened = store_in(&directory);
+
+        let second_only = reopened
+            .session_message_search("台积电".into(), 50)()
+            .unwrap();
+        assert_eq!(second_only.len(), 1);
+        assert_eq!(second_only[0].session_id, session_id);
+        assert!(second_only[0].snippet.contains("台积电"));
+        assert!(!second_only[0].snippet.contains("苹果供应链"));
+
+        let cross_attachment = reopened
+            .session_message_search("苹果 台积电".into(), 50)()
+            .unwrap();
+        assert_eq!(cross_attachment.len(), 1);
+        assert_eq!(cross_attachment[0].session_id, session_id);
+        assert!(cross_attachment[0].snippet.contains("苹果供应链"));
+        assert!(cross_attachment[0].snippet.contains("台积电"));
 
         fs::remove_dir_all(directory).ok();
     }
