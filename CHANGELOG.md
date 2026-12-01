@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.1] - 2026-12-01
+
+- Add Generate title for sessions, using the model chosen under Text Generation in Settings
+
 ## [3.2.0] - 2026-12-01
 
 - Improve session search ranking, with better snippets for CJK text and clearer match highlighting
