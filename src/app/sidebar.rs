@@ -1937,7 +1937,7 @@ fn sidebar_session_menu_items(
 ) -> Vec<MenuItem> {
     let pin_raku = raku.clone();
     let rename_raku = raku.clone();
-    let routine_raku = raku.clone();
+    let title_raku = raku.clone();
     let copy_raku = raku.clone();
     let export_raku = raku.clone();
     let remove_raku = raku;
@@ -1947,9 +1947,9 @@ fn sidebar_session_menu_items(
                 raku.begin_session_rename(session_id, window, cx);
             });
         }),
-        MenuItem::new(tr!("routine.menu_item"), move |window, cx| {
-            let _ = routine_raku.update(cx, |raku, cx| {
-                raku.open_routine_dialog(session_id, window, cx);
+        MenuItem::new(tr!("session.generate_title"), move |_, cx| {
+            let _ = title_raku.update(cx, |raku, cx| {
+                raku.generate_session_title(session_id, cx);
             });
         }),
         MenuItem::Separator,
@@ -2791,8 +2791,10 @@ mod tests {
             _ => panic!("expected rename entry"),
         }
         match &items[1] {
-            MenuItem::Entry { label, .. } => assert_eq!(label, tr!("routine.menu_item").as_str()),
-            _ => panic!("expected routine entry"),
+            MenuItem::Entry { label, .. } => {
+                assert_eq!(label, tr!("session.generate_title").as_str())
+            }
+            _ => panic!("expected generate title entry"),
         }
         assert!(matches!(&items[2], MenuItem::Separator));
         match &items[3] {

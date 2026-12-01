@@ -148,6 +148,12 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
         } => WorkspaceResult::ReasoningHeadline {
             headline: crate::text_generation::reasoning_headline(&reasoning, &invocation)?,
         },
+        WorkspaceOperation::GenerateSessionTitle {
+            conversation,
+            invocation,
+        } => WorkspaceResult::SessionTitle {
+            title: crate::text_generation::session_title(&conversation, &invocation)?,
+        },
         WorkspaceOperation::Commit {
             cwd,
             message,

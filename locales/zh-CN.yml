@@ -18,6 +18,12 @@ session.open_snapshot: 打开对话快照
 errors.attach_session: "无法附加会话：%{error}"
 session.pin: 置顶
 session.unpin: 取消置顶
+session.generate_title: 生成标题
+session.generating_title: 正在生成标题…
+session.title_generated: 已生成标题
+session.generate_title_setup: 请在设置的「文本生成」中选择可用的模型。
+session.generate_title_empty: 暂无可用于生成标题的对话内容。
+errors.generate_session_title: 无法生成标题。
 session.remove_confirm_title: "移除“%{name}”？"
 session.remove_confirm_detail: "该任务及其对话将被删除，且无法撤销。"
 session.exported: "会话已导出到 %{path}"
@@ -1069,7 +1075,7 @@ side_chat.model: "模型"
 side_chat.read_only_description: "侧聊可以读取和搜索项目文件，但不能编辑文件、运行命令或使用 MCP 工具，也不会向任务对话添加消息。"
 text_generation.settings_title: 文本生成
 text_generation.off: 关闭
-text_generation.description: "该模型会在每段思考结束后为其写一个简短标题，每段思考发送一次小请求。关闭时，思考行显示思考的第一句话。选择模型之前的思考仍显示第一句话。"
+text_generation.description: "选择「生成标题」时，该模型会为会话生成标题，也会在每段思考结束后为其生成简短标题。关闭时，思考行显示思考的第一句话。选择模型之前的思考仍显示第一句话。"
 errors.start_agent_headline: "无法启动 %{provider}"
 errors.provider_stopped_before_response: "%{provider} 在回复前停止了"
 message_error.details: "详情"
@@ -1257,7 +1263,6 @@ routine.toast_no_update: "暂未发现新进展"
 routine.toast_updated: "已将最新进展写入会话"
 routine.toast_failed: "定时检查失败：%{error}"
 routine.toast_auto_paused: "连续失败多次，定时任务已自动暂停"
-routine.menu_item: "定时任务…"
 routine.sidebar_tooltip_active: "已开启定时任务（%{schedule}）"
 routine.sidebar_tooltip_checking: "正在执行定时检查…"
 routine.command_configure: "配置当前会话定时任务"

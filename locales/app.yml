@@ -36,6 +36,18 @@ session.pin:
   en: Pin
 session.unpin:
   en: Unpin
+session.generate_title:
+  en: Generate title
+session.generating_title:
+  en: Generating title…
+session.title_generated:
+  en: Title generated
+session.generate_title_setup:
+  en: Choose an available model in Settings under Text Generation.
+session.generate_title_empty:
+  en: There’s no conversation to summarize yet.
+errors.generate_session_title:
+  en: Couldn’t generate a title.
 session.remove_confirm_title:
   en: "Remove “%{name}”?"
 session.remove_confirm_detail:
@@ -2190,7 +2202,7 @@ text_generation.settings_title:
 text_generation.off:
   en: "Off"
 text_generation.description:
-  en: "This model writes short headlines for the agent's thinking once each thought finishes, one small request per thought. Turned off, thinking rows show the thought's opening line instead. Thoughts from before a model was chosen keep their opening line."
+  en: "This model writes session titles when you select Generate title and short headlines when the agent finishes thinking. Turned off, thinking rows show the thought's opening line. Thoughts from before a model was chosen keep their opening line."
 errors.start_agent_headline:
   en: "Could not start %{provider}"
 errors.provider_stopped_before_response:
@@ -2563,8 +2575,6 @@ routine.toast_failed:
   en: "Routine check failed: %{error}"
 routine.toast_auto_paused:
   en: "Routine paused after repeated failures"
-routine.menu_item:
-  en: "Routine…"
 routine.sidebar_tooltip_active:
   en: "Scheduled routine (%{schedule})"
 routine.sidebar_tooltip_checking:

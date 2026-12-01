@@ -1,5 +1,5 @@
 //! The "text generation" model: a provider and model the user picks to write
-//! short labels, currently headlines for finished reasoning blocks.
+//! short labels, including session titles and headlines for finished reasoning blocks.
 //!
 //! Generation is off until a provider is chosen, because every label is a
 //! model request. Once on, each reasoning block that finishes while Raku is
@@ -17,6 +17,43 @@ const MAX_HEADLINES_IN_FLIGHT: usize = 2;
 /// Transcript blocks scanned per drain. A finished block is always near the
 /// tail, so the scan stays independent of transcript length.
 const SCANNED_TAIL_BLOCKS: usize = 2;
+const TITLE_RECENT_MESSAGES: usize = 6;
+const TITLE_MESSAGE_CHARS: usize = 1_200;
+
+fn title_conversation(messages: &[Message]) -> String {
+    let messages = messages.iter().filter(|message| {
+        matches!(message.role, MessageRole::User | MessageRole::Assistant)
+            && message.error.is_none()
+            && !message.visible_content().trim().is_empty()
+    });
+    let first_request = messages
+        .clone()
+        .find(|message| message.role == MessageRole::User);
+    let recent = messages
+        .rev()
+        .filter(|message| first_request.is_none_or(|request| message.id != request.id))
+        .take(TITLE_RECENT_MESSAGES)
+        .collect::<Vec<_>>();
+    let mut conversation = String::new();
+    for message in first_request.into_iter().chain(recent.into_iter().rev()) {
+        let role = if message.role == MessageRole::User {
+            "User"
+        } else {
+            "Assistant"
+        };
+        conversation.push_str(role);
+        conversation.push_str(": ");
+        conversation.extend(
+            message
+                .visible_content()
+                .trim()
+                .chars()
+                .take(TITLE_MESSAGE_CHARS),
+        );
+        conversation.push_str("\n\n");
+    }
+    conversation
+}
 
 #[derive(Default)]
 pub(super) struct ReasoningHeadlines {
@@ -73,6 +110,88 @@ impl Raku {
             model,
             reasoning_effort,
         })
+    }
+
+    pub(super) fn generate_session_title(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+        else {
+            return;
+        };
+        let Some(invocation) = self.text_generation_invocation() else {
+            self.show_toast(tr!("session.generate_title_setup"));
+            cx.notify();
+            return;
+        };
+        if !self.generating_session_titles.insert(session_id) {
+            return;
+        }
+        let original_title = session.title.clone();
+        let conversation = session
+            .detail_loaded
+            .then(|| title_conversation(&session.messages));
+        let daemon = self.daemon.clone();
+        self.show_info_toast(tr!("session.generating_title"));
+        cx.notify();
+
+        cx.spawn(async move |raku, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let conversation = match conversation {
+                        Some(conversation) => conversation,
+                        None => raku_client::persistence::hydrate_session(&daemon, session_id)?
+                            .map(|session| title_conversation(&session.messages))
+                            .unwrap_or_default(),
+                    };
+                    if conversation.is_empty() {
+                        return Ok(None);
+                    }
+                    let workspace = raku_client::WorkspaceClient::new(daemon.client());
+                    match workspace.request(
+                        raku_client::WorkspaceOperation::GenerateSessionTitle {
+                            conversation,
+                            invocation,
+                        },
+                    )? {
+                        raku_client::WorkspaceResult::SessionTitle { title } => Ok(Some(title)),
+                        _ => anyhow::bail!("the daemon returned an invalid title response"),
+                    }
+                })
+                .await;
+            let _ = raku.update(cx, |raku, cx| {
+                raku.generating_session_titles.remove(&session_id);
+                let Some(session) = raku
+                    .state
+                    .sessions
+                    .iter_mut()
+                    .find(|session| session.id == session_id)
+                else {
+                    return;
+                };
+                // A rename made while the model was running takes precedence.
+                if session.title != original_title || raku.session_rename == Some(session_id) {
+                    return;
+                }
+                match result {
+                    Ok(Some(title)) => {
+                        let changed = session.set_title(title);
+                        raku.show_success_toast(tr!("session.title_generated"));
+                        if changed {
+                            raku.state.mark_session_dirty(session_id);
+                            raku.save();
+                        }
+                    }
+                    Ok(None) => raku.show_toast(tr!("session.generate_title_empty")),
+                    Err(_) => raku.show_toast(tr!("errors.generate_session_title")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Request headlines for reasoning in `session_id` that finished during

@@ -18,6 +18,12 @@ session.open_snapshot: 会話のスナップショットを開く
 errors.attach_session: "セッションを添付できませんでした: %{error}"
 session.pin: ピン留め
 session.unpin: ピン留めを解除
+session.generate_title: タイトルを生成
+session.generating_title: タイトルを生成中…
+session.title_generated: タイトルを生成しました
+session.generate_title_setup: 設定の「テキスト生成」で利用可能なモデルを選択してください。
+session.generate_title_empty: タイトルを生成できる会話がまだありません。
+errors.generate_session_title: タイトルを生成できませんでした。
 session.remove_confirm_title: "「%{name}」を削除しますか？"
 session.remove_confirm_detail: "このタスクと会話は削除され、元に戻せません。"
 session.exported: "セッションを %{path} にエクスポートしました"
@@ -1117,7 +1123,7 @@ side_chat.model: "モデル"
 side_chat.read_only_description: "サイドチャットはプロジェクトのファイルを読み取り・検索できますが、ファイルの編集、コマンドの実行、MCP ツールの使用はできません。タスクの会話にメッセージを追加することもありません。"
 text_generation.settings_title: テキスト生成
 text_generation.off: オフ
-text_generation.description: "このモデルは、エージェントの思考が終わるたびに短い見出しを書きます。思考ごとに小さなリクエストを 1 回送ります。オフの場合、思考の行には最初の一文が表示されます。モデルを選ぶ前の思考は最初の一文のままです。"
+text_generation.description: "このモデルは「タイトルを生成」を選ぶとセッションのタイトルを作成し、エージェントの思考が終わるたびに短い見出しを書きます。オフの場合、思考の行には最初の一文が表示されます。モデルを選ぶ前の思考は最初の一文のままです。"
 errors.start_agent_headline: "%{provider} を起動できませんでした"
 errors.provider_stopped_before_response: "%{provider} が応答前に停止しました"
 message_error.details: "詳細"
@@ -1305,7 +1311,6 @@ routine.toast_no_update: "新しい進展はありませんでした"
 routine.toast_updated: "新しい更新をセッションに追加しました"
 routine.toast_failed: "ルーチンの確認に失敗しました: %{error}"
 routine.toast_auto_paused: "連続して失敗したためルーチンを一時停止しました"
-routine.menu_item: "ルーチン…"
 routine.sidebar_tooltip_active: "定期ルーチン有効 (%{schedule})"
 routine.sidebar_tooltip_checking: "ルーチンを確認中…"
 routine.command_configure: "セッションのルーチンを設定"

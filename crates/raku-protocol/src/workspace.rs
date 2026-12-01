@@ -110,6 +110,10 @@ pub enum WorkspaceOperation {
         reasoning: String,
         invocation: AgentInvocation,
     },
+    GenerateSessionTitle {
+        conversation: String,
+        invocation: AgentInvocation,
+    },
     Commit {
         cwd: PathBuf,
         message: String,
@@ -218,6 +222,9 @@ pub enum WorkspaceResult {
     },
     ReasoningHeadline {
         headline: String,
+    },
+    SessionTitle {
+        title: String,
     },
     Checkpoint {
         checkpoint: Checkpoint,
