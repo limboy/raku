@@ -122,6 +122,7 @@ pub(super) struct CommandPaletteItem {
     action: PaletteAction,
     content_match: Option<crate::persistence::SessionMessageMatch>,
     search_text: String,
+    search_aliases: &'static [&'static str],
     order: usize,
     recency: u64,
 }
@@ -146,6 +147,7 @@ fn session_search_candidates(
             CommandPaletteItem {
                 section: PaletteSection::Tasks,
                 search_text: label.clone(),
+                search_aliases: &[],
                 label,
                 detail: Some(
                     projects
@@ -187,6 +189,33 @@ fn contains_phrase_case_insensitive(haystack: &str, normalized_phrase: &str) -> 
     !normalized_phrase.is_empty() && haystack.to_lowercase().contains(normalized_phrase)
 }
 
+fn match_item_title(
+    item: &CommandPaletteItem,
+    pattern: &Pattern,
+    terms: &[String],
+    matcher: &mut Matcher,
+    utf32: &mut Vec<char>,
+) -> (bool, Option<u32>) {
+    let mut best_substring = None;
+    let mut best_fuzzy = None;
+    for candidate in std::iter::once(item.search_text.as_str())
+        .chain(item.search_aliases.iter().copied())
+    {
+        let score = pattern.score(Utf32Str::new(candidate, utf32), matcher);
+        if contains_all_terms_case_insensitive(candidate, terms) {
+            let score = score.unwrap_or(0);
+            best_substring = Some(best_substring.map_or(score, |best: u32| best.max(score)));
+        } else if let Some(score) = score {
+            best_fuzzy = Some(best_fuzzy.map_or(score, |best: u32| best.max(score)));
+        }
+    }
+    if let Some(score) = best_substring {
+        (true, Some(score))
+    } else {
+        (false, best_fuzzy)
+    }
+}
+
 fn session_search_results(
     candidates: Vec<CommandPaletteItem>,
     query: &str,
@@ -219,8 +248,8 @@ fn session_search_results(
     let mut scored = candidates
         .into_iter()
         .filter_map(|mut item| {
-            let title_score = pattern.score(Utf32Str::new(&item.search_text, &mut utf32), matcher);
-            let title_substring = contains_all_terms_case_insensitive(&item.search_text, &terms);
+            let (title_substring, title_score) =
+                match_item_title(&item, &pattern, &terms, matcher, &mut utf32);
             let snippet_matches = item.content_match.as_ref().is_some_and(|matched| {
                 contains_all_terms_case_insensitive(&matched.snippet, &terms)
             });
@@ -855,6 +884,7 @@ impl Raku {
                         provider.display_name(),
                         native.cursor.native_id(),
                     ),
+                    search_aliases: &[],
                     order,
                     recency: native.updated_at,
                 }
@@ -876,6 +906,7 @@ impl Raku {
                 provider.short_name(),
                 provider.display_name()
             ),
+            search_aliases: &[],
             order: 0,
             recency: u64::MAX,
         }
@@ -902,6 +933,7 @@ impl Raku {
                     provider.short_name(),
                     provider.display_name()
                 ),
+                search_aliases: &[],
                 order,
                 recency: 0,
             })
@@ -1052,30 +1084,30 @@ impl Raku {
             &self.state.projects,
             &self.command_palette.message_matches,
         );
-        for (key, search, action) in [
+        for (key, aliases, action) in [
             (
                 "command_palette.settings",
-                "settings preferences config theme",
+                &["settings", "preferences", "config", "theme"][..],
                 PaletteAction::OpenSettings,
             ),
             (
                 "menu.new_group_chat",
-                "group chat agents members multi team",
+                &["group chat", "group", "agents", "members", "multi", "team"][..],
                 PaletteAction::NewGroupChat,
             ),
             (
                 "routine.command_open_settings",
-                "routines schedule timer cron automation",
+                &["routines", "schedule", "timer", "cron", "automation"][..],
                 PaletteAction::OpenRoutinesSettings,
             ),
             (
                 "command_palette.choose_model",
-                "model models provider",
+                &["choose model", "model", "models", "provider"][..],
                 PaletteAction::ChooseModel,
             ),
             (
                 "command_palette.resume",
-                "resume continue terminal session",
+                &["resume", "continue", "terminal session", "terminal", "session"][..],
                 PaletteAction::OpenResume,
             ),
         ] {
@@ -1089,7 +1121,8 @@ impl Raku {
             let label = tr!(key);
             candidates.push(CommandPaletteItem {
                 section: PaletteSection::Commands,
-                search_text: format!("{label} {search}"),
+                search_text: label.clone(),
+                search_aliases: aliases,
                 label,
                 detail: None,
                 provider: None,
@@ -1105,7 +1138,8 @@ impl Raku {
             let label = tr!("routine.command_configure");
             candidates.push(CommandPaletteItem {
                 section: PaletteSection::Commands,
-                search_text: format!("routine schedule timer cron {label}"),
+                search_text: label.clone(),
+                search_aliases: &["routine", "schedule", "timer", "cron"],
                 label,
                 detail: Some(session.display_title().to_owned()),
                 provider: (!session.is_group()).then_some(session.provider),
@@ -1118,7 +1152,8 @@ impl Raku {
                 let run_label = tr!("routine.command_check_now");
                 candidates.push(CommandPaletteItem {
                     section: PaletteSection::Commands,
-                    search_text: format!("routine check now run schedule {run_label}"),
+                    search_text: run_label.clone(),
+                    search_aliases: &["routine", "check now", "run", "schedule"],
                     label: run_label,
                     detail: Some(session.display_title().to_owned()),
                     provider: (!session.is_group()).then_some(session.provider),
@@ -1138,7 +1173,8 @@ impl Raku {
             let label = tr!("compaction.action");
             candidates.push(CommandPaletteItem {
                 section: PaletteSection::Tasks,
-                search_text: format!("compact context {label}"),
+                search_text: label.clone(),
+                search_aliases: &["compact context", "compact", "context"],
                 label,
                 detail: Some(session.display_title().to_owned()),
                 provider: Some(session.provider),
@@ -1999,6 +2035,7 @@ mod tests {
             action: PaletteAction::SelectTask(Uuid::from_u128(order as u128)),
             content_match: None,
             search_text: String::new(),
+            search_aliases: &[],
             order,
             recency: 0,
         }
@@ -2298,6 +2335,39 @@ mod tests {
                 !render.contains(forbidden),
                 "search render must not call `{forbidden}`"
             );
+        }
+    }
+
+    #[test]
+    fn command_aliases_do_not_cross_match_unrelated_queries() {
+        let new_group_chat = CommandPaletteItem {
+            section: PaletteSection::Commands,
+            label: "New Group Chat".into(),
+            detail: None,
+            provider: None,
+            action: PaletteAction::NewGroupChat,
+            content_match: None,
+            search_text: "New Group Chat".into(),
+            search_aliases: &["group chat", "group", "agents", "members", "multi", "team"],
+            order: 0,
+            recency: 0,
+        };
+
+        let mut matcher = palette_matcher();
+        assert!(
+            session_search_results(vec![new_group_chat.clone()], "google", true, &mut matcher)
+                .is_empty()
+        );
+
+        for query in ["group chat", "team", "agents", "grp"] {
+            let results =
+                session_search_results(vec![new_group_chat.clone()], query, true, &mut matcher);
+            assert_eq!(
+                results.len(),
+                1,
+                "expected query `{query}` to match New Group Chat"
+            );
+            assert_eq!(results[0].action, PaletteAction::NewGroupChat);
         }
     }
 }
