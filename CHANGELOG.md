@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.2] - 2026-12-01
+
+- Fix agy failed model calls and declined tool access being shown as successful replies
+- Add Retry for failed member replies in group chats, asking only that member again
+
 ## [3.2.1] - 2026-12-01
 
 - Add Generate title for sessions, using the model chosen under Text Generation in Settings
