@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.4] - 2026-12-02
+
+- Add custom system prompts per provider and per model in Settings → Providers
+- Fix Pi sessions losing their tools when resumed
+- Fix highlight in scrollable dropdown rows not reaching the card width
+
 ## [3.2.3] - 2026-12-02
 
 - Allow multiple agents to write in parallel in group chats without a project
