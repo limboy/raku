@@ -202,7 +202,6 @@ common.rename: 名前を変更
 
 session.new_task: 新規タスク
 
-sidebar.today: 今日
 sidebar.pinned: ピン留め
 sidebar.new_task: 新規タスク（%{shortcut}）
 sidebar.filter_project: プロジェクトで絞り込む（%{shortcut}）
@@ -216,10 +215,8 @@ sidebar.ordering: 並び順
 sidebar.ordering_newest: 新しい順
 sidebar.ordering_oldest: 古い順
 sidebar.show_more: もっと見る
-sidebar.yesterday: 昨日
 sidebar.this_week: 今週
-sidebar.this_month: 今月
-sidebar.this_year: 今年
+sidebar.last_week: 先週
 sidebar.more: さらに前
 sidebar.working: 作業中 · %{elapsed}
 sidebar.just_now: たった今

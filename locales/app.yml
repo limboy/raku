@@ -394,8 +394,6 @@ common.rename:
 session.new_task:
   en: New task
 
-sidebar.today:
-  en: Today
 sidebar.pinned:
   en: Pinned
 sidebar.new_task:
@@ -422,14 +420,10 @@ sidebar.ordering_oldest:
   en: Oldest first
 sidebar.show_more:
   en: Show more
-sidebar.yesterday:
-  en: Yesterday
 sidebar.this_week:
   en: This Week
-sidebar.this_month:
-  en: This Month
-sidebar.this_year:
-  en: This Year
+sidebar.last_week:
+  en: Last Week
 sidebar.more:
   en: Earlier
 sidebar.working:

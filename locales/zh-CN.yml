@@ -191,7 +191,6 @@ common.export: 导出
 common.remove: 移除
 common.rename: 重命名
 session.new_task: 新任务
-sidebar.today: 今天
 sidebar.pinned: 已置顶
 sidebar.new_task: 新建任务（%{shortcut}）
 sidebar.filter_project: 按项目筛选（%{shortcut}）
@@ -205,10 +204,8 @@ sidebar.ordering: 排序
 sidebar.ordering_newest: 最新优先
 sidebar.ordering_oldest: 最旧优先
 sidebar.show_more: 显示更多
-sidebar.yesterday: 昨天
 sidebar.this_week: 本周
-sidebar.this_month: 本月
-sidebar.this_year: 今年
+sidebar.last_week: 上周
 sidebar.more: 更早
 sidebar.working: 工作中 · %{elapsed}
 sidebar.just_now: 刚刚
