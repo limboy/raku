@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.5] - 2026-12-02
+
+- Group sidebar sessions by calendar week with ISO week labels
+
 ## [3.2.4] - 2026-12-02
 
 - Add custom system prompts per provider and per model in Settings → Providers
