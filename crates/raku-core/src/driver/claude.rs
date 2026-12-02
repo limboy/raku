@@ -731,8 +731,10 @@ impl ClaudeDriver {
             provider_cursor,
             read_only,
             subagent,
+            custom_instructions,
         } = options;
-        let instructions = super::system_instructions(read_only, &subagent);
+        let instructions =
+            super::system_instructions(read_only, &subagent, custom_instructions.as_deref());
         // A subagent cannot delegate further, and a read-only launch has no
         // tools beyond reading.
         let delegates = !read_only && !subagent.child && !subagent.agents.is_empty();
@@ -760,9 +762,9 @@ impl ClaudeDriver {
         let mut command = crate::command_env::command(&binary);
         command.current_dir(&cwd);
         if read_only {
-            configure_read_only_command(&mut command, instructions);
+            configure_read_only_command(&mut command, &instructions);
         } else {
-            configure_stream_command(&mut command, mode, plan_mode, instructions);
+            configure_stream_command(&mut command, mode, plan_mode, &instructions);
         }
         let launch_model = wire_model(model.as_deref(), context_window.as_deref());
         if let Some(model) = launch_model.as_deref() {
@@ -786,7 +788,7 @@ impl ClaudeDriver {
 
         let manifest = super::context_inspection::launch_manifest(
             &command,
-            &claude_appended_instructions(read_only, instructions),
+            &claude_appended_instructions(read_only, &instructions),
             if delegates {
                 vec![crate::model::SUBAGENT_TOOL.to_owned()]
             } else {
@@ -2992,6 +2994,7 @@ mod tests {
                     }),
                     read_only: false,
                     subagent: Default::default(),
+                    custom_instructions: None,
                 },
                 events,
             )
@@ -3354,6 +3357,7 @@ mod tests {
                     delegates: true,
                     ..Default::default()
                 },
+                custom_instructions: None,
             },
             events,
         )
@@ -3446,6 +3450,7 @@ mod tests {
                     delegates: true,
                     ..Default::default()
                 },
+                custom_instructions: None,
             },
             events,
         )
@@ -3510,6 +3515,7 @@ mod tests {
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                custom_instructions: None,
             },
             events,
         )
@@ -3580,6 +3586,7 @@ mod tests {
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                custom_instructions: None,
             },
             events,
         )

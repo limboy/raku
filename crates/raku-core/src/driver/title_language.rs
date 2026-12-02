@@ -385,6 +385,7 @@ mod tests {
                     provider_cursor: None,
                     read_only: false,
                     subagent: Default::default(),
+                    custom_instructions: None,
                 },
                 events,
             )

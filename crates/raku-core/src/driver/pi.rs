@@ -594,8 +594,10 @@ impl PiDriver {
             provider_cursor,
             read_only,
             subagent,
+            custom_instructions,
         } = options;
-        let instructions = super::system_instructions(read_only, &subagent);
+        let instructions =
+            super::system_instructions(read_only, &subagent, custom_instructions.as_deref());
         flavor.provider().validate_access_mode(mode)?;
         let resume_session_file = match provider_cursor {
             Some(cursor) if flavor.owns_cursor(&cursor) => {
@@ -623,9 +625,9 @@ impl PiDriver {
         let mut command = crate::command_env::command(&binary);
         command.args(["--mode", "rpc", flavor.full_access_arg()]);
         if read_only {
-            configure_pi_read_only_command(&mut command, instructions);
+            configure_pi_read_only_command(&mut command, &instructions);
         } else {
-            command.args(["--append-system-prompt", instructions]);
+            command.args(["--append-system-prompt", instructions.as_str()]);
             configure_pi_command_description_command(
                 &mut command,
                 flavor,
@@ -658,7 +660,7 @@ impl PiDriver {
         }
         let manifest = super::context_inspection::launch_manifest(
             &command,
-            instructions,
+            &instructions,
             asks_user
                 .then(|| PI_ASK_USER_TOOL.to_owned())
                 .into_iter()
@@ -2867,6 +2869,7 @@ mod tests {
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                custom_instructions: None,
             },
             events,
         )
@@ -3335,6 +3338,7 @@ mod tests {
                     delegates: true,
                     ..Default::default()
                 },
+                custom_instructions: None,
             },
             events,
         )
@@ -3427,6 +3431,7 @@ mod tests {
                     delegates: true,
                     ..Default::default()
                 },
+                custom_instructions: None,
             },
             events,
         )

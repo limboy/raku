@@ -363,6 +363,22 @@ providers.checked_minutes_ago:
   en: Checked %{count}m ago
 providers.checked_hours_ago:
   en: Checked %{count}h ago
+providers.system_prompt:
+  en: System prompt
+providers.system_prompt_description:
+  en: Added after Raku's own instructions in every %{provider} session, including side chats and subagents. Idle sessions pick up changes with their next message
+providers.system_prompt_placeholder:
+  en: "Optional instructions for every %{provider} model…"
+providers.model_prompt:
+  en: Model prompt
+providers.model_prompt_description:
+  en: Added after the system prompt when this model is selected
+providers.model_prompt_placeholder:
+  en: "Optional instructions for %{model}…"
+providers.model_prompt_set:
+  en: Has prompt
+providers.no_models:
+  en: No models detected
 
 common.settings:
   en: Settings

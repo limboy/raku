@@ -713,6 +713,10 @@ impl Backend for RakuBackend {
                 }
                 let previous = self.sessions.lock().remove(&session_id);
                 drop(previous);
+                let custom_instructions = self
+                    .settings
+                    .get()
+                    .custom_instructions(provider, options.model.as_deref());
                 let options = DriverStartOptions {
                     binary: options.binary,
                     cwd: options.cwd,
@@ -730,6 +734,7 @@ impl Backend for RakuBackend {
                         .context("daemon received an invalid provider cursor")?,
                     read_only: options.read_only,
                     subagent: options.subagent,
+                    custom_instructions,
                 };
                 let (wake, _wake_events) = smol::channel::bounded(1);
                 let (event_sender, event_receiver) = driver::event_channel(wake);
@@ -787,6 +792,19 @@ impl Backend for RakuBackend {
                     }
                     driver.clone()
                 };
+                // The custom prompt is fixed at launch. A model change that
+                // resolves to different text is refused, so the client
+                // relaunches the runtime with the new prompt.
+                if let Command::ApplyOptions { options } = &command
+                    && self
+                        .settings
+                        .get()
+                        .custom_instructions(driver.provider(), options.model.as_deref())
+                        .as_deref()
+                        != driver.custom_instructions()
+                {
+                    return Ok(ResponsePayload::OptionsApplied { applied: false });
+                }
                 handle_driver_command(&driver, command)
             }
         }
@@ -1230,6 +1248,10 @@ impl RakuBackend {
                 provider_cursor: source.provider_cursor.clone(),
                 read_only: false,
                 subagent: Default::default(),
+                custom_instructions: self
+                    .settings
+                    .get()
+                    .custom_instructions(source.provider, source.model.as_deref()),
             },
             event_sender,
         )?;
@@ -1314,6 +1336,10 @@ impl RakuBackend {
                 provider_cursor: source.provider_cursor.clone(),
                 read_only: false,
                 subagent: Default::default(),
+                custom_instructions: self
+                    .settings
+                    .get()
+                    .custom_instructions(source.provider, source.model.as_deref()),
             },
             event_sender,
         )?;

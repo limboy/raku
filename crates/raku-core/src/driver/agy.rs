@@ -227,6 +227,7 @@ impl AgyDriver {
             provider_cursor,
             read_only,
             subagent,
+            custom_instructions,
         } = options;
 
         let caps = ProviderKind::Antigravity.capabilities();
@@ -257,7 +258,8 @@ impl AgyDriver {
         let effective_mode = if read_only { RuntimeMode::Ask } else { mode };
         let effective_plan_mode = !read_only && plan_mode;
 
-        let instructions = super::system_instructions(read_only, &subagent);
+        let instructions =
+            super::system_instructions(read_only, &subagent, custom_instructions.as_deref());
         let mut command = crate::command_env::command(&binary);
         command.arg("acp");
         if read_only {
@@ -265,7 +267,7 @@ impl AgyDriver {
         }
         let manifest = super::context_inspection::launch_manifest(
             &command,
-            instructions,
+            &instructions,
             Vec::new(),
             Vec::new(),
         );
@@ -2996,6 +2998,7 @@ done
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                custom_instructions: None,
             },
             events,
         )
@@ -3107,6 +3110,7 @@ done
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                custom_instructions: None,
             },
             events,
         )
@@ -3190,6 +3194,7 @@ done
                     child: true,
                     ..Default::default()
                 },
+                custom_instructions: None,
             },
             events,
         )
@@ -3259,6 +3264,7 @@ done
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                custom_instructions: None,
             },
             events,
         )

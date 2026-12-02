@@ -279,6 +279,10 @@ pub struct PersistedState {
     /// detect from PATH.
     #[serde(default)]
     pub provider_binary_overrides: HashMap<ProviderKind, String>,
+    /// Custom system prompts per provider and model from the Providers
+    /// settings. Daemon-owned, like the binary overrides.
+    #[serde(default)]
+    pub provider_system_prompts: HashMap<ProviderKind, raku_protocol::ProviderSystemPrompt>,
     /// Unknown daemon settings survive edits made by this desktop version.
     #[serde(skip)]
     daemon_settings_extra: BTreeMap<String, serde_json::Value>,
@@ -381,6 +385,7 @@ impl PersistedState {
             right_panel_width: DEFAULT_RIGHT_PANEL_WIDTH,
             disabled_providers: Vec::new(),
             provider_binary_overrides: HashMap::new(),
+            provider_system_prompts: HashMap::new(),
             daemon_settings_extra: BTreeMap::new(),
             dirty_sessions: HashSet::new(),
         }
@@ -476,6 +481,7 @@ impl PersistedState {
         crate::DaemonSettings {
             disabled_providers: self.disabled_providers.clone(),
             provider_binary_overrides: self.provider_binary_overrides.clone(),
+            provider_system_prompts: self.provider_system_prompts.clone(),
             extra: self.daemon_settings_extra.clone(),
         }
     }
@@ -509,6 +515,7 @@ impl PersistedState {
     pub fn apply_daemon_settings(&mut self, settings: crate::DaemonSettings) {
         self.disabled_providers = settings.disabled_providers;
         self.provider_binary_overrides = settings.provider_binary_overrides;
+        self.provider_system_prompts = settings.provider_system_prompts;
         self.daemon_settings_extra = settings.extra;
     }
 
@@ -3852,7 +3859,11 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["theme"], "light");
         assert_eq!(value["language"], "simplified-chinese");
-        for daemon_key in ["disabled_providers", "provider_binary_overrides"] {
+        for daemon_key in [
+            "disabled_providers",
+            "provider_binary_overrides",
+            "provider_system_prompts",
+        ] {
             assert!(
                 value.get(daemon_key).is_none(),
                 "{daemon_key} leaked into app.json"
@@ -3892,6 +3903,7 @@ mod tests {
             "language",
             "disabled_providers",
             "provider_binary_overrides",
+            "provider_system_prompts",
         ] {
             assert!(
                 app_state.get(setting_key).is_none(),

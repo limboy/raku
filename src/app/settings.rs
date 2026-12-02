@@ -88,6 +88,7 @@ fn settings_popup_size(viewport_width: f32, viewport_height: f32) -> (f32, f32) 
 impl Raku {
     pub(super) fn open_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.commit_subagent_settings(cx);
+        self.commit_provider_prompts(cx);
         self.settings_page = Some(page);
         // Each page starts at its own top; a scroll position carried over
         // from the previous page would land mid-content.
@@ -203,6 +204,7 @@ impl Raku {
             return;
         }
         self.commit_subagent_settings(cx);
+        self.commit_provider_prompts(cx);
         self.settings_focus_generation = self.settings_focus_generation.wrapping_add(1);
         let menus = self
             .menus
@@ -1177,7 +1179,8 @@ impl Raku {
     }
 
     /// The expanded row's settings body: the binary override for this
-    /// provider, with the detection result as its caption.
+    /// provider, with the detection result as its caption, then its custom
+    /// system prompts.
     fn render_provider_expanded_settings(
         &self,
         kind: ProviderKind,
@@ -1269,6 +1272,7 @@ impl Raku {
                     .text_color(theme.text_ghost)
                     .child(SharedString::from(caption)),
             )
+            .child(self.render_provider_prompt_settings(kind, theme, cx))
     }
 
     fn toggle_provider_expanded(
@@ -1278,12 +1282,14 @@ impl Raku {
         cx: &mut Context<Self>,
     ) {
         // Commit any pending edit for the previously expanded provider before
-        // the input is handed to another row.
+        // the inputs are handed to another row.
         self.apply_provider_path_override(cx);
+        self.commit_provider_prompts(cx);
         if self.expanded_provider_settings == Some(provider) {
             self.expanded_provider_settings = None;
         } else {
             self.expanded_provider_settings = Some(provider);
+            self.load_provider_prompt_editor(provider, cx);
             let override_value = self
                 .state
                 .provider_binary_overrides
@@ -1436,6 +1442,11 @@ impl Raku {
         self.provider_path_input.update(cx, |input, cx| {
             input.set_placeholder(tr!("input.detected_automatically"), cx)
         });
+        if let Some(provider) = self.expanded_provider_settings {
+            // The prompt placeholders name the provider and model.
+            self.commit_provider_prompts(cx);
+            self.load_provider_prompt_editor(provider, cx);
+        }
         self.refresh_command_palette_localized_text(cx);
         self.refresh_file_search_localized_text(cx);
         self.refresh_transcript_search_localized_text(cx);

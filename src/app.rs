@@ -1266,6 +1266,8 @@ pub struct Raku {
     /// override input below edits this provider's entry.
     expanded_provider_settings: Option<ProviderKind>,
     provider_path_input: Entity<TextInput>,
+    /// The expanded provider's custom system prompt editor.
+    provider_prompts: provider_prompts::ProviderPromptEditor,
     /// Account rate-limit meters per provider, fetched off-thread (Claude and
     /// Codex over HTTPS) and refreshed live by Codex's own stream.
     /// Frames read only this snapshot.
@@ -1815,6 +1817,7 @@ mod goal_dialog;
 mod group_chat;
 mod image_preview;
 mod project_picker;
+mod provider_prompts;
 mod quit;
 mod render;
 mod right_panel;
@@ -2127,6 +2130,7 @@ impl Raku {
             composer
         });
         let subagents = subagents::SubagentsState::new(window, cx);
+        let provider_prompts = provider_prompts::ProviderPromptEditor::new(window, cx);
         let side_chat_composer = cx.new(|cx| {
             let mut composer = ComposerInput::new(window, cx).padding_x(px(12.0), cx);
             composer.set_text_size(transcript_text_size, cx);
@@ -2799,6 +2803,17 @@ impl Raku {
                 })
                 .detach();
             }
+            for input in [
+                &provider_prompts.provider_text,
+                &provider_prompts.model_text,
+            ] {
+                cx.subscribe(input, |this: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Edited) {
+                        this.sync_provider_prompt_editor(cx);
+                    }
+                })
+                .detach();
+            }
             cx.subscribe(
                 &provider_path_input,
                 |this: &mut Self, _, event: &InputEvent, cx| {
@@ -2976,6 +2991,7 @@ impl Raku {
                 provider_detection_checked_at: None,
                 expanded_provider_settings: None,
                 provider_path_input,
+                provider_prompts,
                 plan_usage: HashMap::new(),
                 plan_usage_error: HashMap::new(),
                 plan_usage_tx,

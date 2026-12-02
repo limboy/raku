@@ -1495,17 +1495,26 @@ impl RenderOnce for MenuCard {
             let handle = self.handle.clone();
             root_card = root_card.child(
                 list(list_state, move |index, window, cx| {
-                    render_menu_item(
-                        items[index].clone(),
-                        index,
-                        highlighted == Some(index),
-                        false,
-                        &theme,
-                        handle.clone(),
-                        window,
-                        cx,
-                    )
+                    // A list item is laid out at its content width; the
+                    // column stretches the row, and its highlight, across
+                    // the card like a non-scrolling menu's.
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(render_menu_item(
+                            items[index].clone(),
+                            index,
+                            highlighted == Some(index),
+                            false,
+                            &theme,
+                            handle.clone(),
+                            window,
+                            cx,
+                        ))
+                        .into_any_element()
                 })
+                .w_full()
                 .h(px(height)),
             );
         } else {

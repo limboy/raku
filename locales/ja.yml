@@ -185,6 +185,14 @@ providers.binary_path_description: Raku が %{provider} の起動に使用する
 providers.checked_just_now: たった今確認済み
 providers.checked_minutes_ago: "%{count} 分前に確認済み"
 providers.checked_hours_ago: "%{count} 時間前に確認済み"
+providers.system_prompt: システムプロンプト
+providers.system_prompt_description: すべての %{provider} セッション（サイドチャットとサブエージェントを含む）で Raku 自身の指示の後に追加されます。待機中のセッションは次のメッセージから変更を反映します
+providers.system_prompt_placeholder: "すべての %{provider} モデルへの任意の指示…"
+providers.model_prompt: モデルプロンプト
+providers.model_prompt_description: このモデルを選択したときにシステムプロンプトの後に追加されます
+providers.model_prompt_placeholder: "%{model} への任意の指示…"
+providers.model_prompt_set: 設定済み
+providers.no_models: モデルが検出されていません
 
 common.settings: 設定
 common.copy: コピー

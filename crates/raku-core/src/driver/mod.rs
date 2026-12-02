@@ -118,13 +118,27 @@ pub(crate) const GROUP_MEMBER_READ_ONLY_INSTRUCTIONS: &str = concat!(
     "questions here, so ask in your reply if you need something."
 );
 
-/// The system instructions a runtime launches with, by its role: a task's
-/// own agent, a read-only side chat, a subagent or a group member of either
-/// access.
+/// Introduces the user's own text from Settings → Providers, so the model
+/// can tell it apart from Raku's conventions above it.
+const CUSTOM_INSTRUCTIONS_HEADER: &str =
+    "The user added these instructions for this provider and model in Raku's settings:";
+
+/// The system instructions a runtime launches with: Raku's text for its
+/// role — a task's own agent, a read-only side chat, a subagent or a group
+/// member of either access — then the user's custom text, if any.
 pub(crate) fn system_instructions(
     read_only: bool,
     subagent: &crate::model::SubagentLaunch,
-) -> &'static str {
+    custom: Option<&str>,
+) -> String {
+    let base = role_instructions(read_only, subagent);
+    match custom.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(custom) => format!("{base}\n\n{CUSTOM_INSTRUCTIONS_HEADER}\n\n{custom}"),
+        None => base.to_owned(),
+    }
+}
+
+fn role_instructions(read_only: bool, subagent: &crate::model::SubagentLaunch) -> &'static str {
     if subagent.group_member {
         return if read_only {
             GROUP_MEMBER_READ_ONLY_INSTRUCTIONS
@@ -194,6 +208,9 @@ pub struct DriverHandle {
     title_language: Arc<title_language::TitleLanguageContext>,
     /// Reports text this handle appends to prompts to the Context inspector.
     events: Option<DriverEventSender>,
+    /// The custom system prompt the transport launched with. A model change
+    /// that resolves to different text needs a relaunch to take effect.
+    custom_instructions: Option<String>,
 }
 
 impl DriverHandle {
@@ -202,7 +219,12 @@ impl DriverHandle {
             inner: control,
             title_language: Arc::default(),
             events: None,
+            custom_instructions: None,
         }
+    }
+
+    pub fn custom_instructions(&self) -> Option<&str> {
+        self.custom_instructions.as_deref()
     }
 
     pub fn provider(&self) -> ProviderKind {
@@ -348,6 +370,9 @@ pub struct DriverStartOptions {
     /// Delegation role: which agents this runtime's model may delegate to,
     /// and whether the runtime is itself a subagent.
     pub subagent: crate::model::SubagentLaunch,
+    /// The user's system prompt for this provider and model, resolved by the
+    /// daemon from its settings. Appended after Raku's own instructions.
+    pub custom_instructions: Option<String>,
 }
 
 /// The subset of `DriverStartOptions` a user can change without starting a new
@@ -371,6 +396,7 @@ pub(crate) fn start_local(
     provider.validate_access_mode(options.mode)?;
     let title_language = Arc::new(title_language::TitleLanguageContext::new(provider));
     let handle_events = events.clone();
+    let custom_instructions = options.custom_instructions.clone();
     let inner: Arc<dyn DriverControl> = match provider {
         ProviderKind::Codex => Arc::new(codex::CodexDriver::start(options, events)?),
         ProviderKind::Pi => Arc::new(pi::PiDriver::start(options, events)?),
@@ -384,6 +410,7 @@ pub(crate) fn start_local(
         inner,
         title_language,
         events: Some(handle_events),
+        custom_instructions,
     })
 }
 
@@ -399,15 +426,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            system_instructions(true, &member),
+            system_instructions(true, &member, None),
             GROUP_MEMBER_READ_ONLY_INSTRUCTIONS
         );
-        assert_eq!(system_instructions(false, &member), GROUP_MEMBER_INSTRUCTIONS);
+        assert_eq!(
+            system_instructions(false, &member, None),
+            GROUP_MEMBER_INSTRUCTIONS
+        );
         let subagent = crate::model::SubagentLaunch {
             child: true,
             ..Default::default()
         };
-        assert_eq!(system_instructions(false, &subagent), SUBAGENT_INSTRUCTIONS);
+        assert_eq!(
+            system_instructions(false, &subagent, None),
+            SUBAGENT_INSTRUCTIONS
+        );
+    }
+
+    #[test]
+    fn custom_instructions_follow_raku_s_own() {
+        let launch = crate::model::SubagentLaunch::default();
+        assert_eq!(
+            system_instructions(false, &launch, Some("  \n ")),
+            USER_RUN_INSTRUCTIONS
+        );
+        let text = system_instructions(false, &launch, Some("  Answer in French.\n"));
+        assert!(text.starts_with(USER_RUN_INSTRUCTIONS));
+        assert!(text.ends_with(&format!(
+            "\n\n{CUSTOM_INSTRUCTIONS_HEADER}\n\nAnswer in French."
+        )));
     }
 
     #[test]
@@ -430,6 +477,7 @@ mod tests {
                     provider_cursor: None,
                     read_only: false,
                     subagent: Default::default(),
+                    custom_instructions: None,
                 },
                 events,
             );

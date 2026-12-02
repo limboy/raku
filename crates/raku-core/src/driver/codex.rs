@@ -201,6 +201,7 @@ impl CodexDriver {
             provider_cursor,
             read_only,
             subagent,
+            custom_instructions,
         } = options;
         // A subagent cannot delegate further, and a read-only launch has no
         // tools beyond reading. Codex fixes a thread's tools at
@@ -225,7 +226,7 @@ impl CodexDriver {
         command.args(["app-server", "--stdio", "-c", UPDATE_PLAN_CONFIG]);
         let manifest = super::context_inspection::launch_manifest(
             &command,
-            super::system_instructions(read_only, &subagent),
+            &super::system_instructions(read_only, &subagent, custom_instructions.as_deref()),
             if delegates {
                 vec![crate::model::SUBAGENT_TOOL.to_owned()]
             } else {
@@ -329,7 +330,7 @@ impl CodexDriver {
                 } else {
                     codex_permissions(mode)
                 };
-                let developer_instructions = super::system_instructions(read_only, &subagent);
+                let developer_instructions = super::system_instructions(read_only, &subagent, custom_instructions.as_deref());
                 let mut model = model;
                 let mut reasoning_effort = reasoning_effort;
                 let mut service_tier = service_tier;
@@ -3394,6 +3395,7 @@ mod tests {
                         delegates: true,
                         ..Default::default()
                     },
+                    custom_instructions: None,
                 },
                 events,
             )
@@ -3494,6 +3496,7 @@ mod tests {
                 }),
                 read_only: false,
                 subagent: Default::default(),
+                custom_instructions: None,
             },
             events,
         )
@@ -3565,6 +3568,7 @@ mod tests {
                     provider_cursor: Some(cursor),
                     read_only: false,
                     subagent: Default::default(),
+                    custom_instructions: None,
                 },
                 events,
             )
@@ -3656,6 +3660,7 @@ mod tests {
                     provider_cursor: cursor,
                     read_only: false,
                     subagent: Default::default(),
+                    custom_instructions: None,
                 },
                 events,
             )
@@ -4102,6 +4107,7 @@ mod tests {
                         delegates: true,
                         ..Default::default()
                     },
+                    custom_instructions: None,
                 },
                 events,
             )
@@ -4203,6 +4209,7 @@ mod tests {
                     delegates: true,
                     ..Default::default()
                 },
+                custom_instructions: None,
             },
             events,
         )

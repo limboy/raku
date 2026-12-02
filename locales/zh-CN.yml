@@ -177,6 +177,14 @@ providers.binary_path_description: Raku 用于启动 %{provider} 的可执行文
 providers.checked_just_now: 刚刚检查过
 providers.checked_minutes_ago: "%{count} 分钟前检查过"
 providers.checked_hours_ago: "%{count} 小时前检查过"
+providers.system_prompt: 系统提示词
+providers.system_prompt_description: 在每个 %{provider} 会话（包括侧边对话和子智能体）中追加在 Raku 自身指令之后。空闲会话会在下一条消息时应用修改
+providers.system_prompt_placeholder: "适用于所有 %{provider} 模型的可选指令…"
+providers.model_prompt: 模型提示词
+providers.model_prompt_description: 选用此模型时追加在系统提示词之后
+providers.model_prompt_placeholder: "%{model} 的可选指令…"
+providers.model_prompt_set: 已设置
+providers.no_models: 未检测到模型
 common.settings: 设置
 common.copy: 复制
 common.export: 导出

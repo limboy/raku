@@ -574,6 +574,10 @@ pub struct PersistedState {
     pub disabled_providers: Vec<ProviderKind>,
     #[serde(default)]
     pub provider_binary_overrides: HashMap<ProviderKind, String>,
+    /// Custom system prompts per provider and model from the Providers
+    /// settings. Daemon-owned, like the binary overrides.
+    #[serde(default)]
+    pub provider_system_prompts: HashMap<ProviderKind, raku_protocol::ProviderSystemPrompt>,
     #[serde(skip)]
     daemon_settings_extra: BTreeMap<String, serde_json::Value>,
     #[serde(skip)]
@@ -643,6 +647,7 @@ impl PersistedState {
             window_state: None,
             disabled_providers: Vec::new(),
             provider_binary_overrides: HashMap::new(),
+            provider_system_prompts: HashMap::new(),
             daemon_settings_extra: BTreeMap::new(),
             dirty_sessions: HashSet::new(),
         }
@@ -841,6 +846,7 @@ impl PersistedState {
         DaemonSettings {
             disabled_providers: self.disabled_providers.clone(),
             provider_binary_overrides: self.provider_binary_overrides.clone(),
+            provider_system_prompts: self.provider_system_prompts.clone(),
             extra: self.daemon_settings_extra.clone(),
         }
     }
@@ -848,6 +854,7 @@ impl PersistedState {
     pub fn apply_daemon_settings(&mut self, settings: DaemonSettings) {
         self.disabled_providers = settings.disabled_providers;
         self.provider_binary_overrides = settings.provider_binary_overrides;
+        self.provider_system_prompts = settings.provider_system_prompts;
         self.daemon_settings_extra = settings.extra;
     }
 

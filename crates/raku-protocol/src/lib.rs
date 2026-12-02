@@ -61,5 +61,5 @@ pub use protocol::{
     ResponseOutcome, ResponsePayload, RpcError, SequencedEvent, ServerMessage, WireDriverEvent,
     WireDriverStartOptions, WireSessionOptions,
 };
-pub use settings::DaemonSettings;
+pub use settings::{DaemonSettings, ProviderSystemPrompt};
 pub use workspace::{WorkspaceOperation, WorkspaceResult};

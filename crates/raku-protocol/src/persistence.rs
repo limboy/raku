@@ -59,7 +59,7 @@ pub fn migrate_retired_provider_references(value: &mut serde_json::Value) -> boo
                             changed |= providers.len() != previous;
                         }
                     }
-                    "provider_binary_overrides" => {
+                    "provider_binary_overrides" | "provider_system_prompts" => {
                         if let Some(overrides) = value.as_object_mut() {
                             for provider in RETIRED_PROVIDERS {
                                 changed |= overrides.remove(*provider).is_some();
