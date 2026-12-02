@@ -8,7 +8,7 @@ use raku_protocol::compaction::{
 use raku_protocol::context_inspection::{ContextDetail, RakuToolContextSource};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -261,6 +261,38 @@ fn configure_pi_read_only_command(command: &mut std::process::Command, instructi
         "--append-system-prompt",
         instructions,
     ]);
+}
+
+/// Pi's own default tools, added back on top of a resumed session's tools
+/// when it runs with full tools again.
+///
+/// Since 1.3.0 Pi records the active tools in the session file and restores
+/// them on resume, adding back only extension tools. A session first opened
+/// read-only (a group member under a read-only group, say) would keep the
+/// read-only allowlist after it is relaunched writable: the right system
+/// prompt, but no `bash`, `edit` or `write`. `+name` entries (Pi 1.1.0+)
+/// apply on top of the restored tools rather than replacing them.
+const PI_FULL_TOOL_MODIFIERS: &str = "+read,+bash,+edit,+write";
+
+/// Whether a Pi session file records its tools: a `system` message with a
+/// tool delta. Only a Pi that restores tools on resume writes one, and that
+/// Pi also understands `+name` tool entries, so older installations never
+/// see them. Reads only up to the first such entry, near the file's start.
+fn session_records_tools(session_file: &Path) -> bool {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(session_file) else {
+        return false;
+    };
+    std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter(|line| line.contains("\"toolsAdded\""))
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .any(|entry| {
+            entry["type"] == "message"
+                && entry["message"]["role"] == "system"
+                && entry["message"]["toolsAdded"].is_array()
+        })
 }
 
 /// The extension that gives Pi the `subagent` tool. Its calls reach Raku as
@@ -628,6 +660,12 @@ impl PiDriver {
             configure_pi_read_only_command(&mut command, &instructions);
         } else {
             command.args(["--append-system-prompt", instructions.as_str()]);
+            if resume_session_file
+                .as_deref()
+                .is_some_and(session_records_tools)
+            {
+                command.args(["--tools", PI_FULL_TOOL_MODIFIERS]);
+            }
             configure_pi_command_description_command(
                 &mut command,
                 flavor,
@@ -2551,6 +2589,46 @@ mod tests {
         ));
         assert!(arguments.contains(&"--no-mcp".to_owned()));
         assert!(arguments.contains(&"--no-skills".to_owned()));
+    }
+
+    #[test]
+    fn only_a_session_file_with_recorded_tools_gets_tool_modifiers() {
+        let directory =
+            std::env::temp_dir().join(format!("raku-pi-tools-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let recorded = directory.join("recorded.jsonl");
+        std::fs::write(
+            &recorded,
+            concat!(
+                r#"{"type":"session","version":3,"id":"s"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"system","content":[],"toolsAdded":[{"name":"read"},{"name":"ls"}],"toolsRemoved":[]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let unrecorded = directory.join("unrecorded.jsonl");
+        std::fs::write(
+            &unrecorded,
+            concat!(
+                r#"{"type":"session","version":3,"id":"s"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":"toolsAdded"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        assert!(session_records_tools(&recorded));
+        assert!(!session_records_tools(&unrecorded));
+        assert!(!session_records_tools(&directory.join("missing.jsonl")));
+        assert!(
+            PI_FULL_TOOL_MODIFIERS
+                .split(',')
+                .all(|entry| entry.starts_with('+')),
+            "a plain name would make the list an allowlist and drop extension tools"
+        );
+        std::fs::remove_dir_all(directory).ok();
     }
     use crate::model::RuntimeMode;
     use crossbeam_channel::TryRecvError;
