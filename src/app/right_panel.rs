@@ -1619,6 +1619,46 @@ fn active_webview_id_for_state(
     }
 }
 
+/// Where a rendered markdown preview reads its source from: a file editor's
+/// live buffer, or text already held in memory such as a pasted snippet.
+enum MarkdownPreviewSource<'a> {
+    Editor(&'a Entity<TextInput>),
+    Text(&'a str),
+}
+
+/// The markdown preview cache key for a pasted text attachment. Prefixed so
+/// it can never collide with a workspace-relative file path.
+fn pasted_text_preview_key(id: Uuid) -> String {
+    format!("pasted-text:{id}")
+}
+
+/// Text selected in a pasted text attachment's rendered markdown, when that
+/// attachment is the visible surface and is showing markdown rather than its
+/// plain text.
+fn selected_pasted_text_preview_text(
+    right_panel_visible: bool,
+    active_surface: Option<&RightPanelSurface>,
+    is_plain_text: impl FnOnce(Uuid) -> bool,
+    selection: &crate::md::selection::Selection,
+) -> Option<String> {
+    if !right_panel_visible {
+        return None;
+    }
+    let RightPanelSurface::PastedText { id, .. } = active_surface? else {
+        return None;
+    };
+    if is_plain_text(*id) {
+        return None;
+    }
+    let expected_row = format!("file-preview-{}", pasted_text_preview_key(*id));
+    selection
+        .spans()
+        .first()
+        .is_some_and(|span| span.key.row.as_ref() == expected_row)
+        .then(|| selection.selected_text())
+        .flatten()
+}
+
 fn selected_markdown_preview_text(
     right_panel_visible: bool,
     markdown_preview: bool,
@@ -2926,6 +2966,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pasted_text_preview_selection_copies_only_while_rendered_and_visible() {
+        use crate::md::selection::{Selection, TextKey};
+
+        let id = Uuid::new_v4();
+        let mut selection = Selection::default();
+        selection.begin_with_span(
+            TextKey::new(format!("file-preview-{}", pasted_text_preview_key(id)), 0),
+            "Pasted heading".into(),
+            0..14,
+        );
+        let surface = RightPanelSurface::PastedText {
+            id,
+            name: "notes".into(),
+            text: "# Pasted heading".into(),
+        };
+        let other = RightPanelSurface::PastedText {
+            id: Uuid::new_v4(),
+            name: "other".into(),
+            text: "other".into(),
+        };
+
+        assert_eq!(
+            selected_pasted_text_preview_text(true, Some(&surface), |_| false, &selection),
+            Some("Pasted heading".to_owned())
+        );
+        assert_eq!(
+            selected_pasted_text_preview_text(false, Some(&surface), |_| false, &selection),
+            None
+        );
+        assert_eq!(
+            selected_pasted_text_preview_text(true, Some(&surface), |_| true, &selection),
+            None
+        );
+        assert_eq!(
+            selected_pasted_text_preview_text(true, Some(&other), |_| false, &selection),
+            None
+        );
+    }
+
     #[gpui::test]
     fn markdown_preview_mouse_selection_copies_via_shortcut_and_menu_action(
         cx: &mut gpui::TestAppContext,
@@ -3889,6 +3969,14 @@ impl Raku {
     /// actually on screen instead of copying text the reader cannot see.
     pub(super) fn markdown_preview_selected_text(&self) -> Option<String> {
         let selection = self.file_preview_selection.selection.borrow();
+        if let Some(text) = selected_pasted_text_preview_text(
+            self.right_panel_visible,
+            self.active_right_panel_surface(),
+            |id| self.pasted_text_plain.contains(&id),
+            &selection,
+        ) {
+            return Some(text);
+        }
         selected_markdown_preview_text(
             self.right_panel_visible,
             self.state.markdown_preview,
@@ -4176,6 +4264,7 @@ impl Raku {
         if let RightPanelSurface::PastedText { id, .. } = &self.right_panel_surfaces[index] {
             let id = *id;
             self.pasted_text_views.remove(&id);
+            self.pasted_text_plain.remove(&id);
         }
         self.right_panel_surfaces.remove(index);
         if let Some(editor_path) = closing_editor_path {
@@ -4360,8 +4449,8 @@ impl Raku {
                     cx,
                 )
                 .into_any_element(),
-            Some(RightPanelSurface::PastedText { id, text, .. }) => self
-                .render_right_panel_pasted_text(id, &text, window, cx)
+            Some(RightPanelSurface::PastedText { id, name, text }) => self
+                .render_right_panel_pasted_text(id, &name, &text, window, cx)
                 .into_any_element(),
             Some(RightPanelSurface::SideChat { id, .. }) => {
                 self.render_side_chat_surface(id, window, cx)
@@ -5181,11 +5270,106 @@ impl Raku {
         cx.notify();
     }
 
-    /// The read-only body for a pasted text attachment: the snippet exactly as
-    /// it was pasted, in the editor's mono metrics with the panel's overlay
-    /// scrollbar. The viewer is created once per attachment and reused, so a
-    /// reopened tab keeps the reader's scroll position and selection.
+    /// Flips one pasted text attachment between rendered markdown (the
+    /// default) and the snippet's plain text.
+    fn toggle_pasted_text_plain(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if !self.pasted_text_plain.remove(&id) {
+            self.pasted_text_plain.insert(id);
+            self.file_preview_selection.clear();
+        }
+        cx.notify();
+    }
+
+    /// A pasted text attachment: a header naming it with a toggle, over either
+    /// the snippet rendered as markdown (the default) or the snippet exactly
+    /// as it was pasted. Both read only the in-memory text the chip carries.
     fn render_right_panel_pasted_text(
+        &mut self,
+        id: Uuid,
+        name: &SharedString,
+        text: &SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = Theme::current(cx);
+        let plain = self.pasted_text_plain.contains(&id);
+        let body = if plain {
+            self.render_pasted_plain_text(id, text, window, cx)
+        } else {
+            self.render_file_markdown_preview(
+                &pasted_text_preview_key(id),
+                name,
+                MarkdownPreviewSource::Text(text),
+                cx,
+            )
+        };
+        let (icon_path, label) = if plain {
+            ("icons/eye.svg", tr!("files.render_markdown"))
+        } else {
+            ("icons/file.svg", tr!("files.view_plain_text"))
+        };
+        let focus = self.transcript_control_focus("pasted-text-view-toggle", cx);
+        let toggle = div()
+            .id("pasted-text-view-toggle")
+            .track_focus(&focus)
+            .tab_index(0)
+            .size(px(26.0))
+            .rounded(px(7.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .hover(|style| style.bg(theme.overlay))
+            .child(icon(icon_path, 12.0, theme.text_tertiary))
+            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_pasted_text_plain(id, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.toggle_pasted_text_plain(id, cx);
+                    cx.stop_propagation();
+                }
+            }));
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(42.0))
+                    .flex_none()
+                    .px(px(16.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(file_icon("icons/file.svg", 13.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .text_color(theme.text_secondary)
+                            .child(name.clone()),
+                    )
+                    .child(toggle),
+            )
+            .child(body)
+    }
+
+    /// The snippet exactly as it was pasted, in the editor's mono metrics with
+    /// the panel's overlay scrollbar. The viewer is created once per
+    /// attachment and reused, so returning to plain text keeps the reader's
+    /// scroll position and selection.
+    fn render_pasted_plain_text(
         &mut self,
         id: Uuid,
         text: &SharedString,
@@ -5303,7 +5487,12 @@ impl Raku {
         } else if is_image && preview {
             self.render_file_image_preview(&relative_path, cx)
         } else if preview {
-            self.render_file_markdown_preview(&relative_path, &display_path, &editor_state, cx)
+            self.render_file_markdown_preview(
+                &relative_path,
+                &display_path,
+                MarkdownPreviewSource::Editor(&editor_state),
+                cx,
+            )
         } else {
             self.render_file_editor_body(
                 &relative_path,
@@ -7057,7 +7246,7 @@ impl Raku {
         &mut self,
         relative_path: &str,
         display_path: &str,
-        editor_state: &Entity<TextInput>,
+        source: MarkdownPreviewSource<'_>,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
@@ -7068,7 +7257,12 @@ impl Raku {
             self.file_preview_selection.clear();
         }
         let (_, view) = cache.as_mut().expect("entry ensured above");
-        view.set_text(editor_state.read(cx).content(), false);
+        match source {
+            MarkdownPreviewSource::Editor(editor_state) => {
+                view.set_text(editor_state.read(cx).content(), false);
+            }
+            MarkdownPreviewSource::Text(text) => view.set_text(text, false),
+        }
         let right_panel_pane = self.right_panel_pane.clone();
         // Right panel is a cached pane, so opening or closing the preview
         // context menu needs a pane notify; a window refresh alone keeps the

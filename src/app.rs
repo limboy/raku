@@ -1529,6 +1529,9 @@ pub struct Raku {
     /// Read-only viewers for pasted text attachments, keyed by the attachment
     /// they show so reopening a chip's tab reuses its scroll and selection.
     pasted_text_views: HashMap<Uuid, Entity<TextInput>>,
+    /// Pasted text attachments switched from rendered markdown, the default,
+    /// to their plain text.
+    pasted_text_plain: HashSet<Uuid>,
     pasted_text_scroll: ScrollHandle,
     pasted_text_scrollbar: Rc<ScrollbarState>,
     /// Find-and-replace over the visible file editor. Created on first use of
@@ -3125,6 +3128,7 @@ impl Raku {
                 right_panel_file_tree_width: DEFAULT_FILE_TREE_WIDTH,
                 right_panel_file_editors: HashMap::new(),
                 pasted_text_views: HashMap::new(),
+                pasted_text_plain: HashSet::new(),
                 pasted_text_scroll: ScrollHandle::new(),
                 pasted_text_scrollbar: ScrollbarState::new(),
                 file_search: None,
