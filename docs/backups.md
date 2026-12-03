@@ -57,8 +57,9 @@ the feature cannot reach:
   attachments/
   context/
   composer-drafts.json
-  desktop.json           ← DesktopBackup { settings, state } from the desktop
-  settings.json          ← DaemonSettings
+  preferences/
+    desktop.json         ← DesktopBackup { settings, state } from the desktop
+    daemon.json          ← DaemonSettings
 ```
 
 - **A fixed name.** There is exactly one backup, so there is nothing to list,
@@ -88,19 +89,31 @@ One list, `OWNED`, defines the backup format and the restore swap:
 | `app.db` | `VACUUM INTO` from the live database | data directory |
 | `blobs/`, `attachments/`, `context/` | copied | data directory |
 | `composer-drafts.json` | flushed by the desktop, then copied | data directory |
-| `desktop.json` | sent by the desktop in the command | `app.json` + `state.json` through `restore_desktop_documents` |
-| `settings.json` | daemon's in-memory `DaemonSettings` | `~/.raku/settings.json` |
+| `preferences/desktop.json` | sent by the desktop in the command | `app.json` + `state.json` through `restore_desktop_documents` |
+| `preferences/daemon.json` | daemon's in-memory `DaemonSettings` | `DaemonSettings::default_path()` |
+
+Both preference files live under `preferences/` because their live homes are
+outside the data directory or are rewritten, not copied. While a restore is
+staged or being finished, that folder sits inside the data directory. Its
+names collide with nothing a loader reads: not `settings.json` (the daemon's
+legacy fallback path, `task_path.with_file_name("settings.json")` in
+`crates/raku-daemon/src/main.rs`, and in debug builds the desktop's legacy
+app-settings path), and not the debug daemon settings file
+([Debug builds](#debug-builds)). No loader can pick up a half-applied restore.
 
 Everything else in the data directory belongs to the machine, not the backup:
-`daemon-connection.log`, `WebView2/`, `updater.json`, `model-cache/`,
-`usage-model-rates.json`, legacy `*.db` stubs, and anything added later. A
-restore keeps those as they are ([Applying at launch](#applying-at-launch)).
+`daemon-connection.log`, `Computer Use/`, `WebView2/`, `updater.json`,
+`model-cache/` (debug builds), `usage-model-rates.json`, legacy `*.db` stubs,
+legacy `settings.json`, and anything added later. A restore moves those into
+the restored data directory ([Applying at launch](#applying-at-launch)).
+
 SQLite sidecars (`app.db-wal`, `app.db-shm`, `app.db-journal`), `state.json`,
-and `app.json` (in debug builds) live in the data directory too, but they are
-**not** machine-local: they belong to the pre-restore state and stay behind in
-`<data>.previous` so the restored `app.db` is never paired with pre-restore
-WAL/SHM files and `<data>.previous` remains an intact undo copy. Adding a new
-backed-up data type means one entry in `OWNED`.
+and `app.json` (in debug builds) also live in the data directory, but they are
+**not** machine-local. They belong to the pre-restore state and stay in
+`<data>.previous`, so the restored `app.db` is never paired with pre-restore
+WAL/SHM files.
+
+Adding a new backed-up data type means one entry in `OWNED`.
 
 ### Creating a backup
 
@@ -116,24 +129,42 @@ settings, max_age)`, which runs under the existing `backup_lock`:
 2. Read `Raku Backup/backup.json`. If it is valid and younger than `max_age`,
    return it (`created: false`) without doing anything. This is the only
    duplicate guard, kept in one place under the lock so restarts and multiple
-   clients cannot create a second daily copy.
+   clients cannot create a second daily copy. A `createdAt` more than one day
+   in the future counts as stale, so a backup made while the clock was wrong
+   cannot block backups until real time catches up. A clock that moves back
+   by less than that still cannot cause an early second copy.
 3. Build into `Raku Backup.tmp/`, removing any leftover from an earlier run
    first:
-   - Run parameterized `VACUUM INTO ?1` from the live database, then `chmod`
-     the output `0600` (SQLite creates it with the process umask) and
+   - Open a **dedicated read-only connection** to the live database
+     (`SQLITE_OPEN_READ_ONLY`, `busy_timeout` 5 s), the way the current code
+     opens its backup source. Never use the daemon's shared write connection:
+     a 400 MB `VACUUM INTO` there would block every transcript write for
+     seconds. In WAL mode a reader does not block writers.
+   - Run parameterized `VACUUM INTO ?1` on that connection. Then open the
+     output, set `PRAGMA journal_mode=DELETE` (so checking or restoring the
+     backup never creates `-wal`/`-shm` files in the backup folder), close it,
+     `chmod` it `0600` (SQLite creates it with the process umask), and
      `sync_all()` it (SQLite does not fsync `VACUUM INTO` outputs).
    - Copy the owned directories (`blobs/`, `attachments/`, `context/`) and
      `composer-drafts.json` (writing `{}` if absent). Skip symlinks, special
      files, and transient live-write artifacts (`*.partial` in `context/`,
      `.*.tmp` in `attachments/`). Ignore `ErrorKind::NotFound` on entries
      unlinked mid-walk by concurrent session deletion or blob/attachment GC.
-   - Write `desktop.json` and `settings.json`, then write `backup.json` last.
+   - Write `preferences/desktop.json` and `preferences/daemon.json`, then
+     write `backup.json` last.
 4. Open the new `app.db`, run `PRAGMA quick_check`, and call
    `validate_backup_schema` (so a database with unknown future migration tags
    is rejected).
 5. Publish: delete any leftover `Raku Backup.old`, rename `Raku Backup` →
    `Raku Backup.old` (if present), rename `Raku Backup.tmp` → `Raku Backup`,
    sync the parent directory, then delete `Raku Backup.old`.
+
+**Sweeps wait for backups.** `Command::SweepBlobs`
+(`crates/raku-core/src/daemon.rs`) and attachment cleanup
+(`crates/raku-core/src/attachments.rs`) take `backup_lock`. Otherwise a sweep
+running between `VACUUM INTO` and the file copy could delete a blob or
+attachment that the copied database still refers to. Sweeps are rare and
+already run off the UI thread, so waiting for a backup costs nothing visible.
 
 The directory must be absolute and outside the data directory, as now
 (`outside_data`). `ReadBackup` does not call `create_dir_all`, so an unplugged
@@ -177,6 +208,13 @@ loop {
   restore or choosing a new directory.
 - If `Choose…` or `Turn off` drops the task while a `CreateBackup` RPC is in
   flight, clear `busy` explicitly so the UI cannot stay stuck.
+- Starting a restore drops the task before sending `StageRestore`. Between
+  staging and `cx.restart()` the daemon is shut down, so a tick then would
+  only fail and show a misleading error.
+- The task and the settings page's `refresh_task` both report a
+  `BackupInfo`. Store a result only if `latest` is empty or the result's
+  `created_at` is not older, so a slow read cannot replace a newer backup's
+  info.
 - On failure it shows the error on the settings page and retries in 5
   minutes, as now.
 - Removed: `next_automatic_backup_at`, `AUTOMATIC_BACKUP_LIMIT`, the
@@ -200,29 +238,42 @@ renames and small JSON writes. Sibling paths `<data>.restore` and
    sibling of the data directory on the same volume (for example
    `Application Support/Raku.restore`, or `temp.restore` in debug builds). On
    any error, `<data>.restore/` is removed.
-3. In that staged copy it runs `PRAGMA quick_check`, calls
+3. In that staged copy it runs `PRAGMA quick_check` and calls
    `validate_backup_schema` **before** loading (because `StateStore::load()`
-   runs `apply_migrations()`, which ignores unknown future migration tags),
-   loads it with `StateStore::daemon(...).load()` (applying any needed
-   migrations), and parses `settings.json`, `desktop.json` (valid
-   `DesktopBackup` and matching `APP_STATE_VERSION`), and
-   `composer-drafts.json` if present. Validating all of these during staging
-   prevents shutting down the daemon and relaunching only to fail at startup.
-   Leaving the staged database migrated is fine because there are no checksums
-   to keep valid.
+   runs `apply_migrations()`, which ignores unknown future migration tags).
+   It then loads the copy with `StateStore::daemon(...).load()` (applying any
+   needed migrations) and parses `preferences/daemon.json`,
+   `composer-drafts.json` if present, and `preferences/desktop.json` as a
+   `DesktopBackup`. Leaving the staged database migrated is fine because
+   there are no checksums to keep valid.
 4. Write `<data>.restore/.complete` last. A staged folder without it is
    incomplete and is deleted at launch.
-5. The desktop calls `shutdown_for_relaunch()` and then `cx.restart()`, as
+5. **The desktop checks its own preferences.** The daemon treats
+   `DesktopBackup` as opaque, and the `AppSettings`/`AppState` types live in
+   `raku-client`. So after `StageRestore` returns, and before shutting
+   anything down, the desktop parses
+   `<data>.restore/preferences/desktop.json` on the background executor. It
+   uses the same parse step as `restore_desktop_documents`, including the
+   `APP_STATE_VERSION` check. If
+   that fails, the desktop deletes `<data>.restore/`, shows the error, and
+   keeps running on the current data. Together, steps 3 and 5 mean a restore
+   never shuts down the daemon and relaunches only to fail at startup.
+6. The desktop calls `shutdown_for_relaunch()` and then `cx.restart()`, as
    now. `is_restoring()` still skips the quit-time saves, so the old process
    writes nothing after staging.
 
 #### Applying at launch
 
 A new `raku_client::restore::apply_staged()` runs first thing in
-`daemon::start_process()`. That is before `load_or_create_app_settings`,
-before the daemon is spawned, and before `load_window_state()` reads
-`state.json`. Only a desktop launch runs it, so a daemon restart from the dev
-watcher never applies a restore, with no pending/ready rename needed.
+`src/lib.rs::run()`, **before `raku_client::legacy_data::migrate()`**. That
+matters: `migrate_directory` moves a leftover `Waku` folder into `Raku`
+whenever `Raku` is missing. After a crash between the two renames, `Raku` is
+missing on purpose, and running the migration first would put stale data in
+its place and skip the recovery. Running first also puts it before
+`daemon::start_process()`, `load_or_create_app_settings`, spawning the daemon,
+and `load_window_state()` reading `state.json`. Only a desktop launch runs
+it, so a daemon restart from the dev watcher never applies a restore, with no
+pending/ready rename needed.
 
 ```
 let data = data directory; let staged = data.restore; let previous = data.previous;
@@ -231,7 +282,8 @@ let data = data directory; let staged = data.restore; let previous = data.previo
 //    If this rename fails, return a fatal error so startup aborts.
 if !data.exists() && previous.exists() { rename(previous, data)? }
 
-// 2. Clean up any old-format restore leftovers in `data`.
+// 2. Clean up old-format restore leftovers in `data`, unless an old journal
+//    is still pending (see "Migration from the old format").
 remove_legacy_restore_artifacts(data)
 
 // 3. Post-commit crash recovery: an earlier launch crashed after `rename(staged, data)`
@@ -249,8 +301,8 @@ if !staged.join(".complete").exists() {
 }
 
 // 5. Pre-commit validation (before mutating `data` or `previous`).
-let desktop = parse staged/desktop.json with restore_desktop_documents' checks
-let settings = parse staged/settings.json
+let desktop = parse staged/preferences/desktop.json with restore_desktop_documents' checks
+let settings = parse staged/preferences/daemon.json
 // On any error above: remove staged, return Ok(RestoreOutcome::Failed(error))
 
 // 6. Atomic-style swap.
@@ -262,47 +314,57 @@ if let Err(err) = rename(staged, data) {    // the commit point
     return Ok(RestoreOutcome::Failed(err))
 }
 
-// 7. Idempotent post-commit finalization (shared with step 3):
+// 7. Idempotent post-commit finalization (shared with step 3). Every step
+//    may already have run before a crash, so each one checks first:
 //    - write previous/.previous-at = now if absent (rename doesn't bump mtime)
 //    - move every entry in `previous` into `data` EXCEPT:
 //      OWNED, app.db-wal, app.db-shm, app.db-journal, state.json, app.json,
-//      .previous-at, and legacy restore files
-//    - read current `backup_directory` from default_app_settings_path()
-//      (falling back to previous/app.json in Debug if app.json isn't written yet)
-//    - write app.json (keeping backup_directory) and state.json from data/desktop.json
-//    - write ~/.raku/settings.json atomically (0600) from data/settings.json
-//    - remove data/desktop.json, data/settings.json, and data/.complete last
+//      .previous-at, and legacy restore files; skip names already in `data`
+//    - if data/preferences/desktop.json exists:
+//        read current `backup_directory` from default_app_settings_path()
+//        (falling back to previous/app.json in Debug if app.json isn't written yet),
+//        write app.json (keeping backup_directory) and state.json from it,
+//        then remove it
+//    - if data/preferences/daemon.json exists:
+//        write DaemonSettings::default_path() atomically (0600) from it,
+//        then remove it
+//    - remove data/preferences/ (now empty) and data/.complete last
 finalize_restored_data(data, previous)
 ```
 
 - **Two-state recovery plus idempotent finalization, with no journal.**
   - A crash *before* the commit leaves `data` missing and `previous` present;
     step 1 restores `data` on the next launch.
-  - A crash *after* the commit leaves `data/.complete` in place; step 3
-    finishes moving machine-local items (including `WebView2/` on Windows) and
-    writing `app.json`, `state.json`, and `~/.raku/settings.json`, so Debug
-    builds can never fall back to a stray `temp/settings.json` and preferences
-    are never left stale.
+  - A crash *after* the commit leaves `data/.complete` in place. Step 3
+    finishes moving machine-local items (including `WebView2/` on Windows)
+    and writing whichever preference files were not yet written, so
+    preferences are never left stale. Because each preference file is
+    removed right after it is applied, a rerun never applies one twice and
+    never fails on one that is already gone.
 - **Fatal vs. recoverable errors are distinct.** `apply_staged` returns
   `anyhow::Result<RestoreOutcome>` (`None | Applied | Failed(String)`):
   - `Ok(RestoreOutcome::Failed(msg))` means `data` is intact on the original
-    installation; `start_process()` continues launching the daemon and returns
-    `(DaemonSupervisor, Option<String>)` so `src/lib.rs` passes the error to
-    `Raku::new` to show the toast (replacing `.restore-error.json` and
+    installation. `run()` continues launching and passes the message to
+    `Raku::new`, which shows the toast (replacing `.restore-error.json` and
     `take_restore_error`).
   - `Err(_)` is reserved for unrecoverable swap/recovery failure (where `data`
-    is missing and `previous` could not be moved back); `start_process()`
-    aborts launch so the daemon cannot initialize an empty `data/` over
-    missing data and break automatic recovery on the next launch.
+    is missing and `previous` could not be moved back). `run()` aborts launch
+    before the legacy migration or the daemon can create or fill an empty
+    `data/`, so automatic recovery still works on the next launch.
 - **No long launch timeout.** Launch does no copying, so the 30-minute
   `READY_RESTORE` timeout in `process.rs` goes away. Keep the 30-minute RPC
   timeout in `crates/raku-client/src/client.rs` for `CreateBackup` and
   `StageRestore`, which still copy large snapshots.
-- **A free undo.** `<data>.previous` is the complete pre-restore state
-  (including its own `app.db-wal`/`-shm`, `state.json`, and Debug `app.json`).
-  It is stamped with `.previous-at` at swap time and deleted at launch once 7
-  days old. It is not shown in the UI but can be recovered in Finder. This
-  replaces the old `Safety` kind.
+- **A free undo.** `<data>.previous` holds the pre-restore conversations and
+  preferences: `app.db` with its own `-wal`/`-shm`, `blobs/`,
+  `attachments/`, `context/`, drafts, `state.json`, and the Debug `app.json`.
+  It does not keep the machine-local items, which were moved into the
+  restored data directory. Undoing a restore by hand therefore means moving
+  the owned entries back, not swapping whole folders. The release
+  `~/.raku/app.json` and daemon settings are overwritten, not kept. The
+  folder is stamped with `.previous-at` at swap time and deleted at launch
+  once it is 7 days old. It is not shown in the UI. This replaces the old
+  `Safety` kind.
 
 ### Protocol
 
@@ -343,15 +405,48 @@ focus and the `focus_visible` treatment stay as they are.
   leftover `.raku-backup-*.tmp` staging folders. Nothing else in the directory
   is touched. This code can go after a few releases.
 - **Leftover restore state.** At launch, `apply_staged` deletes old-format
-  `.pending-restore`, `.ready-restore`, `.restore-journal.json`,
-  `.restored-desktop.json`, `.restore-error.json`, `.failed-restore-*`,
-  `.restore-stage-*`, and `.raku-restore-*` from the data directory. An
-  in-progress old journal is not resumed: it is only reachable if a restore
-  crashed inside the previous release.
+  `.pending-restore`, `.ready-restore`, `.restored-desktop.json`,
+  `.restore-error.json`, `.failed-restore-*`, and `.restore-stage-*` from the
+  data directory.
+- **Never delete an unfinished old journal.** If `.restore-journal.json`
+  exists, an old restore crashed partway. Its `.raku-restore-old-*` siblings
+  (in the data directory and next to `~/.raku/settings.json`) may be the
+  user's **only** copy of `app.db`, `blobs/`, and the rest. For one release,
+  keep the old `finish_journal` rollback and run it first. It needs only the
+  journal and those siblings, not the rest of the old format. Delete the
+  journal and the `.raku-restore-*` siblings only after it succeeds. If it
+  fails, leave every old file in place, skip the new restore for this launch,
+  and log the error. Once `finish_journal` is removed in a later release, the
+  rule becomes: if `.restore-journal.json` exists, touch nothing old.
 - **Git ignore.** Add `/temp.restore/` and `/temp.previous/` to
   `.gitignore` for debug builds.
 
+## Debug builds
+
+Debug builds keep their data in `temp/`, so a debug restore must not touch
+the installed app's files. Today `DaemonSettings::default_path()`
+(`crates/raku-protocol/src/settings.rs`) is `~/.raku/settings.json` in every
+build. Without a fix, restoring in Raku Debug would overwrite the release
+daemon's settings.
+
+- Make `DaemonSettings::default_path()` build-specific, the way
+  `StateStore::default_path()` and the debug `app.json` already are:
+  `temp/daemon-settings.json` in debug builds, `~/.raku/settings.json` in
+  release.
+- In debug builds, `open_with_legacy` lists `~/.raku/settings.json` as an
+  extra legacy path. The first debug launch then seeds its own file from the
+  current shared settings (the existing "copy from legacy if missing"
+  behavior), so developers keep their provider configuration.
+- The staged `preferences/daemon.json` never collides with
+  `temp/daemon-settings.json`.
+
 ## Phases
+
+### Phase 0: Debug daemon settings
+
+- Make the daemon settings path build-specific ([Debug builds](#debug-builds)).
+  This lands first, so no later phase can write the release settings from a
+  debug restore.
 
 ### Phase 1: Core (`crates/raku-core/src/backup.rs`)
 
@@ -361,26 +456,33 @@ focus and the `focus_visible` treatment stay as they are.
   their tests.
 - Remove the `restore_on_startup` call from `crates/raku-daemon/src/main.rs`.
 - Wire the three commands in `crates/raku-core/src/daemon.rs`.
+- Take `backup_lock` in `Command::SweepBlobs` and in attachment cleanup.
 
 ### Phase 2: Launch swap (`crates/raku-client`)
 
 - Add `restore.rs` with `apply_staged` and `RestoreOutcome`. Reuse the parsing
   and normalization in `restore_desktop_documents`, split into a parse step
-  and a write step.
+  (also used by the desktop's staging check) and a write step.
+- Move the old `finish_journal` rollback into `restore.rs` as a one-release
+  legacy path ([Migration](#migration-from-the-old-format)).
 - Replace `prepare_pending_restore`, `finish_pending_restore`, and
   `take_restore_error`. Delete the restoring timeout in `process.rs` and
   remove `Command::CreateAutomaticBackup` from the long-RPC match in
   `crates/raku-client/src/client.rs`.
-- `src/daemon.rs::start_process` calls `apply_staged` first and returns
-  `(DaemonSupervisor, Option<String>)`; `src/lib.rs` passes the optional
-  restore error into `Raku::new`, and `src/app.rs` shows the toast from it.
+- `src/lib.rs::run()` calls `apply_staged` before
+  `raku_client::legacy_data::migrate()` and `daemon::start_process()`. It
+  panics on `Err` like any other launch failure, and passes a
+  `Failed(message)` into `Raku::new`; `src/app.rs` shows the toast from it.
 
 ### Phase 3: Desktop (`src/app/backup_settings.rs`, locales)
 
 - Replace the scheduler with the single task above (holding
-  `DaemonSupervisor`, keeping `dialog_open`, clearing `busy` on task drop).
+  `DaemonSupervisor`, keeping `dialog_open`, clearing `busy` on task drop,
+  and dropping it when a restore starts).
 - Replace `generation` with a cancellable `refresh_task: Option<gpui::Task<()>>`
-  and drop `automatic_generation`.
+  and drop `automatic_generation`. Both writers keep the newer `latest`.
+- After `StageRestore`, parse the staged `preferences/desktop.json` before
+  `shutdown_for_relaunch()`, and delete the staged folder if it fails.
 - Remove unused locale key `backup.invalid_response`. Update
   `backup.confirm_detail` to mention that the current data is kept for 7 days.
 
@@ -397,7 +499,10 @@ Core:
   standalone `app.db` that includes rows still sitting in the WAL.
 - A second `create` within `max_age` is a no-op (`created: false`); after
   `max_age` it replaces the backup (`created: true`), and exactly one
-  `Raku Backup` remains.
+  `Raku Backup` remains. A header dated more than a day in the future is
+  replaced; one dated slightly in the future is not.
+- `VACUUM INTO` runs on a read-only connection while another connection holds
+  an open write transaction, and the output is in `DELETE` journal mode.
 - Symlinks, special files, and transient `*.partial` / `.*.tmp` entries in
   owned directories are skipped without failing the backup.
 - If building fails (for example a future migration tag in `app.db`), the
@@ -408,8 +513,9 @@ Core:
 - The backup directory cannot be inside the data directory, and `read` does
   not create a missing directory.
 - Staging rejects a corrupt `app.db`, a future migration tag, a missing
-  header, or invalid `desktop.json`/`settings.json`, and leaves live data
+  header, or invalid `preferences/daemon.json`, and leaves live data
   untouched with no `<data>.restore/` left behind.
+- `SweepBlobs` waits while a backup holds `backup_lock`.
 - Old-format backups and `.raku-backup-*.tmp` leftovers are deleted only after
   a new backup succeeds, and unrelated files survive.
 
@@ -420,12 +526,20 @@ Client:
   moving them onto the restored DB), writes the preferences, and keeps
   `backup_directory`.
 - Without `.complete`, nothing changes and the staged folder is removed.
-- A bad `desktop.json` or `settings.json` aborts before the commit, removes
-  `staged`, returns `RestoreOutcome::Failed`, and leaves `data` untouched.
+- A bad `preferences/desktop.json` or `preferences/daemon.json` aborts before
+  the commit, removes `staged`, returns `RestoreOutcome::Failed`, and leaves
+  `data` untouched. The desktop's staging check rejects the same bad
+  `desktop.json` before any shutdown.
 - Pre-commit crash (`data` missing, `previous` present) recovers `data`.
 - Post-commit crash (`data/.complete` still present alongside `previous`)
-  completes machine-local moves, writes preferences/settings, and removes
-  `desktop.json`, `settings.json`, and `.complete`.
+  completes machine-local moves, writes the remaining preferences, and
+  removes `preferences/` and `.complete`. This also works when one or both
+  preference files were already applied and removed before the crash.
+- With an old `.restore-journal.json` and `.raku-restore-old-*` siblings
+  present, launch rolls the old restore back and keeps the original
+  `app.db`. If that rollback fails, every old file is left in place.
+- Debug builds read and write `temp/daemon-settings.json`, seed it once from
+  `~/.raku/settings.json`, and never write `~/.raku/settings.json`.
 - `previous` with `.previous-at` older than 7 days is removed; a freshly
   swapped `previous` whose directory `mtime` is old is kept.
 
@@ -442,5 +556,7 @@ In the debug app run by the dev watcher (data in `temp/`):
    and `temp.previous/` holds the pre-restore data.
 4. Kill the app between the two renames (with a debug-only pause in
    `apply_staged`): the next launch opens on the original data.
+5. Confirm `~/.raku/settings.json` is unchanged after the debug restore.
 
-Estimated size: about 350–450 lines of code plus tests, replacing about 1,900.
+Estimated size: about 600–800 lines of code plus tests, including the
+launch recovery and the one-release legacy rollback, replacing about 1,900.
