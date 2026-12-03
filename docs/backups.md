@@ -172,7 +172,11 @@ worker thread) guarantees a sweep cannot delete a blob or attachment between
 
 The directory must be absolute and outside the data directory, as now
 (`outside_data`). `ReadBackup` does not call `create_dir_all`, so an unplugged
-external drive never tries to create mountpoint directories. Files are created
+external drive never tries to create mountpoint directories. `ReadBackup` does
+not take `backup_lock` either, so it can land between the two publish renames
+in step 5. When `Raku Backup` is missing, it reads the header from
+`Raku Backup.old`. That copy is still valid, and it stops the settings page
+from flashing "No backup yet" during a publish. Files are created
 `0600` and directories `0700`, as now.
 
 **Optional, phase 4:** blobs and committed `attachments/<uuid>/` trees are
@@ -233,9 +237,19 @@ loop {
 ### Restoring
 
 The heavy work happens while the app is running. The launch step is only
-renames and small JSON writes. Sibling paths `<data>.restore` and
-`<data>.previous` are constructed by appending to `file_name()`, never
-`Path::with_extension()` (which breaks if a directory name contains a dot).
+renames and small JSON writes. Sibling paths `<data>.restore`,
+`<data>.previous`, and `<data>.trash-<uuid>` are constructed by appending to
+`file_name()`, never `Path::with_extension()` (which breaks if a directory
+name contains a dot).
+
+**Launch never deletes large folders.** An expired or replaced `previous`, or
+a leftover staged folder, can each hold about 1 GB of files. A recursive
+delete of that size before the window opens would add seconds to startup. So
+launch only renames such a folder to `<data>.trash-<uuid>`, which is
+instant. After launch, the desktop removes every `*.trash-*` sibling of the
+data directory on the background executor. A crash or quit mid-delete just
+leaves a partly deleted trash folder, which the next launch picks up again.
+Nothing ever reads from a trash folder.
 
 #### Staging (Restore button)
 
@@ -256,7 +270,7 @@ renames and small JSON writes. Sibling paths `<data>.restore` and
    `DesktopBackup`. Leaving the staged database migrated is fine because
    there are no checksums to keep valid.
 4. Write `<data>.restore/.complete` last. A staged folder without it is
-   incomplete and is deleted at launch.
+   incomplete and is moved to trash at launch.
 5. **The desktop checks its own preferences.** The daemon treats
    `DesktopBackup` as opaque, and the `AppSettings`/`AppState` types live in
    `raku-client`. So after `StageRestore` returns, and before shutting
@@ -306,24 +320,28 @@ if data.join(".complete").exists() {
     }
 }
 
-// 4. Nothing staged (or incomplete staging): prune staged and expired undo folder.
+// 4. Nothing staged (or incomplete staging): retire staged and the expired undo folder.
+//    `trash(x)` renames x to <data>.trash-<uuid>; deletion happens after launch.
 if !staged.join(".complete").exists() {
-    remove staged if present
-    remove previous if previous/.previous-at is older than 7 days
+    trash(staged) if present
+    if previous exists {
+        if previous/.previous-at is missing { write it = now }   // never keep forever
+        else if it is older than 7 days { trash(previous) }
+    }
     return Ok(RestoreOutcome::None)
 }
 
 // 5. Pre-commit validation (before mutating `data` or `previous`).
 let desktop = parse staged/preferences/desktop.json with restore_desktop_documents' checks
 let settings = parse staged/preferences/daemon.json
-// On any error above: remove staged, return Ok(RestoreOutcome::Failed(error))
+// On any error above: trash(staged), return Ok(RestoreOutcome::Failed(error))
 
 // 6. Atomic-style swap.
-remove previous if present
-rename(data, previous)                      // on error: drop staged, return Failed
+trash(previous) if present                  // the older undo copy; instant
+rename(data, previous)                      // on error: trash(staged), return Failed
 if let Err(err) = rename(staged, data) {    // the commit point
     rename(previous, data)?                 // rollback; if this ALSO fails, return fatal Err!
-    remove staged if present
+    trash(staged) if present
     return Ok(RestoreOutcome::Failed(err))
 }
 
@@ -385,8 +403,10 @@ match finalize_restored_data(data, previous) {
   by hand therefore means moving the owned entries back, not swapping whole
   folders. The release `~/.raku/app.json` and daemon settings are
   overwritten, not kept. The folder is stamped with `.previous-at` at swap
-  time and deleted at launch once it is 7 days old. It is not shown in the
-  UI. This replaces the old `Safety` kind.
+  time. A launch that finds it without a stamp writes one then, so it can
+  never be kept forever. Once it is 7 days old, launch moves it to trash and
+  the background cleanup deletes it. It is not shown in the UI. This replaces
+  the old `Safety` kind.
 
 ### Protocol
 
@@ -427,10 +447,12 @@ focus and the `focus_visible` treatment stay as they are.
   the same directory whose `manifest.json` has the old format, plus any
   leftover `.raku-backup-*.tmp` staging folders. Nothing else in the directory
   is touched. This code can go after a few releases.
-- **Leftover restore state.** At launch, `apply_staged` deletes old-format
-  `.pending-restore`, `.ready-restore`, `.restored-desktop.json`,
-  `.restore-error.json`, `.failed-restore-*`, and `.restore-stage-*` from the
-  data directory.
+- **Leftover restore state.** At launch, `apply_staged` removes old-format
+  `.restored-desktop.json` and `.restore-error.json` from the data directory.
+  The old folders `.pending-restore`, `.ready-restore`, `.failed-restore-*`,
+  and `.restore-stage-*` can each be a full snapshot, so they are moved to
+  `<data>.trash-<uuid>` (on the same volume) for the background cleanup
+  rather than deleted at launch.
 - **Never delete an unfinished old journal.** If `.restore-journal.json`
   exists, an old restore crashed partway. Its `.raku-restore-old-*` siblings
   (in the data directory and next to `~/.raku/settings.json`) may be the
@@ -446,8 +468,8 @@ focus and the `focus_visible` treatment stay as they are.
   empty database over an unrecovered install. Once `finish_journal` is
   removed in a later release, the rule becomes: if `.restore-journal.json`
   exists, touch nothing old and abort.
-- **Git ignore.** Add `/temp.restore/` and `/temp.previous/` to
-  `.gitignore` for debug builds.
+- **Git ignore.** Add `/temp.restore/`, `/temp.previous/`, and
+  `/temp.trash-*/` to `.gitignore` for debug builds.
 
 ## Debug builds
 
@@ -505,6 +527,10 @@ daemon's settings.
   `raku_client::legacy_data::migrate()` and `daemon::start_process()`. It
   panics on `Err` like any other launch failure, and passes a
   `Failed(message)` into `Raku::new`; `src/app.rs` shows the toast from it.
+- Add `restore::empty_trash()`, which removes every `*.trash-*` sibling of
+  the data directory. `src/app.rs` runs it on the background executor once
+  the window is up, alongside the other launch work that waits for the first
+  frame.
 
 ### Phase 3: Desktop (`src/app/backup_settings.rs`, locales)
 
@@ -547,6 +573,8 @@ Core:
   next `create` succeeds.
 - The backup directory cannot be inside the data directory, and `read` does
   not create a missing directory.
+- With `Raku Backup` missing and `Raku Backup.old` present, `read` returns
+  the `.old` header instead of `None`.
 - Staging rejects a corrupt `app.db`, a future migration tag, a missing
   header, or invalid `preferences/daemon.json`, and leaves live data
   untouched with no `<data>.restore/` left behind.
@@ -577,8 +605,14 @@ Client:
 - Debug builds read and write `temp/daemon-settings.json`, seed it once from
   `~/.raku/settings.json` (preferring it over any stale `temp/settings.json`),
   and never write `~/.raku/settings.json`.
-- `previous` with `.previous-at` older than 7 days is removed; a freshly
-  swapped `previous` whose directory `mtime` is old is kept.
+- `previous` with `.previous-at` older than 7 days is moved to
+  `<data>.trash-<uuid>`. A freshly swapped `previous` whose directory `mtime`
+  is old is kept. A `previous` without `.previous-at` is kept and stamped, and
+  then expires 7 days later.
+- `apply_staged` never deletes a directory recursively: replaced or expired
+  `previous`, abandoned staged folders, and old-format snapshot folders all
+  end up as `*.trash-*` siblings. `empty_trash` removes them all, including a
+  partly deleted one left by an interrupted earlier run.
 
 ## Verification
 
