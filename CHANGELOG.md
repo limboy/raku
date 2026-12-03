@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.6] - 2026-12-03
+
+- Replace the sidebar history title and filter icon with a full-width select showing the current filter
+- Auto-size prompt text fields within height bounds
+
 ## [3.2.5] - 2026-12-02
 
 - Group sidebar sessions by calendar week with ISO week labels
