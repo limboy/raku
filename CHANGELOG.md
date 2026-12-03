@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.7] - 2026-12-03
+
+- Render pasted text in the right panel as markdown by default, with a header toggle for plain text
+- Generate commit messages with the Text Generation model by default, falling back to the session's model
+
 ## [3.2.6] - 2026-12-03
 
 - Replace the sidebar history title and filter icon with a full-width select showing the current filter
