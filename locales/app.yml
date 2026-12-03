@@ -1677,6 +1677,10 @@ files.edit_markdown_source:
   en: Edit source
 files.view_markdown_source:
   en: View source
+files.view_plain_text:
+  en: View plain text
+files.render_markdown:
+  en: Render markdown
 files.view_svg_source:
   en: View SVG source
 files.preview_svg:
@@ -2216,7 +2220,7 @@ text_generation.settings_title:
 text_generation.off:
   en: "Off"
 text_generation.description:
-  en: "This model writes session titles when you select Generate title and short headlines when the agent finishes thinking. Turned off, thinking rows show the thought's opening line. Thoughts from before a model was chosen keep their opening line."
+  en: "This model writes session titles when you select Generate title, commit messages left blank, and short headlines when the agent finishes thinking. Turned off, thinking rows show the thought's opening line. Thoughts from before a model was chosen keep their opening line."
 errors.start_agent_headline:
   en: "Could not start %{provider}"
 errors.provider_stopped_before_response:

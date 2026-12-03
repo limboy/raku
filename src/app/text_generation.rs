@@ -1,5 +1,6 @@
 //! The "text generation" model: a provider and model the user picks to write
-//! short labels, including session titles and headlines for finished reasoning blocks.
+//! short labels, including session titles and headlines for finished reasoning blocks,
+//! and the default writer of generated commit messages.
 //!
 //! Generation is off until a provider is chosen, because every label is a
 //! model request. Once on, each reasoning block that finishes while Raku is

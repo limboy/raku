@@ -129,8 +129,16 @@ impl Raku {
             return;
         };
 
-        let invocation = if provider.capabilities().text_generation {
-            self.provider_probe(provider)
+        // The Text Generation model writes the message when the user picked
+        // one. Otherwise the session's own provider and model do, if it can;
+        // never send the diff to a provider the user did not choose. Without
+        // either, the dialog asks for a message.
+        let invocation = self.text_generation_invocation().or_else(|| {
+            provider
+                .capabilities()
+                .text_generation
+                .then(|| self.provider_probe(provider))
+                .flatten()
                 .and_then(|probe| probe.path.clone())
                 .map(|binary| crate::git_commit::AgentInvocation {
                     provider,
@@ -138,12 +146,7 @@ impl Raku {
                     model,
                     reasoning_effort,
                 })
-        } else {
-            // Only the provider the user picked for text generation may write
-            // the message in its place; never send the diff to a provider the
-            // user did not choose. Without one the dialog asks for a message.
-            self.text_generation_invocation()
-        };
+        });
         let cached_branch = self
             .visible_branch_snapshot
             .as_ref()

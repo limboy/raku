@@ -820,6 +820,8 @@ files.open_in_default_app: 用默认应用打开
 files.preview_markdown: 预览 Markdown
 files.edit_markdown_source: 编辑源码
 files.view_markdown_source: 查看源码
+files.view_plain_text: 查看纯文本
+files.render_markdown: 渲染 Markdown
 files.view_svg_source: 查看 SVG 源码
 files.preview_svg: 预览 SVG
 files.preview_html: 预览 HTML
@@ -1082,7 +1084,7 @@ side_chat.model: "模型"
 side_chat.read_only_description: "侧聊可以读取和搜索项目文件，但不能编辑文件、运行命令或使用 MCP 工具，也不会向任务对话添加消息。"
 text_generation.settings_title: 文本生成
 text_generation.off: 关闭
-text_generation.description: "选择「生成标题」时，该模型会为会话生成标题，也会在每段思考结束后为其生成简短标题。关闭时，思考行显示思考的第一句话。选择模型之前的思考仍显示第一句话。"
+text_generation.description: "选择「生成标题」时，该模型会为会话生成标题；提交信息留空时由它撰写；它也会在每段思考结束后为其生成简短标题。关闭时，思考行显示思考的第一句话。选择模型之前的思考仍显示第一句话。"
 errors.start_agent_headline: "无法启动 %{provider}"
 errors.provider_stopped_before_response: "%{provider} 在回复前停止了"
 message_error.details: "详情"

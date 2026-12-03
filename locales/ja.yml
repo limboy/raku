@@ -858,6 +858,8 @@ files.open_in_default_app: デフォルトのアプリで開く
 files.preview_markdown: Markdown をプレビュー
 files.edit_markdown_source: ソースを編集
 files.view_markdown_source: ソースを表示
+files.view_plain_text: プレーンテキストで表示
+files.render_markdown: Markdown としてレンダリング
 files.view_svg_source: SVG ソースを表示
 files.preview_svg: SVG をプレビュー
 files.preview_html: HTML をプレビュー
@@ -1130,7 +1132,7 @@ side_chat.model: "モデル"
 side_chat.read_only_description: "サイドチャットはプロジェクトのファイルを読み取り・検索できますが、ファイルの編集、コマンドの実行、MCP ツールの使用はできません。タスクの会話にメッセージを追加することもありません。"
 text_generation.settings_title: テキスト生成
 text_generation.off: オフ
-text_generation.description: "このモデルは「タイトルを生成」を選ぶとセッションのタイトルを作成し、エージェントの思考が終わるたびに短い見出しを書きます。オフの場合、思考の行には最初の一文が表示されます。モデルを選ぶ前の思考は最初の一文のままです。"
+text_generation.description: "このモデルは「タイトルを生成」を選ぶとセッションのタイトルを作成し、空欄のコミットメッセージを書き、エージェントの思考が終わるたびに短い見出しを書きます。オフの場合、思考の行には最初の一文が表示されます。モデルを選ぶ前の思考は最初の一文のままです。"
 errors.start_agent_headline: "%{provider} を起動できませんでした"
 errors.provider_stopped_before_response: "%{provider} が応答前に停止しました"
 message_error.details: "詳細"
