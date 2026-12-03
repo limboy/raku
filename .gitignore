@@ -7,5 +7,8 @@ target
 /dist
 node_modules
 temp/
+/temp.restore/
+/temp.previous/
+/temp.trash-*/
 
 .DS_Store

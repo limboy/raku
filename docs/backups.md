@@ -1,10 +1,11 @@
 # Backups
 
-**Status: Plan.** Replaces the current snapshot-and-journal implementation
+**Status: Implemented (phases 0–3).** Replaces the previous snapshot-and-journal implementation
 (`crates/raku-core/src/backup.rs`, `crates/raku-protocol/src/backup.rs`,
 `src/app/backup_settings.rs`, and the restore handoff in
 `crates/raku-client/src/persistence.rs`) with a smaller design that keeps the
-same user-facing feature.
+same user-facing feature. The optional hard-link optimization in phase 4 is
+not enabled.
 
 ## What the feature is
 

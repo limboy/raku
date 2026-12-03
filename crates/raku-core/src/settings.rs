@@ -112,6 +112,33 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn debug_settings_seed_from_active_shared_settings_before_stale_debug_settings_only_once() {
+        let root = std::env::temp_dir().join(format!("raku-debug-settings-{}", Uuid::new_v4()));
+        let shared = root.join(".raku/settings.json");
+        let stale = root.join("temp/settings.json");
+        let current = root.join("temp/daemon-settings.json");
+        for path in [&shared, &stale] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&shared, br#"{"disabled_providers":["claude"]}"#).unwrap();
+        fs::write(&stale, br#"{"disabled_providers":["codex"]}"#).unwrap();
+        let before = fs::read(&shared).unwrap();
+        let open = || {
+            DaemonSettingsStore::open_with_legacy(current.clone(), [shared.clone(), stale.clone()])
+                .unwrap()
+        };
+        assert_eq!(open().get().disabled_providers, vec![ProviderKind::Claude]);
+        assert_eq!(fs::read(&shared).unwrap(), before);
+        fs::write(&shared, b"{}").unwrap();
+        assert_eq!(open().get().disabled_providers, vec![ProviderKind::Claude]);
+        assert_eq!(
+            fs::read(&stale).unwrap(),
+            br#"{"disabled_providers":["codex"]}"#
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn retired_provider_settings_do_not_quarantine_valid_configuration() {
         let directory = std::env::temp_dir().join(format!("raku-settings-{}", Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();

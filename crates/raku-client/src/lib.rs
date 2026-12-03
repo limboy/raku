@@ -12,6 +12,7 @@ pub mod driver;
 pub mod legacy_data;
 pub mod persistence;
 mod process;
+pub mod restore;
 mod workspace_client;
 
 pub use client::{DaemonClient, PendingResponse};

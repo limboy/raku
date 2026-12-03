@@ -40,11 +40,14 @@ fn run_daemon(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     }
 
     let task_path = raku_core::persistence::StateStore::default_path();
-    raku_core::backup::restore_on_startup(&task_path, &raku_core::DaemonSettings::default_path())
-        .context("could not finish Raku backup recovery")?;
+    let mut legacy_settings = Vec::new();
+    if cfg!(debug_assertions) {
+        legacy_settings.push(raku_core::DaemonSettings::legacy_path());
+    }
+    legacy_settings.push(task_path.with_file_name("settings.json"));
     let settings = raku_core::DaemonSettingsStore::open_with_legacy(
         raku_core::DaemonSettings::default_path(),
-        [task_path.with_file_name("settings.json")],
+        legacy_settings,
     )
     .context("could not load daemon settings")?;
     let task_store = raku_core::persistence::StateStore::daemon(task_path);

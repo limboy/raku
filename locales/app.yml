@@ -2131,17 +2131,15 @@ backup.snapshot_detail:
 backup.confirm_title:
   en: "Restore the latest backup and relaunch Raku?"
 backup.confirm_detail:
-  en: "%{path}\n\nRaku will relaunch to replace your current conversations, attachments, drafts, and settings with this backup."
+  en: "%{path}\n\nRaku will relaunch to replace your current conversations, attachments, drafts, and settings with this backup. Your current data will be kept for 7 days."
 backup.restore_and_relaunch:
   en: "Restore and Relaunch"
 backup.relaunching:
   en: "Relaunching Raku to restore your backup…"
 backup.error:
   en: "Backup operation failed: %{error}"
-backup.invalid_response:
-  en: "The daemon returned an invalid backup response."
 backup.restore_failed:
-  en: "Restore failed. Your original data was kept: %{error}"
+  en: "Could not finish restoring your backup: %{error}"
 backup.automatic_description:
   en: "Backs up automatically every 24 hours while Raku is open, or on the next launch if overdue. Only the latest backup is kept."
 backup.latest:

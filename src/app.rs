@@ -2081,10 +2081,10 @@ impl Raku {
         window: &mut Window,
         cx: &mut App,
         daemon: raku_client::DaemonSupervisor,
+        restore_error: Option<String>,
     ) -> Entity<Self> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let store = StateStore::remote(daemon.clone());
-        let restore_error = crate::persistence::take_restore_error().ok().flatten();
         let composer_draft_store = ComposerDraftStore::remote(daemon.clone());
         let composer_drafts = composer_draft_store.load().unwrap_or_default();
         let mut state = store.load_or_fresh(cwd);
@@ -3301,6 +3301,15 @@ impl Raku {
             // The skill library too: the Skills settings page must open onto
             // data, not a scan.
             this.ensure_skills_catalog(false, cx);
+        });
+        window.on_next_frame(|_, cx| {
+            cx.background_executor()
+                .spawn(async {
+                    if let Err(error) = raku_client::restore::empty_trash() {
+                        eprintln!("could not empty restore trash: {error:#}");
+                    }
+                })
+                .detach();
         });
         entity
     }

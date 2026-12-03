@@ -431,7 +431,7 @@ pub fn sanitized_code_font_size(size: f32) -> f32 {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct AppState {
+pub(crate) struct AppState {
     app_state_version: u32,
     #[serde(default = "Uuid::new_v4")]
     analytics_id: Uuid,
@@ -710,7 +710,11 @@ impl PersistedState {
     pub fn resolve_subagent_providers(&mut self) -> bool {
         let fallback = self.default_subagent_provider();
         let mut changed = false;
-        for agent in self.subagents.iter_mut().filter(|agent| agent.provider.is_none()) {
+        for agent in self
+            .subagents
+            .iter_mut()
+            .filter(|agent| agent.provider.is_none())
+        {
             agent.provider = Some(fallback);
             // A model chosen with no provider was never applied.
             agent.model = None;
@@ -1114,7 +1118,7 @@ fn configuration_directory() -> PathBuf {
         .join(".raku")
 }
 
-fn default_app_settings_path() -> PathBuf {
+pub(crate) fn default_app_settings_path() -> PathBuf {
     if cfg!(debug_assertions) {
         StateStore::default_path().with_file_name("app.json")
     } else {
@@ -1122,55 +1126,13 @@ fn default_app_settings_path() -> PathBuf {
     }
 }
 
-fn default_app_state_path() -> PathBuf {
+pub(crate) fn default_app_state_path() -> PathBuf {
     StateStore::default_path().with_file_name("state.json")
 }
 
-/// Arm only on a new desktop launch. Rebuilding the child daemon while the
-/// desktop is still running must never replace data under its live model.
-pub fn prepare_pending_restore() -> io::Result<()> {
-    use raku_protocol::backup::{PENDING_RESTORE, READY_RESTORE};
-    let directory = StateStore::default_path().parent().unwrap().to_owned();
-    let pending = directory.join(PENDING_RESTORE);
-    if pending.try_exists()? {
-        fs::rename(pending, directory.join(READY_RESTORE))?;
-    }
-    Ok(())
-}
-
-pub fn finish_pending_restore() -> io::Result<()> {
-    let path = StateStore::default_path().with_file_name(raku_protocol::backup::RESTORED_DESKTOP);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    restore_desktop_documents(
-        &default_app_settings_path(),
-        &default_app_state_path(),
-        &bytes,
-    )?;
-    fs::remove_file(path)
-}
-
-pub fn take_restore_error() -> io::Result<Option<String>> {
-    let path = StateStore::default_path().with_file_name(raku_protocol::backup::RESTORE_ERROR);
-    match fs::read(&path) {
-        Ok(bytes) => {
-            let error = serde_json::from_slice(&bytes).map_err(to_io_error)?;
-            fs::remove_file(path)?;
-            Ok(Some(error))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn restore_desktop_documents(
-    settings_path: &Path,
-    state_path: &Path,
-    bytes: &[u8],
-) -> io::Result<()> {
+/// Parse before either staging shutdown or launch-time mutation. Keep this
+/// identical for both callers, including retired providers and state versions.
+pub(crate) fn parse_desktop_documents(bytes: &[u8]) -> io::Result<(AppSettings, AppState)> {
     let mut desktop: raku_protocol::backup::DesktopBackup =
         serde_json::from_slice(bytes).map_err(to_io_error)?;
     migrate_retired_provider_references(&mut desktop.settings);
@@ -1183,15 +1145,29 @@ fn restore_desktop_documents(
             "unsupported desktop state version in backup",
         ));
     }
+    settings.normalize_desktop_defaults();
+    Ok((settings, state))
+}
+
+pub(crate) fn restore_desktop_documents(
+    settings_path: &Path,
+    state_path: &Path,
+    bytes: &[u8],
+    fallback_settings_path: Option<&Path>,
+) -> io::Result<()> {
+    let (mut settings, state) = parse_desktop_documents(bytes)?;
     // These locate this installation and must survive moving a backup between
     // machines. Apply the same desktop defaults as a normal preferences load.
-    let current: Option<AppSettings> = fs::read(settings_path)
-        .ok()
-        .and_then(|bytes| from_persisted_json(&bytes).ok());
+    let current: Option<AppSettings> = std::iter::once(settings_path)
+        .chain(fallback_settings_path)
+        .find_map(|path| {
+            fs::read(path)
+                .ok()
+                .and_then(|bytes| from_persisted_json(&bytes).ok())
+        });
     settings.backup_directory = current
         .as_ref()
         .and_then(|current| current.backup_directory.clone());
-    settings.normalize_desktop_defaults();
     write_json_atomically(settings_path, &settings)?;
     write_json_atomically(state_path, &state)
 }
@@ -1713,7 +1689,7 @@ pub fn hydrate_session(
     }
 }
 
-fn write_json_atomically(path: &Path, value: &impl Serialize) -> io::Result<()> {
+pub(crate) fn write_json_atomically(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let data = serde_json::to_vec_pretty(value).map_err(to_io_error)?;
     write_bytes_atomically(path, &data)
 }
@@ -2007,6 +1983,7 @@ mod tests {
             &settings_path,
             &state_path,
             &serde_json::to_vec(&documents).unwrap(),
+            None,
         )
         .unwrap();
         let settings: AppSettings =
@@ -2036,7 +2013,8 @@ mod tests {
             restore_desktop_documents(
                 &settings_path,
                 &state_path,
-                &serde_json::to_vec(&documents).unwrap()
+                &serde_json::to_vec(&documents).unwrap(),
+                None,
             )
             .is_err()
         );

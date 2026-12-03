@@ -1,10 +1,11 @@
-//! Backup settings. Frames read cached metadata; all snapshot work and scans
-//! execute off the UI thread through the daemon.
+//! Backup settings. Frames read cached metadata; filesystem work runs on workers.
 
 use super::*;
 use crate::ui::ActivationExt;
 use raku_client::{Command, ResponsePayload};
-use raku_protocol::backup::{AUTOMATIC_BACKUP_LIMIT, BackupInfo, next_automatic_backup_at};
+use raku_protocol::backup::{
+    AUTOMATIC_BACKUP_INTERVAL, BACKUP_DIR_NAME, BackupInfo, is_backup_due,
+};
 
 const AUTOMATIC_BACKUP_RETRY: u64 = 5 * 60;
 
@@ -12,8 +13,7 @@ pub(super) struct BackupSettings {
     latest: Option<BackupInfo>,
     focus: [FocusHandle; 4],
     automatic_task: Option<gpui::Task<()>>,
-    automatic_generation: u64,
-    generation: u64,
+    refresh_task: Option<gpui::Task<()>>,
     loading: bool,
     dialog_open: bool,
     busy: Option<&'static str>,
@@ -36,8 +36,7 @@ impl BackupSettings {
             latest: None,
             focus: std::array::from_fn(|_| cx.focus_handle()),
             automatic_task: None,
-            automatic_generation: 0,
-            generation: 0,
+            refresh_task: None,
             loading: false,
             dialog_open: false,
             busy: None,
@@ -50,139 +49,232 @@ impl BackupSettings {
 
 impl Raku {
     pub(super) fn schedule_automatic_backups(&mut self, cx: &mut Context<Self>) {
-        self.schedule_automatic_backup_check(0, cx);
-    }
-
-    fn schedule_automatic_backup_check(&mut self, mut check_at: u64, cx: &mut Context<Self>) {
         self.backup_settings.automatic_task = None;
-        self.backup_settings.automatic_generation =
-            self.backup_settings.automatic_generation.wrapping_add(1);
-        let generation = self.backup_settings.automatic_generation;
+        // Dropping a task may cancel its completion while its RPC is in flight.
+        self.backup_settings.busy = None;
         if self.backup_settings.staged {
             return;
         }
         let Some(directory) = self.state.backup_directory.clone() else {
             return;
         };
-        let daemon = self.daemon.client();
+        let supervisor = self.daemon.clone();
         self.backup_settings.automatic_task = Some(cx.spawn(async move |this, cx| {
+            let mut delay = 0;
             loop {
-                let now = unix_time();
-                if now < check_at {
-                    // Check wall time after sleep or a clock adjustment. Idle
-                    // ticks do no I/O or serialization and cause no redraw.
+                if delay > 0 {
                     cx.background_executor()
-                        .timer(Duration::from_secs(
-                            (check_at - now).min(AUTOMATIC_BACKUP_RETRY),
-                        ))
+                        .timer(Duration::from_secs(delay))
                         .await;
-                    continue;
                 }
-                let client = daemon.clone();
+                let daemon = supervisor.clone();
                 let path = directory.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        match client.request(
+                        match daemon.client().request(
                             Uuid::nil(),
                             Uuid::nil(),
-                            Command::ListBackups { directory: path },
+                            Command::ReadBackup { directory: path },
                         )? {
-                            ResponsePayload::Backups { backups } => Ok(backups),
-                            _ => anyhow::bail!("invalid automatic backup list response"),
+                            ResponsePayload::Backup { backup } => Ok(backup),
+                            _ => anyhow::bail!("invalid backup response"),
                         }
                     })
                     .await;
-                let next = this
-                    .update(cx, |this, cx| {
-                        if this.backup_settings.automatic_generation != generation
-                            || this.state.backup_directory.as_ref() != Some(&directory)
-                            || this.backup_settings.staged
+                let info = match result {
+                    Ok(info) => info,
+                    Err(error) => {
+                        if this
+                            .update(cx, |this, cx| {
+                                this.backup_settings.loading = false;
+                                this.backup_settings.error =
+                                    Some(tr!("backup.error", error = error.to_string()));
+                                cx.notify();
+                            })
+                            .is_err()
                         {
-                            return None;
+                            return;
                         }
-                        let now = unix_time();
-                        match result {
-                            Ok(backups) => {
-                                let next = next_automatic_backup_at(&backups);
-                                if now < next && backups.len() <= AUTOMATIC_BACKUP_LIMIT {
-                                    return Some(next);
-                                }
-                                if this.backup_settings.busy.is_some()
-                                    || this.backup_settings.dialog_open
-                                {
-                                    return Some(now.saturating_add(60));
-                                }
-                                this.start_automatic_backup(directory.clone(), cx);
-                                if this.backup_settings.busy.is_some() {
-                                    None // The completion schedules the next check.
-                                } else {
-                                    Some(now.saturating_add(AUTOMATIC_BACKUP_RETRY))
-                                }
-                            }
-                            Err(error) => {
-                                let message = tr!("backup.error", error = error.to_string());
-                                if this.backup_settings.error.as_ref() != Some(&message) {
-                                    this.backup_settings.error = Some(message);
-                                    cx.notify();
-                                }
-                                Some(now.saturating_add(AUTOMATIC_BACKUP_RETRY))
-                            }
+                        delay = AUTOMATIC_BACKUP_RETRY;
+                        continue;
+                    }
+                };
+                let due = info.as_ref().is_none_or(|info| {
+                    is_backup_due(info.created_at, unix_time(), AUTOMATIC_BACKUP_INTERVAL)
+                });
+                if this
+                    .update(cx, |this, cx| {
+                        if this.backup_settings.latest != info || this.backup_settings.loading {
+                            this.backup_settings.latest = info.clone();
+                            this.backup_settings.loading = false;
+                            cx.notify();
                         }
                     })
-                    .ok()
-                    .flatten();
-                match next {
-                    Some(next) => check_at = next,
-                    None => return,
+                    .is_err()
+                {
+                    return;
                 }
+                let info = if due {
+                    // A prompt can remain open across a daily tick. Wait without
+                    // redrawing or flushing anything until it has been answered.
+                    let preparation = loop {
+                        match this.update(cx, |this, cx| {
+                            if this.backup_settings.dialog_open
+                                || this.backup_settings.busy.is_some()
+                            {
+                                return None;
+                            }
+                            this.backup_settings.refresh_task = None;
+                            this.backup_settings.loading = false;
+                            this.capture_current_composer_draft(cx);
+                            let preparation = this.state.desktop_backup().and_then(|desktop| {
+                                this.store
+                                    .backup_task_save(&this.state)
+                                    .map(|task_save| (desktop, task_save))
+                            });
+                            let preparation = preparation.map(|(desktop, task_save)| {
+                                this.composer_draft_save_generation =
+                                    this.composer_draft_save_generation.saturating_add(1);
+                                (
+                                    desktop,
+                                    task_save,
+                                    this.composer_drafts.clone(),
+                                    this.composer_draft_store.clone(),
+                                    this.composer_draft_save_generation,
+                                )
+                            });
+                            this.backup_settings.busy = Some("backup.creating");
+                            this.backup_settings.error = None;
+                            this.backup_settings.message = None;
+                            cx.notify();
+                            Some(preparation)
+                        }) {
+                            Ok(Some(preparation)) => break preparation,
+                            Ok(None) => {
+                                cx.background_executor().timer(Duration::from_secs(1)).await
+                            }
+                            Err(_) => return,
+                        }
+                    };
+                    let result = match preparation {
+                        Ok((desktop, task_save, drafts, draft_store, draft_generation)) => {
+                            let daemon = supervisor.clone();
+                            let path = directory.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let client = daemon.client();
+                                    client.request(Uuid::nil(), Uuid::nil(), task_save)?;
+                                    draft_store.save(drafts, draft_generation)?;
+                                    match client.request(
+                                        Uuid::nil(),
+                                        Uuid::nil(),
+                                        Command::CreateBackup {
+                                            directory: path,
+                                            desktop,
+                                            max_age: AUTOMATIC_BACKUP_INTERVAL,
+                                        },
+                                    )? {
+                                        ResponsePayload::BackupCreated { backup, created } => {
+                                            Ok((backup, created))
+                                        }
+                                        _ => anyhow::bail!("invalid backup creation response"),
+                                    }
+                                })
+                                .await
+                        }
+                        Err(error) => Err(error.into()),
+                    };
+                    let info = this.update(cx, |this, cx| {
+                        this.backup_settings.busy = None;
+                        this.backup_settings.refresh_task = None;
+                        this.backup_settings.loading = false;
+                        let info = match result {
+                            Ok((backup, created)) => {
+                                this.backup_settings.latest = Some(backup.clone());
+                                if created {
+                                    this.backup_settings.message = Some(tr!(
+                                        "backup.created",
+                                        path =
+                                            directory.join(BACKUP_DIR_NAME).display().to_string()
+                                    ));
+                                }
+                                Some(backup)
+                            }
+                            Err(error) => {
+                                this.backup_settings.error =
+                                    Some(tr!("backup.error", error = error.to_string()));
+                                None
+                            }
+                        };
+                        cx.notify();
+                        info
+                    });
+                    match info {
+                        Ok(Some(info)) => info,
+                        Ok(None) => {
+                            delay = AUTOMATIC_BACKUP_RETRY;
+                            continue;
+                        }
+                        Err(_) => return,
+                    }
+                } else {
+                    info.unwrap()
+                };
+                // Re-read hourly, including after sleep and clock adjustments.
+                delay = info
+                    .created_at
+                    .saturating_add(AUTOMATIC_BACKUP_INTERVAL)
+                    .saturating_sub(unix_time())
+                    .clamp(1, 60 * 60);
             }
         }));
     }
 
     pub(super) fn refresh_backups(&mut self, cx: &mut Context<Self>) {
-        self.backup_settings.generation = self.backup_settings.generation.wrapping_add(1);
-        let generation = self.backup_settings.generation;
+        self.backup_settings.refresh_task = None;
+        if self.backup_settings.busy.is_some() || self.backup_settings.staged {
+            return;
+        }
         let Some(directory) = self.state.backup_directory.clone() else {
             return;
         };
         self.backup_settings.loading = true;
-        let daemon = self.daemon.client();
-        cx.spawn(async move |this, cx| {
+        let supervisor = self.daemon.clone();
+        self.backup_settings.refresh_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    match daemon.request(
+                    match supervisor.client().request(
                         Uuid::nil(),
                         Uuid::nil(),
-                        Command::ListBackups { directory },
+                        Command::ReadBackup { directory },
                     )? {
-                        ResponsePayload::Backups { backups } => Ok(backups.into_iter().next()),
-                        _ => anyhow::bail!("invalid backup list response"),
+                        ResponsePayload::Backup { backup } => Ok(backup),
+                        _ => anyhow::bail!("invalid backup response"),
                     }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.backup_settings.generation != generation {
-                    return;
-                }
                 this.backup_settings.loading = false;
                 match result {
                     Ok(latest) => this.backup_settings.latest = latest,
                     Err(error) => {
                         this.backup_settings.error =
-                            Some(tr!("backup.error", error = error.to_string()));
+                            Some(tr!("backup.error", error = error.to_string()))
                     }
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
     fn choose_backup_directory(&mut self, cx: &mut Context<Self>) {
-        if self.backup_settings.busy.is_some() || self.backup_settings.staged {
+        if self.backup_settings.busy.is_some()
+            || self.backup_settings.staged
+            || self.backup_settings.dialog_open
+        {
             return;
         }
         self.backup_settings.dialog_open = true;
@@ -199,8 +291,12 @@ impl Raku {
                 if let Ok(Ok(Some(paths))) = result
                     && let Some(path) = paths.into_iter().next()
                 {
+                    this.backup_settings.automatic_task = None;
+                    this.backup_settings.refresh_task = None;
+                    this.backup_settings.busy = None;
                     this.state.backup_directory = Some(path);
                     this.backup_settings.latest = None;
+                    this.backup_settings.loading = true;
                     this.backup_settings.message = None;
                     this.backup_settings.error = None;
                     this.save();
@@ -212,23 +308,22 @@ impl Raku {
         .detach();
     }
 
-    /// Clearing the directory is the off state: with no destination, the
-    /// automatic scheduler never starts and nothing is listed.
     fn turn_off_backups(&mut self, cx: &mut Context<Self>) {
         if self.backup_settings.busy.is_some()
             || self.backup_settings.staged
+            || self.backup_settings.dialog_open
             || self.state.backup_directory.is_none()
         {
             return;
         }
+        self.backup_settings.automatic_task = None;
+        self.backup_settings.refresh_task = None;
+        self.backup_settings.busy = None;
         self.state.backup_directory = None;
         self.backup_settings.latest = None;
         self.backup_settings.loading = false;
         self.backup_settings.message = None;
         self.backup_settings.error = None;
-        // Invalidate in-flight list results and stop the scheduler.
-        self.backup_settings.generation = self.backup_settings.generation.wrapping_add(1);
-        self.schedule_automatic_backups(cx);
         self.save();
         cx.notify();
     }
@@ -243,15 +338,17 @@ impl Raku {
         if self.backup_settings.busy.is_some()
             || self.backup_settings.loading
             || self.backup_settings.staged
+            || self.backup_settings.dialog_open
+            || self.backup_settings.latest.is_none()
         {
             return;
         }
-        let Some(backup) = self.backup_settings.latest.clone() else {
+        let Some(directory) = self.state.backup_directory.clone() else {
             return;
         };
         let detail = tr!(
             "backup.confirm_detail",
-            path = backup.path.display().to_string()
+            path = directory.join(BACKUP_DIR_NAME).display().to_string()
         );
         self.backup_settings.dialog_open = true;
         let receiver = window.prompt(
@@ -269,117 +366,46 @@ impl Raku {
             let _ = this.update(cx, |this, cx| {
                 this.backup_settings.dialog_open = false;
                 if result.ok() == Some(1) {
-                    this.stage_backup_restore(backup.path, cx);
+                    this.stage_backup_restore(directory, cx);
                 }
             });
         })
         .detach();
     }
 
-    fn start_automatic_backup(&mut self, directory: PathBuf, cx: &mut Context<Self>) {
+    fn stage_backup_restore(&mut self, directory: PathBuf, cx: &mut Context<Self>) {
         if self.backup_settings.busy.is_some() || self.backup_settings.staged {
             return;
         }
-        self.capture_current_composer_draft(cx);
-        let preparation = self.state.desktop_backup().and_then(|desktop| {
-            self.store
-                .backup_task_save(&self.state)
-                .map(|task_save| (desktop, task_save))
-        });
-        let (desktop, task_save) = match preparation {
-            Ok(preparation) => preparation,
-            Err(error) => {
-                self.backup_settings.error = Some(tr!("backup.error", error = error.to_string()));
-                cx.notify();
-                return;
-            }
-        };
-        let drafts = self.composer_drafts.clone();
-        let draft_store = self.composer_draft_store.clone();
-        self.composer_draft_save_generation = self.composer_draft_save_generation.saturating_add(1);
-        let draft_generation = self.composer_draft_save_generation;
-        let daemon = self.daemon.client();
-        self.backup_settings.busy = Some("backup.creating");
-        self.backup_settings.error = None;
-        self.backup_settings.message = None;
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    // Await the current edits before taking the SQLite snapshot.
-                    daemon.request(Uuid::nil(), Uuid::nil(), task_save)?;
-                    draft_store.save(drafts, draft_generation)?;
-                    match daemon.request(
-                        Uuid::nil(),
-                        Uuid::nil(),
-                        Command::CreateAutomaticBackup { directory, desktop },
-                    )? {
-                        ResponsePayload::AutomaticBackup {
-                            backup,
-                            next_backup_at,
-                        } => Ok((backup, next_backup_at)),
-                        _ => anyhow::bail!("invalid automatic backup response"),
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.backup_settings.busy = None;
-                match result {
-                    Ok((backup, next)) => {
-                        if let Some(backup) = backup {
-                            this.backup_settings.message = Some(tr!(
-                                "backup.created",
-                                path = backup.path.display().to_string()
-                            ));
-                            this.backup_settings.latest = Some(backup);
-                        }
-                        if this.settings_page == Some(SettingsPage::Backups) {
-                            this.refresh_backups(cx);
-                        }
-                        this.schedule_automatic_backup_check(next, cx);
-                    }
-                    Err(error) => {
-                        this.backup_settings.error =
-                            Some(tr!("backup.error", error = error.to_string()));
-                        this.schedule_automatic_backup_check(
-                            unix_time().saturating_add(AUTOMATIC_BACKUP_RETRY),
-                            cx,
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn stage_backup_restore(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.backup_settings.busy.is_some() || self.backup_settings.staged {
-            return;
-        }
-        let supervisor = self.daemon.clone();
-        let daemon = supervisor.client();
+        self.backup_settings.automatic_task = None;
+        self.backup_settings.refresh_task = None;
+        self.backup_settings.loading = false;
+        self.backup_settings.staged = true;
         self.backup_settings.busy = Some("backup.preparing_restore");
         self.backup_settings.error = None;
         self.backup_settings.message = None;
+        let supervisor = self.daemon.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    match daemon.request(
-                        Uuid::nil(),
-                        Uuid::nil(),
-                        Command::StageRestore { path },
-                    )? {
-                        ResponsePayload::RestoreStaged { backup } => {
-                            // Close every old SQLite writer before the new
-                            // process applies the staged snapshot.
-                            supervisor.shutdown_for_relaunch()?;
-                            Ok(backup)
-                        }
-                        _ => anyhow::bail!("invalid backup restore response"),
+                    let result = (|| {
+                        let backup = match supervisor.client().request(
+                            Uuid::nil(),
+                            Uuid::nil(),
+                            Command::StageRestore { directory },
+                        )? {
+                            ResponsePayload::RestoreStaged { backup } => backup,
+                            _ => anyhow::bail!("invalid backup restore response"),
+                        };
+                        raku_client::restore::validate_staged()?;
+                        supervisor.shutdown_for_relaunch()?;
+                        Ok(backup)
+                    })();
+                    if result.is_err() {
+                        let _ = std::fs::remove_dir_all(raku_client::restore::staged_directory());
                     }
+                    result
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -387,14 +413,14 @@ impl Raku {
                 match result {
                     Ok(backup) => {
                         this.backup_settings.latest = Some(backup);
-                        this.backup_settings.staged = true;
                         this.backup_settings.message = Some(tr!("backup.relaunching"));
-                        this.schedule_automatic_backups(cx);
                         cx.restart();
                     }
                     Err(error) => {
+                        this.backup_settings.staged = false;
                         this.backup_settings.error =
                             Some(tr!("backup.error", error = error.to_string()));
+                        this.schedule_automatic_backups(cx);
                     }
                 }
                 cx.notify();

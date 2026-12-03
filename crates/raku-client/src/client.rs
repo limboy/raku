@@ -243,9 +243,7 @@ impl DaemonClient {
         // is still publishing a valid backup or restore handoff.
         let timeout = if matches!(
             &command,
-            Command::CreateBackup { .. }
-                | Command::CreateAutomaticBackup { .. }
-                | Command::StageRestore { .. }
+            Command::CreateBackup { .. } | Command::StageRestore { .. }
         ) {
             Duration::from_secs(30 * 60)
         } else {

@@ -214,6 +214,12 @@ impl RakuApplicationExt for Application {
 }
 
 pub fn run() {
+    let restore_error = match raku_client::restore::apply_staged()
+        .unwrap_or_else(|error| panic!("failed to recover Raku restore: {error:#}"))
+    {
+        raku_client::restore::RestoreOutcome::Failed(message) => Some(message),
+        _ => None,
+    };
     raku_client::legacy_data::migrate();
     let daemon = crate::daemon::start_process()
         .unwrap_or_else(|error| panic!("failed to start Raku daemon: {error:#}"));
@@ -415,7 +421,7 @@ pub fn run() {
                     },
                     move |window, cx| {
                         crate::platform::configure_main_window_close_behavior(window, cx);
-                        let raku = Raku::new(window, cx, daemon);
+                        let raku = Raku::new(window, cx, daemon, restore_error);
                         let composer_focus = raku.read(cx).composer_focus(cx);
                         window.focus(&composer_focus, cx);
                         raku

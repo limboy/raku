@@ -78,18 +78,7 @@ impl DaemonProcess {
             })
             .context("could not start Raku daemon readiness reader")?;
 
-        let restoring = crate::persistence::StateStore::default_path()
-            .with_file_name(raku_protocol::backup::READY_RESTORE)
-            .exists()
-            || crate::persistence::StateStore::default_path()
-                .with_file_name(".restore-journal.json")
-                .exists();
-        let timeout = if restoring {
-            Duration::from_secs(30 * 60)
-        } else {
-            START_TIMEOUT
-        };
-        let ready = match ready_rx.recv_timeout(timeout) {
+        let ready = match ready_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(ready)) => ready,
             Ok(Err(error)) => {
                 let _ = child.kill();

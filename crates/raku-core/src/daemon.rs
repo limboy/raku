@@ -238,44 +238,38 @@ impl Backend for RakuBackend {
                 self.settings.replace(settings)?;
                 Ok(ResponsePayload::Ack)
             }
-            Command::ListBackups { directory } => Ok(ResponsePayload::Backups {
-                backups: crate::backup::list(&directory)?,
+            Command::ReadBackup { directory } => Ok(ResponsePayload::Backup {
+                backup: crate::backup::read(&directory)?,
             }),
-            Command::CreateBackup { directory, desktop } => {
+            Command::CreateBackup {
+                directory,
+                desktop,
+                max_age,
+            } => {
                 let _backup = self.backup_lock.lock();
-                Ok(ResponsePayload::BackupCreated {
-                    backup: crate::backup::create(
-                        self.task_store.path(),
-                        &self.settings.get(),
-                        &directory,
-                        &desktop,
-                    )?,
-                })
-            }
-            Command::StageRestore { path } => {
-                let _backup = self.backup_lock.lock();
-                Ok(ResponsePayload::RestoreStaged {
-                    backup: crate::backup::stage_restore(self.task_store.path(), &path)?,
-                })
-            }
-            Command::CreateAutomaticBackup { directory, desktop } => {
-                let _backup = self.backup_lock.lock();
-                let (backup, next_backup_at) = crate::backup::create_automatic(
-                    self.task_store.path(),
-                    &self.settings.get(),
+                let (backup, created) = crate::backup::create(
+                    self.task_store
+                        .path()
+                        .parent()
+                        .context("database has no directory")?,
                     &directory,
                     &desktop,
-                    crate::model::unix_time(),
+                    &self.settings.get(),
+                    max_age,
                 )?;
-                Ok(ResponsePayload::AutomaticBackup {
-                    backup,
-                    next_backup_at,
-                })
+                Ok(ResponsePayload::BackupCreated { backup, created })
             }
-            Command::CancelRestore => {
+            Command::StageRestore { directory } => {
                 let _backup = self.backup_lock.lock();
-                crate::backup::cancel_restore(self.task_store.path())?;
-                Ok(ResponsePayload::Ack)
+                Ok(ResponsePayload::RestoreStaged {
+                    backup: crate::backup::stage_restore(
+                        self.task_store
+                            .path()
+                            .parent()
+                            .context("database has no directory")?,
+                        &directory,
+                    )?,
+                })
             }
             Command::ProbeProvider {
                 provider,
@@ -656,7 +650,9 @@ impl Backend for RakuBackend {
                 bytes: self.attachments.read_file(&reference, &path)?,
             }),
             Command::SweepBlobs => {
-                self.task_store.blob_sweep()();
+                if let Some(_backup) = self.backup_lock.try_lock() {
+                    self.task_store.blob_sweep()();
+                }
                 Ok(ResponsePayload::Ack)
             }
             Command::ForkSessionFromResponse { turn_count } => {
@@ -1583,11 +1579,9 @@ fn handle_driver_command(
         | Command::Start { .. }
         | Command::GetSettings
         | Command::UpdateSettings { .. }
-        | Command::ListBackups { .. }
+        | Command::ReadBackup { .. }
         | Command::CreateBackup { .. }
-        | Command::CreateAutomaticBackup { .. }
         | Command::StageRestore { .. }
-        | Command::CancelRestore
         | Command::ProbeProvider { .. }
         | Command::FetchPlanUsage { .. }
         | Command::LoadSkills { .. }
@@ -2106,6 +2100,65 @@ struct TurnFinishedWire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_skips_both_blob_and_attachment_cleanup_while_backup_lock_is_held() {
+        use std::fs::{self, File, FileTimes};
+        use std::time::{Duration, SystemTime};
+        let directory = std::env::temp_dir().join(format!("raku-backup-sweep-{}", Uuid::new_v4()));
+        fs::create_dir_all(directory.join("blobs/aa")).unwrap();
+        let blob = directory.join("blobs/aa/unreferenced.png");
+        fs::write(&blob, b"old blob").unwrap();
+        let attachment = directory
+            .join("attachments")
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&attachment).unwrap();
+        fs::write(attachment.join("image.png"), b"old attachment").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        for path in [&blob, &attachment] {
+            File::open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(old))
+                .unwrap();
+        }
+        let backend = Arc::new(
+            RakuBackend::new(
+                DaemonSettingsStore::open(directory.join("daemon-settings.json")).unwrap(),
+                StateStore::daemon(directory.join("app.db")),
+            )
+            .unwrap(),
+        );
+        let sweep = |backend: &RakuBackend| {
+            backend.handle(
+                Request {
+                    request_id: Uuid::new_v4(),
+                    session_id: Uuid::nil(),
+                    runtime_id: Uuid::nil(),
+                    command: Command::SweepBlobs,
+                },
+                backend.hub.event_sink(Uuid::nil(), Uuid::nil()),
+            )
+        };
+        let guard = backend.backup_lock.lock();
+        let worker = backend.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tx.send(sweep(&worker)).unwrap();
+        });
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            ResponsePayload::Ack
+        ));
+        thread.join().unwrap();
+        assert!(blob.exists());
+        assert!(attachment.exists());
+        drop(guard);
+        sweep(&backend).unwrap();
+        assert!(!blob.exists());
+        assert!(!attachment.exists());
+        drop(backend);
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     /// A client saves unopened tasks as skeletons (for example after a
     /// sidebar rename). The daemon must take the edit without treating the

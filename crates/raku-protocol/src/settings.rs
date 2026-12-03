@@ -74,6 +74,19 @@ impl DaemonSettings {
     }
 
     pub fn default_path() -> PathBuf {
+        if cfg!(debug_assertions) {
+            return PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("temp/daemon-settings.json");
+        }
+        Self::legacy_path()
+    }
+
+    /// The old shared path is still a migration source, including in Debug.
+    pub fn legacy_path() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join(".raku")

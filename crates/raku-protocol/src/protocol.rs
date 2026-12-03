@@ -19,7 +19,7 @@ use crate::skills::SkillsCatalog;
 use crate::usage::PlanUsage;
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 /// Limit on messages before the daemon has authenticated the client,
 /// including the hello and its replay cursors.
@@ -148,22 +148,18 @@ pub enum Command {
     UpdateSettings {
         settings: DaemonSettings,
     },
-    ListBackups {
+    ReadBackup {
         directory: PathBuf,
     },
     CreateBackup {
         directory: PathBuf,
         desktop: DesktopBackup,
-    },
-    CreateAutomaticBackup {
-        directory: PathBuf,
-        desktop: DesktopBackup,
+        max_age: u64,
     },
     /// Validates and copies a backup for application at the next desktop launch.
     StageRestore {
-        path: PathBuf,
+        directory: PathBuf,
     },
-    CancelRestore,
     ProbeProvider {
         provider: ProviderKind,
         binary_override: Option<String>,
@@ -399,15 +395,12 @@ pub enum ResponsePayload {
     Settings {
         settings: DaemonSettings,
     },
-    Backups {
-        backups: Vec<BackupInfo>,
+    Backup {
+        backup: Option<BackupInfo>,
     },
     BackupCreated {
         backup: BackupInfo,
-    },
-    AutomaticBackup {
-        backup: Option<BackupInfo>,
-        next_backup_at: u64,
+        created: bool,
     },
     RestoreStaged {
         backup: BackupInfo,

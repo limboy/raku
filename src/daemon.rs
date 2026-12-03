@@ -5,14 +5,10 @@ use std::path::PathBuf;
 use anyhow::{Context as _, anyhow, bail};
 
 pub fn start_process() -> anyhow::Result<raku_client::DaemonSupervisor> {
-    raku_client::persistence::prepare_pending_restore()
-        .context("could not prepare backup restore")?;
     let _ = raku_client::persistence::load_or_create_app_settings()
         .context("could not load desktop daemon settings")?;
     let daemon =
         raku_client::DaemonSupervisor::spawn(&daemon_executable_path()?, cfg!(debug_assertions))?;
-    raku_client::persistence::finish_pending_restore()
-        .context("could not restore desktop preferences")?;
     Ok(daemon)
 }
 
