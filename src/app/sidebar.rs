@@ -731,37 +731,49 @@ impl Raku {
 
     fn render_sidebar_project_filter(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
-        let filtered = self.sidebar_project_filter.is_some();
         let handle = self.project_picker_handle(ProjectPickerSite::Sidebar, cx);
         let open = handle.is_open();
+        // The history's heading doubles as its project select: an outlined
+        // field with the current filter's name and a trailing caret, spanning
+        // the row so the panel below matches its width.
         let trigger = div()
             .id("sidebar-project")
-            .size(px(TITLEBAR_BUTTON_SIZE))
-            .flex_none()
-            .rounded(px(6.0))
+            .h(px(30.0))
+            .flex_1()
+            .min_w_0()
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.raised)
             .flex()
             .items_center()
-            .justify_center()
+            .justify_between()
+            .gap(px(6.0))
             .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .when(filtered || open, |element| element.bg(theme.overlay_strong))
+            .focus_visible(|style| style.border_color(theme.accent))
+            .when(open, |element| element.border_color(theme.accent))
             .when(!open, |element| {
                 element.tooltip(Tooltip::text(tr!(
                     "sidebar.filter_project",
                     shortcut = crate::platform::primary_shortcut("⌘P", "Ctrl+P")
                 )))
             })
-            .hover(|element| element.bg(theme.overlay_strong))
-            .active(|element| element.bg(theme.overlay_strong))
-            .child(icon(
-                "icons/filter.svg",
-                16.0,
-                if filtered {
-                    theme.text
-                } else {
-                    theme.text_secondary
-                },
-            ));
+            .hover(|element| element.bg(theme.overlay))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(sp(13.0))
+                    .line_height(sp(16.0))
+                    .text_color(theme.text)
+                    .child(self.sidebar_filter_title()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .child(icon("icons/chevron-down.svg", 10.5, theme.text_secondary)),
+            );
         self.render_project_picker(trigger, &handle, ProjectPickerSite::Sidebar, cx)
     }
 
@@ -886,18 +898,6 @@ impl Raku {
                     .tab_index(0)
                     .tab_group()
                     .tab_stop(false)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .pl(px(8.0))
-                            .truncate()
-                            .text_size(sp(13.0))
-                            .line_height(sp(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child(self.sidebar_filter_title()),
-                    )
                     .child(self.render_sidebar_project_filter(cx))
                     .when(!update_in_titlebar, |row| {
                         row.children(self.render_sidebar_update(cx))

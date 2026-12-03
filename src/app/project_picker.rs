@@ -23,8 +23,6 @@ const PROJECT_PICKER_VISIBLE_ROWS: f32 = 11.0;
 const PROJECT_PICKER_WIDTH: f32 = 300.0;
 /// The composer footer's panel, matching the branch picker beside it.
 const COMPOSER_PROJECT_PICKER_WIDTH: f32 = 240.0;
-/// The sidebar's horizontal content inset, where the filter panel starts.
-const SIDEBAR_PICKER_INSET: f32 = 10.0;
 
 /// Where a picker is drawn, which decides its anchoring and how a choice
 /// lands. Choices configuring an unsent task carry its draft to the new project.
@@ -46,23 +44,22 @@ impl ProjectPickerSite {
 
     fn align(self) -> MenuAlign {
         match self {
-            // The filter button sits at the sidebar's right edge.
-            Self::Sidebar => MenuAlign::BelowRight,
-            Self::EmptyState => MenuAlign::BelowLeft,
+            // The sidebar's heading select spans the history's width.
+            Self::Sidebar | Self::EmptyState => MenuAlign::BelowLeft,
             // The composer footer sits at the bottom of the window.
             Self::Composer => MenuAlign::AboveLeft,
         }
     }
 
-    /// The panel's width: the sidebar's filter spans the sidebar from its
-    /// leading inset to the button's trailing edge, so it fits any sidebar
+    /// The panel's width: the sidebar's heading select matches its trigger,
+    /// which spans the sidebar between its insets, so it fits any sidebar
     /// width. The empty state's inline headline and the composer's chip keep
     /// a fixed width.
     fn panel_width(self, handle: &ContextMenuHandle) -> Pixels {
         match self {
             Self::Sidebar => handle
                 .trigger_bounds()
-                .map(|bounds| (bounds.right() - px(SIDEBAR_PICKER_INSET)).max(bounds.size.width))
+                .map(|bounds| bounds.size.width)
                 .unwrap_or(px(PROJECT_PICKER_WIDTH)),
             Self::EmptyState => px(PROJECT_PICKER_WIDTH),
             Self::Composer => px(COMPOSER_PROJECT_PICKER_WIDTH),
