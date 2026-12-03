@@ -5,8 +5,11 @@
 use super::*;
 use raku_protocol::ProviderSystemPrompt;
 
-/// Height of each prompt box: room for a few lines without crowding the row.
-const PROMPT_FIELD_HEIGHT: f32 = 96.0;
+/// Each prompt box holds four lines when empty and grows to ten before its
+/// text scrolls inside the box; a fixed box let long prompts paint over the
+/// rows below it.
+const PROMPT_FIELD_MIN_HEIGHT: f32 = 84.0;
+const PROMPT_FIELD_MAX_HEIGHT: f32 = 210.0;
 /// The menu card's own width bounds.
 const MENU_MIN_WIDTH: f32 = 176.0;
 const MENU_MAX_WIDTH: f32 = 320.0;
@@ -49,12 +52,22 @@ pub(super) struct ProviderPromptEditor {
 impl ProviderPromptEditor {
     pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
-            provider_text: cx.new(|cx| TextInput::new(window, cx).multi_line()),
-            model_text: cx.new(|cx| TextInput::new(window, cx).multi_line()),
+            provider_text: cx.new(|cx| prompt_input(window, cx)),
+            model_text: cx.new(|cx| prompt_input(window, cx)),
             model: None,
             dirty: false,
         }
     }
+}
+
+fn prompt_input(window: &mut Window, cx: &mut Context<TextInput>) -> TextInput {
+    let mut input = TextInput::new(window, cx).multi_line().auto_height_within(
+        px(PROMPT_FIELD_MIN_HEIGHT),
+        px(PROMPT_FIELD_MAX_HEIGHT),
+    );
+    input.set_padding_x(px(10.0));
+    input.set_auto_height_text_size(px(SMALL_UI_FONT_SIZE), cx);
+    input
 }
 
 /// Drop whitespace-only text so an emptied field leaves no entry behind.
@@ -347,9 +360,9 @@ impl Raku {
     }
 }
 
-/// A bordered multi-line field. The box is taller than its text, so a press
-/// below the last line still focuses it rather than reading as an outside
-/// click. Tab reaches the input itself, which shows its caret when focused.
+/// A bordered multi-line field around a self-sizing input. A press on the
+/// box's padding still focuses it rather than reading as an outside click.
+/// Tab reaches the input itself, which shows its caret when focused.
 fn prompt_box(
     id: &'static str,
     input: &Entity<TextInput>,
@@ -368,17 +381,12 @@ fn prompt_box(
         .cursor_text()
         .w_full()
         .max_w(px(560.0))
-        .h(px(PROMPT_FIELD_HEIGHT))
         .mt(px(3.0))
-        .px(px(10.0))
-        .py(px(8.0))
+        .py(px(6.0))
         .rounded(px(8.0))
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.field)
-        .text_size(sp(SMALL_UI_FONT_SIZE))
-        .line_height(sp(18.0))
-        .text_color(theme.text)
         .child(input.clone())
 }
 

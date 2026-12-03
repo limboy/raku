@@ -26,10 +26,17 @@ impl SubagentSettingsState {
             description: cx.new(|cx| {
                 TextInput::new(window, cx).placeholder(tr!("subagent.description_placeholder"))
             }),
+            // Five lines when empty, growing to twelve before the text
+            // scrolls inside the box; a fixed box let long instructions
+            // paint over the actions below it.
             instructions: cx.new(|cx| {
-                TextInput::new(window, cx)
+                let mut input = TextInput::new(window, cx)
                     .multi_line()
-                    .placeholder(tr!("subagent.instructions_placeholder"))
+                    .auto_height_within(px(105.0), px(252.0))
+                    .placeholder(tr!("subagent.instructions_placeholder"));
+                input.set_padding_x(px(10.0));
+                input.set_auto_height_text_size(px(SMALL_UI_FONT_SIZE), cx);
+                input
             }),
             editing: None,
             editing_original_name: None,
@@ -879,8 +886,8 @@ impl Raku {
             .child(
                 div()
                     .id("subagent-instructions-field")
-                    // The box is taller than its text: a press below the last
-                    // line still edits rather than reading as an outside click.
+                    // A press on the box's padding still edits rather than
+                    // reading as an outside click.
                     .on_mouse_down(MouseButton::Left, {
                         let focus = settings.instructions.read(cx).focus();
                         move |_, window, cx| {
@@ -892,16 +899,11 @@ impl Raku {
                     })
                     .cursor_text()
                     .w_full()
-                    .h(px(112.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .py(px(6.0))
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(theme.border_strong)
                     .bg(theme.field)
-                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                    .line_height(sp(18.0))
-                    .text_color(theme.text)
                     .child(settings.instructions.clone()),
             )
             .child(actions)
