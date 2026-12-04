@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.8] - 2026-12-04
+
+- Replace snapshot backups with folder backups and a staged restore
+
 ## [3.2.7] - 2026-12-03
 
 - Render pasted text in the right panel as markdown by default, with a header toggle for plain text
