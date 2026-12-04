@@ -718,6 +718,25 @@ mod tests {
     }
 
     #[test]
+    fn historical_development_migration_tags_allow_backup_and_restore() {
+        let f = Fixture::new();
+        let database = Connection::open(f.data.join("app.db")).unwrap();
+        for tag in ["0003_model_comparisons", "0006_lazy_enchantress"] {
+            database
+                .execute(
+                    "INSERT INTO migrations(tag, applied_at) VALUES (?1, 0)",
+                    [tag],
+                )
+                .unwrap();
+        }
+        drop(database);
+        let info = f.create(DAY, DAY).0;
+        assert_eq!(stage_restore(&f.data, &f.directory).unwrap(), info);
+        let restored = StateStore::daemon(sibling(&f.data, ".restore").join("app.db"));
+        assert_eq!(restored.load().unwrap().sessions.len(), 1);
+    }
+
+    #[test]
     fn staging_rejects_bad_database_schema_header_or_json_without_touching_live_data() {
         for invalid in ["corrupt", "future", "header", "daemon", "desktop", "drafts"] {
             let f = Fixture::new();

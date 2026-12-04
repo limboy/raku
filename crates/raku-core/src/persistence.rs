@@ -1056,6 +1056,9 @@ const MIGRATIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS migrations (
 
 /// Reject snapshots written by a newer schema before replacing live data.
 pub(crate) fn validate_backup_schema(connection: &Connection) -> io::Result<()> {
+    // Older development schemas left these records behind after their
+    // migrations were replaced. They do not indicate a newer database.
+    const HISTORICAL_TAGS: &[&str] = &["0003_model_comparisons", "0006_lazy_enchantress"];
     let mut statement = connection
         .prepare("SELECT tag FROM migrations")
         .map_err(to_io_error)?;
@@ -1064,10 +1067,12 @@ pub(crate) fn validate_backup_schema(connection: &Connection) -> io::Result<()> 
         .map_err(to_io_error)?;
     for tag in tags {
         let tag = tag.map_err(to_io_error)?;
-        if !MIGRATIONS.iter().any(|(known, _)| *known == tag) {
-            return Err(io::Error::other(
-                "this backup requires a newer version of Raku",
-            ));
+        if !MIGRATIONS.iter().any(|(known, _)| *known == tag)
+            && !HISTORICAL_TAGS.contains(&tag.as_str())
+        {
+            return Err(io::Error::other(format!(
+                "this backup requires a newer version of Raku (unknown migration: {tag})"
+            )));
         }
     }
     Ok(())
@@ -3998,6 +4003,26 @@ mod tests {
                 .is_err(),
             "nothing ran, so the schema was never created"
         );
+    }
+
+    #[test]
+    fn backup_schema_rejects_unknown_tags_even_with_an_old_numeric_prefix() {
+        let connection = Connection::open_in_memory().unwrap();
+        apply_migrations(&connection).unwrap();
+        validate_backup_schema(&connection).unwrap();
+        for tag in ["0003_unknown_branch", "0014_future", "future-unknown"] {
+            connection
+                .execute(
+                    "INSERT INTO migrations(tag, applied_at) VALUES(?1, 0)",
+                    params![tag],
+                )
+                .unwrap();
+            let error = validate_backup_schema(&connection).unwrap_err();
+            assert!(error.to_string().contains(tag));
+            connection
+                .execute("DELETE FROM migrations WHERE tag = ?1", params![tag])
+                .unwrap();
+        }
     }
 
     #[test]
