@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.9] - 2026-12-07
+
+- Keep the sidebar always visible and choose the project from it
+
 ## [3.2.8] - 2026-12-04
 
 - Replace snapshot backups with folder backups and a staged restore
