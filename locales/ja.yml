@@ -41,7 +41,6 @@ menu.select_all: すべてを選択
 menu.view: 表示
 menu.command_palette: コマンドパレット…
 menu.search_sessions: セッションを検索…
-menu.toggle_sidebar: サイドバーの表示を切り替える
 menu.toggle_right_panel: 右パネルの表示を切り替える
 menu.focus_composer: 入力欄にフォーカスを移動
 menu.toggle_project_picker: プロジェクト選択の表示を切り替える
@@ -203,9 +202,7 @@ common.rename: 名前を変更
 session.new_task: 新規タスク
 
 sidebar.pinned: ピン留め
-sidebar.new_task: 新規タスク（%{shortcut}）
 sidebar.filter_project: プロジェクトで絞り込む（%{shortcut}）
-sidebar.all_projects: すべてのプロジェクト
 sidebar.search_tasks: タスクを検索（%{shortcut}）
 sidebar.options: サイドバーオプション
 sidebar.grouping: グループ化
@@ -225,8 +222,6 @@ sidebar.hours_ago: "%{count} 時間前"
 sidebar.days_ago: "%{count} 日前"
 sidebar.unknown_project: 不明なプロジェクト
 sidebar.close: サイドバーを閉じる
-sidebar.hide: サイドバーを隠す（%{shortcut}）
-sidebar.open: サイドバーを開く（%{shortcut}）
 sidebar.tasks: タスク
 sidebar.add_project: リモートプロジェクトを追加
 sidebar.resize: サイドバーの幅を変更
@@ -240,7 +235,6 @@ project.remove: プロジェクトを削除
 project.no_project: プロジェクトを使用しない
 project.no_project_name: プロジェクトなし
 project.none_found: プロジェクトが見つかりません
-project.choose_project: プロジェクトを選択
 project.default_folder: デフォルトフォルダ
 project.project_lower: プロジェクト
 project.without_a_project: プロジェクトなし

@@ -544,15 +544,6 @@ impl Raku {
         cx.notify();
     }
 
-    pub(super) fn toggle_sidebar_action(
-        &mut self,
-        _: &ToggleSidebar,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_sidebar_visible(!self.sidebar_visible, cx);
-    }
-
     pub(super) fn toggle_right_panel_action(
         &mut self,
         _: &ToggleRightPanel,
@@ -573,16 +564,6 @@ impl Raku {
         cx: &mut Context<Self>,
     ) {
         self.fps_counter_visible = !self.fps_counter_visible;
-        cx.notify();
-    }
-
-    pub(super) fn set_sidebar_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        if self.sidebar_visible == visible {
-            return;
-        }
-        self.sidebar_visible = visible;
-        self.sidebar_slide = self.begin_panel_slide(self.sidebar_rendered_width, cx);
-        self.persist_panel_layout();
         cx.notify();
     }
 
@@ -614,7 +595,7 @@ impl Raku {
     }
 
     pub(super) fn persist_panel_layout(&mut self) {
-        self.state.sidebar_visible = self.sidebar_visible;
+        self.state.sidebar_visible = true;
         self.state.right_panel_visible = self.right_panel_visible;
         self.state.sidebar_width = self.sidebar_width;
         self.state.right_panel_width = self.right_panel_width;
@@ -670,7 +651,7 @@ impl Raku {
     pub(super) fn effective_panel_widths(&self, window: &Window) -> (f32, f32) {
         fitted_panel_widths(
             f32::from(window.viewport_size().width),
-            self.sidebar_visible || self.sidebar_slide.is_some(),
+            true,
             self.right_panel_visible || self.right_panel_slide.is_some(),
             self.sidebar_width,
             self.right_panel_width,
@@ -689,7 +670,6 @@ impl Raku {
         // finishing would fight it for the same edge.
         let start_width = match target {
             PanelResizeTarget::Sidebar => {
-                self.sidebar_slide = None;
                 self.sidebar_width = sidebar_width;
                 sidebar_width
             }

@@ -1,8 +1,7 @@
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Hsla, Img, InteractiveElement, Interactivity,
-    KeyDownEvent, ParentElement, PathBuilder, Pixels, RenderOnce, ScrollHandle, SharedString,
-    Stateful, StyleRefinement, Styled, Svg, Window, canvas, div, img, point, prelude::*, px, rgb,
-    svg,
+    KeyDownEvent, ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Stateful,
+    StyleRefinement, Styled, Svg, Window, div, img, prelude::*, px, rgb, svg,
 };
 
 pub mod image;
@@ -371,84 +370,6 @@ impl RenderOnce for MenuChip {
             .when(self.caret, |element| {
                 element.child(icon("icons/chevron-down.svg", 10.5, theme.text_ghost))
             })
-    }
-}
-
-/// An inline, link-like dropdown trigger used for the project name in the
-/// empty-state headline.
-#[derive(IntoElement)]
-pub struct ProjectNameSelector {
-    base: Stateful<Div>,
-    label: SharedString,
-    selected: bool,
-}
-
-impl ProjectNameSelector {
-    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
-        Self {
-            base: div().id(id),
-            label: label.into(),
-            selected: false,
-        }
-    }
-
-    /// Emphasised underline while its menu is open.
-    pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-}
-
-impl Styled for ProjectNameSelector {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.base.style()
-    }
-}
-
-impl InteractiveElement for ProjectNameSelector {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        self.base.interactivity()
-    }
-}
-
-impl ParentElement for ProjectNameSelector {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.base.extend(elements);
-    }
-}
-
-impl RenderOnce for ProjectNameSelector {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = Theme::current(cx);
-        let underline_color = if self.selected {
-            theme.text_secondary
-        } else {
-            theme.text_tertiary
-        };
-
-        self.base
-            .relative()
-            .flex_none()
-            .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .child(self.label)
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let y = bounds.origin.y + bounds.size.height - px(0.5);
-                        let mut builder =
-                            PathBuilder::stroke(px(1.0)).dash_array(&[px(1.0), px(2.0)]);
-                        builder.move_to(point(bounds.origin.x, y));
-                        builder.line_to(point(bounds.origin.x + bounds.size.width, y));
-                        if let Ok(line) = builder.build() {
-                            window.paint_path(line, underline_color);
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
     }
 }
 

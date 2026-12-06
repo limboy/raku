@@ -65,8 +65,8 @@ use crate::theme::{
 };
 use crate::ui::text_field::TextField;
 use crate::ui::{
-    MenuChip, ProjectNameSelector, activity_noun, contain_scroll, file_icon, icon, icon_button,
-    motion, provider_color, provider_mark, status_color, toggle_switch,
+    MenuChip, activity_noun, contain_scroll, file_icon, icon, icon_button, motion, provider_color,
+    provider_mark, status_color, toggle_switch,
 };
 use crate::{
     CancelTaskSwitch, CancelTurn, CloseFind, CloseWindow, ConfirmTaskSwitch, CopySelection,
@@ -75,7 +75,7 @@ use crate::{
     SaveFile, SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward,
     ToggleCommandPalette, ToggleFindCaseSensitive, ToggleFindRegex, ToggleFindWholeWord,
     ToggleFpsCounter, ToggleModelPicker, TogglePlanMode, ToggleProjectPicker, ToggleRightPanel,
-    ToggleSidebar, ToggleUsagePanel,
+    ToggleUsagePanel,
 };
 
 #[cfg(target_os = "macos")]
@@ -1478,14 +1478,13 @@ pub struct Raku {
     /// One stable field reused across sidebar rows so virtualization never
     /// replaces the focused editor while a rename is in progress.
     session_rename_input: Entity<TextInput>,
-    sidebar_visible: bool,
     sidebar_width: f32,
     right_panel_visible: bool,
     right_panel_width: f32,
-    /// The show/hide slide each panel is in the middle of, if any. Driven by
-    /// hand from `render` (see [`motion::WidthTween`]) because the width these
-    /// produce is what the transcript column between them is laid out against.
-    sidebar_slide: Option<motion::WidthTween>,
+    /// The right panel's show/hide slide, if one is running. Driven by hand
+    /// from `render` (see [`motion::WidthTween`]) because the width it
+    /// produces is what the transcript column is laid out against. The
+    /// sidebar is always shown, so it never slides.
     right_panel_slide: Option<motion::WidthTween>,
     /// Width each panel actually occupied in the last frame — where a toggle
     /// starts its slide from, and what the transcript measures itself against
@@ -1638,8 +1637,6 @@ pub struct Raku {
     sidebar_row_cache: RefCell<Vec<SidebarRow>>,
     /// Filter whose rows and scroll position are currently displayed.
     sidebar_row_project: Cell<Option<SidebarProjectFilter>>,
-    /// The sidebar history's project filter; `None` shows every task.
-    sidebar_project_filter: Option<SidebarProjectFilter>,
     /// Fingerprint + snapshot pair backing `sidebar_rows_cached`.
     sidebar_rows_fingerprint: Cell<Option<u64>>,
     sidebar_rows_snapshot: RefCell<Rc<Vec<SidebarRow>>>,
@@ -1858,7 +1855,6 @@ pub use composer_history::init as init_composer_history;
 pub use goal_dialog::init as init_goal_dialog_keys;
 pub use group_chat::dialog::init as init_group_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
-use project_picker::ProjectPickerSite;
 pub use routine_dialog::init as init_routine_dialog_keys;
 pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;
@@ -2209,7 +2205,8 @@ impl Raku {
                 projectless_save_error
                     .map(|error| tr!("errors.save_projectless_migration", error = error))
             });
-        let sidebar_visible = state.sidebar_visible;
+        // The sidebar is always shown.
+        state.sidebar_visible = true;
         // Right-panel tabs live only in memory, so a fresh launch has none to show.
         state.right_panel_visible = false;
         let sidebar_width = sanitize_panel_width(
@@ -3090,13 +3087,11 @@ impl Raku {
                 session_navigation,
                 session_rename: None,
                 session_rename_input,
-                sidebar_visible,
                 sidebar_width,
                 right_panel_visible: false,
                 right_panel_width,
-                sidebar_slide: None,
                 right_panel_slide: None,
-                sidebar_rendered_width: if sidebar_visible { sidebar_width } else { 0.0 },
+                sidebar_rendered_width: sidebar_width,
                 right_panel_rendered_width: 0.0,
                 fps_counter_visible: false,
                 panel_resize_drag: None,
@@ -3195,7 +3190,6 @@ impl Raku {
                 sidebar_scrollbar: ScrollbarState::new(),
                 sidebar_row_cache: RefCell::new(Vec::new()),
                 sidebar_row_project: Cell::new(None),
-                sidebar_project_filter: None,
                 sidebar_rows_fingerprint: Cell::new(None),
                 sidebar_rows_snapshot: RefCell::new(Rc::new(Vec::new())),
                 sidebar_session_shortcuts_visible: window.is_window_active()
@@ -3301,6 +3295,16 @@ impl Raku {
             // The skill library too: the Skills settings page must open onto
             // data, not a scan.
             this.ensure_skills_catalog(false, cx);
+            // Launch opens on "No project": the sidebar history follows the
+            // active project, so a restored project task moves to a
+            // projectless draft (reusing an unsent one) rather than leaving
+            // the sidebar and workspace on different projects.
+            if this
+                .selected_project()
+                .is_some_and(|project| !project.is_projectless())
+            {
+                this.create_projectless_session(cx);
+            }
         });
         window.on_next_frame(|_, cx| {
             cx.background_executor()

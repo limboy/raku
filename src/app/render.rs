@@ -57,7 +57,6 @@ struct PanelFrame {
     /// narrowing container also cuts whatever that panel draws outside its own
     /// bounds — the right panel's resize handle sits entirely left of its edge
     /// — so each clip only goes on while its own panel is actually moving.
-    sidebar_sliding: bool,
     right_panel_sliding: bool,
     /// An edge is still moving, so the frame loop has to keep going.
     sliding: bool,
@@ -83,28 +82,20 @@ impl Raku {
     /// [`RakuPane::bind`]) and lets the cached-view geometry checks decide
     /// which islands a slide tick actually rebuilds.
     pub(super) fn panels_sliding(&self) -> bool {
-        self.sidebar_slide.is_some() || self.right_panel_slide.is_some()
+        self.right_panel_slide.is_some()
     }
 
-    /// Settle both panel slides for this frame and publish the widths the
+    /// Settle the right panel's slide for this frame and publish the widths the
     /// pane islands — which render later, during layout — have to agree with.
     fn settle_panel_slides(&mut self, window: &Window) -> PanelFrame {
         let was_sliding = self.panels_sliding();
         if self.settings_page.is_some() {
             // Settle the workspace underneath the settings popup instead of
             // animating panel edges behind it.
-            self.sidebar_slide = None;
             self.right_panel_slide = None;
         }
         let (sidebar_content, right_panel_content) = self.effective_panel_widths(window);
-        let sidebar = slide_width(
-            &mut self.sidebar_slide,
-            if self.sidebar_visible {
-                sidebar_content
-            } else {
-                0.0
-            },
-        );
+        let sidebar = sidebar_content;
         let right_panel = slide_width(
             &mut self.right_panel_slide,
             if self.right_panel_visible {
@@ -129,7 +120,6 @@ impl Raku {
             right_panel_content,
             sidebar,
             right_panel,
-            sidebar_sliding: self.sidebar_slide.is_some(),
             right_panel_sliding: self.right_panel_slide.is_some(),
             sliding,
         }
@@ -243,7 +233,6 @@ impl Render for Raku {
             .on_action(cx.listener(Self::copy_conversation_action))
             .on_action(cx.listener(Self::copy_all_action))
             .on_action(cx.listener(Self::open_settings_action))
-            .on_action(cx.listener(Self::toggle_sidebar_action))
             .on_action(cx.listener(Self::toggle_right_panel_action))
             .on_action(cx.listener(Self::toggle_side_chat_action))
             .on_action(cx.listener(Self::toggle_command_palette_action))
@@ -295,25 +284,20 @@ impl Render for Raku {
             .flex()
             .text_color(theme.text)
             .font(self.fonts.interface_font())
-            // Both panels slide through a container that narrows while their
-            // content keeps its full width and is clipped: the sidebar list
-            // and the right panel's surfaces never reflow on the way in or
-            // out, and their bounds stay put so only the clip moves.
+            // The sidebar is always shown. The right panel slides through a
+            // container that narrows while its content keeps its full width
+            // and is clipped, so its surfaces never reflow on the way in or
+            // out and their bounds stay put; only the clip moves.
             .when(panels.sidebar > 0.0, |root| {
                 root.child(
-                    div()
-                        .h_full()
-                        .flex_none()
-                        .w(px(panels.sidebar))
-                        .when(panels.sidebar_sliding, |element| element.overflow_hidden())
-                        .child(
-                            self.sidebar_pane.clone().cached(
-                                StyleRefinement::default()
-                                    .w(px(panels.sidebar_content))
-                                    .h_full()
-                                    .flex_none(),
-                            ),
+                    div().h_full().flex_none().w(px(panels.sidebar)).child(
+                        self.sidebar_pane.clone().cached(
+                            StyleRefinement::default()
+                                .w(px(panels.sidebar_content))
+                                .h_full()
+                                .flex_none(),
                         ),
+                    ),
                 )
             })
             .child(
@@ -346,13 +330,11 @@ impl Render for Raku {
                     })
                     .relative()
                     .children(toast)
-                    .when(self.sidebar_visible, |element| {
-                        element.child(self.render_panel_resize_handle(
-                            "sidebar-resize-handle",
-                            PanelResizeTarget::Sidebar,
-                            cx,
-                        ))
-                    }),
+                    .child(self.render_panel_resize_handle(
+                        "sidebar-resize-handle",
+                        PanelResizeTarget::Sidebar,
+                        cx,
+                    )),
             )
             .when(panels.right_panel > 0.0, |root| {
                 root.child(

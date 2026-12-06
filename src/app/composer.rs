@@ -3361,33 +3361,42 @@ impl Raku {
 
     pub(super) fn render_workspace_footer(&mut self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
-        // Where the task runs. A task in a worktree shows the fork so it
-        // never reads as the ordinary checkout.
-        let location_icon = if self
-            .selected_session()
-            .is_some_and(|session| session.workspace.is_worktree())
-        {
-            "icons/fork.svg"
-        } else if self.selected_project().is_some_and(Project::is_projectless) {
-            "icons/folder-dashed.svg"
-        } else {
-            "icons/folder.svg"
-        };
-        let project_selector = {
-            let project_handle = self.project_picker_handle(ProjectPickerSite::Composer, cx);
-            self.render_project_picker(
-                MenuChip::new("workspace-project")
-                    .icon(location_icon, theme.text_tertiary)
-                    .label(self.project_picker_label())
-                    .caret(false)
-                    .selected(project_handle.is_open())
-                    .max_w(px(220.0)),
-                &project_handle,
-                ProjectPickerSite::Composer,
-                cx,
-            )
-        };
-
+        // Where the task runs, read-only: the project is chosen from the
+        // sidebar. A task in a worktree shows the fork so it never reads as
+        // the ordinary checkout.
+        let project_label = self.selected_project().map(|project| {
+            let (location_icon, name) = if project.is_projectless() {
+                ("icons/folder-dashed.svg", tr!("project.no_project_name"))
+            } else if self
+                .selected_session()
+                .is_some_and(|session| session.workspace.is_worktree())
+            {
+                ("icons/fork.svg", project.display_name())
+            } else {
+                ("icons/folder.svg", project.display_name())
+            };
+            // Same metrics as the branch chip beside it, without the
+            // hover, caret or focus stop of a control.
+            div()
+                .h(px(26.0))
+                .px(px(7.0))
+                .max_w(px(220.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(sp(13.0))
+                .line_height(sp(16.0))
+                .cursor_default()
+                .child(icon(location_icon, 12.0, theme.text_tertiary))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.text_secondary)
+                        .child(name),
+                )
+        });
         let branch_selector = self.render_branch_selector(cx);
 
         let usage_meter = self.render_usage_meter(cx);
@@ -3414,7 +3423,7 @@ impl Raku {
                     .tab_stop(false)
                     .text_size(sp(SMALL_UI_FONT_SIZE))
                     .line_height(sp(14.0))
-                    .child(project_selector)
+                    .children(project_label)
                     .children(branch_selector)
                     .child(div().flex_1())
                     .children(usage_meter),

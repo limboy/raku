@@ -82,8 +82,6 @@ menu.command_palette:
   en: Command Palette…
 menu.search_sessions:
   en: Search Sessions…
-menu.toggle_sidebar:
-  en: Toggle Sidebar
 menu.toggle_right_panel:
   en: Toggle Right Panel
 menu.focus_composer:
@@ -396,12 +394,8 @@ session.new_task:
 
 sidebar.pinned:
   en: Pinned
-sidebar.new_task:
-  en: New task (%{shortcut})
 sidebar.filter_project:
   en: Filter by project (%{shortcut})
-sidebar.all_projects:
-  en: All projects
 sidebar.search_tasks:
   en: Search tasks (%{shortcut})
 sidebar.options:
@@ -440,10 +434,6 @@ sidebar.unknown_project:
   en: Unknown project
 sidebar.close:
   en: Close sidebar
-sidebar.hide:
-  en: Hide sidebar (%{shortcut})
-sidebar.open:
-  en: Open sidebar (%{shortcut})
 sidebar.tasks:
   en: Tasks
 sidebar.add_project:
@@ -469,8 +459,6 @@ project.no_project_name:
   en: No project
 project.none_found:
   en: No projects found
-project.choose_project:
-  en: choose a project
 project.default_folder:
   en: Default folder
 project.project_lower:

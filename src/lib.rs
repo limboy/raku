@@ -73,7 +73,6 @@ actions!(
         CopyAll,
         OpenSettings,
         CheckForUpdates,
-        ToggleSidebar,
         ToggleRightPanel,
         ToggleSideChat,
         ToggleCommandPalette,
@@ -288,7 +287,6 @@ pub fn run() {
                 KeyBinding::new("secondary-shift-n", NewGroupChat, None),
                 KeyBinding::new("secondary-o", NewProject, None),
                 KeyBinding::new("secondary-,", OpenSettings, None),
-                KeyBinding::new("secondary-b", ToggleSidebar, None),
                 KeyBinding::new("secondary-shift-b", ToggleRightPanel, None),
                 KeyBinding::new("secondary-shift-j", ToggleSideChat, None),
                 KeyBinding::new("secondary-k", ToggleCommandPalette, None),
@@ -538,7 +536,6 @@ pub(crate) fn set_app_menus(cx: &mut App, updater_available: bool) {
             items: vec![
                 MenuItem::action(tr!("menu.search_sessions"), ToggleCommandPalette),
                 MenuItem::separator(),
-                MenuItem::action(tr!("menu.toggle_sidebar"), ToggleSidebar),
                 MenuItem::action(tr!("menu.toggle_right_panel"), ToggleRightPanel),
                 MenuItem::action(tr!("menu.toggle_side_chat"), ToggleSideChat),
                 MenuItem::action(tr!("menu.focus_composer"), FocusComposer),
