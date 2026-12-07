@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.10] - 2026-12-07
+
+- Retire the built-in explore subagent
+- Add drag reordering to subagents in settings
+
 ## [3.2.9] - 2026-12-07
 
 - Keep the sidebar always visible and choose the project from it
