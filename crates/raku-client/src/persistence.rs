@@ -326,18 +326,28 @@ pub struct AppSettings {
     pub subagents: Vec<SubagentDefinition>,
 }
 
-/// Brings a stored agent list back to a usable shape: the built-ins exist,
-/// names are valid and unique, and only the built-ins claim to be built in.
+/// Brings a stored agent list back to a usable shape: the built-ins exist
+/// and lead the list in their own order, retired built-ins are gone, names
+/// are valid and unique, and only the built-ins claim to be built in.
 pub fn normalize_subagents(agents: &mut Vec<SubagentDefinition>) {
     let builtins = SubagentDefinition::builtins();
     let mut seen = HashSet::new();
     agents.retain_mut(|agent| {
+        let retired =
+            agent.builtin && SubagentDefinition::RETIRED_BUILTINS.contains(&agent.name.as_str());
         agent.builtin = builtins.iter().any(|builtin| builtin.name == agent.name);
-        SubagentDefinition::is_valid_name(&agent.name) && seen.insert(agent.name.clone())
+        !retired
+            && SubagentDefinition::is_valid_name(&agent.name)
+            && seen.insert(agent.name.clone())
     });
     for (position, builtin) in builtins.into_iter().enumerate() {
-        if !seen.contains(&builtin.name) {
-            agents.insert(position.min(agents.len()), builtin);
+        match agents.iter().position(|agent| agent.name == builtin.name) {
+            Some(index) if index != position => {
+                let agent = agents.remove(index);
+                agents.insert(position, agent);
+            }
+            Some(_) => {}
+            None => agents.insert(position, builtin),
         }
     }
 }
@@ -1728,6 +1738,11 @@ mod tests {
         state.last_provider = ProviderKind::Claude;
         state.subagents[0].provider = None;
         state.subagents[0].model = Some("stale".into());
+        state.subagents.push(SubagentDefinition {
+            name: "reviewer".into(),
+            builtin: false,
+            ..SubagentDefinition::builtins().remove(0)
+        });
         state.subagents[1].provider = Some(ProviderKind::Codex);
         assert!(state.resolve_subagent_providers());
         assert_eq!(state.subagents[0].provider, Some(ProviderKind::Claude));
@@ -1740,6 +1755,33 @@ mod tests {
         assert_eq!(state.default_subagent_provider(), ProviderKind::Antigravity);
         state.disabled_providers = vec![ProviderKind::Antigravity, ProviderKind::Claude];
         assert_eq!(state.default_subagent_provider(), ProviderKind::Codex);
+    }
+
+    #[test]
+    fn normalized_agents_drop_retired_builtins_and_lead_with_general() {
+        let custom = |name: &str, builtin: bool| SubagentDefinition {
+            name: name.into(),
+            builtin,
+            ..SubagentDefinition::builtins().remove(0)
+        };
+        // A stored list from before `explore` was retired, with `general`
+        // dragged below a custom agent by hand-editing.
+        let mut agents = vec![
+            custom("explore", true),
+            custom("reviewer", false),
+            custom("general", true),
+        ];
+        normalize_subagents(&mut agents);
+        let names: Vec<&str> = agents.iter().map(|agent| agent.name.as_str()).collect();
+        assert_eq!(names, ["general", "reviewer"]);
+        assert!(agents[0].builtin && !agents[1].builtin);
+
+        // An agent the user made under the retired name is theirs to keep.
+        let mut agents = vec![custom("explore", false)];
+        normalize_subagents(&mut agents);
+        let names: Vec<&str> = agents.iter().map(|agent| agent.name.as_str()).collect();
+        assert_eq!(names, ["general", "explore"]);
+        assert!(!agents[1].builtin);
     }
 
     #[test]

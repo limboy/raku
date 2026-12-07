@@ -169,6 +169,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "git-commit-horizontal" => "ant/git-commit",
     "github" => "ant/github",
     "globe" => "ant/globe",
+    "grip-vertical-filled",
     "hexagon" => "ant/cube",
     "hourglass" => "ant/clock",
     "hourglass-bold",

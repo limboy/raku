@@ -55,7 +55,7 @@ A subagent is a hidden child `AgentSession`, the same pattern as
 pub struct SubagentOrigin {
     parent_session_id: Uuid,
     call_id: Option<String>, // the parent's tool call id = its activity source_id
-    agent: String,           // "explore" | "general" | custom
+    agent: String,           // "general" | custom
     description: String,     // 3–5 word label from the model
     read_only: bool,         // launched under the read-only execution policy
     delivered: bool,         // result handed to the parent exactly once
@@ -167,8 +167,11 @@ tool, received the answer, and used it in its reply.
 
 | Agent | Access | Model |
 | --- | --- | --- |
-| `explore` | The existing read-only launch policy (`DriverStartOptions::read_only`) | A cheap model chosen in **Settings → Subagents** |
 | `general` | The parent's access mode, never wider | The parent's provider and model |
+
+`general` is the only built-in. An earlier `explore` built-in was retired: a
+stored copy still marked built in is dropped when settings load
+(`normalize_subagents`), while an agent the user made under that name stays.
 
 When the agent's provider cannot run under the task's access mode — Pi offers
 only Full access, so it cannot honour a Supervised task — the child launches
@@ -183,7 +186,10 @@ allowlist is the real boundary on every provider.
 ### Custom agents
 
 **Settings → Subagents** lists the agents and lets the user add, edit, reorder
-and delete them. The two built-ins can be edited or disabled but not deleted.
+and delete them. `general` can be edited or disabled but not deleted, and it
+always stays first. The others are reordered by dragging the grip at the
+start of their row, or from the keyboard by focusing the grip and pressing
+↑/↓ (the editor's Move up / Move down buttons do the same).
 Each agent has:
 
 | Field | Notes |

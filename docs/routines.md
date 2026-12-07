@@ -18,7 +18,7 @@ The runner agent decides what a check may do, not the task the routine sits
 on. Nobody watches a check, so a supervised mode would only make it fail
 (`RoutineAccess` in [routines.rs](../src/app/routines.rs)):
 
-- **Read-only agent** (for example the built-in `explore`), or no agent:
+- **Read-only agent** (any agent set to Read-only access), or no agent:
   read-only execution policy. It can read files and search or fetch the web,
   with a 3-minute limit.
 - **Read & write agent** (for example `general`): the widest mode its

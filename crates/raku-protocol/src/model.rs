@@ -1259,39 +1259,27 @@ fn enabled_default() -> bool {
 }
 
 impl SubagentDefinition {
-    pub const EXPLORE: &'static str = "explore";
+    /// Built-ins this version no longer ships. A stored copy still marked
+    /// built in is dropped on load; a user-made agent of the same name stays.
+    pub const RETIRED_BUILTINS: &'static [&'static str] = &["explore"];
     pub const GENERAL: &'static str = "general";
 
-    /// The agents every installation starts with.
+    /// The agents every installation starts with. `general` comes first and
+    /// stays first; Settings does not let it be reordered.
     pub fn builtins() -> Vec<Self> {
-        vec![
-            Self {
-                name: Self::EXPLORE.into(),
-                description: "Fast read-only search of the codebase. Use it to find files, \
-                              locate code, and answer questions about how something works."
-                    .into(),
-                provider: None,
-                model: None,
-                reasoning_effort: None,
-                read_only: true,
-                instructions: String::new(),
-                enabled: true,
-                builtin: true,
-            },
-            Self {
-                name: Self::GENERAL.into(),
-                description: "General-purpose agent with the task's own tools. Use it for \
-                              multi-step work that would otherwise fill your context."
-                    .into(),
-                provider: None,
-                model: None,
-                reasoning_effort: None,
-                read_only: false,
-                instructions: String::new(),
-                enabled: true,
-                builtin: true,
-            },
-        ]
+        vec![Self {
+            name: Self::GENERAL.into(),
+            description: "General-purpose agent with the task's own tools. Use it for \
+                          multi-step work that would otherwise fill your context."
+                .into(),
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            read_only: false,
+            instructions: String::new(),
+            enabled: true,
+            builtin: true,
+        }]
     }
 
     /// Whether `name` can be typed after `@` and passed as a tool argument:

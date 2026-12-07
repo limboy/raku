@@ -47,6 +47,11 @@ glyphs, for the project picker's selected-project check. The search glyphs marke
 [`lucide-static` 1.69.0](https://www.npmjs.com/package/lucide-static/v/1.69.0);
 their ISC and Feather MIT notices remain in [LICENSE-lucide.txt](LICENSE-lucide.txt).
 
+The custom `grip-vertical-filled.svg`, the drag handle that reorders agents
+in Settings → Subagents, is drawn because the pack has no grip: six filled
+`70`-unit dots on a `250`-unit grid, served unstroked like the other filled
+marks.
+
 The custom `file-diff.svg` reuses the Ant `square-alt` outline with a rounded
 plus and minus. Its filled box receives the same expanding stroke as the pack,
 and its stroked plus and minus are set to the resulting total weight, so the
