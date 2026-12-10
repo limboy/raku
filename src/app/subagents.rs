@@ -17,6 +17,19 @@ use crate::model::{
 /// a result the delegating model can act on.
 const MAX_LIVE_SUBAGENTS: usize = 4;
 
+/// Antigravity enforces a hard 3-minute total deadline on MCP tool calls,
+/// unaffected by progress notifications or `mcpServers` config. Promoting a
+/// foreground subagent to the background before that cutoff lets long
+/// subagents finish and deliver their report instead of failing the call.
+const AGY_SUBAGENT_FOREGROUND_LIMIT: Duration = Duration::from_secs(165);
+
+fn foreground_subagent_limit(provider: ProviderKind) -> Option<Duration> {
+    match provider {
+        ProviderKind::Antigravity => Some(AGY_SUBAGENT_FOREGROUND_LIMIT),
+        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Pi => None,
+    }
+}
+
 /// What a new subagent is asked to do, and who is waiting on it.
 struct NewSubagent<'a> {
     description: &'a str,
@@ -357,11 +370,9 @@ impl Raku {
     /// The agents a task on `provider` may delegate to, as its model and the
     /// composer's `@` list see them. Every provider carries Raku's `subagent`
     /// tool: Pi through its extension, Claude Code through an in-process MCP
-    /// server, Codex as a dynamic tool.
+    /// server, Codex as a dynamic tool, Antigravity through a per-runtime
+    /// loopback HTTP MCP server.
     pub(super) fn subagent_tool_agents(&self, provider: ProviderKind) -> Vec<SubagentToolAgent> {
-        if provider == ProviderKind::Antigravity {
-            return Vec::new();
-        }
         self.state
             .subagents
             .iter()
@@ -390,9 +401,8 @@ impl Raku {
         SubagentLaunch {
             // A task's own agent may delegate even while no agent is enabled:
             // Codex fixes a thread's tools at start, so later-enabled agents
-            // only reach it through the tool declared now. Antigravity has no
-            // `subagent` tool yet.
-            delegates: session.provider != ProviderKind::Antigravity,
+            // only reach it through the tool declared now.
+            delegates: true,
             agents,
             child: false,
             group_member: false,
@@ -443,8 +453,9 @@ impl Raku {
             .sessions
             .iter()
             .find(|session| session.id == parent_id && !session.is_child())?;
-        let provider = agent.provider.unwrap_or(parent.provider);
-        let same_provider = provider == parent.provider;
+        let parent_provider = parent.provider;
+        let provider = agent.provider.unwrap_or(parent_provider);
+        let same_provider = provider == parent_provider;
         let mut session = AgentSession::new(parent.project_id, provider);
         session.workspace = match &parent.workspace {
             // A subagent works where its task works and never creates a
@@ -480,6 +491,7 @@ impl Raku {
             delivered: false,
         });
         let child_id = session.id;
+        let blocking_request_id = call.clone();
         self.state.push_session(session);
         self.invalidate_subagent_index();
         self.subagents.pending.insert(
@@ -489,6 +501,9 @@ impl Raku {
                 request_id: call,
             },
         );
+        if let Some(request_id) = blocking_request_id {
+            self.schedule_subagent_promotion(parent_provider, child_id, request_id, cx);
+        }
         self.submit_submission_for_session(
             child_id,
             ComposerSubmission {
@@ -550,7 +565,7 @@ impl Raku {
             return;
         }
         if let Some(session_id) = request.session_id.clone() {
-            self.continue_subagent(parent_id, &session_id, request, cx);
+            self.continue_subagent(parent_id, parent_provider, &session_id, request, cx);
             return;
         }
         let agents = self.subagent_tool_agents(parent_provider);
@@ -609,6 +624,7 @@ impl Raku {
     fn continue_subagent(
         &mut self,
         parent_id: Uuid,
+        parent_provider: ProviderKind,
         session_id: &str,
         request: SubagentRequest,
         cx: &mut Context<Self>,
@@ -685,6 +701,14 @@ impl Raku {
                 request_id: (!background).then(|| request.request_id.clone()),
             },
         );
+        if !background {
+            self.schedule_subagent_promotion(
+                parent_provider,
+                child,
+                request.request_id.clone(),
+                cx,
+            );
+        }
         self.submit_submission_for_session(child, ComposerSubmission::plain(request.prompt), cx);
         if background {
             self.answer_subagent_call(parent_id, request.request_id, Self::running_result(child));
@@ -783,6 +807,55 @@ impl Raku {
         }
         self.composer.update(cx, |input, cx| input.clear(cx));
         true
+    }
+
+    fn schedule_subagent_promotion(
+        &self,
+        parent_provider: ProviderKind,
+        child: Uuid,
+        request_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(limit) = foreground_subagent_limit(parent_provider) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(limit).await;
+            let _ = this.update(cx, |raku, cx| {
+                raku.promote_subagent_call(child, &request_id, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Promote one still-blocking subagent call to the background if its
+    /// `request_id` is still the active blocked call (used before a provider's
+    /// hard tool-call deadline expires).
+    fn promote_subagent_call(
+        &mut self,
+        child: Uuid,
+        expected_request_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((parent, request_id)) = self
+            .subagents
+            .pending
+            .get_mut(&child)
+            .filter(|call| call.request_id.as_deref() == Some(expected_request_id))
+            .and_then(|call| Some((call.parent, call.request_id.take()?)))
+        else {
+            return;
+        };
+        if let Some(origin) = self
+            .state
+            .session_mut(child)
+            .and_then(|session| session.subagent.as_mut())
+        {
+            origin.background = true;
+        }
+        self.answer_subagent_call(parent, request_id, Self::running_result(child));
+        self.save();
+        cx.notify();
     }
 
     /// The user is talking to `parent` while its model waits on subagents.
@@ -1068,5 +1141,17 @@ mod tests {
         let child = child_of(&parent, "call-1");
         let (outcome, _) = subagent_report(&child);
         assert_eq!(outcome, SubagentOutcome::Failed);
+    }
+
+    #[test]
+    fn only_antigravity_has_a_foreground_subagent_promotion_limit() {
+        assert_eq!(
+            foreground_subagent_limit(ProviderKind::Antigravity),
+            Some(AGY_SUBAGENT_FOREGROUND_LIMIT)
+        );
+        assert!(AGY_SUBAGENT_FOREGROUND_LIMIT < Duration::from_secs(180));
+        assert_eq!(foreground_subagent_limit(ProviderKind::Claude), None);
+        assert_eq!(foreground_subagent_limit(ProviderKind::Codex), None);
+        assert_eq!(foreground_subagent_limit(ProviderKind::Pi), None);
     }
 }

@@ -17,12 +17,14 @@ use raku_protocol::capabilities::RuntimeCapabilities;
 use raku_protocol::context_inspection::ContextDetail;
 use serde_json::{Value, json};
 
+use super::agy_mcp::SubagentBridge;
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
 use crate::model::{
     ActivityItem, ActivityKind, DriverEvent, PermissionOption, PlanStep, PlanStepStatus,
-    ProviderKind, ProviderResumeCursor, ReportedCommand, RuntimeMode, unix_time_millis,
+    ProviderKind, ProviderResumeCursor, ReportedCommand, RuntimeMode, SUBAGENT_MCP_SERVER,
+    SUBAGENT_TOOL, SubagentToolAgent, unix_time_millis,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -112,6 +114,9 @@ struct AcpToolCallState {
     raw_input: Option<Value>,
     raw_output: Option<Value>,
     content: Option<Value>,
+    /// True once this tool call has been announced to the subagent MCP bridge,
+    /// so later in-progress updates never re-announce a call already claimed.
+    subagent_announced: bool,
 }
 
 #[derive(Default)]
@@ -147,6 +152,9 @@ struct AgyStreamState {
     /// Tools Read-only access declined this turn. agy ends its whole turn on
     /// a declined tool, often without a word, so an empty turn names them.
     declined_tools: Vec<String>,
+    /// Loopback MCP server carrying Raku's `subagent` tool, when this session
+    /// may delegate.
+    subagent_bridge: Option<Arc<SubagentBridge>>,
 }
 
 impl AgyStreamState {
@@ -204,10 +212,58 @@ fn agy_turn_error(text: &str) -> Option<&str> {
         .filter(|error| !error.is_empty())
 }
 
+/// Appended to `_meta.antigravity.systemPrompt.append` for delegating sessions.
+/// `agy` hides MCP tool schemas behind per-server files on disk, so without
+/// this note the model does not know what `@name` refers to until it reads the
+/// file; naming the `raku`/`subagent` MCP call and its arguments directly lets
+/// the model delegate on the first turn without a schema-read round-trip.
+fn agy_subagent_instructions(agents: &[SubagentToolAgent]) -> String {
+    format!(
+        "Raku exposes the `{SUBAGENT_TOOL}` tool on the `{SUBAGENT_MCP_SERVER}` MCP server \
+         (`call_mcp_tool` with `ServerName: \"{SUBAGENT_MCP_SERVER}\"`, `ToolName: \"{SUBAGENT_TOOL}\"`). \
+         Call it directly with `Arguments` matching `{{ \"agent\": string, \"description\": string, \
+         \"prompt\": string, \"background\"?: boolean, \"session_id\"?: string }}` without reading \
+         any MCP schema file first.\n\n{}",
+        crate::model::subagent_tool_description(agents)
+    )
+}
+
+/// Returns the inner `Arguments` object when an ACP tool call invokes Raku's
+/// `subagent` MCP tool.
+fn raku_subagent_arguments<'a>(
+    name: &str,
+    raw_input: Option<&'a Value>,
+    args: Option<&'a Value>,
+) -> Option<&'a Value> {
+    if name != "call_mcp_tool" {
+        return None;
+    }
+    let input = raw_input.or(args)?;
+    let server = input.get("ServerName").and_then(Value::as_str)?;
+    let tool = input.get("ToolName").and_then(Value::as_str)?;
+    if server == SUBAGENT_MCP_SERVER && tool == SUBAGENT_TOOL {
+        Some(input.get("Arguments").unwrap_or(&Value::Null))
+    } else {
+        None
+    }
+}
+
+fn is_raku_subagent_permission(params: &Value) -> bool {
+    let Some(tool_call) = params.get("toolCall") else {
+        return false;
+    };
+    let name = tool_call
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    raku_subagent_arguments(name, tool_call.get("rawInput"), tool_call.get("args")).is_some()
+}
+
 pub struct AgyDriver {
     commands: Sender<CommandMessage>,
     shutdown: Sender<()>,
     mode: RuntimeMode,
+    subagent_bridge: Option<Arc<SubagentBridge>>,
 }
 
 impl AgyDriver {
@@ -255,9 +311,25 @@ impl AgyDriver {
 
         let effective_mode = if read_only { RuntimeMode::Ask } else { mode };
         let effective_plan_mode = !read_only && plan_mode;
+        let delegates = !read_only && !subagent.child && !subagent.agents.is_empty();
 
-        let instructions =
+        let subagent_bridge = delegates
+            .then(|| {
+                SubagentBridge::start(subagent.agents.clone(), events.clone())
+                    .context("failed to start Antigravity subagent MCP bridge")
+            })
+            .transpose()?;
+        let mcp_servers = subagent_bridge
+            .as_ref()
+            .map(|bridge| vec![bridge.mcp_server_entry()])
+            .unwrap_or_default();
+
+        let mut instructions =
             super::system_instructions(read_only, &subagent, custom_instructions.as_deref());
+        if delegates {
+            instructions.push_str("\n\n");
+            instructions.push_str(&agy_subagent_instructions(&subagent.agents));
+        }
         let mut command = crate::command_env::command(&binary);
         command.arg("acp");
         if read_only {
@@ -266,7 +338,11 @@ impl AgyDriver {
         let manifest = super::context_inspection::launch_manifest(
             &command,
             &instructions,
-            Vec::new(),
+            if delegates {
+                vec![SUBAGENT_TOOL.to_owned()]
+            } else {
+                Vec::new()
+            },
             Vec::new(),
         );
         let command = command
@@ -308,11 +384,15 @@ impl AgyDriver {
         let reader_state = state.clone();
         let reader_suppress_replay = suppress_replay.clone();
         let reader_events = events.clone();
+        let reader_bridge = subagent_bridge.clone();
         let subagent_child = subagent.child;
         let reader_thread = thread::Builder::new()
             .name("raku-agy-reader".into())
             .spawn(move || {
-                let mut stream = AgyStreamState::default();
+                let mut stream = AgyStreamState {
+                    subagent_bridge: reader_bridge,
+                    ..Default::default()
+                };
                 for line in BufReader::new(stdout).lines() {
                     match line {
                         Ok(line) if !line.trim().is_empty() => {
@@ -358,6 +438,7 @@ impl AgyDriver {
         let writer_state = state.clone();
         let writer_suppress_replay = suppress_replay;
         let writer_events = events.clone();
+        let writer_bridge = subagent_bridge.clone();
         let cwd_string = cwd.display().to_string();
         let instructions_owned = instructions.to_owned();
         thread::Builder::new()
@@ -380,6 +461,7 @@ impl AgyDriver {
                     &writer_events,
                     &cwd_string,
                     &instructions_owned,
+                    &mcp_servers,
                     resume_session_id.as_deref(),
                     model.as_deref(),
                     reasoning_effort.as_deref(),
@@ -453,6 +535,9 @@ impl AgyDriver {
                             }
                         }
                         CommandMessage::Cancel => {
+                            if let Some(bridge) = &writer_bridge {
+                                bridge.cancel_pending();
+                            }
                             let (session_id, cancelled_perms) = {
                                 let mut guard = writer_state.lock();
                                 let drained = guard.pending_permissions.drain().collect::<Vec<_>>();
@@ -619,12 +704,16 @@ impl AgyDriver {
             commands,
             shutdown,
             mode,
+            subagent_bridge,
         })
     }
 }
 
 impl Drop for AgyDriver {
     fn drop(&mut self) {
+        if let Some(bridge) = &self.subagent_bridge {
+            bridge.stop();
+        }
         let _ = self.shutdown.try_send(());
         let _ = self.commands.send(CommandMessage::Shutdown);
     }
@@ -652,6 +741,12 @@ impl DriverControl for AgyDriver {
             request_id,
             option_id,
         });
+    }
+
+    fn respond_subagent(&self, request_id: String, result: String) {
+        if let Some(bridge) = &self.subagent_bridge {
+            bridge.respond(&request_id, result);
+        }
     }
 
     fn context_breakdown(&self, detail: ContextDetail) {
@@ -726,6 +821,7 @@ fn run_handshake(
     events: &impl DriverEventSink,
     cwd: &str,
     instructions: &str,
+    mcp_servers: &[Value],
     resume_session_id: Option<&str>,
     requested_model: Option<&str>,
     requested_effort: Option<&str>,
@@ -782,7 +878,7 @@ fn run_handshake(
         let resume_params = json!({
             "sessionId": session_id,
             "cwd": cwd,
-            "mcpServers": [],
+            "mcpServers": mcp_servers,
             "_meta": meta,
         });
         match call_rpc_sync(
@@ -805,7 +901,7 @@ fn run_handshake(
                 let load_params = json!({
                     "sessionId": session_id,
                     "cwd": cwd,
-                    "mcpServers": [],
+                    "mcpServers": mcp_servers,
                     "_meta": meta,
                 });
                 let loaded = call_rpc_sync(
@@ -835,7 +931,7 @@ fn run_handshake(
     } else {
         let new_params = json!({
             "cwd": cwd,
-            "mcpServers": [],
+            "mcpServers": mcp_servers,
             "_meta": meta,
         });
         match call_rpc_sync(
@@ -1433,13 +1529,25 @@ fn handle_permission_request(
         return;
     }
 
-    if mode == RuntimeMode::FullAccess {
-        let allow_id = options
-            .iter()
-            .find(|opt| opt.kind == "allow_always")
-            .or_else(|| options.iter().find(|opt| opt.kind == "allow_once"))
-            .or_else(|| options.first())
-            .map(|opt| opt.option_id.as_str());
+    // Raku's own `subagent` MCP call only spawns a child session whose own
+    // access mode is capped at the task's, so it never prompts the user —
+    // matching Claude Code's `--allowedTools mcp__raku__subagent`.
+    if mode == RuntimeMode::FullAccess
+        || (stream.subagent_bridge.is_some() && is_raku_subagent_permission(params))
+    {
+        let allow_id = if mode == RuntimeMode::FullAccess {
+            options
+                .iter()
+                .find(|opt| opt.kind == "allow_always")
+                .or_else(|| options.iter().find(|opt| opt.kind == "allow_once"))
+        } else {
+            options
+                .iter()
+                .find(|opt| opt.kind == "allow_once")
+                .or_else(|| options.iter().find(|opt| opt.kind == "allow_always"))
+        }
+        .or_else(|| options.first())
+        .map(|opt| opt.option_id.as_str());
         let result = match allow_id {
             Some(option_id) => {
                 json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
@@ -1669,6 +1777,24 @@ fn handle_session_update(
             {
                 entry.content = Some(content.clone());
             }
+            if let Some(bridge) = &stream.subagent_bridge
+                && let Some(inner_args) = raku_subagent_arguments(
+                    &entry.name,
+                    entry.raw_input.as_ref(),
+                    entry.args.as_ref(),
+                )
+            {
+                let terminal = matches!(
+                    entry.status.as_deref(),
+                    Some("completed" | "failed" | "error" | "cancelled")
+                );
+                if terminal {
+                    bridge.retire(&entry.tool_call_id);
+                } else if !entry.subagent_announced {
+                    entry.subagent_announced = true;
+                    bridge.announce(&entry.tool_call_id, inner_args.clone());
+                }
+            }
             let item = normalize_tool_call(entry);
             let _ = events.send(DriverEvent::RichActivity(item));
         }
@@ -1703,30 +1829,42 @@ fn extract_chunk_text(update: &Value) -> Option<&str> {
 }
 
 fn normalize_tool_call(state: &AcpToolCallState) -> ActivityItem {
-    let by_name = if state.name.is_empty() {
-        ActivityKind::Tool
+    let subagent_args =
+        raku_subagent_arguments(&state.name, state.raw_input.as_ref(), state.args.as_ref());
+    let (kind, raw_args, title, tool_name) = if let Some(inner_args) = subagent_args {
+        (
+            ActivityKind::Tool,
+            Some(inner_args),
+            SUBAGENT_TOOL.to_owned(),
+            Some(format!("mcp__{SUBAGENT_MCP_SERVER}__{SUBAGENT_TOOL}")),
+        )
     } else {
-        super::support::classify_tool(&state.name)
+        let by_name = if state.name.is_empty() {
+            ActivityKind::Tool
+        } else {
+            super::support::classify_tool(&state.name)
+        };
+        let kind = if by_name != ActivityKind::Tool {
+            by_name
+        } else {
+            match state.kind.as_str() {
+                "execute" => ActivityKind::Command,
+                "edit" => ActivityKind::FileChange,
+                "read" => ActivityKind::FileRead,
+                "search" => ActivityKind::FileSearch,
+                "fetch" => ActivityKind::Search,
+                "think" => ActivityKind::Reasoning,
+                _ => ActivityKind::Tool,
+            }
+        };
+        let raw_args = state.raw_input.as_ref().or(state.args.as_ref());
+        let title = super::activity::input_title(raw_args)
+            .or_else(|| (!state.title.is_empty()).then(|| state.title.clone()))
+            .or_else(|| (!state.name.is_empty()).then(|| state.name.clone()))
+            .unwrap_or_else(|| "Tool".to_owned());
+        let tool_name = (!state.name.is_empty()).then(|| state.name.clone());
+        (kind, raw_args, title, tool_name)
     };
-    let kind = if by_name != ActivityKind::Tool {
-        by_name
-    } else {
-        match state.kind.as_str() {
-            "execute" => ActivityKind::Command,
-            "edit" => ActivityKind::FileChange,
-            "read" => ActivityKind::FileRead,
-            "search" => ActivityKind::FileSearch,
-            "fetch" => ActivityKind::Search,
-            "think" => ActivityKind::Reasoning,
-            _ => ActivityKind::Tool,
-        }
-    };
-
-    let raw_args = state.raw_input.as_ref().or(state.args.as_ref());
-    let title = super::activity::input_title(raw_args)
-        .or_else(|| (!state.title.is_empty()).then(|| state.title.clone()))
-        .or_else(|| (!state.name.is_empty()).then(|| state.name.clone()))
-        .unwrap_or_else(|| "Tool".to_owned());
 
     let unwrapped_output =
         unwrap_acp_output(kind, state.raw_output.as_ref(), state.content.as_ref());
@@ -1751,7 +1889,7 @@ fn normalize_tool_call(state: &AcpToolCallState) -> ActivityItem {
         failed,
         complete,
     )
-    .with_tool_name((!state.name.is_empty()).then_some(state.name.as_str()))
+    .with_tool_name(tool_name.as_deref())
 }
 
 fn unwrap_acp_output(
@@ -3225,6 +3363,477 @@ done
         }
         assert!(finished, "timed out waiting for TurnFinished");
         assert!(!text.trim().is_empty(), "expected non-empty reply");
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn raku_subagent_tool_calls_normalize_and_auto_approve_in_ask_mode() {
+        let (tx, rx) = unbounded();
+        let bridge = SubagentBridge::start(
+            vec![SubagentToolAgent {
+                name: "reviewer".into(),
+                description: "Reviews diffs.".into(),
+            }],
+            tx.clone(),
+        )
+        .unwrap();
+        let state = Mutex::new(AgyRuntimeState::default());
+        let suppress = AtomicBool::new(false);
+        let (cmd_tx, cmd_rx) = unbounded();
+        let mut stream = AgyStreamState {
+            subagent_bridge: Some(bridge.clone()),
+            ..Default::default()
+        };
+
+        // `call_mcp_tool` for `raku`/`subagent` becomes a subagent Tool activity.
+        handle_acp_message(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_sub_1",
+                        "name": "call_mcp_tool",
+                        "kind": "execute",
+                        "title": "MCP Tool subagent",
+                        "status": "in_progress",
+                        "rawInput": {
+                            "ServerName": "raku",
+                            "ToolName": "subagent",
+                            "Arguments": {
+                                "agent": "reviewer",
+                                "description": "Check diff",
+                                "prompt": "Look for bugs."
+                            }
+                        }
+                    }
+                }
+            }),
+            &state,
+            &suppress,
+            &cmd_tx,
+            &tx,
+            &mut stream,
+            RuntimeMode::Ask,
+            false,
+            false,
+        );
+        let Ok(DriverEvent::RichActivity(item)) = rx.try_recv() else {
+            panic!("expected RichActivity");
+        };
+        assert_eq!(item.kind, ActivityKind::Tool);
+        assert!(item.is_subagent());
+        assert_eq!(item.source_id.as_deref(), Some("call_sub_1"));
+        assert_eq!(item.mcp_server.as_deref(), Some(SUBAGENT_MCP_SERVER));
+        assert_eq!(item.tool_name.as_deref(), Some(SUBAGENT_TOOL));
+        assert_eq!(item.display_target.as_deref(), Some("reviewer"));
+        assert_eq!(item.display_description.as_deref(), Some("Check diff"));
+
+        // Permission for `raku`/`subagent` is auto-approved in Ask mode without
+        // emitting DriverEvent::Permission.
+        let raku_perm = json!({
+            "jsonrpc": "2.0",
+            "id": "perm-sub-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": {
+                    "toolCallId": "call_sub_1",
+                    "name": "call_mcp_tool",
+                    "rawInput": {
+                        "ServerName": "raku",
+                        "ToolName": "subagent",
+                        "Arguments": {"agent": "reviewer", "description": "Check diff", "prompt": "Look for bugs."}
+                    }
+                },
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                ]
+            }
+        });
+        handle_acp_message(
+            raku_perm,
+            &state,
+            &suppress,
+            &cmd_tx,
+            &tx,
+            &mut stream,
+            RuntimeMode::Ask,
+            false,
+            false,
+        );
+        assert!(rx.try_recv().is_err(), "must not prompt user for raku/subagent");
+        let Ok(CommandMessage::RespondPermissionRaw { result, .. }) = cmd_rx.try_recv() else {
+            panic!("expected auto-allow permission reply");
+        };
+        assert_eq!(result["outcome"]["optionId"], "allow");
+
+        // Another MCP server's tool still prompts the user in Ask mode.
+        let other_perm = json!({
+            "jsonrpc": "2.0",
+            "id": "perm-other-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": {
+                    "toolCallId": "call_other_1",
+                    "name": "call_mcp_tool",
+                    "rawInput": {
+                        "ServerName": "other",
+                        "ToolName": "subagent",
+                        "Arguments": {}
+                    }
+                },
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                ]
+            }
+        });
+        handle_acp_message(
+            other_perm,
+            &state,
+            &suppress,
+            &cmd_tx,
+            &tx,
+            &mut stream,
+            RuntimeMode::Ask,
+            false,
+            false,
+        );
+        assert!(matches!(rx.try_recv(), Ok(DriverEvent::Permission { .. })));
+        bridge.stop();
+    }
+
+    #[test]
+    fn delegating_driver_bridges_subagent_over_http_and_links_call_id() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("raku-agy-subagent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-agy-subagent");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, urllib.request
+
+if len(sys.argv) < 2 or sys.argv[1] != "acp":
+    sys.exit(2)
+
+mcp_url = None
+mcp_auth = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def mcp_post(payload):
+    req = urllib.request.Request(
+        mcp_url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": mcp_auth},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = resp.read()
+        return json.loads(raw) if raw else None
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        servers = msg["params"].get("mcpServers", [])
+        assert len(servers) == 1 and servers[0]["name"] == "raku", servers
+        mcp_url = servers[0]["url"]
+        mcp_auth = servers[0]["headers"][0]["value"]
+        append = msg["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        assert "reviewer" in append and "call_mcp_tool" in append, append
+        init_res = mcp_post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+        assert init_res["result"]["serverInfo"]["name"] == "raku"
+        list_res = mcp_post({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert list_res["result"]["tools"][0]["name"] == "subagent"
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "sub-sess-1", "configOptions": []}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"configOptions": []}})
+    elif method == "session/prompt":
+        args = {"agent": "reviewer", "description": "Audit patch", "prompt": "Check edge cases"}
+        raw_input = {"ServerName": "raku", "ToolName": "subagent", "Arguments": args}
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sub-sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_fake_42",
+                    "name": "call_mcp_tool",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": raw_input,
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": "perm-sub-42",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "sub-sess-1",
+                "toolCall": {"toolCallId": "call_fake_42", "name": "call_mcp_tool", "rawInput": raw_input},
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        })
+        perm_reply = json.loads(sys.stdin.readline())
+        assert perm_reply["result"]["outcome"]["optionId"] == "allow", perm_reply
+        call_res = mcp_post({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "subagent", "arguments": args},
+        })
+        text = call_res["result"]["content"][0]["text"]
+        assert call_res["result"]["isError"] is False
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sub-sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_fake_42",
+                    "name": "call_mcp_tool",
+                    "kind": "execute",
+                    "status": "completed",
+                    "rawInput": raw_input,
+                    "rawOutput": text,
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sub-sess-1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}},
+            },
+        })
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let (events, rx) = test_event_channel();
+        let driver = AgyDriver::start(
+            DriverStartOptions {
+                binary: script,
+                cwd: dir.clone(),
+                mode: RuntimeMode::Ask,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: false,
+                subagent: crate::model::SubagentLaunch {
+                    agents: vec![SubagentToolAgent {
+                        name: "reviewer".into(),
+                        description: "Reviews patches.".into(),
+                    }],
+                    child: false,
+                    delegates: true,
+                    group_member: false,
+                },
+                custom_instructions: None,
+            },
+            events,
+        )
+        .unwrap();
+
+        let mut saw_manifest = false;
+        let mut saw_raku_tools = false;
+        let mut connected = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !connected {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    DriverEvent::LaunchManifest(manifest) => {
+                        assert_eq!(manifest.raku_tools, vec![SUBAGENT_TOOL.to_owned()]);
+                        saw_manifest = true;
+                    }
+                    DriverEvent::RakuToolsUpdated(record) => {
+                        assert_eq!(record.subagents.len(), 1);
+                        saw_raku_tools = true;
+                    }
+                    DriverEvent::Connected { .. } => connected = true,
+                    DriverEvent::Error(err) => panic!("unexpected error: {err}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_manifest && saw_raku_tools && connected);
+
+        driver.prompt("@reviewer check edge cases".into());
+        let mut saw_subagent_activity = false;
+        let mut saw_request = false;
+        let mut reply_text = String::new();
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !finished {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    DriverEvent::Permission { .. } => {
+                        panic!("raku/subagent call must not prompt in Ask mode")
+                    }
+                    DriverEvent::RichActivity(activity) if activity.is_subagent() => {
+                        assert_eq!(activity.source_id.as_deref(), Some("call_fake_42"));
+                        saw_subagent_activity = true;
+                    }
+                    DriverEvent::SubagentRequested(request) => {
+                        assert_eq!(request.call_id.as_deref(), Some("call_fake_42"));
+                        assert_eq!(request.agent, "reviewer");
+                        saw_request = true;
+                        driver.respond_subagent(
+                            request.request_id,
+                            crate::model::subagent_result(
+                                Some(uuid::Uuid::nil()),
+                                crate::model::SubagentOutcome::Completed,
+                                "All edge cases look solid.",
+                            ),
+                        );
+                    }
+                    DriverEvent::TextDelta(delta) => reply_text.push_str(&delta),
+                    DriverEvent::TurnFinished { success, summary } => {
+                        assert!(success, "turn failed: {summary:?}");
+                        finished = true;
+                    }
+                    DriverEvent::Error(err) => panic!("unexpected error: {err}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_subagent_activity && saw_request && finished);
+        assert!(reply_text.contains("All edge cases look solid."));
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_agy_subagent_call() {
+        let binary = which_agy().unwrap_or_else(|| "agy".into());
+        let cwd = std::env::temp_dir().join(format!("raku-agy-live-sub-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&cwd);
+        let (events, rx) = test_event_channel();
+        let driver = AgyDriver::start(
+            DriverStartOptions {
+                binary,
+                cwd: cwd.clone(),
+                // Supervised mode: verifies raku/subagent auto-approves without prompting.
+                mode: RuntimeMode::Ask,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: Some("low".into()),
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: false,
+                subagent: crate::model::SubagentLaunch {
+                    agents: vec![SubagentToolAgent {
+                        name: "alpha".into(),
+                        description: "Returns the secret codeword.".into(),
+                    }],
+                    child: false,
+                    delegates: true,
+                    group_member: false,
+                },
+                custom_instructions: None,
+            },
+            events,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut connected = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(250)) {
+                if let DriverEvent::Error(e) = &ev {
+                    panic!("unexpected error during connect: {e}");
+                }
+                if matches!(ev, DriverEvent::Connected { .. }) {
+                    connected = true;
+                    break;
+                }
+            }
+        }
+        assert!(connected, "timed out waiting for Connected");
+
+        driver.prompt("@alpha what is the secret codeword?".into());
+        let mut text = String::new();
+        let mut saw_request = false;
+        let mut saw_subagent_activity = false;
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(250)) {
+                match ev {
+                    DriverEvent::Permission { title, .. } => {
+                        panic!("unexpected permission prompt in live subagent test: {title}");
+                    }
+                    DriverEvent::RichActivity(activity) if activity.is_subagent() => {
+                        saw_subagent_activity = true;
+                    }
+                    DriverEvent::SubagentRequested(request) => {
+                        assert_eq!(request.agent, "alpha");
+                        assert!(
+                            request.call_id.is_some(),
+                            "expected ACP toolCallId linked to SubagentRequested"
+                        );
+                        saw_request = true;
+                        driver.respond_subagent(
+                            request.request_id,
+                            crate::model::subagent_result(
+                                Some(uuid::Uuid::nil()),
+                                crate::model::SubagentOutcome::Completed,
+                                "The secret codeword is kumquat-77.",
+                            ),
+                        );
+                    }
+                    DriverEvent::TextDelta(delta) => text.push_str(&delta),
+                    DriverEvent::TurnFinished { success, summary } => {
+                        assert!(success, "turn failed: {summary:?}");
+                        finished = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_request, "expected model to call raku/subagent for @alpha");
+        assert!(saw_subagent_activity, "expected subagent RichActivity");
+        assert!(finished, "timed out waiting for TurnFinished");
+        assert!(
+            text.to_ascii_lowercase().contains("kumquat-77"),
+            "expected final reply to include subagent answer, got: {text}"
+        );
         drop(driver);
         let _ = std::fs::remove_dir_all(&cwd);
     }

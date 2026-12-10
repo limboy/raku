@@ -2,6 +2,7 @@
 
 mod activity;
 mod agy;
+mod agy_mcp;
 mod claude;
 mod codex;
 mod compaction;

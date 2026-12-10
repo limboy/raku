@@ -1,6 +1,6 @@
 # Subagents
 
-**Status: phases 1–3 implemented** — Pi, Claude Code and Codex tasks
+**Status: phases 1–3 implemented** — Pi, Claude Code, Codex, and Antigravity tasks
 delegate in the foreground or background, resume subagents, and launch them
 with `/agent`; reports reach the task as notices. Sections marked *Unverified* must be probed
 against the real CLIs before the code that depends on them is written.
@@ -17,9 +17,10 @@ OpenCode where Raku's architecture differs; see
 
 ## Scope
 
-- **Every provider gets Raku's `subagent` tool**, carried in-band: Pi through
-  a bundled extension, Claude Code through an in-process MCP server, Codex as
-  a dynamic tool. See [Phase 3 bridge](#phase-3-bridge).
+- **Every provider gets Raku's `subagent` tool**: Pi through a bundled
+  extension, Claude Code through an in-process MCP server, Codex as a dynamic
+  tool, and Antigravity through a per-runtime loopback HTTP MCP server. See
+  [Phase 3 bridge](#phase-3-bridge).
 - **Claude Code and Codex keep their native subagents too.** They surface as
   `BackgroundWorkKind::Subagent` through
   [driver/claude.rs](../crates/raku-core/src/driver/claude.rs) and
@@ -425,12 +426,43 @@ Two things to handle:
   polls it with its built-in `wait`, writing a line each time. The tool
   description asks it to wait quietly.
 
+### Antigravity: a loopback HTTP MCP server
+
+`agy acp` (verified on v1.5.27) advertises `mcpCapabilities.http: true` and
+connects to HTTP MCP servers passed in `mcpServers` on `session/new`,
+`session/resume`, and `session/load`:
+
+1. Each delegating `AgyDriver` binds a per-runtime streamable-HTTP endpoint on
+   `127.0.0.1:0` ([driver/agy_mcp.rs](../crates/raku-core/src/driver/agy_mcp.rs))
+   guarded by a random bearer token handed only to that `agy` process.
+2. `agy` writes MCP tool schemas to disk and loads them lazily, so without a
+   system-prompt hint `@name` does not reach the tool. Delegating sessions
+   append the `raku`/`subagent` MCP call signature and available agents via
+   `_meta.antigravity.systemPrompt.append`, letting the model invoke
+   `call_mcp_tool` directly without a schema-read round-trip.
+3. Because MCP `tools/call` carries no ACP `toolCallId`, the driver records
+   each `call_mcp_tool` (`ServerName: "raku"`, `ToolName: "subagent"`)
+   announced over ACP and matches the HTTP call by arguments so the child links
+   to its transcript row. Permission requests for `raku`/`subagent` are
+   auto-approved in supervised modes (just like Claude Code's
+   `--allowedTools mcp__raku__subagent`); each child still enforces its own
+   access mode.
+4. **3-minute MCP deadline.** Measured against `agy` v1.5.27: `call_mcp_tool`
+   enforces a hard 3m0s total timeout (`context deadline exceeded`) that
+   ignores `timeout` / `_meta` on ACP `mcpServers` entries and ignores SSE
+   `notifications/progress`. Raku therefore promotes a still-blocking
+   Antigravity foreground subagent to the background at 165 s, returning
+   `state="running"` before the cutoff so the child finishes and delivers its
+   report as a follow-up message.
+5. `agy` executes multiple `call_mcp_tool` calls in one turn sequentially even
+   with `readOnlyHint: true`; background calls still run concurrently.
+
 ### Shared
 
-- Both answer with the same `<subagent …>` result text, and both report every
-  `state` but `running` and `completed` as a failed call.
-- Foreground stays the default on all providers; no call is forced into the
-  background.
+- Every bridge answers with the same `<subagent …>` result text, and reports
+  every `state` but `running` and `completed` as a failed call.
+- Foreground stays the default on all providers (Antigravity promotes calls
+  still running at 165 s to the background before its 3-minute MCP limit).
 - A subagent never gets the tool (depth 1), and neither does a side chat or a
   read-only launch.
 - Every provider learns its agents when its runtime starts. Saving an agent

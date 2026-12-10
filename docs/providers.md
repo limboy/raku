@@ -571,7 +571,9 @@ silently ignored.
 
 **Read-only & child sessions** — Read-only launches (`side_chat`, read-only subagents, read-only group members, routines) run `agy acp --sandbox` in `"default"` mode (`plan_mode` disabled) and auto-decline every `session/request_permission` request without prompting. Read & write subagents and group members run under their resolved access mode (`FullAccess` auto-approves; supervised modes route `DriverEvent::Permission` to the parent task or group approval card) and suppress provider auto-titles.
 
-**Current limits** — `text_generation` (every `agy -p` turn creates a persisted conversation in `~/.gemini/antigravity-cli/conversations/`), `conversation.rollback` / `fork`, `compaction`, `steer`, delegating from an Antigravity task via Raku's `subagent` tool, and external session import (`session/list` stamps all sessions with the ACP process's cwd) are currently disabled for Antigravity.
+**Subagent delegation** — Delegating sessions bind a per-runtime loopback HTTP MCP server ([driver/agy_mcp.rs](../crates/raku-core/src/driver/agy_mcp.rs)) passed in `mcpServers` on `session/new`, `session/resume`, and `session/load`, append the `raku`/`subagent` tool signature and agents to `_meta.antigravity.systemPrompt.append`, auto-approve `raku`/`subagent` permission prompts in supervised modes, normalize those `call_mcp_tool` activities as Raku subagent rows, and auto-promote foreground calls still running at 165 s to the background before `agy`'s hard 3-minute MCP deadline.
+
+**Current limits** — `text_generation` (every `agy -p` turn creates a persisted conversation in `~/.gemini/antigravity-cli/conversations/`), `conversation.rollback` / `fork`, `compaction`, `steer`, and external session import (`session/list` stamps all sessions with the ACP process's cwd) are currently disabled for Antigravity.
 
 ---
 
