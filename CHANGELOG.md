@@ -16,6 +16,15 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.11] - 2026-12-10
+
+- Let Antigravity sessions delegate to Raku subagents in the foreground or background
+- Show estimated Pi session cost in the usage panel
+- Send attached images with prompts and steers when the Pi model supports image input
+- Show pending Pi steers above the composer and return them to the queue if the turn ends before delivery
+- Show Pi extension notices in the transcript and status messages above the composer
+- Let you add focus instructions when choosing `/compact` for Pi or Claude Code
+
 ## [3.2.10] - 2026-12-07
 
 - Retire the built-in explore subagent
