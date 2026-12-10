@@ -46,11 +46,13 @@ pub(crate) fn features(binary: &Path) -> Features {
     }
     let mut command = crate::command_env::command(binary);
     command.arg("--help").current_dir(std::env::temp_dir());
-    let features = crate::git_commit::run_capture(&mut command, Duration::from_secs(5))
+    let Some(features) = crate::git_commit::run_capture(&mut command, Duration::from_secs(5))
         .ok()
         .filter(|output| output.status.success())
         .map(|output| Features::from_help(&String::from_utf8_lossy(&output.stdout)))
-        .unwrap_or_default();
+    else {
+        return Features::default();
+    };
     cache.lock().insert(key, features);
     features
 }
@@ -115,5 +117,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_help_probe_is_not_cached() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory =
+            std::env::temp_dir().join(format!("raku-claude-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let binary = directory.join("claude");
+        let marker = directory.join("failed-once");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\nif [ ! -f '{}' ]; then\n  touch '{}'\n  exit 1\nfi\nprintf '%s\\n' '--safe-mode --forward-subagent-text'\n",
+                marker.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let first = features(&binary);
+        assert!(!first.safe_mode && !first.forward_subagent_text);
+        let second = features(&binary);
+        assert!(second.safe_mode && second.forward_subagent_text);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

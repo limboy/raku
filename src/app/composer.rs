@@ -544,6 +544,7 @@ impl Raku {
                         )
                         .children(question.optional.then(|| {
                             div()
+                                .text_size(sp(SMALL_UI_FONT_SIZE))
                                 .text_color(theme.text_tertiary)
                                 .child(tr!("user_input.optional"))
                         }))
@@ -566,7 +567,9 @@ impl Raku {
                         cx,
                     );
                     div()
-                        .id("user-input-external-url")
+                        .id(SharedString::from(format!(
+                            "user-input-{request_id}-{question_index}-external-url"
+                        )))
                         .track_focus(&focus)
                         .tab_index(0)
                         .tab_stop(true)

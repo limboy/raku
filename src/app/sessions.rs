@@ -1665,9 +1665,9 @@ impl Raku {
         else {
             return;
         };
-        let Some((question_id, multi_select)) = pending
+        let Some((question_id, multi_select, optional)) = pending
             .current_question()
-            .map(|question| (question.id.clone(), question.multi_select))
+            .map(|question| (question.id.clone(), question.multi_select, question.optional))
         else {
             return;
         };
@@ -1678,6 +1678,8 @@ impl Raku {
             } else {
                 selected.push(label);
             }
+        } else if optional && selected.len() == 1 && selected[0] == label {
+            selected.clear();
         } else {
             selected.clear();
             selected.push(label);

@@ -3218,6 +3218,10 @@ pub struct UserInputQuestion {
     /// to edit existing text (Pi's extension `editor` dialog).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill: Option<String>,
+    /// Option labels pre-selected when the question opens (MCP schema defaults
+    /// and retried enum/boolean/multi-select answers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefilled_selections: Vec<String>,
     /// A user-opened browser step for an MCP URL elicitation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_url: Option<String>,

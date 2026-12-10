@@ -329,6 +329,13 @@ impl Raku {
                 if let Some(session) = self.state.session_mut(session_id) {
                     session.context_usage = None;
                     session.context_usage_pending = true;
+                    if session.status == SessionStatus::Waiting {
+                        session.status = if session.active_turn_id().is_some() {
+                            SessionStatus::Working
+                        } else {
+                            SessionStatus::Idle
+                        };
+                    }
                     for turn in &mut session.turns {
                         turn.provider_resume_at = None;
                     }

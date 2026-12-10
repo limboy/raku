@@ -1004,17 +1004,48 @@ impl PendingUserInput {
         delivery: UserInputDelivery,
     ) -> Self {
         // A question that asks the user to edit text starts with that text
-        // as its answer.
-        let custom_answers = questions
-            .iter()
-            .filter_map(|question| Some((question.id.clone(), question.prefill.clone()?)))
-            .collect();
+        // as its answer; fixed-option questions seed selections instead so the
+        // UI highlights the pre-selected choice(s) and never hides a default
+        // inside an invisible text field.
+        let mut selections = HashMap::new();
+        let mut custom_answers = HashMap::new();
+        for question in &questions {
+            if !question.prefilled_selections.is_empty() {
+                let valid = question
+                    .prefilled_selections
+                    .iter()
+                    .filter(|label| {
+                        question
+                            .options
+                            .iter()
+                            .any(|option| &option.label == *label)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !valid.is_empty() {
+                    let chosen = if question.multi_select {
+                        valid
+                    } else {
+                        vec![valid[0].clone()]
+                    };
+                    selections.insert(question.id.clone(), chosen);
+                }
+            } else if let Some(prefill) = question.prefill.as_ref() {
+                if question.fixed_options && !question.options.is_empty() {
+                    if question.options.iter().any(|option| &option.label == prefill) {
+                        selections.insert(question.id.clone(), vec![prefill.clone()]);
+                    }
+                } else {
+                    custom_answers.insert(question.id.clone(), prefill.clone());
+                }
+            }
+        }
         Self {
             request_id,
             questions,
             delivery,
             question_index: 0,
-            selections: HashMap::new(),
+            selections,
             custom_answers,
         }
     }

@@ -42,6 +42,7 @@ fn user_input_optional_mcp_fields_can_be_skipped_without_relaxing_other_question
         fixed_options: false,
         placeholder: None,
         prefill: None,
+        prefilled_selections: Vec::new(),
         external_url: None,
         optional: true,
     };
@@ -55,6 +56,68 @@ fn user_input_optional_mcp_fields_can_be_skipped_without_relaxing_other_question
     question.optional = false;
     let pending = PendingUserInput::new("form".into(), vec![question], UserInputDelivery::Request);
     assert!(!pending.can_advance());
+}
+
+#[test]
+fn prefilled_selections_seed_fixed_options_instead_of_custom_answers() {
+    let questions = vec![
+        UserInputQuestion {
+            id: "enabled".into(),
+            header: "MCP".into(),
+            question: "Enable?".into(),
+            options: vec![
+                UserInputOption {
+                    label: "true".into(),
+                    description: None,
+                },
+                UserInputOption {
+                    label: "false".into(),
+                    description: None,
+                },
+            ],
+            multi_select: false,
+            fixed_options: true,
+            placeholder: None,
+            prefill: None,
+            prefilled_selections: vec!["true".into()],
+            external_url: None,
+            optional: true,
+        },
+        UserInputQuestion {
+            id: "tags".into(),
+            header: "MCP".into(),
+            question: "Tags".into(),
+            options: vec![
+                UserInputOption {
+                    label: "a".into(),
+                    description: None,
+                },
+                UserInputOption {
+                    label: "b".into(),
+                    description: None,
+                },
+            ],
+            multi_select: true,
+            fixed_options: true,
+            placeholder: None,
+            prefill: None,
+            prefilled_selections: vec!["a".into(), "b".into()],
+            external_url: None,
+            optional: false,
+        },
+    ];
+    let pending = PendingUserInput::new(
+        "form".into(),
+        questions,
+        UserInputDelivery::CancellableRequest,
+    );
+    assert!(pending.custom_answers.is_empty());
+    assert_eq!(pending.selections["enabled"], vec!["true"]);
+    assert_eq!(pending.selections["tags"], vec!["a", "b"]);
+    assert!(pending.can_advance());
+    let answers = pending.answers();
+    assert_eq!(answers[0].answers, vec!["true"]);
+    assert_eq!(answers[1].answers, vec!["a", "b"]);
 }
 
 #[test]
@@ -72,6 +135,7 @@ fn structured_user_input_preserves_question_order_and_custom_answer_precedence()
             fixed_options: false,
             placeholder: None,
             prefill: None,
+            prefilled_selections: Vec::new(),
             external_url: None,
             optional: false,
         },
@@ -84,6 +148,7 @@ fn structured_user_input_preserves_question_order_and_custom_answer_precedence()
             fixed_options: false,
             placeholder: None,
             prefill: None,
+            prefilled_selections: Vec::new(),
             external_url: None,
             optional: false,
         },
@@ -129,6 +194,7 @@ fn a_free_text_question_seeds_its_answer_field() {
             fixed_options: false,
             placeholder: placeholder.map(Into::into),
             prefill: prefill.map(Into::into),
+            prefilled_selections: Vec::new(),
             external_url: None,
             optional: false,
         };

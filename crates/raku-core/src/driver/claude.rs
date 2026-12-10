@@ -318,7 +318,7 @@ pub struct ClaudeDriver {
     /// JSON-RPC id of the `tools/call` it carried.
     subagent_calls: Arc<Mutex<HashMap<String, Value>>>,
     permission: Arc<Mutex<ClaudePermissionState>>,
-    reasoning_effort: Mutex<Option<String>>,
+    reasoning_effort: Arc<Mutex<Option<String>>>,
     supports_flag_settings: Arc<AtomicBool>,
     pending_permissions: Arc<Mutex<HashMap<String, Value>>>,
     /// Numbers `get_context_usage` requests; the id carries the detail
@@ -933,6 +933,10 @@ impl ClaudeDriver {
         let pending_permissions = Arc::new(Mutex::new(HashMap::new()));
         let supports_flag_settings = Arc::new(AtomicBool::new(false));
         let reported_result_error = Arc::new(AtomicBool::new(false));
+        let shared_reasoning_effort = Arc::new(Mutex::new(reasoning_effort.clone()));
+        let applied_effort = Arc::new(Mutex::new(reasoning_effort));
+        let pending_effort_requests =
+            Arc::new(Mutex::new(HashMap::<String, (Option<String>, Option<String>)>::new()));
         // Both requests are queued ahead of every prompt. The empty settings
         // overlay probes the actual control handler without changing settings;
         // an older CLI's error leaves live effort updates disabled.
@@ -959,6 +963,9 @@ impl ClaudeDriver {
         let reader_flag_settings = supports_flag_settings.clone();
         let reader_permission = permission.clone();
         let reader_result_error = reported_result_error.clone();
+        let reader_reasoning_effort = shared_reasoning_effort.clone();
+        let reader_applied_effort = applied_effort.clone();
+        let reader_pending_effort_requests = pending_effort_requests.clone();
         let reader_subagent_agents = if delegates {
             subagent.agents.clone()
         } else {
@@ -977,6 +984,9 @@ impl ClaudeDriver {
                     supports_flag_settings: reader_flag_settings,
                     permission: reader_permission,
                     reported_result_error: reader_result_error,
+                    reasoning_effort: reader_reasoning_effort,
+                    applied_effort: reader_applied_effort,
+                    pending_effort_requests: reader_pending_effort_requests,
                     manual_compaction: reader_compaction,
                     compaction_cancelled: reader_compaction_cancelled,
                     task_list: ClaudeTaskList {
@@ -1010,7 +1020,8 @@ impl ClaudeDriver {
         let writer_pending_task_stops = pending_task_stops;
         let writer_title_refresh = super::title_refresh::NativeTitleRefresh::default();
         let title_session_id = session_id;
-        let initial_reasoning_effort = reasoning_effort.clone();
+        let writer_applied_effort = applied_effort;
+        let writer_pending_effort_requests = pending_effort_requests;
         let writer_permission = permission.clone();
         let writer_result_error = reported_result_error.clone();
         let writer_pending_user_inputs = pending_user_inputs.clone();
@@ -1020,7 +1031,6 @@ impl ClaudeDriver {
                 let mut stdin = stdin;
                 let mut next_request_id = 0_u64;
                 let mut current_model = launch_model;
-                let mut current_effort = initial_reasoning_effort;
                 let mut title_pending = request_title;
                 while let Ok(message) = command_rx.recv() {
                     let written = match message {
@@ -1249,13 +1259,23 @@ impl ClaudeDriver {
                                     "request": {"subtype": "set_model", "model": current_model}
                                 }));
                             }
-                            if options.reasoning_effort != current_effort {
-                                current_effort = options.reasoning_effort;
+                            let mut applied = writer_applied_effort.lock();
+                            if options.reasoning_effort != *applied {
+                                let previous = applied.clone();
+                                let requested = options.reasoning_effort.clone();
+                                *applied = requested.clone();
+                                drop(applied);
                                 next_request_id += 1;
+                                let request_id = format!("{EFFORT_REQUEST_PREFIX}{next_request_id}");
+                                writer_pending_effort_requests
+                                    .lock()
+                                    .insert(request_id.clone(), (previous, requested.clone()));
                                 requests.push(flag_settings_request(
-                                    &format!("{EFFORT_REQUEST_PREFIX}{next_request_id}"),
-                                    effort_settings(current_effort.as_deref()),
+                                    &request_id,
+                                    effort_settings(requested.as_deref()),
                                 ));
+                            } else {
+                                drop(applied);
                             }
                             if requests.is_empty() {
                                 continue;
@@ -1340,7 +1360,7 @@ impl ClaudeDriver {
             pending_plans,
             subagent_calls,
             permission,
-            reasoning_effort: Mutex::new(reasoning_effort),
+            reasoning_effort: shared_reasoning_effort,
             supports_flag_settings,
             pending_permissions,
             next_context_request: Default::default(),
@@ -1496,6 +1516,9 @@ struct ClaudeStreamState {
     reported_result_error: Arc<AtomicBool>,
     permission: Arc<Mutex<ClaudePermissionState>>,
     supports_flag_settings: Arc<AtomicBool>,
+    reasoning_effort: Arc<Mutex<Option<String>>>,
+    applied_effort: Arc<Mutex<Option<String>>>,
+    pending_effort_requests: Arc<Mutex<HashMap<String, (Option<String>, Option<String>)>>>,
     pending_permissions: Arc<Mutex<HashMap<String, Value>>>,
     initialization: Option<Value>,
     capabilities: HashSet<String>,
@@ -1521,6 +1544,7 @@ struct ClaudeStreamState {
     tools: HashMap<String, (ActivityKind, String, String, Option<String>)>,
     background_task_kinds: HashMap<String, BackgroundWorkKind>,
     task_runs: HashMap<String, String>,
+    retired_task_runs: HashSet<(String, String)>,
     subagent_message_ids: HashSet<String>,
     /// Detached, non-ambient tasks currently running in the CLI. Replaced
     /// wholesale by each `background_tasks_changed` level signal and kept
@@ -2013,21 +2037,44 @@ fn claude_task_item(
     Some(item)
 }
 
-/// Run ids sort in run order while a task id survives resumes. A late settle
-/// from the old run must never stop or overwrite the resumed task.
-fn accept_task_run(value: &Value, state: &mut ClaudeStreamState) -> bool {
+/// Track active run ids per task so a late settle or snapshot from an earlier
+/// run cannot stop or overwrite a resumed task. Numeric run ids compare
+/// numerically (so `"10" > "9"`); opaque/UUID run ids advance on `task_started`
+/// while retiring prior runs.
+fn accept_task_run(value: &Value, is_task_start: bool, state: &mut ClaudeStreamState) -> bool {
     let Some((task_id, run_id)) =
         claude_task_id(value).zip(value.get("run_id").and_then(Value::as_str))
     else {
         return true;
     };
-    if let Some(current) = state.task_runs.get(task_id) {
-        if run_id < current.as_str() {
-            return false;
-        }
+    if let Some(current) = state.task_runs.get(task_id).cloned() {
         if run_id == current {
             return true;
         }
+        if state
+            .retired_task_runs
+            .contains(&(task_id.to_owned(), run_id.to_owned()))
+        {
+            return false;
+        }
+        let numeric_order = run_id
+            .parse::<u128>()
+            .ok()
+            .zip(current.parse::<u128>().ok())
+            .map(|(candidate, active)| candidate.cmp(&active));
+        match numeric_order {
+            Some(std::cmp::Ordering::Less) => return false,
+            Some(std::cmp::Ordering::Equal) => return true,
+            Some(std::cmp::Ordering::Greater) => {}
+            None if !is_task_start => return false,
+            None => {}
+        }
+        if state.retired_task_runs.len() > 2048 {
+            state.retired_task_runs.clear();
+        }
+        state
+            .retired_task_runs
+            .insert((task_id.to_owned(), current));
         state.streamed_task_output.remove(task_id);
         if let Some(stop) = state.task_output_tails.0.remove(task_id) {
             stop.store(true, Ordering::Release);
@@ -2168,7 +2215,7 @@ fn handle_claude_system(
             .unwrap_or_default();
         let mut stale_live = HashSet::new();
         tasks.retain(|task| {
-            if accept_task_run(task, state) {
+            if accept_task_run(task, false, state) {
                 return true;
             }
             if let Some(id) = claude_task_id(task).filter(|id| state.live_tasks.contains(*id)) {
@@ -2290,7 +2337,7 @@ fn handle_claude_system(
     }
     if let Some(subtype @ ("task_started" | "task_progress" | "task_updated" | "task_notification")) =
         subtype
-        && accept_task_run(value, state)
+        && accept_task_run(value, subtype == "task_started", state)
         && let Some(item) = claude_task_item(subtype, value, state)
     {
         let task_id = item.key.provider_id.clone();
@@ -2443,32 +2490,6 @@ fn forward_subagent_transcript(
             state.subagent_message_ids.clear();
         }
     }
-    if !state.background_task_kinds.contains_key(&task_id) {
-        let title = value
-            .get("task_description")
-            .and_then(Value::as_str)
-            .filter(|title| !title.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| tr!("background.subagent"));
-        let mut item = BackgroundWorkItem::new(
-            BackgroundWorkKind::Subagent,
-            task_id.clone(),
-            title,
-            BackgroundWorkStatus::Running,
-        );
-        item.role = value
-            .get("subagent_type")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        item.control_id = Some(task_id.clone());
-        item.can_stop = true;
-        state
-            .background_task_kinds
-            .insert(task_id.clone(), BackgroundWorkKind::Subagent);
-        let _ = events.send(DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(
-            item,
-        )));
-    }
     let mut delta = String::new();
     for block in content {
         match block.get("type").and_then(Value::as_str) {
@@ -2513,6 +2534,32 @@ fn forward_subagent_transcript(
     }
     if delta.is_empty() {
         return;
+    }
+    if !state.background_task_kinds.contains_key(&task_id) {
+        let title = value
+            .get("task_description")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr!("background.subagent"));
+        let mut item = BackgroundWorkItem::new(
+            BackgroundWorkKind::Subagent,
+            task_id.clone(),
+            title,
+            BackgroundWorkStatus::Running,
+        );
+        item.role = value
+            .get("subagent_type")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        item.control_id = Some(task_id.clone());
+        item.can_stop = true;
+        state
+            .background_task_kinds
+            .insert(task_id.clone(), BackgroundWorkKind::Subagent);
+        let _ = events.send(DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(
+            item,
+        )));
     }
     let kind = state
         .background_task_kinds
@@ -2724,23 +2771,23 @@ fn handle_message(
             if value.get("subtype").and_then(Value::as_str) == Some("init")
                 && let Some(commands) = value.get("slash_commands").and_then(Value::as_array)
             {
-                let commands = commands
+                let mut merged = state.commands.clone();
+                for name in commands
                     .iter()
                     .filter_map(Value::as_str)
-                    .map(|name| {
-                        state
-                            .commands
-                            .iter()
-                            .find(|command| command.name == name)
-                            .cloned()
-                            .unwrap_or_else(|| crate::model::ReportedCommand {
-                                name: name.to_owned(),
-                                ..Default::default()
-                            })
-                    })
-                    .collect::<Vec<_>>();
-                if !commands.is_empty() {
-                    let _ = events.send(DriverEvent::AvailableCommands(commands));
+                    .map(|name| name.trim().trim_start_matches('/'))
+                    .filter(|name| !name.is_empty())
+                {
+                    if !merged.iter().any(|command| command.name == name) {
+                        merged.push(crate::model::ReportedCommand {
+                            name: name.to_owned(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                if !merged.is_empty() {
+                    state.commands = merged.clone();
+                    let _ = events.send(DriverEvent::AvailableCommands(merged));
                 }
             }
             let current_session = state.current_session_id.clone();
@@ -2810,7 +2857,18 @@ fn handle_message(
                 state
                     .supports_flag_settings
                     .store(success, Ordering::Release);
+                let pending_effort = state.pending_effort_requests.lock().remove(request_id);
                 if !success && request_id != FLAG_SETTINGS_PROBE_ID {
+                    if let Some((previous, requested)) = pending_effort {
+                        let mut desired = state.reasoning_effort.lock();
+                        if *desired == requested {
+                            *desired = previous.clone();
+                        }
+                        let mut applied = state.applied_effort.lock();
+                        if *applied == requested {
+                            *applied = previous;
+                        }
+                    }
                     let error = value
                         .pointer("/response/error")
                         .and_then(Value::as_str)
@@ -3068,7 +3126,6 @@ fn handle_message(
             // A subagent's tool results echo on the main channel too; its
             // transcript lives in the task's output pane, not here.
             if is_subagent_message(value) {
-                forward_subagent_transcript(value, events, state);
                 return;
             }
             // `--replay-user-messages` echoes Raku's own prompts back; they are
@@ -3374,6 +3431,7 @@ fn request_user_input(
                 fixed_options: false,
                 placeholder: None,
                 prefill: None,
+                prefilled_selections: Vec::new(),
                 external_url: None,
                 optional: false,
             })
@@ -3407,6 +3465,7 @@ fn request_permission(
     let request = value.get("request").unwrap_or(&Value::Null);
     let needs_human = [
         "requires_user_interaction",
+        "requiresUserInteraction",
         "auto_mode_unchecked",
         "autoModeUnchecked",
         "default_to_no",
@@ -3414,7 +3473,10 @@ fn request_permission(
     ]
     .iter()
     .any(|key| request.get(key).and_then(Value::as_bool) == Some(true))
-        || request.get("matched_ask_rule").is_some();
+        || request
+            .get("matched_ask_rule")
+            .or_else(|| request.get("matchedAskRule"))
+            .is_some_and(|rule| !rule.is_null() && rule.as_bool() != Some(false));
     match policy {
         PermissionPolicy::AutoApprove if !needs_human => {
             let _ = commands.send(CommandMessage::Respond {
@@ -3462,8 +3524,9 @@ fn request_permission(
             allow: false,
         },
     ];
+    let updated_input = request.get("input").cloned().unwrap_or_else(|| json!({}));
     let mut responses = json!({
-        "allow": {"behavior": "allow", "updatedInput": request.get("input").cloned().unwrap_or(json!({}))},
+        "allow": {"behavior": "allow", "updatedInput": updated_input},
         "deny": {"behavior": "deny", "message": "The user denied this tool call."}
     });
     let suppressed = request
@@ -3503,7 +3566,11 @@ fn request_permission(
                 allow: true,
             },
         );
-        responses["allow_session"] = json!({"behavior": "allow", "updatedPermissions": session});
+        responses["allow_session"] = json!({
+            "behavior": "allow",
+            "updatedInput": updated_input,
+            "updatedPermissions": session
+        });
         if suggestions.iter().any(|suggestion| {
             matches!(
                 suggestion.get("destination").and_then(Value::as_str),
@@ -3518,8 +3585,11 @@ fn request_permission(
                     allow: true,
                 },
             );
-            responses["always_allow"] =
-                json!({"behavior": "allow", "updatedPermissions": suggestions});
+            responses["always_allow"] = json!({
+                "behavior": "allow",
+                "updatedInput": updated_input,
+                "updatedPermissions": suggestions
+            });
         }
     }
     if request

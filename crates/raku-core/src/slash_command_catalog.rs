@@ -150,17 +150,27 @@ pub(crate) fn parse_claude_commands(value: &Value) -> Vec<SlashCommand> {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
+    let has_scope_metadata = entries
+        .iter()
+        .any(|entry| entry.get("builtin").is_some() || entry.get("aliases").is_some())
+        || value
+            .pointer("/response/response/claude_code_version")
+            .or_else(|| value.get("claude_code_version"))
+            .is_some()
+        || value.get("subtype").and_then(Value::as_str) == Some("commands_changed");
     let commands = entries
         .iter()
         .filter_map(|entry| {
+            let scope = match entry.get("builtin").and_then(Value::as_bool) {
+                Some(true) => CommandScope::Builtin,
+                Some(false) => CommandScope::Skill,
+                None if has_scope_metadata => CommandScope::Skill,
+                None => CommandScope::Builtin,
+            };
             command(
                 entry.get("name")?.as_str()?,
                 entry.get("description").and_then(Value::as_str),
-                if entry.get("builtin").and_then(Value::as_bool) == Some(true) {
-                    CommandScope::Builtin
-                } else {
-                    CommandScope::Skill
-                },
+                scope,
                 entry.get("argumentHint").and_then(Value::as_str),
                 None,
             )
@@ -189,12 +199,17 @@ pub(crate) fn parse_claude_commands(value: &Value) -> Vec<SlashCommand> {
         .map(|command| command.name.clone())
         .collect::<std::collections::HashSet<_>>();
     for entry in entries {
-        let Some(original) = entry.get("name").and_then(Value::as_str).and_then(|name| {
-            commands
-                .iter()
-                .find(|command| command.name == name)
-                .cloned()
-        }) else {
+        let Some(original) = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| name.trim().trim_start_matches('/'))
+            .and_then(|name| {
+                commands
+                    .iter()
+                    .find(|command| command.name == name)
+                    .cloned()
+            })
+        else {
             continue;
         };
         for alias in entry
@@ -504,6 +519,23 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn legacy_commands_stay_builtin_and_leading_slash_aliases_expand() {
+        let legacy = parse_claude_commands(&json!({"commands": [
+            {"name": "compact", "description": "Compact context"}
+        ]}));
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].scope, CommandScope::Builtin);
+
+        let slashed = parse_claude_commands(&json!({"commands": [
+            {"name": "/usage", "description": "Account usage", "builtin": true, "aliases": ["/cost"]}
+        ]}));
+        assert_eq!(slashed.len(), 2);
+        assert_eq!(slashed[0].name, "usage");
+        assert_eq!(slashed[1].name, "cost");
+        assert_eq!(slashed[1].scope, CommandScope::Builtin);
     }
 
     #[test]

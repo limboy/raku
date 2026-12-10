@@ -2681,6 +2681,7 @@ fn codex_user_input_questions(params: &Value) -> Vec<UserInputQuestion> {
                 fixed_options: false,
                 placeholder: None,
                 prefill: None,
+                prefilled_selections: Vec::new(),
                 external_url: None,
                 optional: false,
             })
@@ -2728,6 +2729,7 @@ fn codex_async_user_input(item: &Value) -> Option<DriverEvent> {
                 fixed_options: false,
                 placeholder: None,
                 prefill: None,
+                prefilled_selections: Vec::new(),
                 external_url: None,
                 optional: false,
             })

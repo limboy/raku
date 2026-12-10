@@ -20,7 +20,7 @@ fn disconnected_driver() -> (ClaudeDriver, crossbeam_channel::Receiver<CommandMe
         ClaudeDriver {
             commands,
             permission: Default::default(),
-            reasoning_effort: Mutex::new(Some("high".into())),
+            reasoning_effort: Arc::new(Mutex::new(Some("high".into()))),
             supports_flag_settings: Default::default(),
             pending_permissions: Default::default(),
             pending_user_inputs: Default::default(),
@@ -547,4 +547,226 @@ fn live_options_reach_the_same_process_before_its_next_prompt() {
             .any(|line| line == "--forward-subagent-text")
     );
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn null_matched_ask_rule_auto_approves_and_permission_replies_keep_updated_input() {
+    let (events, received) = test_event_channel();
+    let (commands, requests) = unbounded();
+    let state = ClaudeStreamState::default();
+    request_permission(
+        &json!({
+            "request_id": "auto-ok",
+            "request": {
+                "tool_name": "Bash",
+                "input": {"command": "ls"},
+                "matched_ask_rule": null
+            }
+        }),
+        &events,
+        &commands,
+        PermissionPolicy::AutoApprove,
+        &state,
+    );
+    assert!(received.is_empty());
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(CommandMessage::Respond { ref request_id, ref option_id })
+            if request_id == "auto-ok" && option_id == "allow"
+    ));
+
+    for hint in [
+        json!({"matchedAskRule": "Bash(rm *)"}),
+        json!({"requiresUserInteraction": true}),
+    ] {
+        let mut request = json!({
+            "tool_name": "Bash",
+            "input": {"command": "rm foo"},
+            "permission_suggestions": [{"type": "addRules", "destination": "localSettings"}]
+        });
+        for (k, v) in hint.as_object().unwrap() {
+            request[k] = v.clone();
+        }
+        request_permission(
+            &json!({"request_id": "escalated", "request": request}),
+            &events,
+            &commands,
+            PermissionPolicy::AutoApprove,
+            &state,
+        );
+        assert!(matches!(
+            received.recv().unwrap(),
+            DriverEvent::Permission { .. }
+        ));
+        let pending = state.pending_permissions.lock();
+        assert_eq!(
+            pending["escalated"]["allow_session"]["updatedInput"],
+            json!({"command": "rm foo"})
+        );
+        assert_eq!(
+            pending["escalated"]["always_allow"]["updatedInput"],
+            json!({"command": "rm foo"})
+        );
+    }
+}
+
+#[test]
+fn failed_effort_change_rolls_back_driver_state_so_retry_restarts() {
+    let (driver, commands) = disconnected_driver();
+    driver.supports_flag_settings.store(true, Ordering::Release);
+    assert!(driver.apply_options(options(Some("ultracode"))));
+    assert!(matches!(commands.try_recv(), Ok(CommandMessage::Options(_))));
+    assert_eq!(driver.reasoning_effort.lock().as_deref(), Some("ultracode"));
+
+    let (events, received) = test_event_channel();
+    let mut state = ClaudeStreamState {
+        supports_flag_settings: driver.supports_flag_settings.clone(),
+        reasoning_effort: driver.reasoning_effort.clone(),
+        applied_effort: Arc::new(Mutex::new(Some("ultracode".into()))),
+        pending_effort_requests: Arc::new(Mutex::new(HashMap::from([(
+            "raku-effort-1".into(),
+            (Some("high".into()), Some("ultracode".into())),
+        )]))),
+        ..ClaudeStreamState::default()
+    };
+    handle_message(
+        &json!({
+            "type": "control_response",
+            "response": {"subtype": "error", "request_id": "raku-effort-1", "error": "unsupported"}
+        }),
+        "s",
+        &events,
+        &driver.commands,
+        &Mutex::new(false),
+        PermissionPolicy::Ask,
+        &mut state,
+    );
+    assert!(matches!(received.recv().unwrap(), DriverEvent::Error(_)));
+    assert_eq!(driver.reasoning_effort.lock().as_deref(), Some("high"));
+    assert_eq!(state.applied_effort.lock().as_deref(), Some("high"));
+    // Requesting the failed effort again must trigger a restart rather than no-oping.
+    assert!(!driver.apply_options(options(Some("ultracode"))));
+    // Keeping the still-active effort does not require a restart.
+    assert!(driver.apply_options(options(Some("high"))));
+}
+
+#[test]
+fn subagent_user_messages_and_empty_envelopes_do_not_leak_or_upsert_tasks() {
+    let (events, received) = test_event_channel();
+    let (commands, _) = unbounded();
+    let mut state = ClaudeStreamState::default();
+    let turn = Mutex::new(true);
+    for message in [
+        json!({
+            "type": "user",
+            "uuid": "sub-prompt",
+            "agent_id": "agent-1",
+            "message": {"content": [{"type": "text", "text": "Subagent prompt should not leak"}]}
+        }),
+        json!({
+            "type": "user",
+            "uuid": "sub-tool-res",
+            "agent_id": "agent-1",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}
+        }),
+        json!({
+            "type": "assistant",
+            "uuid": "sub-empty",
+            "agent_id": "agent-1",
+            "message": {"content": []}
+        }),
+    ] {
+        handle_message(
+            &message,
+            "s",
+            &events,
+            &commands,
+            &turn,
+            PermissionPolicy::Ask,
+            &mut state,
+        );
+    }
+    assert!(received.is_empty());
+    assert!(!state.background_task_kinds.contains_key("agent-1"));
+}
+
+#[test]
+fn task_run_ids_compare_numerically_and_advance_opaque_uuids_on_task_started() {
+    let (events, received) = test_event_channel();
+    let (commands, _) = unbounded();
+    let mut state = ClaudeStreamState::default();
+    let turn = Mutex::new(false);
+    // Numeric unpadded ids: "10" must beat "9".
+    for message in [
+        json!({"type":"system","subtype":"task_started","task_id":"num","run_id":"9","task_type":"local_agent","is_backgrounded":true}),
+        json!({"type":"system","subtype":"task_started","task_id":"num","run_id":"10","task_type":"local_agent","is_backgrounded":true}),
+        json!({"type":"system","subtype":"task_notification","task_id":"num","run_id":"9","status":"stopped"}),
+    ] {
+        handle_message(&message, "s", &events, &commands, &turn, PermissionPolicy::Ask, &mut state);
+    }
+    assert_eq!(state.task_runs.get("num").map(String::as_str), Some("10"));
+    assert!(state.live_tasks.contains("num"));
+
+    // Opaque non-monotonic UUIDs: task_started advances from "zzz" to "aaa",
+    // and late notifications from "zzz" are rejected.
+    for message in [
+        json!({"type":"system","subtype":"task_started","task_id":"opaq","run_id":"zzz","task_type":"local_agent","is_backgrounded":true}),
+        json!({"type":"system","subtype":"task_started","task_id":"opaq","run_id":"aaa","task_type":"local_agent","is_backgrounded":true}),
+        json!({"type":"system","subtype":"task_notification","task_id":"opaq","run_id":"zzz","status":"stopped"}),
+    ] {
+        handle_message(&message, "s", &events, &commands, &turn, PermissionPolicy::Ask, &mut state);
+    }
+    assert_eq!(state.task_runs.get("opaq").map(String::as_str), Some("aaa"));
+    assert!(state.live_tasks.contains("opaq"));
+    assert!(!received.is_empty());
+}
+
+#[test]
+fn system_init_preserves_aliases_from_initialize() {
+    let (events, received) = test_event_channel();
+    let (commands, _) = unbounded();
+    let mut state = ClaudeStreamState::default();
+    let turn = Mutex::new(false);
+    handle_message(
+        &json!({
+            "type":"control_response",
+            "response":{
+                "request_id":INITIALIZE_REQUEST_ID,
+                "subtype":"success",
+                "response":{
+                    "claude_code_version":"2.1.340",
+                    "commands":[{"name":"review","description":"Review code","aliases":["audit"]}]
+                }
+            }
+        }),
+        "s",
+        &events,
+        &commands,
+        &turn,
+        PermissionPolicy::Ask,
+        &mut state,
+    );
+    handle_message(
+        &json!({"type":"system","subtype":"init","slash_commands":["/review","extra"]}),
+        "s",
+        &events,
+        &commands,
+        &turn,
+        PermissionPolicy::Ask,
+        &mut state,
+    );
+    let catalogs = received
+        .try_iter()
+        .filter_map(|event| match event {
+            DriverEvent::AvailableCommands(commands) => Some(commands),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(catalogs.len(), 2);
+    let names = catalogs[1]
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["review", "audit", "extra"]);
+    assert_eq!(catalogs[1][1].description, "Review code");
 }
