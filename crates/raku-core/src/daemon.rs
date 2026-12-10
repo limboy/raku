@@ -1171,13 +1171,9 @@ impl RakuBackend {
                 })?;
                 Ok((fork.cursor, fork.message_ids))
             }
-            ProviderKind::Codex | ProviderKind::Pi => Ok((
+            ProviderKind::Codex | ProviderKind::Pi | ProviderKind::Antigravity => Ok((
                 self.fork_response_with_driver(source, cwd, turns_to_remove)?,
                 HashMap::new(),
-            )),
-            ProviderKind::Antigravity => bail!(tr!(
-                "errors.provider_turn_branching_unsupported",
-                provider = source.provider.display_name()
             )),
         }
     }
@@ -1216,6 +1212,14 @@ impl RakuBackend {
                 ) =>
             {
                 bail!("Pi's native session file is unavailable");
+            }
+            ProviderKind::Antigravity
+                if !matches!(
+                    source.provider_cursor.as_ref(),
+                    Some(ProviderResumeCursor::Antigravity { .. })
+                ) =>
+            {
+                bail!("Antigravity's native session is unavailable");
             }
             _ => {}
         }
@@ -1401,8 +1405,13 @@ fn restore_rewind_safety(
 }
 
 fn validate_response_fork(source: &AgentSession, turn_count: usize) -> anyhow::Result<()> {
+    let turns_after = source.provider_turns_after(turn_count);
     anyhow::ensure!(
-        source.provider.capabilities().conversation.fork,
+        source
+            .provider
+            .capabilities()
+            .conversation
+            .can_fork_turn(turns_after),
         "this provider does not support conversation forks"
     );
     if !matches!(source.status, SessionStatus::Idle | SessionStatus::Failed) {
@@ -1770,7 +1779,9 @@ mod capability_tests {
         let caps = ProviderKind::Antigravity.capabilities();
         assert!(caps.side_chat);
         assert!(caps.subagent_target);
-        assert!(!caps.conversation.fork);
+        assert!(caps.conversation.fork);
+        assert!(caps.conversation.can_fork_turn(0));
+        assert!(!caps.conversation.can_fork_turn(1));
         assert!(!caps.conversation.rollback);
     }
 }

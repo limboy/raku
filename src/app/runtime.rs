@@ -1701,7 +1701,11 @@ impl Raku {
         };
         if self.state.selected_session != Some(session_id)
             || !matches!(source.status, SessionStatus::Idle | SessionStatus::Failed)
-            || !source.provider.capabilities().conversation.fork
+            || !source
+                .provider
+                .capabilities()
+                .conversation
+                .can_fork_turn(source.provider_turns_after(turn_count))
             || source
                 .turns
                 .get(turn_count.saturating_sub(1))

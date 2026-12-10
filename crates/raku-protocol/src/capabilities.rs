@@ -14,6 +14,16 @@ pub struct ConversationCapabilities {
     pub fork: bool,
 }
 
+impl ConversationCapabilities {
+    /// Whether this provider can fork from a response that still has
+    /// `turns_after` later provider turns after it. Providers without rollback
+    /// (such as Antigravity's ACP `session/fork`) can only fork the latest
+    /// turn.
+    pub const fn can_fork_turn(self, turns_after: usize) -> bool {
+        self.fork && (turns_after == 0 || self.rollback)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProviderCapabilities {
     /// Interactive session modes, in menu order.
@@ -124,7 +134,7 @@ impl ProviderKind {
                 access_modes: &RuntimeMode::ACCESS_OPTIONS,
                 conversation: ConversationCapabilities {
                     rollback: false,
-                    fork: false,
+                    fork: true,
                 },
                 compaction: CompactionCapabilities {
                     manual: false,
@@ -211,7 +221,9 @@ mod tests {
         let agy = ProviderKind::Antigravity.capabilities();
         assert_eq!(agy.access_modes, &RuntimeMode::ACCESS_OPTIONS);
         assert!(!agy.conversation.rollback);
-        assert!(!agy.conversation.fork);
+        assert!(agy.conversation.fork);
+        assert!(agy.conversation.can_fork_turn(0));
+        assert!(!agy.conversation.can_fork_turn(1));
         assert!(!agy.compaction.manual);
         assert!(agy.model_discovery);
         assert!(!agy.goals);

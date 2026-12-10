@@ -435,18 +435,22 @@ connects to HTTP MCP servers passed in `mcpServers` on `session/new`,
 1. Each delegating `AgyDriver` binds a per-runtime streamable-HTTP endpoint on
    `127.0.0.1:0` ([driver/agy_mcp.rs](../crates/raku-core/src/driver/agy_mcp.rs))
    guarded by a random bearer token handed only to that `agy` process.
-2. `agy` writes MCP tool schemas to disk and loads them lazily, so without a
-   system-prompt hint `@name` does not reach the tool. Delegating sessions
-   append the `raku`/`subagent` MCP call signature and available agents via
-   `_meta.antigravity.systemPrompt.append`, letting the model invoke
-   `call_mcp_tool` directly without a schema-read round-trip.
+2. By default `agy` 1.5.26+ loads client MCP servers lazily through
+   `call_mcp_tool`, so Raku opts `raku`/`subagent` into eager native tool
+   declarations via `_meta: {"antigravity/alwaysLoad": true}` in `tools/list`
+   and `_meta.antigravity.eagerMcpServers: ["raku"]` on session open. The model
+   gets `mcp_raku_subagent` with its full JSON Schema directly without
+   duplicating the description in `systemPrompt.append` (older `agy` binaries
+   without `mcpCapabilities.http` fall back to appending the `call_mcp_tool`
+   prose instructions).
 3. Because MCP `tools/call` carries no ACP `toolCallId`, the driver records
-   each `call_mcp_tool` (`ServerName: "raku"`, `ToolName: "subagent"`)
-   announced over ACP and matches the HTTP call by arguments so the child links
-   to its transcript row. Permission requests for `raku`/`subagent` are
-   auto-approved in supervised modes (just like Claude Code's
-   `--allowedTools mcp__raku__subagent`); each child still enforces its own
-   access mode.
+   each `mcp_raku_subagent` (including collision-disambiguated names) or
+   `call_mcp_tool` (`ServerName: "raku"`, `ToolName: "subagent"`) announced
+   over ACP and matches the HTTP call by arguments (stripping `agy`'s
+   `toolSummary` metadata) so the child links to its transcript row. Permission
+   requests for `raku`/`subagent` are auto-approved in supervised modes (just
+   like Claude Code's `--allowedTools mcp__raku__subagent`); each child still
+   enforces its own access mode.
 4. **3-minute MCP deadline.** Measured against `agy` v1.5.27: `call_mcp_tool`
    enforces a hard 3m0s total timeout (`context deadline exceeded`) that
    ignores `timeout` / `_meta` on ACP `mcpServers` entries and ignores SSE

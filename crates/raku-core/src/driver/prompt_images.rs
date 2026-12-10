@@ -26,11 +26,40 @@ const MAX_MENTION_WORDS: usize = 16;
 /// Punctuation a sentence may put right after a mention (`see @shot.png,`).
 const TRAILING_PUNCTUATION: &[char] = &[',', '.', ';', ':', '!', '?', ')', ']', '}', '"', '\''];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PromptMediaKind {
+    Image,
+    Audio,
+    Pdf,
+    Video,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EncodedPromptMedia {
+    pub(crate) kind: PromptMediaKind,
+    pub(crate) path: PathBuf,
+    pub(crate) data: String,
+    pub(crate) mime: &'static str,
+}
+
 /// Every distinct `@` mention at a word start that resolves to an image file
 /// within the size limits, in prompt order. A mention may run across spaces up
 /// to the next mention; the shortest span naming an existing image wins.
 /// Relative paths resolve against the session's `cwd`, never the process's.
+#[cfg(test)]
 pub(crate) fn image_mentions(text: &str, cwd: &Path) -> Vec<(PathBuf, &'static str)> {
+    media_mentions(text, cwd, false, false)
+        .into_iter()
+        .map(|(_, path, mime)| (path, mime))
+        .collect()
+}
+
+fn media_mentions(
+    text: &str,
+    cwd: &Path,
+    include_audio: bool,
+    include_embedded: bool,
+) -> Vec<(PromptMediaKind, PathBuf, &'static str)> {
     let starts = text
         .char_indices()
         .filter(|&(index, ch)| {
@@ -63,12 +92,14 @@ pub(crate) fn image_mentions(text: &str, cwd: &Path) -> Vec<(PathBuf, &'static s
             let candidate = rest[..end].trim_end();
             let stripped = candidate.trim_end_matches(TRAILING_PUNCTUATION);
             for candidate in [candidate, stripped] {
-                let Some((path, mime, len)) = resolve_image(candidate, cwd) else {
+                let Some((kind, path, mime, len)) =
+                    resolve_media(candidate, cwd, include_audio, include_embedded)
+                else {
                     continue;
                 };
                 if seen.insert(path.clone()) && total_bytes + len <= MAX_TOTAL_IMAGE_BYTES {
                     total_bytes += len;
-                    found.push((path, mime));
+                    found.push((kind, path, mime));
                 }
                 break 'mention;
             }
@@ -77,12 +108,25 @@ pub(crate) fn image_mentions(text: &str, cwd: &Path) -> Vec<(PathBuf, &'static s
     found
 }
 
-fn resolve_image(candidate: &str, cwd: &Path) -> Option<(PathBuf, &'static str, u64)> {
+fn resolve_media(
+    candidate: &str,
+    cwd: &Path,
+    include_audio: bool,
+    include_embedded: bool,
+) -> Option<(PromptMediaKind, PathBuf, &'static str, u64)> {
     if candidate.is_empty() {
         return None;
     }
     let raw = Path::new(candidate);
-    let mime = image_mime_for_path(raw)?;
+    let (kind, mime) = media_for_path(raw)?;
+    let allowed = match kind {
+        PromptMediaKind::Image => true,
+        PromptMediaKind::Audio => include_audio,
+        PromptMediaKind::Pdf | PromptMediaKind::Video => include_embedded,
+    };
+    if !allowed {
+        return None;
+    }
     let path = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
@@ -90,19 +134,33 @@ fn resolve_image(candidate: &str, cwd: &Path) -> Option<(PathBuf, &'static str, 
     };
     let meta = std::fs::metadata(&path).ok()?;
     (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_IMAGE_BYTES).then_some((
+        kind,
         path,
         mime,
         meta.len(),
     ))
 }
 
-pub(crate) fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+fn media_for_path(path: &Path) -> Option<(PromptMediaKind, &'static str)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
+        "png" => Some((PromptMediaKind::Image, "image/png")),
+        "jpg" | "jpeg" => Some((PromptMediaKind::Image, "image/jpeg")),
+        "webp" => Some((PromptMediaKind::Image, "image/webp")),
+        "gif" => Some((PromptMediaKind::Image, "image/gif")),
+        "mp3" => Some((PromptMediaKind::Audio, "audio/mpeg")),
+        "wav" => Some((PromptMediaKind::Audio, "audio/wav")),
+        "ogg" => Some((PromptMediaKind::Audio, "audio/ogg")),
+        "flac" => Some((PromptMediaKind::Audio, "audio/flac")),
+        "aac" => Some((PromptMediaKind::Audio, "audio/aac")),
+        "m4a" => Some((PromptMediaKind::Audio, "audio/mp4")),
+        "opus" => Some((PromptMediaKind::Audio, "audio/opus")),
+        "pdf" => Some((PromptMediaKind::Pdf, "application/pdf")),
+        "mp4" => Some((PromptMediaKind::Video, "video/mp4")),
+        "webm" => Some((PromptMediaKind::Video, "video/webm")),
+        "mov" => Some((PromptMediaKind::Video, "video/quicktime")),
+        "mkv" => Some((PromptMediaKind::Video, "video/x-matroska")),
+        "mpeg" | "mpg" => Some((PromptMediaKind::Video, "video/mpeg")),
         _ => None,
     }
 }
@@ -111,14 +169,31 @@ pub(crate) fn image_mime_for_path(path: &Path) -> Option<&'static str> {
 /// that vanished or cannot be read since it was resolved is skipped. Blocking
 /// I/O: call this on a transport worker, never the UI thread.
 pub(crate) fn encoded_images(text: &str, cwd: &Path) -> Vec<(String, &'static str)> {
-    image_mentions(text, cwd)
+    encoded_media(text, cwd, false, false)
         .into_iter()
-        .filter_map(|(path, mime)| {
+        .map(|item| (item.data, item.mime))
+        .collect()
+}
+
+/// The mentioned media files (images, and optionally audio / PDF / video) read
+/// and base64-encoded. Blocking I/O: call on a transport worker, never the UI
+/// thread.
+pub(crate) fn encoded_media(
+    text: &str,
+    cwd: &Path,
+    include_audio: bool,
+    include_embedded: bool,
+) -> Vec<EncodedPromptMedia> {
+    media_mentions(text, cwd, include_audio, include_embedded)
+        .into_iter()
+        .filter_map(|(kind, path, mime)| {
             let bytes = std::fs::read(&path).ok()?;
-            Some((
-                base64::engine::general_purpose::STANDARD.encode(bytes),
+            Some(EncodedPromptMedia {
+                kind,
+                path,
+                data: base64::engine::general_purpose::STANDARD.encode(bytes),
                 mime,
-            ))
+            })
         })
         .collect()
 }
@@ -207,6 +282,33 @@ mod tests {
                 .unwrap(),
             b"jpeg-bytes"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoded_media_gates_audio_pdf_and_video_mentions() {
+        let dir = scratch("media");
+        png(&dir.join("shot.png"), 16);
+        std::fs::write(dir.join("note.mp3"), b"mp3-bytes").unwrap();
+        std::fs::write(dir.join("spec.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(dir.join("clip.mp4"), b"mp4-bytes").unwrap();
+        let prompt = "Inspect @shot.png @note.mp3 @spec.pdf @clip.mp4";
+
+        let images_only = encoded_media(prompt, &dir, false, false);
+        assert_eq!(images_only.len(), 1);
+        assert_eq!(images_only[0].kind, PromptMediaKind::Image);
+
+        let with_audio = encoded_media(prompt, &dir, true, false);
+        assert_eq!(with_audio.len(), 2);
+        assert_eq!(with_audio[1].kind, PromptMediaKind::Audio);
+        assert_eq!(with_audio[1].mime, "audio/mpeg");
+
+        let all = encoded_media(prompt, &dir, true, true);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[2].kind, PromptMediaKind::Pdf);
+        assert_eq!(all[2].mime, "application/pdf");
+        assert_eq!(all[3].kind, PromptMediaKind::Video);
+        assert_eq!(all[3].mime, "video/mp4");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

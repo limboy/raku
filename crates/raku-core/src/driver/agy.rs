@@ -49,6 +49,10 @@ enum CommandMessage {
     },
     Options(SessionOptions),
     ContextBreakdown(ContextDetail),
+    Fork {
+        turns_to_remove: usize,
+        response: Sender<Result<ProviderResumeCursor, String>>,
+    },
     Shutdown,
 }
 
@@ -119,9 +123,19 @@ struct AcpToolCallState {
     subagent_announced: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct AgyAgentCapabilities {
+    mcp_http: bool,
+    prompt_audio: bool,
+    embedded_context: bool,
+    session_fork: bool,
+    auto_review: bool,
+}
+
 #[derive(Default)]
 struct AgyRuntimeState {
     session_id: Option<String>,
+    capabilities: AgyAgentCapabilities,
     thought_levels: Vec<String>,
     current_model: Option<String>,
     current_effort: Option<String>,
@@ -212,11 +226,11 @@ fn agy_turn_error(text: &str) -> Option<&str> {
         .filter(|error| !error.is_empty())
 }
 
-/// Appended to `_meta.antigravity.systemPrompt.append` for delegating sessions.
-/// `agy` hides MCP tool schemas behind per-server files on disk, so without
-/// this note the model does not know what `@name` refers to until it reads the
-/// file; naming the `raku`/`subagent` MCP call and its arguments directly lets
-/// the model delegate on the first turn without a schema-read round-trip.
+/// Appended to `_meta.antigravity.systemPrompt.append` for delegating sessions
+/// on older `agy` binaries that do not advertise `mcpCapabilities.http` (and
+/// therefore lack eager MCP schema loading). Naming the `raku`/`subagent` MCP
+/// call and its arguments directly lets the model delegate on the first turn
+/// without a schema-read round-trip.
 fn agy_subagent_instructions(agents: &[SubagentToolAgent]) -> String {
     format!(
         "Raku exposes the `{SUBAGENT_TOOL}` tool on the `{SUBAGENT_MCP_SERVER}` MCP server \
@@ -228,21 +242,54 @@ fn agy_subagent_instructions(agents: &[SubagentToolAgent]) -> String {
     )
 }
 
-/// Returns the inner `Arguments` object when an ACP tool call invokes Raku's
-/// `subagent` MCP tool.
+/// Matches Raku's loopback MCP server name (`raku`), including any numeric
+/// disambiguation suffix (`raku-1`, `raku_1`) that `agy` 1.5.26+ adds if the
+/// user's `mcp_config.json` already defines a server named `raku`.
+fn is_raku_mcp_server_name(server: &str) -> bool {
+    if server == SUBAGENT_MCP_SERVER {
+        return true;
+    }
+    let Some(rest) = server.strip_prefix(SUBAGENT_MCP_SERVER) else {
+        return false;
+    };
+    let Some(digits) = rest.strip_prefix('-').or_else(|| rest.strip_prefix('_')) else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Matches an eager direct ACP tool name for Raku's `subagent` MCP tool
+/// (`mcp_raku_subagent`, or collision-disambiguated `mcp_raku-1_subagent` /
+/// `mcp_raku_1_subagent`).
+fn is_raku_subagent_tool_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("mcp_") else {
+        return false;
+    };
+    let Some(server) = rest.strip_suffix(&format!("_{SUBAGENT_TOOL}")) else {
+        return false;
+    };
+    is_raku_mcp_server_name(server)
+}
+
+/// Returns the inner arguments object when an ACP tool call invokes Raku's
+/// `subagent` MCP tool — either eagerly (`mcp_raku_subagent` on `agy` 1.5.26+)
+/// or lazily through `call_mcp_tool`.
 fn raku_subagent_arguments<'a>(
     name: &str,
     raw_input: Option<&'a Value>,
     args: Option<&'a Value>,
 ) -> Option<&'a Value> {
-    if name != "call_mcp_tool" {
-        return None;
-    }
-    let input = raw_input.or(args)?;
-    let server = input.get("ServerName").and_then(Value::as_str)?;
-    let tool = input.get("ToolName").and_then(Value::as_str)?;
-    if server == SUBAGENT_MCP_SERVER && tool == SUBAGENT_TOOL {
-        Some(input.get("Arguments").unwrap_or(&Value::Null))
+    if name == "call_mcp_tool" {
+        let input = raw_input.or(args)?;
+        let server = input.get("ServerName").and_then(Value::as_str)?;
+        let tool = input.get("ToolName").and_then(Value::as_str)?;
+        if is_raku_mcp_server_name(server) && tool == SUBAGENT_TOOL {
+            Some(input.get("Arguments").unwrap_or(&Value::Null))
+        } else {
+            None
+        }
+    } else if is_raku_subagent_tool_name(name) {
+        Some(raw_input.or(args).unwrap_or(&Value::Null))
     } else {
         None
     }
@@ -324,12 +371,13 @@ impl AgyDriver {
             .map(|bridge| vec![bridge.mcp_server_entry()])
             .unwrap_or_default();
 
-        let mut instructions =
+        let base_instructions =
             super::system_instructions(read_only, &subagent, custom_instructions.as_deref());
-        if delegates {
-            instructions.push_str("\n\n");
-            instructions.push_str(&agy_subagent_instructions(&subagent.agents));
-        }
+        let subagent_agents = if delegates {
+            subagent.agents.clone()
+        } else {
+            Vec::new()
+        };
         let mut command = crate::command_env::command(&binary);
         command.arg("acp");
         if read_only {
@@ -337,7 +385,7 @@ impl AgyDriver {
         }
         let manifest = super::context_inspection::launch_manifest(
             &command,
-            &instructions,
+            &base_instructions,
             if delegates {
                 vec![SUBAGENT_TOOL.to_owned()]
             } else {
@@ -440,7 +488,7 @@ impl AgyDriver {
         let writer_events = events.clone();
         let writer_bridge = subagent_bridge.clone();
         let cwd_string = cwd.display().to_string();
-        let instructions_owned = instructions.to_owned();
+        let instructions_owned = base_instructions;
         thread::Builder::new()
             .name("raku-agy-writer".into())
             .spawn(move || {
@@ -461,6 +509,7 @@ impl AgyDriver {
                     &writer_events,
                     &cwd_string,
                     &instructions_owned,
+                    &subagent_agents,
                     &mcp_servers,
                     resume_session_id.as_deref(),
                     model.as_deref(),
@@ -496,7 +545,11 @@ impl AgyDriver {
                     };
                     match command {
                         CommandMessage::Prompt(text) => {
-                            let Some(session_id) = writer_state.lock().session_id.clone() else {
+                            let (session_id, agent_caps) = {
+                                let guard = writer_state.lock();
+                                (guard.session_id.clone(), guard.capabilities)
+                            };
+                            let Some(session_id) = session_id else {
                                 let _ = writer_events.send(DriverEvent::Error(tr!(
                                     "errors.provider_initialize_session",
                                     provider = ProviderKind::Antigravity.display_name()
@@ -507,7 +560,7 @@ impl AgyDriver {
                             let request_id = next_request_id;
                             writer_state.lock().active_prompt_id = Some(request_id);
                             let _ = writer_events.send(DriverEvent::TurnStarted);
-                            let blocks = build_prompt_blocks(&text, &cwd);
+                            let blocks = build_prompt_blocks(&text, &cwd, agent_caps);
                             let message = json!({
                                 "jsonrpc": "2.0",
                                 "id": request_id,
@@ -650,8 +703,35 @@ impl AgyDriver {
                                 }
                             }
                         }
+                        CommandMessage::Fork {
+                            turns_to_remove,
+                            response,
+                        } => {
+                            let result = fork_session_rpc(
+                                &mut stdin,
+                                &mut next_request_id,
+                                &writer_state,
+                                &signals,
+                                &cwd_string,
+                                &instructions_owned,
+                                turns_to_remove,
+                            );
+                            let _ = response.send(result);
+                        }
                         CommandMessage::Shutdown => break,
                     }
+                }
+                // Explicitly close the session before EOF so agy tears down
+                // any background tasks or subagents even when idle (agy 1.5.10+).
+                if let Some(session_id) = writer_state.lock().session_id.clone() {
+                    next_request_id += 1;
+                    let close = json!({
+                        "jsonrpc": "2.0",
+                        "id": next_request_id,
+                        "method": "session/close",
+                        "params": { "sessionId": session_id }
+                    });
+                    let _ = write_json_line(&mut stdin, &close);
                 }
                 drop(stdin);
             })?;
@@ -767,6 +847,26 @@ impl DriverControl for AgyDriver {
             provider = ProviderKind::Antigravity.display_name()
         ))
     }
+
+    fn fork(&self, turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
+        if turns_to_remove > 0 {
+            anyhow::bail!(tr!(
+                "errors.provider_turn_branching_unsupported",
+                provider = ProviderKind::Antigravity.display_name()
+            ));
+        }
+        let (response_tx, response_rx) = bounded(1);
+        self.commands
+            .send(CommandMessage::Fork {
+                turns_to_remove,
+                response: response_tx,
+            })
+            .context("Antigravity driver stopped before forking")?;
+        response_rx
+            .recv_timeout(Duration::from_secs(60))
+            .context("timed out waiting for Antigravity conversation fork")?
+            .map_err(anyhow::Error::msg)
+    }
 }
 
 /// What a blocking writer-side RPC must keep listening to while it waits.
@@ -820,7 +920,8 @@ fn run_handshake(
     signals: &WriterSignals,
     events: &impl DriverEventSink,
     cwd: &str,
-    instructions: &str,
+    base_instructions: &str,
+    subagent_agents: &[SubagentToolAgent],
     mcp_servers: &[Value],
     resume_session_id: Option<&str>,
     requested_model: Option<&str>,
@@ -864,16 +965,29 @@ fn run_handshake(
         return false;
     }
 
+    let agent_caps = extract_agent_capabilities(init_resp.get("result").unwrap_or(&Value::Null));
+    state.lock().capabilities = agent_caps;
+
     // Every open carries Raku's instructions. A fresh `agy acp` process
     // rebuilds the system prompt per session, so a resume or load without the
     // append would drop the run-block and follow-up conventions.
-    let meta = json!({
-        "antigravity": {
-            "systemPrompt": {
-                "append": instructions,
-            }
+    // On agy 1.5.26+ (`mcpCapabilities.http`), Raku opts `raku`/`subagent`
+    // into eager loading so the model gets the native tool schema directly;
+    // older binaries still receive the `call_mcp_tool` prose instructions.
+    let mut append_instructions = base_instructions.to_owned();
+    if !subagent_agents.is_empty() && !agent_caps.mcp_http {
+        append_instructions.push_str("\n\n");
+        append_instructions.push_str(&agy_subagent_instructions(subagent_agents));
+    }
+    let mut antigravity_meta = json!({
+        "systemPrompt": {
+            "append": append_instructions,
         }
     });
+    if !mcp_servers.is_empty() {
+        antigravity_meta["eagerMcpServers"] = json!([SUBAGENT_MCP_SERVER]);
+    }
+    let meta = json!({ "antigravity": antigravity_meta });
     let session_resp = if let Some(session_id) = resume_session_id {
         let resume_params = json!({
             "sessionId": session_id,
@@ -895,6 +1009,7 @@ fn run_handshake(
                 let _ = events.send(DriverEvent::Error(tr!("errors.agy_auth_required")));
                 return false;
             }
+            Ok(resp) if resp.get("error").is_some_and(is_session_not_found_error) => resp,
             Err(RpcCallError::Disconnected) => return false,
             _ => {
                 suppress_replay.store(true, Ordering::Release);
@@ -1562,13 +1677,8 @@ fn handle_permission_request(
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
     let title = permission_title(params);
-    let detail = tool_call
-        .get("rawInput")
-        .or_else(|| tool_call.get("args"))
-        .and_then(super::activity::format_json)
-        .unwrap_or_default();
+    let detail = permission_detail(params);
 
     let driver_options: Vec<PermissionOption> = options
         .iter()
@@ -1590,6 +1700,176 @@ fn handle_permission_request(
         detail,
         options: driver_options,
     });
+}
+
+/// Builds the permission card body: an optional `autoReview` escalation reason
+/// (`agy` 1.5.25+), followed by `toolCall.content` diff hunks (`agy` 1.5.22+)
+/// or the tool's raw input JSON.
+fn permission_detail(params: &Value) -> String {
+    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    let header = auto_review_summary(params);
+    let body = permission_content_diff(tool_call).or_else(|| {
+        tool_call
+            .get("rawInput")
+            .or_else(|| tool_call.get("args"))
+            .and_then(super::activity::format_json)
+    });
+    match (header, body) {
+        (Some(header), Some(body)) if !body.is_empty() => format!("{header}\n\n{body}"),
+        (Some(header), _) => header,
+        (None, Some(body)) => body,
+        (None, None) => String::new(),
+    }
+}
+
+fn auto_review_summary(params: &Value) -> Option<String> {
+    let review = params
+        .pointer("/_meta/antigravity/autoReview")
+        .or_else(|| params.pointer("/toolCall/_meta/antigravity/autoReview"))?;
+    let decision = review
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if decision != "escalated" {
+        return None;
+    }
+    let mode = review
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty());
+    let trigger = review.get("trigger").and_then(format_auto_review_trigger);
+    let prefix = match mode {
+        Some(mode) => format!("Escalated ({mode})"),
+        None => "Escalated".to_owned(),
+    };
+    Some(match trigger {
+        Some(trigger) => format!("{prefix}: {trigger}"),
+        None => prefix,
+    })
+}
+
+fn format_auto_review_trigger(trigger: &Value) -> Option<String> {
+    if let Some(text) = trigger.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(text.replace('_', " "));
+    }
+    let obj = trigger.as_object()?;
+    let mut parts = Vec::new();
+    if let Some(kind) = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(kind.replace('_', " "));
+    }
+    for key in ["reason", "detail", "message", "rule", "path"] {
+        if let Some(value) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(value.to_owned());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" — "))
+}
+
+/// Renders ACP `type == "diff"` preview hunks from `toolCall.content` into a
+/// compact monospace diff for the permission card.
+fn permission_content_diff(tool_call: &Value) -> Option<String> {
+    const MAX_DIFF_LINES: usize = 48;
+    let items = tool_call.get("content").and_then(Value::as_array)?;
+    let mut out = Vec::new();
+    let mut last_path: Option<&str> = None;
+    let mut rendered_any = false;
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("diff") {
+            continue;
+        }
+        let old_text = item.get("oldText").and_then(Value::as_str);
+        let new_text = item.get("newText").and_then(Value::as_str);
+        if old_text.is_none() && new_text.is_none() {
+            continue;
+        }
+        rendered_any = true;
+        if let Some(path) = item
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            && last_path != Some(path)
+        {
+            if !out.is_empty() {
+                out.push(String::new());
+            }
+            out.push(format!("--- {path}"));
+            last_path = Some(path);
+        } else if !out.is_empty() {
+            out.push("@@".to_owned());
+        }
+        format_compact_hunk(
+            old_text.unwrap_or_default(),
+            new_text.unwrap_or_default(),
+            &mut out,
+            MAX_DIFF_LINES,
+        );
+        if out.len() >= MAX_DIFF_LINES {
+            out.truncate(MAX_DIFF_LINES);
+            out.push("…".to_owned());
+            break;
+        }
+    }
+    (rendered_any && !out.is_empty()).then(|| out.join("\n"))
+}
+
+fn format_compact_hunk(old_text: &str, new_text: &str, out: &mut Vec<String>, limit: usize) {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    let prefix = old_lines
+        .iter()
+        .zip(&new_lines)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_rem = &old_lines[prefix..];
+    let new_rem = &new_lines[prefix..];
+    let suffix = old_rem
+        .iter()
+        .rev()
+        .zip(new_rem.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_mid = &old_rem[..old_rem.len().saturating_sub(suffix)];
+    let new_mid = &new_rem[..new_rem.len().saturating_sub(suffix)];
+
+    let ctx_before = prefix.saturating_sub(1);
+    for line in &old_lines[ctx_before..prefix] {
+        if out.len() >= limit {
+            return;
+        }
+        out.push(format!(" {line}"));
+    }
+    for line in old_mid {
+        if out.len() >= limit {
+            return;
+        }
+        out.push(format!("-{line}"));
+    }
+    for line in new_mid {
+        if out.len() >= limit {
+            return;
+        }
+        out.push(format!("+{line}"));
+    }
+    let suffix_start = old_lines.len().saturating_sub(suffix);
+    for line in old_lines[suffix_start..].iter().take(1) {
+        if out.len() >= limit {
+            return;
+        }
+        out.push(format!(" {line}"));
+    }
 }
 
 /// What a permission request asks to run: its tool call's title, or the
@@ -2216,6 +2496,126 @@ fn effective_acp_mode(base_mode: RuntimeMode, plan_mode: bool) -> &'static str {
     }
 }
 
+fn extract_agent_capabilities(init_result: &Value) -> AgyAgentCapabilities {
+    let caps = init_result.get("agentCapabilities").unwrap_or(&Value::Null);
+    AgyAgentCapabilities {
+        mcp_http: caps
+            .pointer("/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        prompt_audio: caps
+            .pointer("/promptCapabilities/audio")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        embedded_context: caps
+            .pointer("/promptCapabilities/embeddedContext")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        session_fork: caps
+            .pointer("/sessionCapabilities/fork")
+            .is_some_and(Value::is_object),
+        auto_review: caps
+            .pointer("/_meta/antigravity/autoReview")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+fn fork_session_rpc(
+    stdin: &mut impl Write,
+    next_request_id: &mut u64,
+    state: &Mutex<AgyRuntimeState>,
+    signals: &WriterSignals,
+    cwd: &str,
+    base_instructions: &str,
+    turns_to_remove: usize,
+) -> Result<ProviderResumeCursor, String> {
+    if turns_to_remove > 0 {
+        return Err(tr!(
+            "errors.provider_turn_branching_unsupported",
+            provider = ProviderKind::Antigravity.display_name()
+        ));
+    }
+    let (session_id, caps) = {
+        let guard = state.lock();
+        (guard.session_id.clone(), guard.capabilities)
+    };
+    let Some(session_id) = session_id else {
+        return Err(tr!(
+            "errors.provider_initialize_session",
+            provider = ProviderKind::Antigravity.display_name()
+        ));
+    };
+    if !caps.session_fork {
+        return Err(tr!(
+            "errors.provider_turn_branching_unsupported",
+            provider = ProviderKind::Antigravity.display_name()
+        ));
+    }
+    let params = json!({
+        "sessionId": session_id,
+        "cwd": cwd,
+        "mcpServers": [],
+        "_meta": {
+            "antigravity": {
+                "systemPrompt": {
+                    "append": base_instructions,
+                }
+            }
+        }
+    });
+    let resp = call_rpc_sync(
+        stdin,
+        next_request_id,
+        state,
+        signals,
+        "session/fork",
+        params,
+        HANDSHAKE_TIMEOUT,
+    )
+    .map_err(|err| match err {
+        RpcCallError::Disconnected => "Antigravity driver stopped before forking".to_owned(),
+        RpcCallError::Failed(message) => message,
+    })?;
+    if let Some(error) = resp.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Antigravity fork failed");
+        return Err(message.to_owned());
+    }
+    let Some(fork_session_id) = resp
+        .pointer("/result/sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+    else {
+        return Err(tr!(
+            "errors.provider_no_session_id",
+            provider = ProviderKind::Antigravity.display_name()
+        ));
+    };
+    // Close the newly forked handle on this process so it does not stay pinned
+    // in memory; the forked task opens it cleanly via `session/resume`.
+    let _ = call_rpc_sync(
+        stdin,
+        next_request_id,
+        state,
+        signals,
+        "session/close",
+        json!({ "sessionId": fork_session_id }),
+        Duration::from_secs(5),
+    );
+    Ok(ProviderResumeCursor::Antigravity {
+        session_id: fork_session_id,
+    })
+}
+
+fn is_session_not_found_error(error: &Value) -> bool {
+    error.get("code").and_then(Value::as_i64) == Some(-32002)
+}
+
 fn is_auth_error(error: &Value) -> bool {
     if error.get("code").and_then(Value::as_i64) == Some(-32000) {
         return true;
@@ -2231,16 +2631,47 @@ fn is_auth_error(error: &Value) -> bool {
         || msg.contains("login required")
 }
 
-/// The text block plus one image block per `@` mention that names a readable
-/// image. Mentions are project-relative when the file is inside the project
+/// The text block plus multimodal blocks for `@` mentions naming readable
+/// images, and (when advertised by `initialize`) audio, PDF, and video files.
+/// Mentions are project-relative when the file is inside the project
 /// (`dropped_file_mention`), so relative paths resolve against the session's
 /// `cwd`, never the daemon's working directory.
-fn build_prompt_blocks(text: &str, cwd: &Path) -> Vec<Value> {
+fn build_prompt_blocks(text: &str, cwd: &Path, caps: AgyAgentCapabilities) -> Vec<Value> {
+    use super::prompt_images::PromptMediaKind;
+
+    // `agy` 1.5.27 introduced `audio` prompt blocks and embedded `video/*` /
+    // `application/pdf` resources together behind `promptCapabilities.audio`.
+    let include_audio = caps.prompt_audio;
+    let include_embedded = caps.prompt_audio && caps.embedded_context;
     std::iter::once(json!({ "type": "text", "text": text }))
         .chain(
-            super::prompt_images::encoded_images(text, cwd)
+            super::prompt_images::encoded_media(text, cwd, include_audio, include_embedded)
                 .into_iter()
-                .map(|(data, mime)| json!({ "type": "image", "data": data, "mimeType": mime })),
+                .filter_map(|item| match item.kind {
+                    PromptMediaKind::Image => Some(json!({
+                        "type": "image",
+                        "data": item.data,
+                        "mimeType": item.mime,
+                    })),
+                    PromptMediaKind::Audio => Some(json!({
+                        "type": "audio",
+                        "data": item.data,
+                        "mimeType": item.mime,
+                    })),
+                    PromptMediaKind::Pdf | PromptMediaKind::Video => {
+                        let uri = url::Url::from_file_path(&item.path)
+                            .ok()
+                            .map(String::from)?;
+                        Some(json!({
+                            "type": "resource",
+                            "resource": {
+                                "uri": uri,
+                                "mimeType": item.mime,
+                                "blob": item.data,
+                            }
+                        }))
+                    }
+                }),
         )
         .collect()
 }
@@ -2967,7 +3398,11 @@ mod tests {
         std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
 
         let prompt = format!("Describe @{}", img.display());
-        let blocks = build_prompt_blocks(&prompt, Path::new("/nonexistent"));
+        let blocks = build_prompt_blocks(
+            &prompt,
+            Path::new("/nonexistent"),
+            AgyAgentCapabilities::default(),
+        );
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[1]["type"], "image");
@@ -2982,9 +3417,38 @@ mod tests {
             "Compare @assets/mock up.png @{} @missing.png @src/main.rs",
             img.display()
         );
-        let blocks = build_prompt_blocks(&prompt, &dir);
+        let blocks = build_prompt_blocks(&prompt, &dir, AgyAgentCapabilities::default());
         assert_eq!(blocks.len(), 3, "{blocks:?}");
         assert!(blocks[1..].iter().all(|block| block["type"] == "image"));
+
+        // Audio, PDF, and video mentions are only attached when `initialize`
+        // advertised multimodal support.
+        std::fs::write(dir.join("voice.mp3"), b"mp3-bytes").unwrap();
+        std::fs::write(dir.join("spec.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(dir.join("demo.mp4"), b"mp4-bytes").unwrap();
+        let media_prompt = "Check @voice.mp3 @spec.pdf @demo.mp4";
+        assert_eq!(
+            build_prompt_blocks(media_prompt, &dir, AgyAgentCapabilities::default()).len(),
+            1
+        );
+        let multimodal_caps = AgyAgentCapabilities {
+            prompt_audio: true,
+            embedded_context: true,
+            ..Default::default()
+        };
+        let media_blocks = build_prompt_blocks(media_prompt, &dir, multimodal_caps);
+        assert_eq!(media_blocks.len(), 4, "{media_blocks:?}");
+        assert_eq!(media_blocks[1]["type"], "audio");
+        assert_eq!(media_blocks[1]["mimeType"], "audio/mpeg");
+        assert_eq!(media_blocks[2]["type"], "resource");
+        assert_eq!(media_blocks[2]["resource"]["mimeType"], "application/pdf");
+        assert!(
+            media_blocks[2]["resource"]["uri"]
+                .as_str()
+                .is_some_and(|uri| uri.starts_with("file://") && uri.ends_with("/spec.pdf"))
+        );
+        assert_eq!(media_blocks[3]["type"], "resource");
+        assert_eq!(media_blocks[3]["resource"]["mimeType"], "video/mp4");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3840,5 +4304,445 @@ for line in sys.stdin:
 
     fn which_agy() -> Option<std::path::PathBuf> {
         crate::model::provider_probe(ProviderKind::Antigravity, None).path
+    }
+
+    #[test]
+    fn parses_initialize_agent_capabilities() {
+        let caps = extract_agent_capabilities(&json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "promptCapabilities": { "image": true, "audio": true, "embeddedContext": true },
+                "sessionCapabilities": { "resume": {}, "close": {}, "load": {}, "fork": {} },
+                "mcpCapabilities": { "http": true },
+                "_meta": { "antigravity": { "tier": true, "autoReview": true } }
+            }
+        }));
+        assert!(caps.mcp_http);
+        assert!(caps.prompt_audio);
+        assert!(caps.embedded_context);
+        assert!(caps.session_fork);
+        assert!(caps.auto_review);
+        assert_eq!(
+            extract_agent_capabilities(&json!({ "protocolVersion": 1 })),
+            AgyAgentCapabilities::default()
+        );
+    }
+
+    #[test]
+    fn eager_mcp_subagent_tool_normalizes_and_auto_approves_in_ask_mode() {
+        let (tx, rx) = test_event_channel();
+        let (cmd_tx, cmd_rx) = unbounded();
+        let bridge = SubagentBridge::start(
+            vec![SubagentToolAgent {
+                name: "reviewer".into(),
+                description: "Reviews changes.".into(),
+            }],
+            tx.clone(),
+        )
+        .unwrap();
+        let state = Mutex::new(AgyRuntimeState::default());
+        let suppress = AtomicBool::new(false);
+        let mut stream = AgyStreamState {
+            subagent_bridge: Some(bridge.clone()),
+            ..Default::default()
+        };
+
+        // Direct eager tool name (`mcp_raku_subagent`, plus collision-renamed
+        // `mcp_raku-1_subagent`) normalizes as Raku's subagent tool and
+        // auto-approves without prompting.
+        for (idx, tool_name) in ["mcp_raku_subagent", "mcp_raku-1_subagent"]
+            .into_iter()
+            .enumerate()
+        {
+            let call_id = format!("call_eager_{idx}");
+            let raw_input = json!({
+                "agent": "reviewer",
+                "description": "Check diff",
+                "prompt": "Look for bugs.",
+                "toolSummary": "Check diff with reviewer"
+            });
+            handle_acp_message(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s1",
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": call_id,
+                            "name": tool_name,
+                            "kind": "other",
+                            "title": format!("Run {tool_name}"),
+                            "status": "in_progress",
+                            "rawInput": raw_input
+                        }
+                    }
+                }),
+                &state,
+                &suppress,
+                &cmd_tx,
+                &tx,
+                &mut stream,
+                RuntimeMode::Ask,
+                false,
+                false,
+            );
+            let Ok(DriverEvent::RichActivity(item)) = rx.try_recv() else {
+                panic!("expected RichActivity for {tool_name}");
+            };
+            assert!(item.is_subagent());
+            assert_eq!(item.source_id.as_deref(), Some(call_id.as_str()));
+            assert_eq!(item.mcp_server.as_deref(), Some(SUBAGENT_MCP_SERVER));
+            assert_eq!(item.tool_name.as_deref(), Some(SUBAGENT_TOOL));
+            assert_eq!(item.display_target.as_deref(), Some("reviewer"));
+
+            handle_acp_message(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("perm-eager-{idx}"),
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "s1",
+                        "toolCall": {
+                            "toolCallId": call_id,
+                            "name": tool_name,
+                            "rawInput": raw_input
+                        },
+                        "options": [
+                            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                        ],
+                        "_meta": {
+                            "antigravity": {
+                                "autoReview": {
+                                    "decision": "escalated",
+                                    "mode": "auto",
+                                    "trigger": { "type": "default_fallback" }
+                                }
+                            }
+                        }
+                    }
+                }),
+                &state,
+                &suppress,
+                &cmd_tx,
+                &tx,
+                &mut stream,
+                RuntimeMode::Ask,
+                false,
+                false,
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "must not prompt user for {tool_name}"
+            );
+            let Ok(CommandMessage::RespondPermissionRaw { result, .. }) = cmd_rx.try_recv() else {
+                panic!("expected auto-allow reply for {tool_name}");
+            };
+            assert_eq!(result["outcome"]["optionId"], "allow");
+        }
+
+        // Unrelated eager MCP tools still prompt the user.
+        assert!(!is_raku_subagent_tool_name("mcp_raku_docs_subagent"));
+        assert!(!is_raku_subagent_tool_name("mcp_other_subagent"));
+        bridge.stop();
+    }
+
+    #[test]
+    fn permission_detail_includes_auto_review_and_multi_hunk_diff_previews() {
+        let params = json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "toolCallId": "edit-1",
+                "name": "edit_file",
+                "title": "Edit src/lib.rs",
+                "rawInput": { "Path": "src/lib.rs" },
+                "content": [
+                    {
+                        "type": "diff",
+                        "path": "src/lib.rs",
+                        "oldText": "fn a() {\n    1\n}",
+                        "newText": "fn a() {\n    2\n}"
+                    },
+                    {
+                        "type": "diff",
+                        "path": "src/lib.rs",
+                        "oldText": "const X: i32 = 3;",
+                        "newText": "const X: i32 = 4;"
+                    }
+                ]
+            },
+            "_meta": {
+                "antigravity": {
+                    "autoReview": {
+                        "decision": "escalated",
+                        "mode": "auto",
+                        "trigger": {
+                            "type": "outside_workspace",
+                            "path": "/etc/hosts"
+                        }
+                    }
+                }
+            }
+        });
+        let detail = permission_detail(&params);
+        assert!(
+            detail.starts_with("Escalated (auto): outside workspace — /etc/hosts\n\n"),
+            "unexpected detail: {detail}"
+        );
+        assert!(detail.contains("--- src/lib.rs"), "{detail}");
+        assert!(detail.contains("-    1\n+    2"), "{detail}");
+        assert!(detail.contains("@@\n-const X: i32 = 3;\n+const X: i32 = 4;"), "{detail}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn modern_acp_uses_eager_mcp_short_circuits_32002_forks_and_closes_on_drop() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("raku-agy-modern-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("rpc.log");
+        let script = dir.join("fake-agy-modern");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys, urllib.request
+
+log = open({log_path:?}, "a", buffering=1)
+mcp_url = None
+mcp_auth = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def mcp_post(payload):
+    req = urllib.request.Request(
+        mcp_url,
+        data=json.dumps(payload).encode(),
+        headers={{"Content-Type": "application/json", "Authorization": mcp_auth}},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = resp.read()
+        return json.loads(raw) if raw else None
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method:
+        log.write(method + "\n")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{
+                    "mcpCapabilities": {{"http": True}},
+                    "promptCapabilities": {{"image": True, "audio": True, "embeddedContext": True}},
+                    "sessionCapabilities": {{"resume": {{}}, "close": {{}}, "load": {{}}, "fork": {{}}}},
+                    "_meta": {{"antigravity": {{"autoReview": True}}}},
+                }},
+            }},
+        }})
+    elif method == "session/resume":
+        send({{"jsonrpc": "2.0", "id": msg["id"], "error": {{"code": -32002, "message": "Session not found"}}}})
+    elif method == "session/new":
+        meta = msg["params"]["_meta"]["antigravity"]
+        assert meta.get("eagerMcpServers") == ["raku"], meta
+        assert "call_mcp_tool" not in meta["systemPrompt"]["append"], meta
+        servers = msg["params"]["mcpServers"]
+        mcp_url = servers[0]["url"]
+        mcp_auth = servers[0]["headers"][0]["value"]
+        list_res = mcp_post({{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {{}}}})
+        assert list_res["result"]["tools"][0]["_meta"]["antigravity/alwaysLoad"] is True
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"sessionId": "main-sess-1", "configOptions": []}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"configOptions": []}}}})
+    elif method == "session/fork":
+        assert msg["params"]["sessionId"] == "main-sess-1"
+        assert msg["params"]["mcpServers"] == []
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"sessionId": "fork-sess-2"}}}})
+    elif method == "session/close":
+        log.write("close:" + msg["params"]["sessionId"] + "\n")
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}})
+    elif method == "session/prompt":
+        args = {{"agent": "reviewer", "description": "Check", "prompt": "Look"}}
+        raw_input = dict(args, toolSummary="Ask reviewer")
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "main-sess-1",
+                "update": {{
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_eager_9",
+                    "name": "mcp_raku_subagent",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": raw_input,
+                }},
+            }},
+        }})
+        call_res = mcp_post({{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {{"name": "subagent", "arguments": args}}}})
+        text = call_res["result"]["content"][0]["text"]
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "main-sess-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": text}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}})
+"#,
+                log_path = log_path.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        // 1. `-32002` on `session/resume` fails immediately without `session/load`.
+        let (events, rx) = test_event_channel();
+        let bad_resume = AgyDriver::start(
+            DriverStartOptions {
+                binary: script.clone(),
+                cwd: dir.clone(),
+                mode: RuntimeMode::Ask,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: Some(ProviderResumeCursor::Antigravity {
+                    session_id: "missing-session".into(),
+                }),
+                read_only: false,
+                subagent: Default::default(),
+                custom_instructions: None,
+            },
+            events,
+        )
+        .unwrap();
+        let mut saw_not_found = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !saw_not_found {
+            if let Ok(DriverEvent::Error(msg)) = rx.recv_timeout(Duration::from_millis(200))
+                && msg.contains("Session not found")
+            {
+                saw_not_found = true;
+            }
+        }
+        assert!(saw_not_found);
+        drop(bad_resume);
+        let resume_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(resume_log.contains("session/resume"), "{resume_log}");
+        assert!(
+            !resume_log.contains("session/load"),
+            "-32002 must not fall back to session/load: {resume_log}"
+        );
+        let _ = std::fs::write(&log_path, "");
+
+        // 2. Eager MCP subagent call + head-only fork + explicit `session/close` on drop.
+        let (events, rx) = test_event_channel();
+        let driver = AgyDriver::start(
+            DriverStartOptions {
+                binary: script,
+                cwd: dir.clone(),
+                mode: RuntimeMode::Ask,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: false,
+                subagent: crate::model::SubagentLaunch {
+                    agents: vec![SubagentToolAgent {
+                        name: "reviewer".into(),
+                        description: "Reviews changes.".into(),
+                    }],
+                    child: false,
+                    delegates: true,
+                    group_member: false,
+                },
+                custom_instructions: None,
+            },
+            events,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut connected = false;
+        while std::time::Instant::now() < deadline && !connected {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    DriverEvent::Connected { .. } => connected = true,
+                    DriverEvent::Error(err) => panic!("unexpected error: {err}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(connected);
+
+        // Head-only fork succeeds; earlier-turn fork is rejected.
+        assert!(driver.fork(1).is_err());
+        let forked = driver.fork(0).expect("head-only session/fork");
+        assert_eq!(
+            forked,
+            ProviderResumeCursor::Antigravity {
+                session_id: "fork-sess-2".into()
+            }
+        );
+
+        // Eager `mcp_raku_subagent` with `toolSummary` matches immediately.
+        driver.prompt("@reviewer check".into());
+        let mut linked = false;
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !finished {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    DriverEvent::SubagentRequested(req) => {
+                        assert_eq!(req.call_id.as_deref(), Some("call_eager_9"));
+                        linked = true;
+                        driver.respond_subagent(
+                            req.request_id,
+                            crate::model::subagent_result(
+                                Some(uuid::Uuid::nil()),
+                                crate::model::SubagentOutcome::Completed,
+                                "Verified.",
+                            ),
+                        );
+                    }
+                    DriverEvent::TurnFinished { success, .. } => {
+                        assert!(success);
+                        finished = true;
+                    }
+                    DriverEvent::Error(err) => panic!("unexpected error: {err}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(linked && finished);
+
+        drop(driver);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if matches!(
+                rx.recv_timeout(Duration::from_millis(200)),
+                Ok(DriverEvent::ProcessExited)
+            ) {
+                break;
+            }
+        }
+        let log_contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log_contents.contains("close:fork-sess-2"), "{log_contents}");
+        assert!(log_contents.contains("close:main-sess-1"), "{log_contents}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

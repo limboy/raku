@@ -1331,6 +1331,14 @@ impl Raku {
             .turns
             .iter()
             .find(|turn| turn.id == turn_id && turn.provider_turn_started)?;
+        if !session
+            .provider
+            .capabilities()
+            .conversation
+            .can_fork_turn(session.provider_turns_after(turn.turn_count))
+        {
+            return None;
+        }
         let pending_turn = self.response_fork_preparations.get(&session.id).copied();
         Some(AssistantMessageAction {
             session_id: session.id,

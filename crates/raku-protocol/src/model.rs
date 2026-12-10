@@ -5876,7 +5876,19 @@ mod tests {
             assert!(provider.capabilities().conversation.fork);
             assert!(provider.capabilities().conversation.rollback);
         }
-        assert!(!ProviderKind::Antigravity.capabilities().conversation.fork);
+        assert!(ProviderKind::Antigravity.capabilities().conversation.fork);
+        assert!(
+            ProviderKind::Antigravity
+                .capabilities()
+                .conversation
+                .can_fork_turn(0)
+        );
+        assert!(
+            !ProviderKind::Antigravity
+                .capabilities()
+                .conversation
+                .can_fork_turn(1)
+        );
         assert!(
             !ProviderKind::Antigravity
                 .capabilities()

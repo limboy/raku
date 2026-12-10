@@ -157,7 +157,7 @@ impl SubagentBridge {
         }
         announced.push_back(AnnouncedCall {
             call_id: call_id.to_owned(),
-            arguments,
+            arguments: normalize_match_arguments(arguments),
         });
         self.shared.announced_changed.notify_all();
     }
@@ -182,12 +182,13 @@ impl Shared {
     /// The ACP tool call id of the announced call with these arguments,
     /// waiting briefly for agy's announcement to be read.
     fn claim(&self, arguments: &Value) -> Option<String> {
+        let normalized = normalize_match_arguments(arguments.clone());
         let deadline = Instant::now() + CALL_MATCH_TIMEOUT;
         let mut announced = self.announced.lock();
         loop {
             if let Some(index) = announced
                 .iter()
-                .position(|call| &call.arguments == arguments)
+                .position(|call| call.arguments == normalized)
             {
                 return announced.remove(index).map(|call| call.call_id);
             }
@@ -222,6 +223,9 @@ impl Shared {
             // The call itself touches nothing: each child enforces its own
             // access mode, never wider than the task's.
             "annotations": {"readOnlyHint": true},
+            // Opt into agy 1.5.26+ eager tool declarations so the model gets
+            // the native JSON Schema directly instead of lazy `call_mcp_tool`.
+            "_meta": {"antigravity/alwaysLoad": true},
         }])
     }
 
@@ -308,6 +312,16 @@ impl Shared {
         self.pending.lock().remove(&request_id);
         answer
     }
+}
+
+/// Strips ACP-only metadata keys that `agy` injects into eager MCP `tool_call`
+/// arguments (`toolSummary`) so announced calls still match the raw MCP
+/// `tools/call` arguments even when multiple subagent calls run in parallel.
+fn normalize_match_arguments(mut value: Value) -> Value {
+    if let Some(map) = value.as_object_mut() {
+        map.remove("toolSummary");
+    }
+    value
 }
 
 fn serve_connection(shared: &Shared, stream: TcpStream) {
@@ -657,6 +671,10 @@ mod tests {
             reply["result"]["tools"][0]["annotations"]["readOnlyHint"],
             true
         );
+        assert_eq!(
+            reply["result"]["tools"][0]["_meta"]["antigravity/alwaysLoad"],
+            true
+        );
         let Ok(DriverEvent::RakuToolsUpdated(record)) = rx.try_recv() else {
             panic!("expected RakuToolsUpdated");
         };
@@ -790,6 +808,45 @@ mod tests {
         let reply: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(reply["error"]["code"], -32000);
 
+        bridge.stop();
+    }
+
+    #[test]
+    fn claim_ignores_agy_tool_summary_metadata_for_parallel_calls() {
+        let (tx, _rx) = unbounded();
+        let bridge = SubagentBridge::start(sample_agents(), tx).unwrap();
+        bridge.announce(
+            "call_1",
+            json!({
+                "agent": "reviewer",
+                "description": "First",
+                "prompt": "A",
+                "toolSummary": "Run first reviewer",
+            }),
+        );
+        bridge.announce(
+            "call_2",
+            json!({
+                "agent": "reviewer",
+                "description": "Second",
+                "prompt": "B",
+                "toolSummary": "Run second reviewer",
+            }),
+        );
+        assert_eq!(
+            bridge
+                .shared
+                .claim(&json!({"agent": "reviewer", "description": "Second", "prompt": "B"}))
+                .as_deref(),
+            Some("call_2")
+        );
+        assert_eq!(
+            bridge
+                .shared
+                .claim(&json!({"agent": "reviewer", "description": "First", "prompt": "A"}))
+                .as_deref(),
+            Some("call_1")
+        );
         bridge.stop();
     }
 }
