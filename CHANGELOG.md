@@ -16,6 +16,15 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.2.12] - 2026-12-10
+
+- Add Antigravity session forking and send attached images with Antigravity prompts
+- Start Antigravity MCP servers eagerly so tools are available from the first turn
+- Support Claude Code elicitation requests, including prefilled answers, in the composer
+- Keep Claude permission mode and reasoning effort in sync with the running session, reverting if the change is rejected
+- Refresh Claude slash commands when the bridge reports updates
+- Fix stale subagent task runs overwriting resumed tasks
+
 ## [3.2.11] - 2026-12-10
 
 - Let Antigravity sessions delegate to Raku subagents in the foreground or background
