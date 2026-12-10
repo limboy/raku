@@ -65,7 +65,7 @@ structured protocol and session continuity.
 
 ### Usage and limits
 
-- Inspect token usage and subscription plan quotas in the usage panel (`⌘U`).
+- Inspect token usage and subscription plan quotas in the usage panel (`⌘U`), plus an estimated session cost for Pi tasks.
 
 ### Privacy and updates
 

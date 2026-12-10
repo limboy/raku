@@ -11,7 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
-use base64::Engine as _;
 use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
 use parking_lot::Mutex;
 use raku_protocol::capabilities::RuntimeCapabilities;
@@ -28,7 +27,6 @@ use crate::model::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 enum CommandMessage {
@@ -2095,95 +2093,18 @@ fn is_auth_error(error: &Value) -> bool {
         || msg.contains("login required")
 }
 
-/// Most whitespace-separated words one `@` mention may span. Attachment
-/// mentions are paths, which can contain spaces (`/tmp/no project.png`).
-const MAX_MENTION_WORDS: usize = 16;
-
 /// The text block plus one image block per `@` mention that names a readable
 /// image. Mentions are project-relative when the file is inside the project
 /// (`dropped_file_mention`), so relative paths resolve against the session's
 /// `cwd`, never the daemon's working directory.
 fn build_prompt_blocks(text: &str, cwd: &Path) -> Vec<Value> {
-    let mut blocks = vec![json!({ "type": "text", "text": text })];
-    let mut seen_paths = std::collections::HashSet::new();
-    for (path, mime) in image_mentions(text, cwd) {
-        if !seen_paths.insert(path.clone()) {
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(&path) {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            blocks.push(json!({
-                "type": "image",
-                "data": encoded,
-                "mimeType": mime,
-            }));
-        }
-    }
-    blocks
-}
-
-/// Every `@` mention at a word start that resolves to an image file within
-/// the size limit. A mention may run across spaces up to the next mention;
-/// the shortest span naming an existing image wins.
-fn image_mentions(text: &str, cwd: &Path) -> Vec<(std::path::PathBuf, &'static str)> {
-    let starts = text
-        .char_indices()
-        .filter(|&(index, ch)| {
-            ch == '@'
-                && text[..index]
-                    .chars()
-                    .next_back()
-                    .is_none_or(char::is_whitespace)
-        })
-        .map(|(index, _)| index + 1)
-        .collect::<Vec<_>>();
-
-    let mut found = Vec::new();
-    for (position, &start) in starts.iter().enumerate() {
-        // A mention never reaches into the next one.
-        let limit = starts.get(position + 1).map_or(text.len(), |next| next - 1);
-        let rest = &text[start..limit];
-        let ends = rest
-            .char_indices()
-            .filter(|&(_, ch)| ch.is_whitespace())
-            .map(|(index, _)| index)
-            .chain(std::iter::once(rest.len()))
-            .take(MAX_MENTION_WORDS);
-        for end in ends {
-            let candidate = rest[..end].trim_end();
-            if candidate.is_empty() {
-                continue;
-            }
-            let raw = Path::new(candidate);
-            let Some(mime) = image_mime_for_path(raw) else {
-                continue;
-            };
-            let path = if raw.is_absolute() {
-                raw.to_path_buf()
-            } else {
-                cwd.join(raw)
-            };
-            let Ok(meta) = std::fs::metadata(&path) else {
-                continue;
-            };
-            if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_IMAGE_BYTES {
-                found.push((path, mime));
-                break;
-            }
-        }
-    }
-    found
-}
-
-fn image_mime_for_path(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    }
+    std::iter::once(json!({ "type": "text", "text": text }))
+        .chain(
+            super::prompt_images::encoded_images(text, cwd)
+                .into_iter()
+                .map(|(data, mime)| json!({ "type": "image", "data": data, "mimeType": mime })),
+        )
+        .collect()
 }
 
 fn write_json_line(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {

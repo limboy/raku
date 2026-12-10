@@ -567,6 +567,7 @@ goal.usage_tokens: "%{used} / %{budget} 个 token"
 goal.usage_tokens_unbudgeted: "%{used} 个 token"
 composer.edit_in_composer: 在输入框中编辑
 composer.steer: 引导
+composer.steer_pending: 当前步骤完成后送达
 composer.remove_followup: 从队列中移除
 user_input.other_placeholder: 输入其他回答
 user_input.text_placeholder: 输入回答
@@ -976,6 +977,8 @@ usage.refresh_failed: "用量刷新失败：%{error}"
 usage.context_used: 上下文窗口已使用 %{percent}%（%{shortcut}）
 usage.shortcut: 用量（%{shortcut}）
 usage.context_window: 上下文窗口
+usage.session_cost: 会话费用
+usage.session_cost_estimate: 按提供商标价估算；订阅套餐的实际扣费可能不同。
 usage.plan_limits: 套餐用量限额
 usage.plan_limits_named: 套餐用量限额 · %{plan}
 usage.open_account_settings: 打开账户用量设置

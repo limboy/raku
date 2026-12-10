@@ -112,6 +112,17 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
             "steerRejected",
             json!({ "message": message, "reason": reason }),
         ),
+        DriverEvent::SteerWithdrawn { message } => {
+            ("steerWithdrawn", json!({ "message": message }))
+        }
+        DriverEvent::SessionCostUpdated(cost) => ("sessionCostUpdated", json!(cost)),
+        DriverEvent::ExtensionNotice { level, message } => (
+            "extensionNotice",
+            json!({ "level": level, "message": message }),
+        ),
+        DriverEvent::ExtensionStatus { key, text } => {
+            ("extensionStatus", json!({ "key": key, "text": text }))
+        }
         DriverEvent::UsageUpdated {
             context_tokens,
             context_window,
@@ -232,6 +243,27 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
                 reason: steer.reason,
             }
         }
+        "steerWithdrawn" => {
+            let steer: AcceptedSteerWire = serde_json::from_value(payload)?;
+            DriverEvent::SteerWithdrawn {
+                message: steer.message,
+            }
+        }
+        "sessionCostUpdated" => DriverEvent::SessionCostUpdated(serde_json::from_value(payload)?),
+        "extensionNotice" => {
+            let notice: ExtensionNoticeWire = serde_json::from_value(payload)?;
+            DriverEvent::ExtensionNotice {
+                level: notice.level,
+                message: notice.message,
+            }
+        }
+        "extensionStatus" => {
+            let status: ExtensionStatusWire = serde_json::from_value(payload)?;
+            DriverEvent::ExtensionStatus {
+                key: status.key,
+                text: status.text,
+            }
+        }
         "usageUpdated" => {
             let usage: UsageWire = serde_json::from_value(payload)?;
             DriverEvent::UsageUpdated {
@@ -318,6 +350,20 @@ struct RejectedSteerWire {
 }
 
 #[derive(Deserialize)]
+struct ExtensionNoticeWire {
+    #[serde(default)]
+    level: crate::model::NoticeLevel,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct ExtensionStatusWire {
+    key: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageWire {
     context_tokens: Option<u64>,
@@ -373,6 +419,51 @@ mod tests {
             panic!("wrong event");
         };
         assert_eq!(*restored, record);
+    }
+
+    #[test]
+    fn pi_session_events_round_trip_through_the_daemon_wire() {
+        use crate::model::NoticeLevel;
+        let wire = event_to_wire(DriverEvent::SessionCostUpdated(0.125)).unwrap();
+        assert_eq!(wire.kind, "sessionCostUpdated");
+        assert!(matches!(
+            event_from_wire(wire).unwrap(),
+            DriverEvent::SessionCostUpdated(cost) if cost == 0.125
+        ));
+
+        let wire = event_to_wire(DriverEvent::SteerWithdrawn {
+            message: "redirect".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            event_from_wire(wire).unwrap(),
+            DriverEvent::SteerWithdrawn { message } if message == "redirect"
+        ));
+
+        let wire = event_to_wire(DriverEvent::ExtensionNotice {
+            level: NoticeLevel::Warning,
+            message: "Command blocked".into(),
+        })
+        .unwrap();
+        assert_eq!(wire.payload["level"], "warning");
+        assert!(matches!(
+            event_from_wire(wire).unwrap(),
+            DriverEvent::ExtensionNotice { level: NoticeLevel::Warning, message }
+                if message == "Command blocked"
+        ));
+
+        for text in [Some("Turn 3 running".to_owned()), None] {
+            let wire = event_to_wire(DriverEvent::ExtensionStatus {
+                key: "my-ext".into(),
+                text: text.clone(),
+            })
+            .unwrap();
+            assert!(matches!(
+                event_from_wire(wire).unwrap(),
+                DriverEvent::ExtensionStatus { key, text: decoded }
+                    if key == "my-ext" && decoded == text
+            ));
+        }
     }
 
     #[test]

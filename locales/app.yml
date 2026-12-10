@@ -1160,6 +1160,8 @@ composer.edit_in_composer:
   en: Edit in composer
 composer.steer:
   en: Steer
+composer.steer_pending:
+  en: Sends after the current step
 composer.remove_followup:
   en: Remove from queue
 composer.queued_message_actions:
@@ -2002,6 +2004,10 @@ usage.shortcut:
   en: Usage (%{shortcut})
 usage.context_window:
   en: Context window
+usage.session_cost:
+  en: Session cost
+usage.session_cost_estimate:
+  en: Estimated from the provider's list prices; subscription plans may not be billed this amount.
 usage.plan_limits:
   en: Plan usage limits
 usage.plan_limits_named:

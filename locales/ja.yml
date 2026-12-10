@@ -593,6 +593,7 @@ goal.usage_tokens: "%{used} / %{budget} トークン"
 goal.usage_tokens_unbudgeted: "%{used} トークン"
 composer.edit_in_composer: 入力欄で編集
 composer.steer: 指示を追加
+composer.steer_pending: 現在のステップの完了後に送信
 composer.remove_followup: キューから削除
 user_input.other_placeholder: 別の回答を入力
 user_input.text_placeholder: 回答を入力
@@ -1023,6 +1024,8 @@ usage.refresh_failed: "使用状況の更新に失敗しました：%{error}"
 usage.context_used: コンテキストウインドウを %{percent}% 使用（%{shortcut}）
 usage.shortcut: 使用状況（%{shortcut}）
 usage.context_window: コンテキストウインドウ
+usage.session_cost: セッション費用
+usage.session_cost_estimate: プロバイダーの定価に基づく推定値です。サブスクリプションでは実際の請求額と異なる場合があります。
 usage.plan_limits: プランの使用量上限
 usage.plan_limits_named: プランの使用量上限 · %{plan}
 usage.open_account_settings: アカウントの使用状況設定を開く

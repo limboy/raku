@@ -697,6 +697,31 @@ impl Raku {
                     self.enqueue_follow_up_submission(session_id, submission, cx);
                 }
             }
+            DriverEvent::SteerWithdrawn { message } => {
+                let submission = runtime
+                    .pending_steers
+                    .iter()
+                    .position(|submission| submission.prompt == message)
+                    .and_then(|index| runtime.pending_steers.remove(index))
+                    .or_else(|| runtime.pending_steers.pop_front())
+                    .unwrap_or_else(|| ComposerSubmission::plain(message));
+                // The provider never saw it: the user stopped the turn, or it
+                // ended with the steer still queued. Hand it back exactly like
+                // a queued follow-up — visible, editable, not run on its own —
+                // and without the rejection toast, since nothing failed and a
+                // newer turn may already be running. It predates anything
+                // queued since, so it goes first.
+                let prompt = submission.prompt.trim();
+                if !prompt.is_empty()
+                    && let Some(session) = self.state.session_mut(session_id)
+                {
+                    session
+                        .queued_messages
+                        .insert(0, submission.into_queued_message());
+                    session.updated_at = unix_time();
+                    self.state.mark_session_dirty(session_id);
+                }
+            }
             DriverEvent::PlanUsageUpdated(usage) => {
                 if let Some(provider) = self
                     .state
@@ -756,6 +781,50 @@ impl Raku {
                     if let Some(window) = context_window {
                         usage.window = Some(window);
                     }
+                    self.state.mark_session_dirty(session_id);
+                }
+            }
+            DriverEvent::ExtensionNotice { level, message } => {
+                // Session-scoped, not turn output: extensions notify from
+                // startup, local commands, and timers as often as from a
+                // turn, so this deliberately bypasses `accepts_turn_output`.
+                let watched = self
+                    .state
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == session_id)
+                    .is_some_and(session_shows_extension_ui);
+                if watched {
+                    let item = extension_notice_activity(level, &message);
+                    if self.accepts_turn_output(session_id) {
+                        self.update_activity(session_id, runtime, item);
+                    } else if let Some(session) = self.state.session_mut(session_id)
+                        && !repeats_last_notice(session, &item)
+                    {
+                        push_transcript_activity(session, item, false);
+                        session.updated_at = unix_time();
+                        self.state.mark_session_dirty(session_id);
+                    }
+                }
+            }
+            DriverEvent::ExtensionStatus { key, text } => {
+                let watched = self
+                    .state
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == session_id)
+                    .is_some_and(session_shows_extension_ui);
+                if watched {
+                    apply_extension_status(&mut runtime.extension_status, key, text);
+                }
+            }
+            DriverEvent::SessionCostUpdated(cost) => {
+                // Conversation meta like usage: absolute, so a rewind's lower
+                // figure replaces the old one.
+                if let Some(session) = self.state.session_mut(session_id)
+                    && session.session_cost != Some(cost)
+                {
+                    session.session_cost = Some(cost);
                     self.state.mark_session_dirty(session_id);
                 }
             }
@@ -1016,6 +1085,69 @@ pub(super) fn should_refresh_branch_after_activity(
             kind,
             crate::model::ActivityKind::Command | crate::model::ActivityKind::FileChange
         )
+}
+
+/// Extension notices and status lines are for a session someone is watching:
+/// never a side chat, subagent, group member (all `is_child`), or routine run.
+pub(super) fn session_shows_extension_ui(session: &AgentSession) -> bool {
+    !session.is_child() && session.routine.is_none()
+}
+
+/// Most status lines one runtime keeps; further keys are dropped until one
+/// clears.
+const MAX_EXTENSION_STATUS_KEYS: usize = 8;
+
+/// Set, replace, or (`None`) clear an extension's keyed status line.
+pub(super) fn apply_extension_status(
+    status: &mut Vec<(String, String)>,
+    key: String,
+    text: Option<String>,
+) {
+    match text {
+        Some(text) => {
+            if let Some(entry) = status.iter_mut().find(|(existing, _)| *existing == key) {
+                entry.1 = text;
+            } else if status.len() < MAX_EXTENSION_STATUS_KEYS {
+                status.push((key, text));
+            }
+        }
+        None => status.retain(|(existing, _)| *existing != key),
+    }
+}
+
+/// A notice row for an extension's message: the first line heads it, the
+/// rest is its detail.
+pub(super) fn extension_notice_activity(level: NoticeLevel, message: &str) -> ActivityItem {
+    let (title, detail) = match message.split_once('\n') {
+        Some((title, detail)) => (title.trim(), Some(detail.trim())),
+        None => (message.trim(), None),
+    };
+    let mut item = ActivityItem::new(
+        Some(format!("extension-notice-{}", Uuid::new_v4())),
+        ActivityKind::Notice,
+        title.to_owned(),
+        detail
+            .filter(|detail| !detail.is_empty())
+            .map(str::to_owned),
+        true,
+    );
+    item.failed = level == NoticeLevel::Error;
+    item.notice_level = Some(level);
+    item
+}
+
+/// Whether the transcript already ends on this very notice, as when an
+/// extension repeats its startup message each time the session resumes.
+fn repeats_last_notice(session: &AgentSession, item: &ActivityItem) -> bool {
+    session.transcript_blocks.last().is_some_and(|block| {
+        block.after_message == session.messages.len()
+            && block.activities.last().is_some_and(|last| {
+                last.kind == ActivityKind::Notice
+                    && last.notice_level == item.notice_level
+                    && last.title == item.title
+                    && last.detail == item.detail
+            })
+    })
 }
 
 pub(super) fn push_transcript_activity(
@@ -1441,4 +1573,58 @@ pub(super) fn update_session_activity(
     );
     session.updated_at = unix_time();
     (id, true)
+}
+
+#[cfg(test)]
+mod extension_ui_tests {
+    use super::*;
+
+    #[test]
+    fn status_keys_replace_in_place_clear_and_stay_bounded() {
+        let mut status = Vec::new();
+        apply_extension_status(&mut status, "a".into(), Some("one".into()));
+        apply_extension_status(&mut status, "b".into(), Some("two".into()));
+        apply_extension_status(&mut status, "a".into(), Some("uno".into()));
+        assert_eq!(
+            status,
+            vec![
+                ("a".to_owned(), "uno".to_owned()),
+                ("b".to_owned(), "two".to_owned())
+            ]
+        );
+        apply_extension_status(&mut status, "a".into(), None);
+        assert_eq!(status, vec![("b".to_owned(), "two".to_owned())]);
+        for index in 0..MAX_EXTENSION_STATUS_KEYS * 2 {
+            apply_extension_status(&mut status, format!("k{index}"), Some("x".into()));
+        }
+        assert_eq!(status.len(), MAX_EXTENSION_STATUS_KEYS);
+    }
+
+    #[test]
+    fn notices_carry_their_level_and_a_repeat_is_recognized() {
+        let item =
+            extension_notice_activity(NoticeLevel::Info, "updated to 2.0\n- faster\n- smaller");
+        assert_eq!(item.kind, ActivityKind::Notice);
+        assert_eq!(item.title, "updated to 2.0");
+        assert_eq!(item.detail.as_deref(), Some("- faster\n- smaller"));
+        assert_eq!(item.notice_level, Some(NoticeLevel::Info));
+        assert!(!item.failed);
+        assert!(extension_notice_activity(NoticeLevel::Error, "boom").failed);
+
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Pi);
+        assert!(!repeats_last_notice(&session, &item));
+        push_transcript_activity(&mut session, item.clone(), false);
+        let again =
+            extension_notice_activity(NoticeLevel::Info, "updated to 2.0\n- faster\n- smaller");
+        assert!(repeats_last_notice(&session, &again));
+        // Once the conversation moves on, the same notice is news again.
+        session.push_message(MessageRole::User, "next");
+        assert!(!repeats_last_notice(&session, &again));
+    }
+
+    #[test]
+    fn an_ordinary_task_shows_extension_ui() {
+        let session = AgentSession::new(Uuid::new_v4(), ProviderKind::Pi);
+        assert!(session_shows_extension_ui(&session));
+    }
 }

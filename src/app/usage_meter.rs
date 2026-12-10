@@ -300,6 +300,9 @@ impl Raku {
         let provider = session.provider;
         let waiting_for_context = session.context_usage_pending;
         let context = self.last_known_context_usage(session);
+        // Zero means the provider priced nothing (a subscription route, or no
+        // turn yet); a "$0.00" row would read as a real bill.
+        let session_cost = session.session_cost.filter(|cost| *cost > 0.0);
         let theme = Theme::current(cx);
         let key = self.plan_usage_key_for_session(session);
         let usage_url = plan_usage_settings_url(provider, self.model_for_session(session));
@@ -408,6 +411,7 @@ impl Raku {
                     usage_url,
                     context,
                     waiting_for_context,
+                    session_cost,
                     plan.clone(),
                     error.as_deref(),
                     plan_loading,
@@ -439,6 +443,18 @@ pub(super) fn merge_plan_usage(existing: &mut PlanUsage, update: PlanUsage) {
             Some(row) => *row = window,
             None => existing.windows.push(window),
         }
+    }
+}
+
+/// USD with cent precision; sub-cent spend reads as "< $0.01" rather than a
+/// misleading "$0.00".
+fn format_session_cost(cost: f64) -> String {
+    if cost < 0.01 {
+        "< $0.01".to_owned()
+    } else if cost < 1000.0 {
+        format!("${cost:.2}")
+    } else {
+        format!("${cost:.0}")
     }
 }
 
@@ -536,6 +552,7 @@ fn usage_panel(
     usage_url: Option<&'static str>,
     context: Option<ContextUsage>,
     waiting_for_context: bool,
+    session_cost: Option<f64>,
     plan: Option<PlanUsage>,
     error: Option<&str>,
     plan_loading: bool,
@@ -604,6 +621,38 @@ fn usage_panel(
             )
             .child(meter_bar(&theme, percent.unwrap_or(0.0))),
     );
+    if let Some(cost) = session_cost {
+        // The caveat is visible text, not a hover-only tooltip: it changes
+        // what the number means.
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_color(theme.text)
+                                .child(tr!("usage.session_cost")),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_color(theme.text_tertiary)
+                                .child(SharedString::from(format_session_cost(cost))),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_color(theme.text_tertiary)
+                        .child(tr!("usage.session_cost_estimate")),
+                ),
+        );
+    }
     if plan.is_some() || error.is_some() || plan_loading {
         panel = panel.child(div().h(px(1.0)).flex_none().bg(theme.border));
     }
@@ -843,6 +892,14 @@ mod tests {
             AntigravityUsageGroup::for_model(None),
             AntigravityUsageGroup::Other(None)
         );
+    }
+
+    #[test]
+    fn session_cost_never_reads_as_a_zero_bill() {
+        assert_eq!(format_session_cost(0.004), "< $0.01");
+        assert_eq!(format_session_cost(0.0123), "$0.01");
+        assert_eq!(format_session_cost(3.456), "$3.46");
+        assert_eq!(format_session_cost(1234.4), "$1234");
     }
 
     #[test]

@@ -111,6 +111,11 @@ impl PiFlavor {
 enum CommandMessage {
     Compact(CompactionRequest),
     RefreshContextUsage,
+    /// A run settled: re-read the session's cumulative cost.
+    RefreshSessionCost,
+    /// A run settled with steers Pi still holds. Take them back before a
+    /// later prompt would carry them into an unrelated run.
+    WithdrawQueuedSteers,
     /// Answer the Context inspector from fresh session stats.
     ContextBreakdown,
     Prompt(String),
@@ -153,6 +158,150 @@ enum PendingResponse {
 }
 
 type PendingResponses = Arc<Mutex<HashMap<String, PendingResponse>>>;
+
+/// Steers Pi has queued but not yet folded into the run.
+///
+/// Pi acknowledges a `steer` the moment it queues it and delivers it only once
+/// the current step's tool calls finish, which can be minutes later. Raku shows
+/// a steer in the transcript only when it is delivered, so Stop can still take
+/// it back: after `abort` Pi would otherwise keep it queued and slip it into
+/// the next, unrelated prompt (or record it in history unanswered).
+///
+/// Matching is by FIFO count, never by text: an `input` hook, skill, or prompt
+/// template may rewrite a steer before it is queued, and two steers may say
+/// the same thing.
+#[derive(Default)]
+struct SteerQueue {
+    /// Raku's steers awaiting delivery, oldest first. A steer joins before its
+    /// request is written, so a delivery reported ahead of the response still
+    /// finds it.
+    waiting: std::collections::VecDeque<QueuedSteer>,
+    /// Length of Pi's steering queue in its latest `queue_update`.
+    pi_len: usize,
+    /// A `clear_queue` is in flight; its response, not `queue_update`, says
+    /// which steers were delivered first and which were withdrawn.
+    clearing: bool,
+    /// An agent run is live and will drain the queue. Pi also queues a steer
+    /// that arrives once the run has settled, and holds it for the next
+    /// prompt; whichever of the reader (at settle) and the writer (at the
+    /// acknowledgement) looks second finds it stranded and withdraws it.
+    run_active: bool,
+    next_id: u64,
+}
+
+struct QueuedSteer {
+    id: u64,
+    message: String,
+}
+
+type SharedSteerQueue = Arc<Mutex<SteerQueue>>;
+
+impl SteerQueue {
+    fn push(&mut self, message: String) -> u64 {
+        self.next_id += 1;
+        self.waiting.push_back(QueuedSteer {
+            id: self.next_id,
+            message,
+        });
+        self.next_id
+    }
+
+    fn take(&mut self, id: u64) -> Option<String> {
+        let index = self.waiting.iter().position(|steer| steer.id == id)?;
+        self.waiting.remove(index).map(|steer| steer.message)
+    }
+
+    /// Fold in a `queue_update`, returning the steers it reports delivered.
+    fn observe(&mut self, steering_len: usize) -> Vec<String> {
+        let delivered = self.pi_len.saturating_sub(steering_len);
+        self.pi_len = steering_len;
+        if self.clearing {
+            return Vec::new();
+        }
+        let count = delivered.min(self.waiting.len());
+        self.waiting
+            .drain(..count)
+            .map(|steer| steer.message)
+            .collect()
+    }
+}
+
+/// Take back every steer Pi has not delivered. `clear_queue` answers with the
+/// steering text it removed; anything Raku was still waiting on beyond that
+/// count reached the run first. An older Pi without the command keeps them, so
+/// they count as delivered, matching what that Pi will do.
+fn withdraw_queued_steers(
+    stdin: &mut impl Write,
+    pending: &PendingResponses,
+    next_request_id: &mut u64,
+    steers: &SharedSteerQueue,
+    events: &impl DriverEventSink,
+) {
+    {
+        let mut queue = steers.lock();
+        if queue.waiting.is_empty() {
+            return;
+        }
+        queue.clearing = true;
+    }
+    let result = send_request(
+        stdin,
+        pending,
+        next_request_id,
+        json!({"type": "clear_queue"}),
+    );
+    let waiting = {
+        let mut queue = steers.lock();
+        queue.clearing = false;
+        queue
+            .waiting
+            .drain(..)
+            .map(|steer| steer.message)
+            .collect::<Vec<_>>()
+    };
+    for event in withdrawal_events(waiting, &result) {
+        let _ = events.send(event);
+    }
+}
+
+/// Split the steers Raku was waiting on when it sent `clear_queue` into those
+/// that reached the run first and those the command took back. Pi's queue is
+/// FIFO, so the withdrawn ones are the newest.
+fn withdrawal_events(waiting: Vec<String>, result: &Result<Value, String>) -> Vec<DriverEvent> {
+    let withdrawn = match result {
+        Ok(response) => {
+            let follow_ups = response
+                .pointer("/data/followUp")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if follow_ups > 0 {
+                // Raku never sends `follow_up`; an extension must have.
+                eprintln!("Pi cleared {follow_ups} follow-up message(s) Raku did not queue");
+            }
+            response
+                .pointer("/data/steering")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+                .min(waiting.len())
+        }
+        Err(error) => {
+            eprintln!("Pi could not clear its steering queue: {error}");
+            0
+        }
+    };
+    let delivered = waiting.len() - withdrawn;
+    waiting
+        .into_iter()
+        .enumerate()
+        .map(|(index, message)| {
+            if index < delivered {
+                DriverEvent::SteerAccepted { message }
+            } else {
+                DriverEvent::SteerWithdrawn { message }
+            }
+        })
+        .collect()
+}
 
 fn interrupt_pending_compactions(pending: &PendingResponses, events: &impl DriverEventSink) {
     for entry in pending.lock().values_mut() {
@@ -740,6 +889,8 @@ impl PiDriver {
 
         let (commands, command_rx) = unbounded();
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let steers = SharedSteerQueue::default();
+        let reader_steers = steers.clone();
         let cancel_requested = Arc::new(AtomicBool::new(false));
         let reader_pending = pending.clone();
         let reader_cancel_requested = cancel_requested.clone();
@@ -756,6 +907,7 @@ impl PiDriver {
                     let mut stream_state = PiStreamState {
                         cancel_requested: reader_cancel_requested,
                         asks_user,
+                        steers: reader_steers,
                         ..PiStreamState::default()
                     };
                     for line in BufReader::new(stdout).lines() {
@@ -816,6 +968,7 @@ impl PiDriver {
         let writer_pending = pending;
         let writer_cancel_requested = cancel_requested;
         let writer_events = events.clone();
+        let writer_cwd = cwd.clone();
         thread::Builder::new()
             .name("raku-pi-writer".into())
             .spawn(move || {
@@ -914,18 +1067,23 @@ impl PiDriver {
                     });
                     return;
                 };
-                let initial_usage = send_request(
+                let initial_stats = send_request(
                     &mut stdin,
                     &writer_pending,
                     &mut next_request_id,
                     json!({"type": "get_session_stats"}),
                 )
-                .ok()
-                .and_then(|stats| pi_context_usage(&state, Some(&stats)))
-                .or_else(|| pi_context_usage(&state, None));
+                .ok();
+                let initial_usage = initial_stats
+                    .as_ref()
+                    .and_then(|stats| pi_context_usage(&state, Some(stats)))
+                    .or_else(|| pi_context_usage(&state, None));
                 let _ = writer_events.send(DriverEvent::Connected {
                     provider_cursor: Some(cursor.clone()),
                 });
+                if let Some(stats) = initial_stats.as_ref() {
+                    publish_session_cost(stats, &writer_events);
+                }
                 if let Some((context_tokens, context_window)) = initial_usage {
                     let _ = writer_events.send(DriverEvent::UsageUpdated {
                         context_tokens,
@@ -956,6 +1114,12 @@ impl PiDriver {
                     );
                 }
 
+                // Images travel natively only to a model that reads them; a
+                // text-only model would have them silently dropped upstream.
+                // The active model changes with `set_model` and with a rewind
+                // onto a point that used another one.
+                let mut model_accepts_images =
+                    pi_model_accepts_images(state.pointer("/data/model"));
                 // Both flavors expose setters for these, so changing either is
                 // an RPC on the live session rather than a restart.
                 let mut current_model = model;
@@ -973,13 +1137,35 @@ impl PiDriver {
                                 &writer_pending,
                                 &mut next_request_id,
                                 json!({"type": "get_session_stats"}),
-                            ) && let Some((context_tokens, context_window)) =
-                                pi_context_usage(&Value::Null, Some(&stats))
-                            {
-                                let _ = writer_events.send(DriverEvent::UsageUpdated {
-                                    context_tokens,
-                                    context_window,
-                                });
+                            ) {
+                                if let Some((context_tokens, context_window)) =
+                                    pi_context_usage(&Value::Null, Some(&stats))
+                                {
+                                    let _ = writer_events.send(DriverEvent::UsageUpdated {
+                                        context_tokens,
+                                        context_window,
+                                    });
+                                }
+                                publish_session_cost(&stats, &writer_events);
+                            }
+                        }
+                        CommandMessage::WithdrawQueuedSteers => {
+                            withdraw_queued_steers(
+                                &mut stdin,
+                                &writer_pending,
+                                &mut next_request_id,
+                                &steers,
+                                &writer_events,
+                            );
+                        }
+                        CommandMessage::RefreshSessionCost => {
+                            if let Ok(stats) = send_request(
+                                &mut stdin,
+                                &writer_pending,
+                                &mut next_request_id,
+                                json!({"type": "get_session_stats"}),
+                            ) {
+                                publish_session_cost(&stats, &writer_events);
                             }
                         }
                         CommandMessage::ContextBreakdown => {
@@ -989,12 +1175,15 @@ impl PiDriver {
                                 &mut next_request_id,
                                 json!({"type": "get_session_stats"}),
                             ) {
-                                Ok(stats) => DriverEvent::ContextBreakdownUpdated(Box::new(
-                                    super::context_inspection::pi_breakdown(
-                                        &stats,
-                                        last_usage.lock().as_ref(),
-                                    ),
-                                )),
+                                Ok(stats) => {
+                                    publish_session_cost(&stats, &writer_events);
+                                    DriverEvent::ContextBreakdownUpdated(Box::new(
+                                        super::context_inspection::pi_breakdown(
+                                            &stats,
+                                            last_usage.lock().as_ref(),
+                                        ),
+                                    ))
+                                }
                                 Err(error) => DriverEvent::ContextBreakdownFailed(error),
                             };
                             let _ = writer_events.send(event);
@@ -1017,12 +1206,24 @@ impl PiDriver {
                             // Any dialog still tracked from a previous turn
                             // timed out on Pi's side and is no longer live.
                             dialogs.clear();
+                            // Nothing queued for an earlier run may ride into
+                            // this one.
+                            withdraw_queued_steers(
+                                &mut stdin,
+                                &writer_pending,
+                                &mut next_request_id,
+                                &steers,
+                                &writer_events,
+                            );
                             writer_cancel_requested.store(false, Ordering::SeqCst);
+                            let images =
+                                pi_prompt_images(&prompt, &writer_cwd, model_accepts_images);
                             let result = send_prompt(
                                 &mut stdin,
                                 &writer_pending,
                                 &mut next_request_id,
                                 &prompt,
+                                images,
                             );
                             if let Err(error) = result {
                                 let _ = writer_events.send(DriverEvent::Error(tr!(
@@ -1040,23 +1241,40 @@ impl PiDriver {
                             }
                         }
                         CommandMessage::Steer(prompt) => {
+                            let mut request = json!({"type": "steer", "message": prompt});
+                            let images =
+                                pi_prompt_images(&prompt, &writer_cwd, model_accepts_images);
+                            if !images.is_empty() {
+                                request["images"] = Value::Array(images);
+                            }
+                            let id = steers.lock().push(prompt);
                             let result = send_request(
                                 &mut stdin,
                                 &writer_pending,
                                 &mut next_request_id,
-                                json!({"type": "steer", "message": prompt}),
+                                request,
                             );
-                            match result {
-                                Ok(_) => {
-                                    let _ = writer_events
-                                        .send(DriverEvent::SteerAccepted { message: prompt });
-                                }
-                                Err(error) => {
-                                    let _ = writer_events.send(DriverEvent::SteerRejected {
-                                        message: prompt,
-                                        reason: error,
-                                    });
-                                }
+                            let queued = result.as_ref().is_ok_and(|response| {
+                                response.pointer("/data/disposition").and_then(Value::as_str)
+                                    == Some("queued")
+                            });
+                            // A queued steer waits for `queue_update` to report
+                            // its delivery. One an input handler consumed, or
+                            // any steer from a Pi too old to say, is settled by
+                            // the response itself.
+                            if !queued && let Some(message) = steers.lock().take(id) {
+                                let _ = writer_events.send(match result {
+                                    Ok(_) => DriverEvent::SteerAccepted { message },
+                                    Err(reason) => DriverEvent::SteerRejected { message, reason },
+                                });
+                            } else if queued && !steers.lock().run_active {
+                                withdraw_queued_steers(
+                                    &mut stdin,
+                                    &writer_pending,
+                                    &mut next_request_id,
+                                    &steers,
+                                    &writer_events,
+                                );
                             }
                         }
                         CommandMessage::Cancel => {
@@ -1075,6 +1293,16 @@ impl PiDriver {
                                     }),
                                 );
                             }
+                            // `abort` keeps queued steers: one lands in history
+                            // unanswered, or rides into the next prompt. Stop
+                            // means the user takes them back.
+                            withdraw_queued_steers(
+                                &mut stdin,
+                                &writer_pending,
+                                &mut next_request_id,
+                                &steers,
+                                &writer_events,
+                            );
                             if let Err(error) = send_request(
                                 &mut stdin,
                                 &writer_pending,
@@ -1103,6 +1331,10 @@ impl PiDriver {
                                             }),
                                         ) {
                                             Ok(response) => {
+                                                // `set_model` answers with the
+                                                // model object itself.
+                                                model_accepts_images =
+                                                    pi_model_accepts_images(response.get("data"));
                                                 if let Some(window) = response
                                                     .pointer("/data/contextWindow")
                                                     .and_then(Value::as_u64)
@@ -1202,10 +1434,25 @@ impl PiDriver {
                                 turns,
                                 false,
                             );
-                            if let Ok(next_cursor) = &result {
+                            let result = result.map(|(next_cursor, state)| {
                                 cursor = next_cursor.clone();
-                            }
+                                model_accepts_images =
+                                    pi_model_accepts_images(state.pointer("/data/model"));
+                                next_cursor
+                            });
+                            let rewound = result.is_ok();
                             let _ = response.send(result);
+                            // The fork drops the rewound turns' spend.
+                            if rewound
+                                && let Ok(stats) = send_request(
+                                    &mut stdin,
+                                    &writer_pending,
+                                    &mut next_request_id,
+                                    json!({"type": "get_session_stats"}),
+                                )
+                            {
+                                publish_session_cost(&stats, &writer_events);
+                            }
                         }
                         CommandMessage::Fork {
                             turns_to_remove,
@@ -1219,7 +1466,8 @@ impl PiDriver {
                                 &cursor,
                                 turns_to_remove,
                                 true,
-                            );
+                            )
+                            .map(|(fork_cursor, _)| fork_cursor);
                             let _ = response.send(result);
                         }
                         CommandMessage::Shutdown => break,
@@ -1441,6 +1689,7 @@ fn send_prompt(
     pending: &PendingResponses,
     next_request_id: &mut u64,
     prompt: &str,
+    images: Vec<Value>,
 ) -> Result<(), String> {
     *next_request_id += 1;
     let id = format!("raku-{}", next_request_id);
@@ -1458,14 +1707,53 @@ fn send_prompt(
     // Built-ins can hold the prompt response until compaction or another
     // command finishes. Do not apply the short control-RPC timeout or block
     // the writer from sending abort while waiting for that response.
-    if let Err(error) = write_json_line(
-        stdin,
-        &json!({"id": id, "type": "prompt", "message": prompt}),
-    ) {
+    let mut request = json!({"id": id, "type": "prompt", "message": prompt});
+    if !images.is_empty() {
+        request["images"] = Value::Array(images);
+    }
+    if let Err(error) = write_json_line(stdin, &request) {
         pending.lock().remove(&id);
         return Err(format!("transport write failed: {error}"));
     }
     Ok(())
+}
+
+/// Whether a Pi model object — `get_state`'s `data.model`, or `set_model`'s
+/// `data` — lists image input.
+fn pi_model_accepts_images(model: Option<&Value>) -> bool {
+    model
+        .and_then(|model| model.get("input"))
+        .and_then(Value::as_array)
+        .is_some_and(|input| input.iter().any(|kind| kind.as_str() == Some("image")))
+}
+
+/// Pi `ImageContent` for every image the prompt mentions, when the active
+/// model reads images. The `@path` text stays in the message regardless, so
+/// the model still sees the file name.
+fn pi_prompt_images(prompt: &str, cwd: &Path, model_accepts_images: bool) -> Vec<Value> {
+    if !model_accepts_images {
+        return Vec::new();
+    }
+    super::prompt_images::encoded_images(prompt, cwd)
+        .into_iter()
+        .map(|(data, mime)| json!({"type": "image", "data": data, "mimeType": mime}))
+        .collect()
+}
+
+/// Pi prices every assistant message from its model table and sums them in
+/// `get_session_stats` as `data.cost` (USD). Subscription and OAuth routes may
+/// still carry list prices, so the app labels this as an estimate.
+fn pi_session_cost(stats: &Value) -> Option<f64> {
+    stats
+        .pointer("/data/cost")
+        .and_then(Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+}
+
+fn publish_session_cost(stats: &Value, events: &impl DriverEventSink) {
+    if let Some(cost) = pi_session_cost(stats) {
+        let _ = events.send(DriverEvent::SessionCostUpdated(cost));
+    }
 }
 
 fn write_json_line(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
@@ -1553,7 +1841,7 @@ fn fork_pi_session(
     original_cursor: &ProviderResumeCursor,
     turns_to_remove: usize,
     restore_original: bool,
-) -> Result<ProviderResumeCursor, String> {
+) -> Result<(ProviderResumeCursor, Value), String> {
     let name = flavor.display_name();
     let messages = send_request(
         stdin,
@@ -1579,6 +1867,7 @@ fn fork_pi_session(
     )?;
     let fork_cursor = cursor_from_state(flavor, &fork_state)
         .ok_or_else(|| format!("{name} did not report the forked session cursor"))?;
+    let mut active_state = fork_state;
 
     if restore_original {
         let session_file = flavor
@@ -1611,9 +1900,11 @@ fn fork_pi_session(
                 "{name} returned to the wrong source session after forking"
             ));
         }
+        active_state = restored_state;
     }
 
-    Ok(fork_cursor)
+    // The cursor is the fork's; the state is whichever session Pi now holds.
+    Ok((fork_cursor, active_state))
 }
 
 fn pi_fork_request(
@@ -1665,6 +1956,7 @@ struct PiStreamState {
     pending_error: Option<String>,
     cancel_requested: Arc<AtomicBool>,
     asks_user: bool,
+    steers: SharedSteerQueue,
     tools: HashMap<String, PiTrackedTool>,
 }
 
@@ -1672,9 +1964,11 @@ impl PiStreamState {
     fn reset_turn(&mut self) {
         let cancel_requested = self.cancel_requested.clone();
         let asks_user = self.asks_user;
+        let steers = self.steers.clone();
         *self = Self::default();
         self.cancel_requested = cancel_requested;
         self.asks_user = asks_user;
+        self.steers = steers;
     }
 
     fn reasoning_block(
@@ -1855,6 +2149,20 @@ fn handle_pi_message(
         if value.get("isTerminal").and_then(Value::as_bool) == Some(false) {
             return;
         }
+        // Every settled run may have spent; nothing else refreshes the
+        // session's cost between turns.
+        let _ = commands.send(CommandMessage::RefreshSessionCost);
+        // A run that ends on an error (or any way short of delivering them)
+        // leaves steers queued in Pi. Ask before announcing the end, so the
+        // withdrawal is ahead of any prompt the app sends in response.
+        let stranded = {
+            let mut steers = state.steers.lock();
+            steers.run_active = false;
+            !steers.waiting.is_empty()
+        };
+        if stranded {
+            let _ = commands.send(CommandMessage::WithdrawQueuedSteers);
+        }
         flush_pending_message_text(events, state);
         let cancelled = state.cancel_requested.swap(false, Ordering::SeqCst);
         if cancelled {
@@ -1970,6 +2278,7 @@ fn handle_pi_message(
             }
         }
         "agent_start" | "turn_start" => {
+            state.steers.lock().run_active = true;
             if !state.run_started {
                 state.run_started = true;
                 state.failed = false;
@@ -2226,6 +2535,17 @@ fn handle_pi_message(
                 }
             }
         }
+        "queue_update" => {
+            let steering = value
+                .get("steering")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            // Pi pops a steer from its queue right before the user message
+            // that carries it into the run, so the transcript shows it there.
+            for message in state.steers.lock().observe(steering) {
+                let _ = events.send(DriverEvent::SteerAccepted { message });
+            }
+        }
         "auto_retry_start" => {
             state.error_emitted = false;
         }
@@ -2251,6 +2571,18 @@ fn handle_pi_message(
             }
         }
         "extension_ui_request" => {
+            // Fire-and-forget methods expect no response. A notice or status
+            // line is only for a session someone is watching.
+            match pi_extension_notice(&value) {
+                Some(PiExtensionNotice::Event(event)) => {
+                    if state.asks_user {
+                        let _ = events.send(event);
+                    }
+                    return;
+                }
+                Some(PiExtensionNotice::Ignored) => return,
+                None => {}
+            }
             if let Some(request) = pi_subagent_request(&value) {
                 let _ = events.send(DriverEvent::SubagentRequested(request));
                 return;
@@ -2297,6 +2629,77 @@ fn handle_pi_message(
             let _ = events.send(DriverEvent::Error(pi_error_message(flavor, &value)));
         }
         _ => {}
+    }
+}
+
+/// Longest extension notice Raku keeps; the transcript row folds the rest.
+const MAX_EXTENSION_NOTICE_CHARS: usize = 2_000;
+/// Longest extension status key and text; a status is one footer line.
+const MAX_EXTENSION_STATUS_KEY_CHARS: usize = 64;
+const MAX_EXTENSION_STATUS_CHARS: usize = 200;
+
+enum PiExtensionNotice {
+    Event(DriverEvent),
+    /// A fire-and-forget method Raku deliberately does not show.
+    Ignored,
+}
+
+/// Pi's fire-and-forget extension UI methods. `notify` and `setStatus` become
+/// plain-text events — Pi forwards `ctx.ui.theme` styling as raw ANSI escapes,
+/// which are stripped here. `setTitle` is ignored because Raku owns window
+/// titles and already follows `session_info_changed`; `setWidget` and
+/// `set_editor_text` are not supported yet. `None` means a dialog.
+fn pi_extension_notice(value: &Value) -> Option<PiExtensionNotice> {
+    let clean = |text: &str, max: usize| {
+        let text = crate::model::strip_ansi(text);
+        let text = text.trim();
+        let mut clipped = text.chars().take(max).collect::<String>();
+        if clipped.len() < text.len() {
+            clipped.push('…');
+        }
+        clipped
+    };
+    match value.get("method").and_then(Value::as_str)? {
+        "notify" => {
+            let message = value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(|message| clean(message, MAX_EXTENSION_NOTICE_CHARS))
+                .filter(|message| !message.is_empty());
+            let level = match value.get("notifyType").and_then(Value::as_str) {
+                Some("warning") => crate::model::NoticeLevel::Warning,
+                Some("error") => crate::model::NoticeLevel::Error,
+                _ => crate::model::NoticeLevel::Info,
+            };
+            Some(match message {
+                Some(message) => {
+                    PiExtensionNotice::Event(DriverEvent::ExtensionNotice { level, message })
+                }
+                None => PiExtensionNotice::Ignored,
+            })
+        }
+        "setStatus" => {
+            let Some(key) = value
+                .get("statusKey")
+                .and_then(Value::as_str)
+                .map(|key| clean(key, MAX_EXTENSION_STATUS_KEY_CHARS))
+                .filter(|key| !key.is_empty())
+            else {
+                return Some(PiExtensionNotice::Ignored);
+            };
+            // Absent or blank text clears the key.
+            let text = value
+                .get("statusText")
+                .and_then(Value::as_str)
+                .map(|text| clean(&text.replace(['\n', '\r'], " "), MAX_EXTENSION_STATUS_CHARS))
+                .filter(|text| !text.is_empty());
+            Some(PiExtensionNotice::Event(DriverEvent::ExtensionStatus {
+                key,
+                text,
+            }))
+        }
+        "setTitle" | "setWidget" | "set_editor_text" => Some(PiExtensionNotice::Ignored),
+        _ => None,
     }
 }
 
@@ -2797,7 +3200,7 @@ mod tests {
     fn local_slash_command_output_and_completion_do_not_need_an_agent_turn() {
         let (pending, commands, _command_rx, mut state) = harness();
         let (events, event_rx) = unbounded();
-        send_prompt(&mut Vec::new(), &pending, &mut 0, "/context").unwrap();
+        send_prompt(&mut Vec::new(), &pending, &mut 0, "/context", Vec::new()).unwrap();
         for frame in [
             json!({"type": "response", "id": "raku-1", "command": "prompt", "success": true}),
             json!({"type": "command_output", "text": "Available commands\n"}),
@@ -2837,7 +3240,7 @@ mod tests {
     fn disposition_handled_settles_the_turn_without_an_agent_invoked_field() {
         let (pending, commands, _command_rx, mut state) = harness();
         let (events, event_rx) = unbounded();
-        send_prompt(&mut Vec::new(), &pending, &mut 0, "/curator").unwrap();
+        send_prompt(&mut Vec::new(), &pending, &mut 0, "/curator", Vec::new()).unwrap();
         for frame in [
             json!({
                 "type": "message_start",
@@ -2881,8 +3284,8 @@ mod tests {
         let (events, event_rx) = unbounded();
         let mut next = 0;
         let mut wire = Vec::new();
-        send_prompt(&mut wire, &pending, &mut next, "/old").unwrap();
-        send_prompt(&mut wire, &pending, &mut next, "/new").unwrap();
+        send_prompt(&mut wire, &pending, &mut next, "/old", Vec::new()).unwrap();
+        send_prompt(&mut wire, &pending, &mut next, "/new", Vec::new()).unwrap();
         handle_pi_message(
             PiFlavor::Pi,
             json!({"type": "response", "id": "raku-1", "success": false, "error": "stale"}),
@@ -3586,6 +3989,297 @@ mod tests {
         // Pi has no permission setter and only runs with Full access.
         assert!(!driver.apply_options(options(RuntimeMode::Ask)));
         assert!(command_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn queued_steers_are_delivered_by_fifo_count_not_text() {
+        let mut queue = SteerQueue::default();
+        let first = queue.push("same".into());
+        queue.push("same".into());
+        assert!(queue.observe(2).is_empty(), "growth delivers nothing");
+        // Pi may have rewritten the text; only the count shrinking matters.
+        assert_eq!(queue.observe(1), vec!["same".to_owned()]);
+        assert_eq!(queue.waiting.len(), 1);
+        assert_ne!(queue.waiting[0].id, first);
+        // A clear in flight leaves the decision to its response.
+        queue.clearing = true;
+        assert!(queue.observe(0).is_empty());
+        assert_eq!(queue.waiting.len(), 1);
+        assert_eq!(queue.pi_len, 0);
+    }
+
+    #[test]
+    fn clear_queue_withdraws_only_what_pi_still_held() {
+        let waiting = vec!["older".to_owned(), "newer".to_owned()];
+        let response = json!({"data": {"steering": ["newer (expanded)"], "followUp": []}});
+        let events = withdrawal_events(waiting.clone(), &Ok(response));
+        assert!(matches!(
+            &events[..],
+            [
+                DriverEvent::SteerAccepted { message: a },
+                DriverEvent::SteerWithdrawn { message: b },
+            ] if a == "older" && b == "newer"
+        ));
+        // A Pi without `clear_queue` keeps them, so they were delivered.
+        let events = withdrawal_events(waiting, &Err("unknown command".into()));
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, DriverEvent::SteerAccepted { .. }))
+        );
+    }
+
+    #[test]
+    fn queue_update_delivers_steers_and_a_settle_withdraws_stranded_ones() {
+        let (pending, commands, command_rx, mut state) = harness();
+        let (events, event_rx) = unbounded();
+        state.steers.lock().push("look at the tests".into());
+        state.steers.lock().push("then the docs".into());
+        for value in [
+            json!({"type": "agent_start"}),
+            json!({"type": "turn_start"}),
+            json!({"type": "queue_update", "steering": ["a", "b"], "followUp": []}),
+            json!({"type": "queue_update", "steering": ["b"], "followUp": []}),
+        ] {
+            handle_pi_message(
+                PiFlavor::Pi,
+                value,
+                &pending,
+                &commands,
+                &events,
+                &mut state,
+            );
+        }
+        let accepted = event_rx
+            .try_iter()
+            .filter_map(|event| match event {
+                DriverEvent::SteerAccepted { message } => Some(message),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(accepted, vec!["look at the tests".to_owned()]);
+        assert!(state.steers.lock().run_active);
+
+        // The run ends on an error with a steer still queued in Pi: the
+        // withdrawal is requested before the turn is announced finished.
+        handle_pi_message(
+            PiFlavor::Pi,
+            json!({"type": "agent_settled", "aborted": false}),
+            &pending,
+            &commands,
+            &events,
+            &mut state,
+        );
+        let requested = command_rx.try_iter().collect::<Vec<_>>();
+        assert!(
+            requested
+                .iter()
+                .any(|command| matches!(command, CommandMessage::WithdrawQueuedSteers))
+        );
+        assert!(!state.steers.lock().run_active);
+        assert_eq!(state.steers.lock().waiting.len(), 1, "survives reset_turn");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_clears_pi_steering_queue_before_aborting() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("raku-pi-fake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("stdin.log");
+        let script = dir.join("fake-pi");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"sessionId":"fake","sessionFile":"/tmp/fake.jsonl","model":{{"input":["text"]}}}}}}\n' "$id" ;;
+    *'"type":"prompt"'*)
+      printf '{{"type":"response","id":"%s","command":"prompt","success":true,"data":{{"disposition":"started"}}}}\n{{"type":"agent_start"}}\n{{"type":"turn_start"}}\n' "$id" ;;
+    *'"type":"steer"'*)
+      printf '{{"type":"queue_update","steering":["redirect"],"followUp":[]}}\n{{"type":"response","id":"%s","command":"steer","success":true,"data":{{"disposition":"queued"}}}}\n' "$id" ;;
+    *'"type":"clear_queue"'*)
+      printf '{{"type":"queue_update","steering":[],"followUp":[]}}\n{{"type":"response","id":"%s","command":"clear_queue","success":true,"data":{{"steering":["redirect"],"followUp":[]}}}}\n' "$id" ;;
+    *'"type":"abort"'*)
+      printf '{{"type":"agent_settled","aborted":true}}\n{{"type":"response","id":"%s","command":"abort","success":true}}\n' "$id" ;;
+    *)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id" ;;
+  esac
+done
+"#,
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let (events, event_rx) = crate::driver::test_event_channel();
+        let driver = PiDriver::start(
+            DriverStartOptions {
+                binary: script,
+                cwd: dir.clone(),
+                mode: RuntimeMode::FullAccess,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: false,
+                subagent: Default::default(),
+                custom_instructions: None,
+            },
+            events,
+        )
+        .unwrap();
+        let next = |want: &dyn Fn(&DriverEvent) -> bool| loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(event) if want(&event) => return event,
+                Ok(DriverEvent::SteerAccepted { message }) => {
+                    panic!("a withdrawn steer was shown as delivered: {message}")
+                }
+                Ok(_) => {}
+                Err(error) => panic!("fake Pi went quiet: {error}"),
+            }
+        };
+        next(&|event| matches!(event, DriverEvent::Connected { .. }));
+        driver.prompt("go".into());
+        next(&|event| matches!(event, DriverEvent::TurnStarted));
+        driver.steer("redirect".into());
+        driver.cancel();
+        let withdrawn = next(&|event| matches!(event, DriverEvent::SteerWithdrawn { .. }));
+        assert!(
+            matches!(withdrawn, DriverEvent::SteerWithdrawn { message } if message == "redirect")
+        );
+        next(&|event| matches!(event, DriverEvent::TurnFinished { .. }));
+
+        let sent = std::fs::read_to_string(&log).unwrap();
+        let position = |kind: &str| {
+            sent.lines()
+                .position(|line| line.contains(&format!(r#""type":"{kind}""#)))
+                .unwrap_or_else(|| panic!("{kind} was never sent:\n{sent}"))
+        };
+        assert!(position("clear_queue") < position("abort"), "{sent}");
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extension_notices_and_status_arrive_as_plain_text() {
+        let event = |value: Value| match pi_extension_notice(&value) {
+            Some(PiExtensionNotice::Event(event)) => Some(event),
+            _ => None,
+        };
+        assert!(matches!(
+            event(json!({"type": "extension_ui_request", "id": "1", "method": "notify",
+                "message": "  disk is \u{1b}[31mfull\u{1b}[0m ", "notifyType": "error"})),
+            Some(DriverEvent::ExtensionNotice { level: crate::model::NoticeLevel::Error, message })
+                if message == "disk is full"
+        ));
+        // Pi defaults an omitted type to info.
+        assert!(matches!(
+            event(json!({"method": "notify", "message": "hi"})),
+            Some(DriverEvent::ExtensionNotice {
+                level: crate::model::NoticeLevel::Info,
+                ..
+            })
+        ));
+        // `ctx.ui.theme.fg` styling, exactly as Pi 1.9 forwards it.
+        assert!(matches!(
+            event(json!({"method": "setStatus", "statusKey": "spike",
+                "statusText": "\u{1b}[38;5;140mstyled \u{1b}[39mplain"})),
+            Some(DriverEvent::ExtensionStatus { key, text: Some(text) })
+                if key == "spike" && text == "styled plain"
+        ));
+        assert!(matches!(
+            event(json!({"method": "setStatus", "statusKey": "spike"})),
+            Some(DriverEvent::ExtensionStatus { text: None, .. })
+        ));
+        let long = "x".repeat(MAX_EXTENSION_STATUS_CHARS * 2);
+        assert!(matches!(
+            event(json!({"method": "setStatus", "statusKey": "k", "statusText": long})),
+            Some(DriverEvent::ExtensionStatus { text: Some(text), .. })
+                if text.chars().count() == MAX_EXTENSION_STATUS_CHARS + 1 && text.ends_with('…')
+        ));
+        for method in ["setTitle", "setWidget", "set_editor_text"] {
+            assert!(matches!(
+                pi_extension_notice(&json!({"method": method})),
+                Some(PiExtensionNotice::Ignored)
+            ));
+        }
+        assert!(pi_extension_notice(&json!({"method": "select"})).is_none());
+    }
+
+    #[test]
+    fn only_a_watched_session_forwards_extension_notices() {
+        let notice = json!({"type": "extension_ui_request", "id": "n", "method": "notify",
+            "message": "hello"});
+        for asks_user in [true, false] {
+            let (pending, commands, command_rx, mut state) = harness();
+            state.asks_user = asks_user;
+            let (events, event_rx) = unbounded();
+            handle_pi_message(
+                PiFlavor::Pi,
+                notice.clone(),
+                &pending,
+                &commands,
+                &events,
+                &mut state,
+            );
+            assert_eq!(
+                matches!(event_rx.try_recv(), Ok(DriverEvent::ExtensionNotice { .. })),
+                asks_user
+            );
+            // Fire-and-forget: never answered, never cancelled.
+            assert!(command_rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn image_input_follows_the_model_object_wherever_pi_reports_it() {
+        let state = json!({"data": {"model": {"id": "v", "input": ["text", "image"]}}});
+        assert!(pi_model_accepts_images(state.pointer("/data/model")));
+        // `set_model` answers with the model object itself.
+        let set_model = json!({"data": {"id": "t", "input": ["text"]}});
+        assert!(!pi_model_accepts_images(set_model.get("data")));
+        assert!(!pi_model_accepts_images(None));
+        assert!(!pi_model_accepts_images(Some(&json!({"id": "legacy"}))));
+    }
+
+    #[test]
+    fn mentioned_images_ride_along_only_for_a_vision_model() {
+        let dir = std::env::temp_dir().join(format!("raku-pi-images-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shot.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let prompt = "What is in @shot.png?";
+        assert!(pi_prompt_images(prompt, &dir, false).is_empty());
+        let images = pi_prompt_images(prompt, &dir, true);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0]["type"], "image");
+        assert_eq!(images[0]["mimeType"], "image/png");
+
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let mut wire = Vec::new();
+        send_prompt(&mut wire, &pending, &mut 0, prompt, images).unwrap();
+        let sent: Value = serde_json::from_slice(&wire).unwrap();
+        // The mention text stays so transcripts and file names round-trip.
+        assert_eq!(sent["message"], prompt);
+        assert_eq!(sent["images"][0]["mimeType"], "image/png");
+        let mut wire = Vec::new();
+        send_prompt(&mut wire, &pending, &mut 0, "plain", Vec::new()).unwrap();
+        let sent: Value = serde_json::from_slice(&wire).unwrap();
+        assert!(sent.get("images").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -4541,8 +4541,13 @@ fn render_notice_row(
     if surface.part == ActivityClusterPart::Item {
         return div().into_any_element();
     }
+    // Each severity pairs its color with its own glyph, so it never rests
+    // on color alone.
+    let info = activity.notice_level == Some(NoticeLevel::Info);
     let color = if activity.failed {
         theme.danger
+    } else if info {
+        theme.text_secondary
     } else {
         theme.warning
     };
@@ -4550,6 +4555,8 @@ fn render_notice_row(
         icon(
             if activity.failed {
                 "icons/x.svg"
+            } else if info {
+                "icons/info.svg"
             } else {
                 "icons/alert.svg"
             },

@@ -1526,6 +1526,7 @@ impl StateStore {
         session.service_tier = stored.service_tier;
         session.context_window = stored.context_window;
         session.context_usage = stored.context_usage;
+        session.session_cost = stored.session_cost;
         session.active_compaction = stored.active_compaction;
         session.context_usage_pending = stored.context_usage_pending;
         session.runtime_event_cursor = stored.runtime_event_cursor;
@@ -1860,6 +1861,7 @@ fn session_skeleton(row: SessionColumns) -> Option<AgentSession> {
         available_commands: Vec::new(),
         thread_goal: None,
         context_usage: None,
+        session_cost: None,
         active_compaction,
         context_usage_pending: false,
         runtime_event_cursor: None,

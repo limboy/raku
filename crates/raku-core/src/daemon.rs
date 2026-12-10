@@ -1879,6 +1879,17 @@ fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
             "steerRejected",
             json!({ "message": message, "reason": reason }),
         ),
+        DriverEvent::SteerWithdrawn { message } => {
+            ("steerWithdrawn", json!({ "message": message }))
+        }
+        DriverEvent::SessionCostUpdated(cost) => ("sessionCostUpdated", json!(cost)),
+        DriverEvent::ExtensionNotice { level, message } => (
+            "extensionNotice",
+            json!({ "level": level, "message": message }),
+        ),
+        DriverEvent::ExtensionStatus { key, text } => {
+            ("extensionStatus", json!({ "key": key, "text": text }))
+        }
         DriverEvent::UsageUpdated {
             context_tokens,
             context_window,
@@ -1999,6 +2010,27 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
                 reason: steer.reason,
             }
         }
+        "steerWithdrawn" => {
+            let steer: AcceptedSteerWire = serde_json::from_value(payload)?;
+            DriverEvent::SteerWithdrawn {
+                message: steer.message,
+            }
+        }
+        "sessionCostUpdated" => DriverEvent::SessionCostUpdated(serde_json::from_value(payload)?),
+        "extensionNotice" => {
+            let notice: ExtensionNoticeWire = serde_json::from_value(payload)?;
+            DriverEvent::ExtensionNotice {
+                level: notice.level,
+                message: notice.message,
+            }
+        }
+        "extensionStatus" => {
+            let status: ExtensionStatusWire = serde_json::from_value(payload)?;
+            DriverEvent::ExtensionStatus {
+                key: status.key,
+                text: status.text,
+            }
+        }
         "usageUpdated" => {
             let usage: UsageWire = serde_json::from_value(payload)?;
             DriverEvent::UsageUpdated {
@@ -2082,6 +2114,20 @@ struct AcceptedSteerWire {
 struct RejectedSteerWire {
     message: String,
     reason: String,
+}
+
+#[derive(Deserialize)]
+struct ExtensionNoticeWire {
+    #[serde(default)]
+    level: crate::model::NoticeLevel,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct ExtensionStatusWire {
+    key: String,
+    #[serde(default)]
+    text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2589,6 +2635,35 @@ mod tests {
             event_from_wire(wire).unwrap(),
             DriverEvent::TextDelta(text) if text == "hello"
         ));
+    }
+
+    #[test]
+    fn pi_session_events_match_between_daemon_and_client_codecs() {
+        for event in [
+            DriverEvent::SessionCostUpdated(1.5),
+            DriverEvent::SteerWithdrawn {
+                message: "redirect".into(),
+            },
+            DriverEvent::ExtensionNotice {
+                level: crate::model::NoticeLevel::Error,
+                message: "failed".into(),
+            },
+            DriverEvent::ExtensionStatus {
+                key: "ext".into(),
+                text: Some("ready".into()),
+            },
+            DriverEvent::ExtensionStatus {
+                key: "ext".into(),
+                text: None,
+            },
+        ] {
+            let wire = event_to_wire(event).unwrap();
+            let decoded = raku_protocol::event_from_wire(wire.clone()).unwrap();
+            let client_wire = raku_protocol::event_to_wire(decoded).unwrap();
+            let daemon_wire = event_to_wire(event_from_wire(client_wire).unwrap()).unwrap();
+            assert_eq!(wire.kind, daemon_wire.kind);
+            assert_eq!(wire.payload, daemon_wire.payload);
+        }
     }
 
     #[test]

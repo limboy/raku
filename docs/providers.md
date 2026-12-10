@@ -95,8 +95,10 @@ the source and forked tasks keep their selected interactive mode.
 
 Compaction belongs to the provider's native session. Raku offers a manual
 `/compact` command, a usage-panel action, and a command-palette action for
-Codex, Claude Code, and Pi. Pi and Claude accept optional focus instructions;
-Codex rejects that argument instead of silently discarding it.
+Codex, Claude Code, and Pi. Pi and Claude accept optional focus instructions
+(`/compact <focus>`; picking `/compact` from the slash popup inserts it so the
+focus can be typed, where Codex runs it at once); Codex rejects that argument
+instead of silently discarding it.
 
 The driver contract carries `CompactionRequest` and complete
 `CompactionUpdated` snapshots. Manual requests use Codex's
@@ -340,7 +342,22 @@ resuming → `set_model {provider, modelId}` → `set_thinking_level {level}` �
 `get_state`. The final state supplies `/data/sessionId` and `/data/sessionFile`;
 both go into the cursor, and resume needs the **file path**, not just the id.
 
-**Per turn** — `{"type": "prompt", "message": …}`.
+**Per turn** — `{"type": "prompt", "message": …}`. When the active model's
+`input` lists `"image"` (read from `get_state`'s `data.model` at the handshake
+and after a rewind, and from `set_model`'s `data` on a switch), every
+attached image the message `@`-mentions also rides along as native
+`images: [{type, data, mimeType}]`, read and base64-encoded on the writer
+thread ([prompt_images.rs](../crates/raku-core/src/driver/prompt_images.rs):
+10 MiB per image, 10 images and 20 MiB per request). The `@path` text stays
+in the message either way. A text-only model gets none: Pi would accept them
+and the provider would silently drop them.
+
+**Session cost** — `get_session_stats` reports `data.cost`, Pi's USD estimate
+priced from its own model table. Raku re-reads it after every terminal
+`agent_settled`, after compaction and a rewind, and at the handshake, and
+sends it as `SessionCostUpdated`; the usage panel (`⌘U`) shows it labelled as
+an estimate and hides it at zero. Pi prices subscription (OAuth) routes at
+list price too, which is why the label says so.
 
 **Inbound stream** ([pi.rs](../crates/raku-core/src/driver/pi.rs)):
 
@@ -351,17 +368,39 @@ both go into the cursor, and resume needs the **file path**, not just the id.
 | `message_end` | fallback text/thinking when no delta was streamed |
 | `tool_execution_start` / `_update` / `_end` | `RichActivity` |
 | `auto_retry_end` | clears or sets the failure flag |
-| `agent_settled` | `TurnFinished`, then resets stream state |
-| `extension_ui_request` | auto-cancelled — Raku has no UI for extension prompts |
+| `agent_settled` | `TurnFinished`, then resets stream state; also refreshes session cost and withdraws any steer still queued |
+| `queue_update` | a shrinking `steering` count delivers that many waiting steers, oldest first, as `SteerAccepted` |
+| `extension_ui_request` dialogs | Raku's `subagent` and `ask_user_question` extensions, and any other extension's `select`/`confirm`/`input`/`editor`, become question forms in a watched session; non-interactive sessions cancel them |
+| `extension_ui_request` `notify` | `ExtensionNotice` → a transcript notice row (info, warning, or error, each with its own icon), in or out of a turn |
+| `extension_ui_request` `setStatus` | `ExtensionStatus` → a plain-text status line above the composer, kept on the runtime |
+| `extension_ui_request` `setTitle`, `setWidget`, `set_editor_text` | ignored |
+
+Notices and status lines are stripped of the raw ANSI styling Pi forwards from
+`ctx.ui.theme`, bounded in length (and status keys in count), and shown only
+in a session someone is watching — never a side chat, subagent, group member,
+or routine run.
 
 **Access modes** — Full access only, enforced at driver start rather than
 degraded silently: any other selection fails with "currently supports Full
 access only". Pi has no permission system at all, so `--approve` is the whole story.
 
-**Cancel** — `{"type": "abort"}`.
+**Cancel** — `{"type": "clear_queue"}`, then `{"type": "abort"}`. `abort`
+alone keeps queued steers: one queued during a tool call lands in history
+unanswered, and one queued while text streams stays queued and slips into the
+next, unrelated prompt. `clear_queue` answers with the steering text it
+removed; those steers become `SteerWithdrawn` and return to the front of the
+task's queue, never run on their own and never toasted as rejected.
 
-**Steer** — `{"type": "steer", "message": …}`; the request acknowledgment
-resolves to `SteerAccepted` or `SteerRejected`.
+**Steer** — `{"type": "steer", "message": …}`, with `images` like a prompt.
+Pi answers `disposition: "queued"` at once but delivers the steer only after
+the running step's tool calls finish, so Raku holds `SteerAccepted` until
+`queue_update` reports the delivery and meanwhile shows the steer as pending
+above the composer. Delivery is matched by FIFO count, never text: `input`
+hooks, skills, and prompt templates can rewrite a steer, and two steers may
+read the same. `"handled"` (an input hook consumed it), an older Pi that
+reports no disposition, or an error settle it from the response. Pi also
+queues a steer that arrives after the run settled; the driver withdraws it,
+as it does any steer still waiting when a run ends or a new prompt is sent.
 
 **Rewind and branch** — both go through `get_fork_messages` → `fork {entryId}`
 or `clone` when nothing is removed, then `get_state`. Rewind adopts the fork

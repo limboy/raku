@@ -809,6 +809,11 @@ pub struct AgentSession {
     /// session's meter starts where the conversation left off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextUsage>,
+    /// Cumulative estimated session cost in USD, priced by the provider's own
+    /// model table (Pi's `get_session_stats`). Kept so a resumed session's
+    /// usage panel shows it before the runtime reconnects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_compaction: Option<String>,
     #[serde(default)]
@@ -1670,6 +1675,7 @@ impl AgentSession {
             available_commands: Vec::new(),
             thread_goal: None,
             context_usage: None,
+            session_cost: None,
             active_compaction: None,
             context_usage_pending: false,
             runtime_event_cursor: None,
@@ -1714,6 +1720,7 @@ impl AgentSession {
             available_commands: Vec::new(),
             thread_goal: None,
             context_usage: None,
+            session_cost: None,
             active_compaction: self.active_compaction.clone(),
             context_usage_pending: false,
             runtime_event_cursor: None,
@@ -2676,6 +2683,13 @@ pub enum DriverEvent {
         message: String,
         reason: String,
     },
+    /// A steer the provider had queued but not yet delivered was taken back
+    /// (the user stopped the turn, or it ended with the steer still queued).
+    /// The provider never saw it; the app returns it to the user's queue
+    /// without running it and without a mid-turn rejection notice.
+    SteerWithdrawn {
+        message: String,
+    },
     /// Context-window occupancy reported by the live stream. Fields arrive at
     /// different moments — token counts with each assistant message, the
     /// window size with the settled turn — so each is optional and the app
@@ -2683,6 +2697,22 @@ pub enum DriverEvent {
     UsageUpdated {
         context_tokens: Option<u64>,
         context_window: Option<u64>,
+    },
+    /// Cumulative estimated cost of the provider session in USD, priced by
+    /// the provider's own model table. Absolute, so a rewind that drops
+    /// billed turns reports the lower figure rather than a delta.
+    SessionCostUpdated(f64),
+    /// A one-off notice from a provider extension (Pi's `ctx.ui.notify`).
+    /// Arrives in or out of a turn; plain text, already free of ANSI styling.
+    ExtensionNotice {
+        level: NoticeLevel,
+        message: String,
+    },
+    /// A provider extension set (`Some`) or cleared (`None`) its keyed status
+    /// line (Pi's `ctx.ui.setStatus`). Plain text, free of ANSI styling.
+    ExtensionStatus {
+        key: String,
+        text: Option<String>,
     },
     /// Account-level rate-limit meters carried by the provider's own stream
     /// (Codex's `account/rateLimits/updated`). Same shape the OAuth fetcher
@@ -2708,6 +2738,16 @@ pub enum DriverEvent {
     },
     Error(String),
     ProcessExited,
+}
+
+/// Severity of a provider extension notice.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoticeLevel {
+    #[default]
+    Info,
+    Warning,
+    Error,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -3284,6 +3324,11 @@ pub struct ActivityItem {
     pub image_urls: Vec<String>,
     #[serde(default)]
     pub failed: bool,
+    /// Severity of a provider extension's notice row. `None` keeps the
+    /// notice convention every other row uses: `failed` is an error, anything
+    /// else a warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_level: Option<NoticeLevel>,
     pub complete: bool,
     /// Provider-neutral edit metadata prepared when the tool event arrives.
     /// Rendering reads this directly instead of reparsing potentially large
@@ -3395,6 +3440,7 @@ impl ActivityItem {
             output: None,
             image_urls: Vec::new(),
             failed: false,
+            notice_level: None,
             complete,
             file_changes: Vec::new(),
             display_target,

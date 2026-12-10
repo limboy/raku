@@ -108,7 +108,8 @@ impl ProviderKind {
                 conversation: CONVERSATION,
                 compaction: CompactionCapabilities {
                     manual: true,
-                    instructions: false,
+                    // The driver forwards focus text as `customInstructions`.
+                    instructions: true,
                     lifecycle: true,
                     summary: true,
                 },

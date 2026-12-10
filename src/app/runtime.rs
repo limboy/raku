@@ -2870,6 +2870,7 @@ impl Raku {
                 events: prepared.events,
                 pending_events: VecDeque::new(),
                 pending_steers: VecDeque::new(),
+                extension_status: Vec::new(),
                 stream_phase: None,
                 park_announced: false,
                 stream_remeasure_pending: false,

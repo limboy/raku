@@ -2551,12 +2551,99 @@ impl Raku {
     pub(super) fn render_queued_messages(&self, cx: &mut Context<Self>) -> Option<Div> {
         let session_id = self.state.selected_session?;
         let session = self.selected_session()?;
-        if session.queued_messages.is_empty() {
+        let runtime = self.runtimes.get(&session_id);
+        // Only Pi holds a steer until the running step finishes; elsewhere
+        // acceptance is immediate and a row would only flash.
+        let pending_steers = runtime
+            .filter(|_| session.provider == ProviderKind::Pi)
+            .map(|runtime| &runtime.pending_steers)
+            .filter(|steers| !steers.is_empty());
+        // Extension status lines (Pi's `ctx.ui.setStatus`) read as one quiet
+        // footer line, like the CLI's own. Plain text: never markup.
+        let status_line = runtime
+            .filter(|_| super::streaming::session_shows_extension_ui(session))
+            .map(|runtime| {
+                runtime
+                    .extension_status
+                    .iter()
+                    .map(|(_, text)| text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("  ·  ")
+            })
+            .filter(|line| !line.is_empty());
+        if session.queued_messages.is_empty() && pending_steers.is_none() && status_line.is_none() {
             return None;
         }
         let theme = Theme::current(cx);
         let steerable = self.session_can_steer(session);
         let mut list = div().flex().flex_col().py(px(4.0));
+        if let Some(status_line) = status_line {
+            list = list.child(
+                div()
+                    .h(px(26.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .text_color(theme.text_tertiary)
+                            .child(SharedString::from(status_line)),
+                    ),
+            );
+        }
+        // Steers the provider has queued but not yet folded into the turn.
+        // Status, not a control: icon and text say what is happening, and
+        // Stop returns them to the queue below.
+        for (index, steer) in pending_steers.into_iter().flatten().enumerate() {
+            let visible = steer.display_content.as_deref().unwrap_or(&steer.prompt);
+            let raw_content = if visible.trim().is_empty() {
+                steer
+                    .attachments
+                    .iter()
+                    .map(|attachment| attachment.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                visible.to_owned()
+            };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("pending-steer-{index}")))
+                    .h(px(30.0))
+                    .pl(px(12.0))
+                    .pr(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .cursor_default()
+                    .child(icon(
+                        "icons/corner-down-right.svg",
+                        12.0,
+                        theme.text_tertiary,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .text_color(theme.text_secondary)
+                            .child(SharedString::from(single_line_label(&raw_content))),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .text_color(theme.text_tertiary)
+                            .child(tr!("composer.steer_pending")),
+                    ),
+            );
+        }
         for message in &session.queued_messages {
             let message_id = message.id;
             let raw_content = if message.visible_content().trim().is_empty() {

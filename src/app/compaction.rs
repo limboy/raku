@@ -121,4 +121,25 @@ mod tests {
         session.runtime_mode = RuntimeMode::FullAccess;
         assert!(validate_compaction_request(&session, false, false).is_ok());
     }
+
+    #[test]
+    fn focus_instructions_reach_providers_that_forward_them() {
+        for (provider, accepts_focus) in [
+            (ProviderKind::Claude, true),
+            (ProviderKind::Pi, true),
+            (ProviderKind::Codex, false),
+        ] {
+            let mut session = AgentSession::new(Uuid::new_v4(), provider);
+            session.provider_cursor = Some(ProviderResumeCursor::from_session_id(
+                provider,
+                "native".into(),
+            ));
+            session.runtime_mode = RuntimeMode::FullAccess;
+            assert_eq!(
+                validate_compaction_request(&session, true, true).is_ok(),
+                accepts_focus,
+                "{provider:?}"
+            );
+        }
+    }
 }

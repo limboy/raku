@@ -569,11 +569,15 @@ impl Raku {
         let Some(row) = rows.get(index) else {
             return;
         };
-        // `/compact` runs immediately: the typed trigger token is removed so
-        // the popup and its text disappear with the command.
+        // `/compact` runs immediately when the provider takes no focus text:
+        // the typed trigger token is removed so the popup and its text
+        // disappear with the command. A provider that accepts a `[focus]`
+        // gets the command inserted like any other, so the hint it shows can
+        // actually be typed; `enter` then compacts with or without it.
         if let AutocompleteRow::Command(scored) = row
             && scored.item.scope == composer_complete::CommandScope::Builtin
             && scored.item.name == "compact"
+            && scored.item.argument_hint.is_none()
         {
             self.composer.update(cx, |input, cx| {
                 input.replace_range(trigger.range.clone(), "", cx);

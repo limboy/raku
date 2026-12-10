@@ -32,7 +32,7 @@ use crate::model::{
     ActivityItem, ActivityKind, AgentSession, BackgroundWorkEvent, BackgroundWorkItem,
     BackgroundWorkKey, BackgroundWorkKind, BackgroundWorkStatus, Checkpoint, CheckpointStatus,
     ContextUsage, DriverEvent, FavoriteModel, Message, MessageAttachment, MessageRole,
-    PendingPermission, PlanDecision, Project, ProviderKind, ProviderModel, ProviderProbe,
+    NoticeLevel, PendingPermission, PlanDecision, Project, ProviderKind, ProviderModel, ProviderProbe,
     ProviderResumeCursor, ProviderSessionHistory, ProviderSessionSummary, QueuedMessage,
     ReasoningBlock, RuntimeMode, SessionStatus, SessionWorkspace, TranscriptBlock, TurnStatus,
     UserInputAnswer, UserInputDelivery, UserInputQuestion, compact_path, strip_ansi, unix_time,
@@ -957,6 +957,11 @@ struct SessionRuntime {
     /// Presentation metadata for steering messages awaiting the provider's
     /// accepted/rejected acknowledgement, in transport order.
     pending_steers: VecDeque<ComposerSubmission>,
+    /// Status lines provider extensions set (Pi's `ctx.ui.setStatus`), by key
+    /// in first-set order. Plain text, bounded in count and length. They
+    /// belong to the extension instances in this process, so they live and
+    /// die with the runtime; an in-process rewind keeps them, as Pi does.
+    extension_status: Vec<(String, String)>,
     stream_phase: Option<StreamPhase>,
     /// The parked-turn notification has fired for the turn in flight, so a
     /// wake that parks again does not repeat it. Cleared when the turn ends.

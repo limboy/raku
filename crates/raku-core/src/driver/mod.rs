@@ -7,6 +7,7 @@ mod codex;
 mod compaction;
 mod context_inspection;
 mod pi;
+mod prompt_images;
 mod support;
 mod title_language;
 mod title_refresh;
