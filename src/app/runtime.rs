@@ -3727,6 +3727,8 @@ impl Raku {
                 force_save |= matches!(
                     event,
                     DriverEvent::Connected { .. }
+                        | DriverEvent::PermissionModeUpdated { .. }
+                        | DriverEvent::ConversationReset
                         | DriverEvent::AgentPresetSelected(_)
                         | DriverEvent::AutoTitleUpdated(_)
                         | DriverEvent::Permission { .. }
@@ -3750,6 +3752,7 @@ impl Raku {
                         | DriverEvent::ReasoningBlockDelta { .. }
                         | DriverEvent::ReasoningCompleted { .. }
                         | DriverEvent::CompactionUpdated(_)
+                        | DriverEvent::TurnOutputReset
                 );
                 if background_output_delta {
                     // The registry batches log text into SharedString at 10Hz;

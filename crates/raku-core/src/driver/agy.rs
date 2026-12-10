@@ -1925,7 +1925,7 @@ fn handle_session_update(
                         .unwrap_or_default()
                         .trim()
                         .to_owned();
-                    Some(ReportedCommand { name, description })
+                    Some(ReportedCommand { name, description, ..Default::default() })
                 })
                 .collect();
             let _ = events.send(DriverEvent::AvailableCommands(commands));

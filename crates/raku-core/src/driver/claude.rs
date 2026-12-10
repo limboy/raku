@@ -39,6 +39,11 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod elicitation;
+use elicitation::{elicitation_response, request_elicitation, retry_elicitation};
+#[cfg(test)]
+mod bridge_update_tests;
+
 use super::activity;
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
@@ -62,6 +67,11 @@ enum CommandMessage {
     RespondUserInput {
         request_id: String,
         input: Value,
+        answers: Vec<UserInputAnswer>,
+    },
+    RespondElicitation {
+        request_id: String,
+        request: Value,
         answers: Vec<UserInputAnswer>,
     },
     RespondPlan {
@@ -99,17 +109,40 @@ fn subagent_tool_permission() -> String {
     )
 }
 
-/// Registers the in-process server before the first prompt, as the Agent
-/// SDK's `initialize` does.
-fn subagent_initialize_request() -> Value {
+const INITIALIZE_REQUEST_ID: &str = "raku-initialize";
+const FLAG_SETTINGS_PROBE_ID: &str = "raku-flag-settings-probe";
+const EFFORT_REQUEST_PREFIX: &str = "raku-effort-";
+
+/// Initialize every session, including ones without an SDK MCP server, so
+/// metadata and capabilities are available before the first model call.
+fn initialize_request(delegates: bool) -> Value {
+    let mut value = json!({
+        "type": "control_request",
+        "request_id": INITIALIZE_REQUEST_ID,
+        "request": {"subtype": "initialize"}
+    });
+    if delegates {
+        value["request"]["sdkMcpServers"] = json!([crate::model::SUBAGENT_MCP_SERVER]);
+    }
+    value
+}
+
+fn flag_settings_request(request_id: &str, settings: Value) -> Value {
     json!({
         "type": "control_request",
-        "request_id": "raku-initialize",
-        "request": {
-            "subtype": "initialize",
-            "sdkMcpServers": [crate::model::SUBAGENT_MCP_SERVER],
-        }
+        "request_id": request_id,
+        "request": {"subtype": "apply_flag_settings", "settings": settings}
     })
+}
+
+fn effort_settings(effort: Option<&str>) -> Value {
+    // Explicitly clear ultracode even if the numeric effort did not change.
+    // Null restores the configured/default effort rather than inventing one.
+    if effort == Some("ultracode") {
+        json!({"effortLevel": "ultracode", "ultracode": true})
+    } else {
+        json!({"effortLevel": effort, "ultracode": false})
+    }
 }
 
 /// Answers one `mcp_message` control request with a JSON-RPC message.
@@ -228,9 +261,21 @@ fn handle_subagent_mcp_message(
 }
 
 /// The stream-json user message both prompts and steers are delivered as.
-fn user_message_payload(text: &str) -> Value {
+fn user_message_payload(text: &str, human: bool) -> Value {
+    let source = super::title_language::appended_context(text)
+        .and_then(|context| text.strip_suffix(context))
+        .unwrap_or(text);
+    let origin = if crate::model::parse_subagent_result(source).is_some() {
+        "task-notification"
+    } else if human {
+        "human"
+    } else {
+        "unclassified"
+    };
     json!({
         "type": "user",
+        "uuid": Uuid::new_v4().to_string(),
+        "origin": {"kind": origin},
         "message": {
             "role": "user",
             "content": [{"type": "text", "text": text}]
@@ -272,13 +317,55 @@ pub struct ClaudeDriver {
     /// `subagent` calls awaiting their result: control request id → the
     /// JSON-RPC id of the `tools/call` it carried.
     subagent_calls: Arc<Mutex<HashMap<String, Value>>>,
-    mode: RuntimeMode,
+    permission: Arc<Mutex<ClaudePermissionState>>,
+    reasoning_effort: Mutex<Option<String>>,
+    supports_flag_settings: Arc<AtomicBool>,
+    pending_permissions: Arc<Mutex<HashMap<String, Value>>>,
     /// Numbers `get_context_usage` requests; the id carries the detail
     /// level back, so the reader needs no shared map.
     next_context_request: std::sync::atomic::AtomicU64,
 }
 
 const CONTEXT_REQUEST_PREFIX: &str = "raku-context-";
+
+#[derive(Default)]
+struct ClaudePermissionState {
+    mode: RuntimeMode,
+    plan_mode: bool,
+}
+
+fn update_permission_mode(wire_mode: &str, events: &DriverEventSender, state: &ClaudeStreamState) {
+    let (mode, plan_mode) = match wire_mode {
+        "plan" => (None, true),
+        "default" | "manual" => (Some(RuntimeMode::Ask), false),
+        "acceptEdits" => (Some(RuntimeMode::AutoAcceptEdits), false),
+        "auto" => (Some(RuntimeMode::Auto), false),
+        "bypassPermissions" => (Some(RuntimeMode::FullAccess), false),
+        _ => return,
+    };
+    let mut permission = state.permission.lock();
+    if permission.plan_mode == plan_mode && mode.is_none_or(|mode| mode == permission.mode) {
+        return;
+    }
+    if let Some(mode) = mode {
+        permission.mode = mode;
+    }
+    permission.plan_mode = plan_mode;
+    let _ = events.send(DriverEvent::PermissionModeUpdated { mode, plan_mode });
+}
+
+fn publish_commands(value: &Value, events: &DriverEventSender, state: &mut ClaudeStreamState) {
+    state.commands = crate::slash_command_catalog::parse_claude_commands(value)
+        .into_iter()
+        .map(|command| crate::model::ReportedCommand {
+            name: command.name,
+            description: command.description,
+            scope: Some(command.scope),
+            argument_hint: command.argument_hint,
+        })
+        .collect();
+    let _ = events.send(DriverEvent::AvailableCommands(state.commands.clone()));
+}
 
 fn context_usage_request(id: u64, detail: ContextDetail) -> Value {
     let level = match detail {
@@ -567,10 +654,13 @@ enum PermissionPolicy {
 }
 
 fn permission_policy(mode: RuntimeMode) -> PermissionPolicy {
-    if mode == RuntimeMode::Ask {
-        PermissionPolicy::Ask
-    } else {
-        PermissionPolicy::AutoApprove
+    match mode {
+        RuntimeMode::FullAccess => PermissionPolicy::AutoApprove,
+        // Claude already accepts the operations covered by these modes. An
+        // escalated can_use_tool is specifically asking for a human decision.
+        RuntimeMode::Ask | RuntimeMode::AutoAcceptEdits | RuntimeMode::Auto => {
+            PermissionPolicy::Ask
+        }
     }
 }
 
@@ -668,6 +758,8 @@ fn configure_stream_command(
     plan_mode: bool,
     instructions: &str,
 ) {
+    // Raku supplies the native waiting notification for the same request.
+    command.env("CLAUDE_CODE_DISABLE_PERMISSION_PROMPT_NOTIFY_HOOKS", "1");
     command.args([
         "-p",
         "--input-format",
@@ -738,6 +830,7 @@ impl ClaudeDriver {
         // A subagent cannot delegate further, and a read-only launch has no
         // tools beyond reading.
         let delegates = !read_only && !subagent.child && !subagent.agents.is_empty();
+        let human_prompts = !subagent.child;
         let (resume_session_id, resume_at) = match provider_cursor {
             Some(ProviderResumeCursor::Claude {
                 session_id,
@@ -765,6 +858,9 @@ impl ClaudeDriver {
             configure_read_only_command(&mut command, &instructions);
         } else {
             configure_stream_command(&mut command, mode, plan_mode, &instructions);
+        }
+        if crate::claude_cli::features(&binary).forward_subagent_text {
+            command.arg("--forward-subagent-text");
         }
         let launch_model = wire_model(model.as_deref(), context_window.as_deref());
         if let Some(model) = launch_model.as_deref() {
@@ -826,7 +922,7 @@ impl ClaudeDriver {
         });
 
         let (commands, command_rx) = unbounded();
-        let permission_policy = permission_policy(mode);
+        let permission = Arc::new(Mutex::new(ClaudePermissionState { mode, plan_mode }));
         let turn_active = Arc::new(Mutex::new(false));
         let task_list_turn = Arc::new(AtomicU64::new(0));
         let reader_task_list_turn = task_list_turn.clone();
@@ -834,11 +930,17 @@ impl ClaudeDriver {
         let pending_user_inputs = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
         let pending_plans = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
         let subagent_calls = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
-        if delegates {
-            // Queued ahead of every prompt, so the server exists before the
-            // first turn's tool list is built.
-            let _ = commands.send(CommandMessage::Raw(subagent_initialize_request()));
-        }
+        let pending_permissions = Arc::new(Mutex::new(HashMap::new()));
+        let supports_flag_settings = Arc::new(AtomicBool::new(false));
+        let reported_result_error = Arc::new(AtomicBool::new(false));
+        // Both requests are queued ahead of every prompt. The empty settings
+        // overlay probes the actual control handler without changing settings;
+        // an older CLI's error leaves live effort updates disabled.
+        let _ = commands.send(CommandMessage::Raw(initialize_request(delegates)));
+        let _ = commands.send(CommandMessage::Raw(flag_settings_request(
+            FLAG_SETTINGS_PROBE_ID,
+            json!({}),
+        )));
 
         let manual_compaction = Arc::new(Mutex::new(None::<ContextCompaction>));
         let reader_compaction = manual_compaction.clone();
@@ -853,6 +955,10 @@ impl ClaudeDriver {
         let reader_pending_user_inputs = pending_user_inputs.clone();
         let reader_pending_plans = pending_plans.clone();
         let reader_subagent_calls = subagent_calls.clone();
+        let reader_pending_permissions = pending_permissions.clone();
+        let reader_flag_settings = supports_flag_settings.clone();
+        let reader_permission = permission.clone();
+        let reader_result_error = reported_result_error.clone();
         let reader_subagent_agents = if delegates {
             subagent.agents.clone()
         } else {
@@ -867,6 +973,10 @@ impl ClaudeDriver {
                     pending_plans: reader_pending_plans,
                     subagent_agents: reader_subagent_agents,
                     subagent_calls: reader_subagent_calls,
+                    pending_permissions: reader_pending_permissions,
+                    supports_flag_settings: reader_flag_settings,
+                    permission: reader_permission,
+                    reported_result_error: reader_result_error,
                     manual_compaction: reader_compaction,
                     compaction_cancelled: reader_compaction_cancelled,
                     task_list: ClaudeTaskList {
@@ -882,13 +992,14 @@ impl ClaudeDriver {
                     let Ok(value) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
+                    let policy = permission_policy(state.permission.lock().mode);
                     handle_message(
                         &value,
                         &reader_session,
                         &reader_events,
                         &reader_commands,
                         &reader_turn,
-                        permission_policy,
+                        policy,
                         &mut state,
                     );
                 }
@@ -899,13 +1010,17 @@ impl ClaudeDriver {
         let writer_pending_task_stops = pending_task_stops;
         let writer_title_refresh = super::title_refresh::NativeTitleRefresh::default();
         let title_session_id = session_id;
+        let initial_reasoning_effort = reasoning_effort.clone();
+        let writer_permission = permission.clone();
+        let writer_result_error = reported_result_error.clone();
+        let writer_pending_user_inputs = pending_user_inputs.clone();
         thread::Builder::new()
             .name("raku-claude-writer".into())
             .spawn(move || {
                 let mut stdin = stdin;
                 let mut next_request_id = 0_u64;
                 let mut current_model = launch_model;
-                let mut current_plan_mode = plan_mode;
+                let mut current_effort = initial_reasoning_effort;
                 let mut title_pending = request_title;
                 while let Ok(message) = command_rx.recv() {
                     let written = match message {
@@ -915,10 +1030,11 @@ impl ClaudeDriver {
                             *writer_compaction.lock() = Some(item.clone());
                             let _ = writer_events.send(DriverEvent::CompactionUpdated(item));
                             let text = request.instructions.map_or_else(|| "/compact".to_owned(), |focus| format!("/compact {focus}"));
-                            write_line(&mut stdin, &user_message_payload(&text))
+                            write_line(&mut stdin, &user_message_payload(&text, true))
                         }
 
                         CommandMessage::Prompt(text) => {
+                            writer_result_error.store(false, Ordering::Release);
                             task_list_turn.fetch_add(1, Ordering::Relaxed);
                             compaction_cancelled.store(false, Ordering::Release);
                             *writer_turn.lock() = true;
@@ -930,7 +1046,7 @@ impl ClaudeDriver {
                                 );
                             }
                             let _ = writer_events.send(DriverEvent::TurnStarted);
-                            let written = write_line(&mut stdin, &user_message_payload(&text));
+                            let written = write_line(&mut stdin, &user_message_payload(&text, human_prompts));
                             if written.is_ok()
                                 && title_pending
                                 && super::title_language::is_ordinary_prompt(&text)
@@ -967,7 +1083,7 @@ impl ClaudeDriver {
                             }
                             // No TurnStarted and no turn re-arm: the turn the
                             // message joins is already running.
-                            let written = write_line(&mut stdin, &user_message_payload(&text));
+                            let written = write_line(&mut stdin, &user_message_payload(&text, human_prompts));
                             match &written {
                                 Ok(()) => {
                                     let _ = writer_events
@@ -1075,6 +1191,18 @@ impl ClaudeDriver {
                                 }),
                             )
                         }
+                        CommandMessage::RespondElicitation { request_id, request, answers } => {
+                            let response = elicitation_response(&request, &answers);
+                            if !answers.is_empty() && response.get("action").and_then(Value::as_str) == Some("cancel")
+                                && retry_elicitation(&request_id, &request, &answers, &writer_events, &writer_pending_user_inputs)
+                            {
+                                continue;
+                            }
+                            write_line(&mut stdin, &json!({
+                                "type": "control_response",
+                                "response": {"subtype": "success", "request_id": request_id, "response": response}
+                            }))
+                        }
                         CommandMessage::RespondPlan {
                             request_id,
                             input,
@@ -1082,11 +1210,11 @@ impl ClaudeDriver {
                         } => {
                             if decision == PlanDecision::Approve {
                                 // The response itself leaves plan mode.
-                                current_plan_mode = false;
+                                writer_permission.lock().plan_mode = false;
                             }
                             write_line(
                                 &mut stdin,
-                                &plan_decision_response(&request_id, input, &decision, mode),
+                                &plan_decision_response(&request_id, input, &decision, writer_permission.lock().mode),
                             )
                         }
                         CommandMessage::Options(options) => {
@@ -1095,14 +1223,16 @@ impl ClaudeDriver {
                             // own setter, so toggling it keeps the process —
                             // verified on the CLI (2.1.316), including from
                             // and back to `bypassPermissions`.
-                            if options.plan_mode != current_plan_mode {
-                                current_plan_mode = options.plan_mode;
+                            let mut permission = writer_permission.lock();
+                            if options.plan_mode != permission.plan_mode {
+                                permission.plan_mode = options.plan_mode;
                                 next_request_id += 1;
                                 requests.push(set_permission_mode_request(
                                     next_request_id,
-                                    effective_permission_mode(mode, current_plan_mode),
+                                    effective_permission_mode(permission.mode, permission.plan_mode),
                                 ));
                             }
+                            drop(permission);
                             // The window rides on the model id, so switching it
                             // is the same `set_model` round trip as switching
                             // models — verified accepted by the CLI (2.1.228).
@@ -1112,14 +1242,20 @@ impl ClaudeDriver {
                             );
                             if next_model != current_model {
                                 current_model = next_model;
-                                if let Some(model) = current_model.as_deref() {
-                                    next_request_id += 1;
-                                    requests.push(json!({
-                                        "type": "control_request",
-                                        "request_id": format!("raku-{next_request_id}"),
-                                        "request": {"subtype": "set_model", "model": model}
-                                    }));
-                                }
+                                next_request_id += 1;
+                                requests.push(json!({
+                                    "type": "control_request",
+                                    "request_id": format!("raku-{next_request_id}"),
+                                    "request": {"subtype": "set_model", "model": current_model}
+                                }));
+                            }
+                            if options.reasoning_effort != current_effort {
+                                current_effort = options.reasoning_effort;
+                                next_request_id += 1;
+                                requests.push(flag_settings_request(
+                                    &format!("{EFFORT_REQUEST_PREFIX}{next_request_id}"),
+                                    effort_settings(current_effort.as_deref()),
+                                ));
                             }
                             if requests.is_empty() {
                                 continue;
@@ -1187,6 +1323,7 @@ impl ClaudeDriver {
                 if let Ok(status) = status
                     && !status.success()
                     && last_visible_stderr.lock().is_none()
+                    && !reported_result_error.load(Ordering::Acquire)
                 {
                     let _ = events.send(DriverEvent::Error(tr!(
                         "errors.provider_exited",
@@ -1202,7 +1339,10 @@ impl ClaudeDriver {
             pending_user_inputs,
             pending_plans,
             subagent_calls,
-            mode,
+            permission,
+            reasoning_effort: Mutex::new(reasoning_effort),
+            supports_flag_settings,
+            pending_permissions,
             next_context_request: Default::default(),
         })
     }
@@ -1249,16 +1389,33 @@ impl DriverControl for ClaudeDriver {
     }
 
     fn respond(&self, request_id: String, option_id: String) {
-        let _ = self.commands.send(CommandMessage::Respond {
-            request_id,
-            option_id,
-        });
+        let mut pending = self.pending_permissions.lock();
+        let Some(response) = pending
+            .get(&request_id)
+            .and_then(|options| options.get(&option_id))
+            .cloned()
+        else {
+            return;
+        };
+        pending.remove(&request_id);
+        let _ = self.commands.send(CommandMessage::Raw(json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id, "response": response}
+        })));
     }
 
     fn respond_user_input(&self, request_id: String, answers: Vec<UserInputAnswer>) {
         let Some(input) = self.pending_user_inputs.lock().remove(&request_id) else {
             return;
         };
+        if input.get("subtype").and_then(Value::as_str) == Some("elicitation") {
+            let _ = self.commands.send(CommandMessage::RespondElicitation {
+                request_id,
+                request: input,
+                answers,
+            });
+            return;
+        }
         let _ = self.commands.send(CommandMessage::RespondUserInput {
             request_id,
             input,
@@ -1294,10 +1451,25 @@ impl DriverControl for ClaudeDriver {
         // The model and plan mode have setters; the permission posture is a
         // launch flag, and changing what a running agent may touch deserves a
         // fresh session.
-        if options.mode != self.mode {
+        if options.mode != self.permission.lock().mode {
             return false;
         }
-        self.commands.send(CommandMessage::Options(options)).is_ok()
+        let mut effort = self.reasoning_effort.lock();
+        if options.reasoning_effort != *effort
+            && !self.supports_flag_settings.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let next_effort = options.reasoning_effort.clone();
+        if self
+            .commands
+            .send(CommandMessage::Options(options))
+            .is_err()
+        {
+            return false;
+        }
+        *effort = next_effort;
+        true
     }
 
     fn rollback(&self, _turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
@@ -1321,6 +1493,21 @@ fn write_line(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
 
 #[derive(Default)]
 struct ClaudeStreamState {
+    reported_result_error: Arc<AtomicBool>,
+    permission: Arc<Mutex<ClaudePermissionState>>,
+    supports_flag_settings: Arc<AtomicBool>,
+    pending_permissions: Arc<Mutex<HashMap<String, Value>>>,
+    initialization: Option<Value>,
+    capabilities: HashSet<String>,
+    /// Rich command metadata must not be replaced by a later bare-name init.
+    commands: Vec<crate::model::ReportedCommand>,
+    current_session_id: Option<String>,
+    /// Current-turn envelopes only, released on settlement. Needed to retract
+    /// refused/replaced attempts without delaying the normal partial stream.
+    turn_messages: Vec<Value>,
+    turn_message_ids: HashSet<String>,
+    output_generation: u64,
+    replaying_output: bool,
     compaction: CompactionTracker,
     /// The open `api_retry` streak, settled when model output resumes.
     retry: activity::RetryNotice,
@@ -1333,6 +1520,8 @@ struct ClaudeStreamState {
     /// the command, so keep it here until the matching tool result arrives.
     tools: HashMap<String, (ActivityKind, String, String, Option<String>)>,
     background_task_kinds: HashMap<String, BackgroundWorkKind>,
+    task_runs: HashMap<String, String>,
+    subagent_message_ids: HashSet<String>,
     /// Detached, non-ambient tasks currently running in the CLI. Replaced
     /// wholesale by each `background_tasks_changed` level signal and kept
     /// current by the task bookends and stop responses between them.
@@ -1651,6 +1840,11 @@ fn claude_task_kind(value: &Value, state: &ClaudeStreamState) -> BackgroundWorkK
         || task_type.contains("teammate")
         || task_type.contains("workflow")
         || task_type == "remote"
+        || value
+            .get("subagent_type")
+            .or_else(|| value.get("subagentType"))
+            .and_then(Value::as_str)
+            .is_some()
     {
         return BackgroundWorkKind::Subagent;
     }
@@ -1742,6 +1936,11 @@ fn claude_task_item(
         .or_else(|| value.get("taskType"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    item.parent_id = value
+        .get("parent_task_id")
+        .or_else(|| value.get("parentTaskId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     item.model = value
         .get("model")
         .and_then(Value::as_str)
@@ -1799,6 +1998,7 @@ fn claude_task_item(
                 .or_else(|| value.get("lastToolName"))
                 .or_else(|| value.get("error"))
                 .or_else(|| value.pointer("/patch/error"))
+                .or_else(|| value.get("reason"))
                 .or_else(|| value.get("output_file"))
                 .or_else(|| value.get("outputFile"))
                 .and_then(Value::as_str)
@@ -1813,6 +2013,32 @@ fn claude_task_item(
     Some(item)
 }
 
+/// Run ids sort in run order while a task id survives resumes. A late settle
+/// from the old run must never stop or overwrite the resumed task.
+fn accept_task_run(value: &Value, state: &mut ClaudeStreamState) -> bool {
+    let Some((task_id, run_id)) =
+        claude_task_id(value).zip(value.get("run_id").and_then(Value::as_str))
+    else {
+        return true;
+    };
+    if let Some(current) = state.task_runs.get(task_id) {
+        if run_id < current.as_str() {
+            return false;
+        }
+        if run_id == current {
+            return true;
+        }
+        state.streamed_task_output.remove(task_id);
+        if let Some(stop) = state.task_output_tails.0.remove(task_id) {
+            stop.store(true, Ordering::Release);
+        }
+    }
+    state
+        .task_runs
+        .insert(task_id.to_owned(), run_id.to_owned());
+    true
+}
+
 fn handle_claude_system(
     value: &Value,
     session_id: &str,
@@ -1820,6 +2046,56 @@ fn handle_claude_system(
     state: &mut ClaudeStreamState,
 ) {
     let subtype = value.get("subtype").and_then(Value::as_str);
+    if let Some(mode) = value.get("permissionMode").and_then(Value::as_str) {
+        update_permission_mode(mode, events, state);
+    }
+    state.capabilities.extend(
+        value
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned),
+    );
+    if subtype == Some("commands_changed") {
+        if value.get("commands").and_then(Value::as_array).is_some() {
+            publish_commands(value, events, state);
+        }
+        return;
+    }
+    if subtype == Some("init") {
+        for error in value
+            .get("plugin_errors")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let plugin = error
+                .get("plugin")
+                .and_then(Value::as_str)
+                .unwrap_or("plugin");
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Could not load plugin");
+            let _ = events.send(DriverEvent::ExtensionNotice {
+                level: crate::model::NoticeLevel::Warning,
+                message: crate::model::strip_ansi(&format!("Claude Code · {plugin}: {message}")),
+            });
+        }
+    }
+    if subtype == Some("session_writes_lost") {
+        let code = value
+            .get("error_code")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        let _ = events.send(DriverEvent::ExtensionNotice {
+            level: crate::model::NoticeLevel::Error,
+            message: tr!("errors.claude_session_writes_lost", code = code),
+        });
+        return;
+    }
     if let Some(item) = claude_notice(subtype, value, state) {
         let _ = events.send(DriverEvent::RichActivity(item));
         return;
@@ -1883,13 +2159,23 @@ fn handle_claude_system(
     }
 
     if subtype == Some("background_tasks_changed") {
-        let tasks = value
+        let mut tasks = value
             .get("background_tasks")
             .or_else(|| value.get("backgroundTasks"))
             .or_else(|| value.get("tasks"))
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let mut stale_live = HashSet::new();
+        tasks.retain(|task| {
+            if accept_task_run(task, state) {
+                return true;
+            }
+            if let Some(id) = claude_task_id(task).filter(|id| state.live_tasks.contains(*id)) {
+                stale_live.insert(id.to_owned());
+            }
+            false
+        });
         // The level signal is authoritative for what can still wake the
         // session; ambient housekeeping never parks a turn.
         state.live_tasks = tasks
@@ -1902,6 +2188,7 @@ fn handle_claude_system(
                     .or_else(|| claude_task_id(entry).map(str::to_owned))
             })
             .collect();
+        state.live_tasks.extend(stale_live.iter().cloned());
         let mut items = Vec::new();
         for entry in &tasks {
             if claude_task_is_ambient(entry) {
@@ -1967,7 +2254,34 @@ fn handle_claude_system(
             item.background = true;
             item.can_stop = true;
             item.control_id = Some(task_id);
+            item.parent_id = entry
+                .get("parent_task_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            item.role = entry
+                .get("subagent_type")
+                .or_else(|| entry.get("task_type"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            item.origin_activity_id = entry
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             items.push(item);
+        }
+        for task_id in stale_live {
+            if let Some(kind) = state.background_task_kinds.get(&task_id).copied() {
+                let status = if kind == BackgroundWorkKind::Monitor {
+                    BackgroundWorkStatus::Monitoring
+                } else {
+                    BackgroundWorkStatus::Running
+                };
+                let mut item = BackgroundWorkItem::new(kind, task_id.clone(), "", status);
+                item.background = true;
+                item.can_stop = true;
+                item.control_id = Some(task_id);
+                items.push(item);
+            }
         }
         let _ = events.send(DriverEvent::BackgroundWork(
             BackgroundWorkEvent::ReconcileLive { items },
@@ -1976,6 +2290,7 @@ fn handle_claude_system(
     }
     if let Some(subtype @ ("task_started" | "task_progress" | "task_updated" | "task_notification")) =
         subtype
+        && accept_task_run(value, state)
         && let Some(item) = claude_task_item(subtype, value, state)
     {
         let task_id = item.key.provider_id.clone();
@@ -2038,11 +2353,7 @@ fn claude_notice(
     value: &Value,
     state: &mut ClaudeStreamState,
 ) -> Option<ActivityItem> {
-    if value
-        .get("parent_tool_use_id")
-        .and_then(Value::as_str)
-        .is_some()
-    {
+    if is_subagent_message(value) {
         return None;
     }
     let content = value.get("content").and_then(Value::as_str);
@@ -2095,24 +2406,76 @@ fn claude_model_switch(value: &Value) -> Option<String> {
 
 /// Renders a subagent message into its task's output pane: narrative text
 /// as-is, tool calls as single `› tool · subject` lines.
+fn is_subagent_message(value: &Value) -> bool {
+    value.get("agent_id").and_then(Value::as_str).is_some()
+        || value
+            .get("parent_tool_use_id")
+            .and_then(Value::as_str)
+            .is_some()
+}
+
 fn forward_subagent_transcript(
-    parent_tool_use_id: &str,
     value: &Value,
     events: &impl DriverEventSink,
     state: &mut ClaudeStreamState,
 ) {
-    let Some(task_id) = state.subagent_tasks.get(parent_tool_use_id).cloned() else {
+    let Some(task_id) = value
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("parent_tool_use_id")
+                .and_then(Value::as_str)
+                .and_then(|parent| state.subagent_tasks.get(parent).cloned())
+        })
+    else {
         return;
     };
     let Some(content) = value.pointer("/message/content").and_then(Value::as_array) else {
         return;
     };
+    if let Some(uuid) = value.get("uuid").and_then(Value::as_str) {
+        if !state.subagent_message_ids.insert(uuid.to_owned()) {
+            return;
+        }
+        if state.subagent_message_ids.len() > 2048 {
+            state.subagent_message_ids.clear();
+        }
+    }
+    if !state.background_task_kinds.contains_key(&task_id) {
+        let title = value
+            .get("task_description")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr!("background.subagent"));
+        let mut item = BackgroundWorkItem::new(
+            BackgroundWorkKind::Subagent,
+            task_id.clone(),
+            title,
+            BackgroundWorkStatus::Running,
+        );
+        item.role = value
+            .get("subagent_type")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        item.control_id = Some(task_id.clone());
+        item.can_stop = true;
+        state
+            .background_task_kinds
+            .insert(task_id.clone(), BackgroundWorkKind::Subagent);
+        let _ = events.send(DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(
+            item,
+        )));
+    }
     let mut delta = String::new();
     for block in content {
         match block.get("type").and_then(Value::as_str) {
-            Some("text") => {
+            Some("text" | "thinking") => {
                 if let Some(text) = block
                     .get("text")
+                    .or_else(|| block.get("thinking"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|text| !text.is_empty())
@@ -2165,6 +2528,48 @@ fn forward_subagent_transcript(
     ));
 }
 
+/// Prefer the provider's human-readable diagnostics, retaining the structured
+/// reason when it is the only explanation (including pre-turn boot failures).
+fn result_failure(value: &Value) -> Option<String> {
+    let startup = value.get("startup_failure_reason").and_then(Value::as_str);
+    let terminal = value.get("terminal_reason").and_then(Value::as_str);
+    let failed = value.get("is_error").and_then(Value::as_bool) == Some(true)
+        || startup.is_some()
+        || value
+            .get("subtype")
+            .and_then(Value::as_str)
+            .is_some_and(|subtype| subtype.starts_with("error"));
+    if !failed {
+        return None;
+    }
+    let detail = value
+        .get("result")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(|errors| {
+                    errors
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .filter(|text| !text.is_empty())
+        });
+    Some(match (startup.or(terminal), detail) {
+        (Some(reason), Some(detail)) => {
+            format!("Claude Code: {}\n{detail}", reason.replace('_', " "))
+        }
+        (Some(reason), None) => format!("Claude Code: {}", reason.replace('_', " ")),
+        (None, Some(detail)) => detail,
+        (None, None) => tr!("errors.claude_turn_failed"),
+    })
+}
+
 /// Claude Code wakes itself. When detached work — a backgrounded shell
 /// command, a subagent, a monitor — settles after the model's reply ended,
 /// the CLI folds its `<task-notification>` into a fresh model call without
@@ -2206,6 +2611,112 @@ fn handle_message(
     state: &mut ClaudeStreamState,
 ) {
     state.task_list.sync_turn();
+    if state.output_generation != state.task_list.observed_turn_generation {
+        state.output_generation = state.task_list.observed_turn_generation;
+        state.turn_messages.clear();
+        state.turn_message_ids.clear();
+    }
+    if matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("conversation_reset")
+    ) || value.get("type").and_then(Value::as_str) == Some("system")
+        && value.get("subtype").and_then(Value::as_str) == Some("conversation_reset")
+    {
+        let next_session = value
+            .get("new_conversation_id")
+            .or_else(|| value.get("session_id"))
+            .and_then(Value::as_str)
+            .unwrap_or(session_id)
+            .to_owned();
+        state.current_session_id = Some(next_session.clone());
+        state.turn_messages.clear();
+        state.turn_message_ids.clear();
+        state.tools.clear();
+        state.hidden_tools.clear();
+        state.compaction = CompactionTracker::default();
+        *state.manual_compaction.lock() = None;
+        state.retry = activity::RetryNotice::default();
+        state.task_list = ClaudeTaskList {
+            turn_generation: state.task_list.turn_generation.clone(),
+            observed_turn_generation: state.task_list.observed_turn_generation,
+            ..Default::default()
+        };
+        state.pending_permissions.lock().clear();
+        state.pending_user_inputs.lock().clear();
+        state.pending_plans.lock().clear();
+        state.last_assistant_model = None;
+        state.saw_text_delta = false;
+        state.saw_reasoning_delta = false;
+        let _ = events.send(DriverEvent::ConversationReset);
+        let _ = events.send(DriverEvent::Connected {
+            provider_cursor: Some(ProviderResumeCursor::Claude {
+                session_id: next_session,
+                resume_at: None,
+            }),
+        });
+        return;
+    }
+    let main_envelope = !is_subagent_message(value)
+        && matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("assistant" | "user")
+        )
+        && value.get("isReplay").and_then(Value::as_bool) != Some(true);
+    if main_envelope && !state.replaying_output {
+        let uuid = value.get("uuid").and_then(Value::as_str);
+        if uuid.is_some_and(|uuid| state.turn_message_ids.contains(uuid)) {
+            return;
+        }
+        let supersedes = value.get("supersedes").and_then(Value::as_array);
+        let replaced = supersedes.is_some_and(|ids| {
+            state
+                .turn_messages
+                .iter()
+                .any(|message| ids.iter().any(|id| message.get("uuid") == Some(id)))
+        });
+        if replaced {
+            let ids = supersedes.unwrap();
+            state
+                .turn_messages
+                .retain(|message| !ids.iter().any(|id| message.get("uuid") == Some(id)));
+            let previous = std::mem::take(&mut state.turn_messages);
+            state.tools.clear();
+            state.hidden_tools.clear();
+            state.saw_text_delta = false;
+            state.saw_reasoning_delta = false;
+            state.replaying_output = true;
+            let _ = events.send(DriverEvent::TurnOutputReset);
+            for message in previous.iter().chain(std::iter::once(value)) {
+                handle_message(
+                    message,
+                    session_id,
+                    events,
+                    commands,
+                    turn_active,
+                    permission_policy,
+                    state,
+                );
+            }
+            state.replaying_output = false;
+            state.turn_messages = previous;
+            state.turn_messages.push(value.clone());
+            state.turn_message_ids = state
+                .turn_messages
+                .iter()
+                .filter_map(|message| {
+                    message
+                        .get("uuid")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            return;
+        }
+        state.turn_messages.push(value.clone());
+        if let Some(uuid) = uuid {
+            state.turn_message_ids.insert(uuid.to_owned());
+        }
+    }
     match value.get("type").and_then(Value::as_str) {
         Some("system") => {
             // The init handshake carries the CLI's own command registry —
@@ -2216,19 +2727,37 @@ fn handle_message(
                 let commands = commands
                     .iter()
                     .filter_map(Value::as_str)
-                    .map(|name| crate::model::ReportedCommand {
-                        name: name.to_owned(),
-                        description: String::new(),
+                    .map(|name| {
+                        state
+                            .commands
+                            .iter()
+                            .find(|command| command.name == name)
+                            .cloned()
+                            .unwrap_or_else(|| crate::model::ReportedCommand {
+                                name: name.to_owned(),
+                                ..Default::default()
+                            })
                     })
                     .collect::<Vec<_>>();
                 if !commands.is_empty() {
                     let _ = events.send(DriverEvent::AvailableCommands(commands));
                 }
             }
-            handle_claude_system(value, session_id, events, state);
+            let current_session = state.current_session_id.clone();
+            handle_claude_system(
+                value,
+                current_session.as_deref().unwrap_or(session_id),
+                events,
+                state,
+            );
         }
         Some("control_request") => {
             if handle_subagent_mcp_message(value, events, commands, state) {
+                return;
+            }
+            if value.pointer("/request/subtype").and_then(Value::as_str) == Some("elicitation") {
+                begin_unprompted_turn(turn_active, state, events);
+                request_elicitation(value, events, commands, state);
                 return;
             }
             if value.pointer("/request/subtype").and_then(Value::as_str) == Some("can_use_tool") {
@@ -2236,7 +2765,7 @@ fn handle_message(
                 if !request_plan_approval(value, events, state)
                     && !request_user_input(value, events, state)
                 {
-                    request_permission(value, events, commands, permission_policy);
+                    request_permission(value, events, commands, permission_policy, state);
                 }
             }
         }
@@ -2248,6 +2777,49 @@ fn handle_message(
             else {
                 return;
             };
+            if request_id == INITIALIZE_REQUEST_ID {
+                if value.pointer("/response/subtype").and_then(Value::as_str) == Some("success")
+                    && let Some(payload) = value.pointer("/response/response")
+                {
+                    if payload.get("commands").and_then(Value::as_array).is_some() {
+                        publish_commands(payload, events, state);
+                    }
+                    if let Some(mode) = payload
+                        .get("current_permission_mode")
+                        .and_then(Value::as_str)
+                    {
+                        update_permission_mode(mode, events, state);
+                    }
+                    state.capabilities.extend(
+                        payload
+                            .get("capabilities")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned),
+                    );
+                    state.initialization = Some(payload.clone());
+                }
+                return;
+            }
+            if request_id == FLAG_SETTINGS_PROBE_ID || request_id.starts_with(EFFORT_REQUEST_PREFIX)
+            {
+                let success =
+                    value.pointer("/response/subtype").and_then(Value::as_str) == Some("success");
+                state
+                    .supports_flag_settings
+                    .store(success, Ordering::Release);
+                if !success && request_id != FLAG_SETTINGS_PROBE_ID {
+                    let error = value
+                        .pointer("/response/error")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| tr!("errors.claude_effort_failed"));
+                    let _ = events.send(DriverEvent::Error(error));
+                }
+                return;
+            }
             if let Some(detail) = context_request_detail(request_id) {
                 let event = if value.pointer("/response/subtype").and_then(Value::as_str)
                     == Some("success")
@@ -2329,11 +2901,7 @@ fn handle_message(
         Some("stream_event") => {
             // A subagent's partial stream must not feed — or re-arm — the
             // main message; its transcript lands via the completed messages.
-            if value
-                .get("parent_tool_use_id")
-                .and_then(Value::as_str)
-                .is_some()
-            {
+            if is_subagent_message(value) {
                 return;
             }
             begin_unprompted_turn(turn_active, state, events);
@@ -2375,11 +2943,19 @@ fn handle_message(
             // A subagent message (a set `parent_tool_use_id`) runs in its own
             // context and belongs to its task's output pane, not this
             // session's transcript or usage meter.
-            if let Some(parent) = value.get("parent_tool_use_id").and_then(Value::as_str) {
-                forward_subagent_transcript(parent, value, events, state);
+            if is_subagent_message(value) {
+                forward_subagent_transcript(value, events, state);
                 return;
             }
             begin_unprompted_turn(turn_active, state, events);
+            if value.get("aborted").and_then(Value::as_bool) == Some(true)
+                && !state.replaying_output
+            {
+                let _ = events.send(DriverEvent::ExtensionNotice {
+                    level: crate::model::NoticeLevel::Warning,
+                    message: tr!("errors.claude_response_incomplete"),
+                });
+            }
             if let Some(usage) = value.pointer("/message/usage") {
                 if let Some(model) = value.pointer("/message/model").and_then(Value::as_str) {
                     state.last_assistant_model = Some(model.to_owned());
@@ -2491,11 +3067,8 @@ fn handle_message(
         Some("user") => {
             // A subagent's tool results echo on the main channel too; its
             // transcript lives in the task's output pane, not here.
-            if value
-                .get("parent_tool_use_id")
-                .and_then(Value::as_str)
-                .is_some()
-            {
+            if is_subagent_message(value) {
+                forward_subagent_transcript(value, events, state);
                 return;
             }
             // `--replay-user-messages` echoes Raku's own prompts back; they are
@@ -2531,9 +3104,12 @@ fn handle_message(
                     .flatten()
                     .filter(|result| !result.is_null());
                 let plan_steps = id.as_deref().and_then(|id| {
-                    state
-                        .task_list
-                        .settle(id, failed, value.get("tool_use_result"), session_id)
+                    state.task_list.settle(
+                        id,
+                        failed,
+                        value.get("tool_use_result"),
+                        state.current_session_id.as_deref().unwrap_or(session_id),
+                    )
                 });
                 let item = activity::tool_activity(
                     id,
@@ -2552,7 +3128,11 @@ fn handle_message(
             }
         }
         Some("result") => {
-            let failed = value.get("is_error").and_then(Value::as_bool) == Some(true);
+            let current_session = state.current_session_id.clone();
+            let session_id = current_session.as_deref().unwrap_or(session_id);
+            let failure = result_failure(value);
+            let failed = failure.is_some();
+            state.reported_result_error.store(failed, Ordering::Release);
             if let Some(item) = state.retry.settle(failed) {
                 let _ = events.send(DriverEvent::RichActivity(item));
             }
@@ -2605,12 +3185,22 @@ fn handle_message(
                     events,
                 );
             }
+            if !failed
+                && !cancelled
+                && let Some(reason) = value.get("terminal_reason").and_then(Value::as_str)
+                && !matches!(reason, "completed" | "background_requested")
+            {
+                let _ = events.send(DriverEvent::ExtensionNotice {
+                    level: crate::model::NoticeLevel::Warning,
+                    message: format!("Claude Code: {}", reason.replace('_', " ")),
+                });
+            }
             if failed
                 && !manual_result
                 && !cancelled
-                && let Some(result) = value.get("result").and_then(Value::as_str)
+                && let Some(result) = failure
             {
-                let _ = events.send(DriverEvent::Error(result.to_owned()));
+                let _ = events.send(DriverEvent::Error(result));
             }
             // Ahead of TurnFinished, whose forced save should include it.
             if let Some(window) =
@@ -2622,6 +3212,8 @@ fn handle_message(
                 });
             }
             if !*turn_active.lock() {
+                state.turn_messages.clear();
+                state.turn_message_ids.clear();
                 return;
             }
             // Claude writes its generated title and rewind checkpoint to the
@@ -2655,6 +3247,11 @@ fn handle_message(
                 return;
             }
             state.parked = false;
+            state.turn_messages.clear();
+            state.turn_message_ids.clear();
+            state.pending_permissions.lock().clear();
+            state.pending_user_inputs.lock().clear();
+            state.pending_plans.lock().clear();
             *turn_active.lock() = false;
             let _ = events.send(DriverEvent::TurnFinished {
                 success: !failed,
@@ -2777,6 +3374,8 @@ fn request_user_input(
                 fixed_options: false,
                 placeholder: None,
                 prefill: None,
+                external_url: None,
+                optional: false,
             })
         })
         .collect::<Vec<_>>();
@@ -2800,22 +3399,33 @@ fn request_permission(
     events: &impl DriverEventSink,
     commands: &Sender<CommandMessage>,
     policy: PermissionPolicy,
+    state: &ClaudeStreamState,
 ) {
     let Some(request_id) = value.get("request_id").and_then(Value::as_str) else {
         return;
     };
+    let request = value.get("request").unwrap_or(&Value::Null);
+    let needs_human = [
+        "requires_user_interaction",
+        "auto_mode_unchecked",
+        "autoModeUnchecked",
+        "default_to_no",
+        "defaultToNo",
+    ]
+    .iter()
+    .any(|key| request.get(key).and_then(Value::as_bool) == Some(true))
+        || request.get("matched_ask_rule").is_some();
     match policy {
-        PermissionPolicy::AutoApprove => {
+        PermissionPolicy::AutoApprove if !needs_human => {
             let _ = commands.send(CommandMessage::Respond {
                 request_id: request_id.to_owned(),
                 option_id: "allow".into(),
             });
             return;
         }
-        PermissionPolicy::Ask => {}
+        _ => {}
     }
 
-    let request = value.get("request").unwrap_or(&Value::Null);
     let tool = request
         .get("display_name")
         .or_else(|| request.get("tool_name"))
@@ -2829,28 +3439,113 @@ fn request_permission(
         .map(str::to_owned)
         .or_else(|| {
             request
+                .get("decision_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            request
                 .get("blocked_path")
                 .and_then(Value::as_str)
                 .map(|path| tr!("permission.blocked_path", path = path))
         })
         .unwrap_or_else(|| tr!("permission.agent_wants_to_run", tool = tool.as_str()));
-    let _ = events.send(DriverEvent::Permission {
-        request_id: request_id.to_owned(),
-        title: activity::input_title(request.get("input"))
-            .unwrap_or_else(|| tr!("permission.run_tool", tool = tool.as_str())),
-        detail,
-        options: vec![
+    let mut options = vec![
+        PermissionOption {
+            id: "allow".into(),
+            label: tr!("permission.allow_once"),
+            allow: true,
+        },
+        PermissionOption {
+            id: "deny".into(),
+            label: tr!("common.deny"),
+            allow: false,
+        },
+    ];
+    let mut responses = json!({
+        "allow": {"behavior": "allow", "updatedInput": request.get("input").cloned().unwrap_or(json!({}))},
+        "deny": {"behavior": "deny", "message": "The user denied this tool call."}
+    });
+    let suppressed = request
+        .get("suppress_always_allow_rule")
+        .or_else(|| request.get("suppressAlwaysAllowRule"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || request
+            .get("auto_mode_unchecked")
+            .or_else(|| request.get("autoModeUnchecked"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    let suggestions = request
+        .get("permission_suggestions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|suggestion| {
+            suggestion.is_object() && suggestion.get("type").and_then(Value::as_str).is_some()
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if !suppressed && !suggestions.is_empty() {
+        let session = suggestions
+            .iter()
+            .map(|suggestion| {
+                let mut suggestion = suggestion.clone();
+                suggestion["destination"] = json!("session");
+                suggestion
+            })
+            .collect::<Vec<_>>();
+        options.insert(
+            1,
             PermissionOption {
-                id: "allow".into(),
-                label: tr!("permission.allow_once"),
+                id: "allow_session".into(),
+                label: tr!("permission.allow_for_session"),
                 allow: true,
             },
-            PermissionOption {
-                id: "deny".into(),
-                label: tr!("common.deny"),
-                allow: false,
-            },
-        ],
+        );
+        responses["allow_session"] = json!({"behavior": "allow", "updatedPermissions": session});
+        if suggestions.iter().any(|suggestion| {
+            matches!(
+                suggestion.get("destination").and_then(Value::as_str),
+                Some("userSettings" | "projectSettings" | "localSettings")
+            )
+        }) {
+            options.insert(
+                2,
+                PermissionOption {
+                    id: "always_allow".into(),
+                    label: tr!("permission.always_allow"),
+                    allow: true,
+                },
+            );
+            responses["always_allow"] =
+                json!({"behavior": "allow", "updatedPermissions": suggestions});
+        }
+    }
+    if request
+        .get("default_to_no")
+        .or_else(|| request.get("defaultToNo"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        options.sort_by_key(|option| option.allow);
+    }
+    state
+        .pending_permissions
+        .lock()
+        .insert(request_id.to_owned(), responses);
+    let _ = events.send(DriverEvent::Permission {
+        request_id: request_id.to_owned(),
+        title: crate::model::strip_ansi(
+            &request
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| activity::input_title(request.get("input")))
+                .unwrap_or_else(|| tr!("permission.run_tool", tool = tool.as_str())),
+        ),
+        detail: crate::model::strip_ansi(&detail),
+        options,
     });
 }
 
@@ -3040,7 +3735,13 @@ mod tests {
                 assert_eq!(request.pointer("/request/persist"), Some(&json!(true)));
                 assert_eq!(
                     request.pointer("/request/description"),
-                    requests[1].pointer("/message/content/0/text")
+                    requests
+                        .iter()
+                        .find(|request| request
+                            .pointer("/message/content/0/text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| text.contains("请修复")))
+                        .and_then(|request| request.pointer("/message/content/0/text"))
                 );
                 assert!(
                     request
@@ -3658,7 +4359,10 @@ mod tests {
             pending_user_inputs: Arc::new(Mutex::new(HashMap::new())),
             pending_plans: Default::default(),
             subagent_calls: Default::default(),
-            mode: RuntimeMode::FullAccess,
+            permission: Default::default(),
+            reasoning_effort: Default::default(),
+            supports_flag_settings: Default::default(),
+            pending_permissions: Default::default(),
             next_context_request: Default::default(),
         };
 
@@ -4937,14 +5641,19 @@ mod tests {
             _ => None,
         });
         assert_eq!(
-            reconcile.and_then(|items| items.first()).map(|item| item.title.as_str()),
+            reconcile
+                .and_then(|items| items.first())
+                .map(|item| item.title.as_str()),
             Some("Restart the dev watcher"),
             "subsequent level signals should preserve the task's description"
         );
-        assert!(seen.iter().any(|event| matches!(event, DriverEvent::TurnStarted)));
-        assert!(seen
-            .iter()
-            .any(|event| matches!(event, DriverEvent::TextDelta(text) if text == "Monitor settled.")));
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, DriverEvent::TurnStarted))
+        );
+        assert!(seen.iter().any(
+            |event| matches!(event, DriverEvent::TextDelta(text) if text == "Monitor settled.")
+        ));
         assert!(matches!(
             seen.last(),
             Some(DriverEvent::TurnFinished { success: true, .. })
@@ -4997,10 +5706,7 @@ mod tests {
         assert!(state.has_live_parking_task());
 
         let key = BackgroundWorkKey::new(BackgroundWorkKind::Subagent, "agent_patch");
-        state
-            .pending_task_stops
-            .lock()
-            .insert("raku-9".into(), key);
+        state.pending_task_stops.lock().insert("raku-9".into(), key);
         handle_message(
             &json!({
                 "type": "control_response",

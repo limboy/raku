@@ -31,8 +31,8 @@ use crate::md;
 use crate::model::{
     ActivityItem, ActivityKind, AgentSession, BackgroundWorkEvent, BackgroundWorkItem,
     BackgroundWorkKey, BackgroundWorkKind, BackgroundWorkStatus, Checkpoint, CheckpointStatus,
-    ContextUsage, DriverEvent, FavoriteModel, Message, MessageAttachment, MessageRole,
-    NoticeLevel, PendingPermission, PlanDecision, Project, ProviderKind, ProviderModel, ProviderProbe,
+    ContextUsage, DriverEvent, FavoriteModel, Message, MessageAttachment, MessageRole, NoticeLevel,
+    PendingPermission, PlanDecision, Project, ProviderKind, ProviderModel, ProviderProbe,
     ProviderResumeCursor, ProviderSessionHistory, ProviderSessionSummary, QueuedMessage,
     ReasoningBlock, RuntimeMode, SessionStatus, SessionWorkspace, TranscriptBlock, TurnStatus,
     UserInputAnswer, UserInputDelivery, UserInputQuestion, compact_path, strip_ansi, unix_time,
@@ -1021,6 +1021,20 @@ impl PendingUserInput {
 
     fn current_question(&self) -> Option<&UserInputQuestion> {
         self.questions.get(self.question_index)
+    }
+
+    fn can_advance(&self) -> bool {
+        self.current_question().is_some_and(|question| {
+            question.optional
+                || self
+                    .custom_answers
+                    .get(&question.id)
+                    .is_some_and(|answer| !answer.trim().is_empty())
+                || self
+                    .selections
+                    .get(&question.id)
+                    .is_some_and(|answers| !answers.is_empty())
+        })
     }
 
     /// The answer field's content and placeholder for the current question.

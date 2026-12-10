@@ -32,6 +32,32 @@ use crate::model::{
 };
 
 #[test]
+fn user_input_optional_mcp_fields_can_be_skipped_without_relaxing_other_questions() {
+    let mut question = UserInputQuestion {
+        id: "notes".into(),
+        header: "MCP".into(),
+        question: "Additional notes".into(),
+        options: Vec::new(),
+        multi_select: false,
+        fixed_options: false,
+        placeholder: None,
+        prefill: None,
+        external_url: None,
+        optional: true,
+    };
+    let pending = PendingUserInput::new(
+        "form".into(),
+        vec![question.clone()],
+        UserInputDelivery::CancellableRequest,
+    );
+    assert!(pending.can_advance());
+    assert!(pending.answers()[0].answers.is_empty());
+    question.optional = false;
+    let pending = PendingUserInput::new("form".into(), vec![question], UserInputDelivery::Request);
+    assert!(!pending.can_advance());
+}
+
+#[test]
 fn structured_user_input_preserves_question_order_and_custom_answer_precedence() {
     let questions = vec![
         UserInputQuestion {
@@ -46,6 +72,8 @@ fn structured_user_input_preserves_question_order_and_custom_answer_precedence()
             fixed_options: false,
             placeholder: None,
             prefill: None,
+            external_url: None,
+            optional: false,
         },
         UserInputQuestion {
             id: "notes".into(),
@@ -56,6 +84,8 @@ fn structured_user_input_preserves_question_order_and_custom_answer_precedence()
             fixed_options: false,
             placeholder: None,
             prefill: None,
+            external_url: None,
+            optional: false,
         },
     ];
     let mut pending =
@@ -99,6 +129,8 @@ fn a_free_text_question_seeds_its_answer_field() {
             fixed_options: false,
             placeholder: placeholder.map(Into::into),
             prefill: prefill.map(Into::into),
+            external_url: None,
+            optional: false,
         };
     let mut pending = PendingUserInput::new(
         "request-1".into(),

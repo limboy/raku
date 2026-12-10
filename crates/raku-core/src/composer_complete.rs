@@ -241,12 +241,20 @@ pub fn merge_reported_commands(
             if known.description.is_empty() {
                 known.description = report.description.clone();
             }
+            if let Some(scope) = report.scope
+                && matches!(known.scope, CommandScope::Builtin | CommandScope::Skill)
+            {
+                known.scope = scope;
+            }
+            if report.argument_hint.is_some() {
+                known.argument_hint = report.argument_hint.clone();
+            }
         } else {
             merged.push(SlashCommand {
                 name: report.name.clone(),
                 description: report.description.clone(),
-                scope: CommandScope::Builtin,
-                argument_hint: None,
+                scope: report.scope.unwrap_or(CommandScope::Builtin),
+                argument_hint: report.argument_hint.clone(),
                 template: None,
             });
         }
@@ -902,14 +910,17 @@ mod tests {
             ReportedCommand {
                 name: "compact".into(),
                 description: "Provider copy".into(),
+                ..Default::default()
             },
             ReportedCommand {
                 name: "bare".into(),
                 description: "Filled in".into(),
+                ..Default::default()
             },
             ReportedCommand {
                 name: "statusline".into(),
                 description: String::new(),
+                ..Default::default()
             },
         ];
         let merged = merge_reported_commands(&discovered, &reported);

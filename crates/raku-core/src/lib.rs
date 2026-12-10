@@ -21,6 +21,7 @@ pub mod attachments;
 pub mod backup;
 pub mod blob_store;
 pub mod checkpoint;
+mod claude_cli;
 mod claude_metadata;
 pub mod claude_session;
 pub mod codex_session;

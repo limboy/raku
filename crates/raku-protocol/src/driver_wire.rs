@@ -31,12 +31,18 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::AgentPresetSelected(preset) => {
             ("agentPresetSelected", serde_json::to_value(preset)?)
         }
+        DriverEvent::PermissionModeUpdated { mode, plan_mode } => (
+            "permissionModeUpdated",
+            json!({"mode": mode, "planMode": plan_mode}),
+        ),
         DriverEvent::AutoTitleUpdated(title) => ("autoTitleUpdated", serde_json::to_value(title)?),
         DriverEvent::AvailableCommands(commands) => {
             ("availableCommands", serde_json::to_value(commands)?)
         }
         DriverEvent::TurnStarted => ("turnStarted", Value::Null),
         DriverEvent::TurnParked => ("turnParked", Value::Null),
+        DriverEvent::TurnOutputReset => ("turnOutputReset", Value::Null),
+        DriverEvent::ConversationReset => ("conversationReset", Value::Null),
         DriverEvent::TextDelta(text) => ("textDelta", Value::String(text)),
         DriverEvent::ReasoningDelta(text) => ("reasoningDelta", Value::String(text)),
         DriverEvent::ReasoningStarted { id, timestamp_ms } => (
@@ -165,10 +171,19 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
             provider_cursor: serde_json::from_value(payload)?,
         },
         "agentPresetSelected" => DriverEvent::AgentPresetSelected(serde_json::from_value(payload)?),
+        "permissionModeUpdated" => DriverEvent::PermissionModeUpdated {
+            mode: serde_json::from_value(payload.get("mode").cloned().unwrap_or(Value::Null))?,
+            plan_mode: payload
+                .get("planMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        },
         "autoTitleUpdated" => DriverEvent::AutoTitleUpdated(serde_json::from_value(payload)?),
         "availableCommands" => DriverEvent::AvailableCommands(serde_json::from_value(payload)?),
         "turnStarted" => DriverEvent::TurnStarted,
         "turnParked" => DriverEvent::TurnParked,
+        "turnOutputReset" => DriverEvent::TurnOutputReset,
+        "conversationReset" => DriverEvent::ConversationReset,
         "textDelta" => DriverEvent::TextDelta(serde_json::from_value(payload)?),
         "reasoningDelta" => DriverEvent::ReasoningDelta(serde_json::from_value(payload)?),
         "reasoningStarted" => {
@@ -379,6 +394,30 @@ struct TurnFinishedWire {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn claude_session_control_events_round_trip() {
+        use super::{event_from_wire, event_to_wire};
+        use crate::model::{DriverEvent, RuntimeMode};
+        for event in [
+            DriverEvent::PermissionModeUpdated {
+                mode: Some(RuntimeMode::Auto),
+                plan_mode: false,
+            },
+            DriverEvent::PermissionModeUpdated {
+                mode: None,
+                plan_mode: true,
+            },
+            DriverEvent::ConversationReset,
+            DriverEvent::TurnOutputReset,
+        ] {
+            let expected = event_to_wire(event).unwrap();
+            let decoded = event_from_wire(expected.clone()).unwrap();
+            let actual = event_to_wire(decoded).unwrap();
+            assert_eq!(actual.kind, expected.kind);
+            assert_eq!(actual.payload, expected.payload);
+        }
+    }
+
+    #[test]
     fn compaction_snapshots_roundtrip_without_losing_optional_metadata() {
         use crate::compaction::{CompactionStatus, CompactionTrigger, ContextCompaction};
         let mut item = ContextCompaction::new("native-id", Some(CompactionTrigger::Manual), 1000);
@@ -511,6 +550,8 @@ mod tests {
                     fixed_options: true,
                     placeholder: None,
                     prefill: None,
+                    external_url: None,
+                    optional: false,
                 },
                 UserInputQuestion {
                     id: "notes".into(),
@@ -521,6 +562,8 @@ mod tests {
                     fixed_options: false,
                     placeholder: Some("Type notes".into()),
                     prefill: Some("Line 1\nLine 2\n".into()),
+                    external_url: None,
+                    optional: false,
                 },
             ],
             delivery: UserInputDelivery::CancellableRequest,

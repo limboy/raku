@@ -2681,6 +2681,8 @@ fn codex_user_input_questions(params: &Value) -> Vec<UserInputQuestion> {
                 fixed_options: false,
                 placeholder: None,
                 prefill: None,
+                external_url: None,
+                optional: false,
             })
         })
         .collect()
@@ -2726,6 +2728,8 @@ fn codex_async_user_input(item: &Value) -> Option<DriverEvent> {
                 fixed_options: false,
                 placeholder: None,
                 prefill: None,
+                external_url: None,
+                optional: false,
             })
         })
         .collect();

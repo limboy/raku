@@ -2256,6 +2256,35 @@ impl AgentSession {
         self.updated_at = unix_time();
     }
 
+    /// A provider replaced an attempted response. Keep the user's prompt and
+    /// steering messages; the driver replays the surviving provider output.
+    pub fn clear_active_turn_output(&mut self) {
+        let Some(turn_id) = self.active_turn_id() else {
+            return;
+        };
+        let mut retained_prefix = Vec::with_capacity(self.messages.len() + 1);
+        retained_prefix.push(0);
+        for message in &self.messages {
+            let keep = message.turn_id != Some(turn_id) || message.role != MessageRole::Assistant;
+            retained_prefix.push(retained_prefix.last().copied().unwrap_or(0) + usize::from(keep));
+        }
+        self.messages.retain(|message| {
+            message.turn_id != Some(turn_id) || message.role != MessageRole::Assistant
+        });
+        for block in &mut self.transcript_blocks {
+            block.after_message =
+                retained_prefix[block.after_message.min(retained_prefix.len() - 1)];
+            if block.turn_id == Some(turn_id) {
+                block
+                    .activities
+                    .retain(|item| item.kind == ActivityKind::Notice || item.compaction.is_some());
+            }
+        }
+        self.transcript_blocks
+            .retain(|block| !block.activities.is_empty());
+        self.updated_at = unix_time();
+    }
+
     pub fn fork_through_turn(
         &self,
         turn_count: usize,
@@ -2604,6 +2633,12 @@ pub enum DriverEvent {
         provider_cursor: Option<ProviderResumeCursor>,
     },
     AgentPresetSelected(Option<String>),
+    /// A provider changed its live permission posture (for example a hook
+    /// entered plan mode). `None` preserves the access mode while planning.
+    PermissionModeUpdated {
+        mode: Option<RuntimeMode>,
+        plan_mode: bool,
+    },
     /// A provider-owned, automatically generated session title. `None`
     /// clears that fallback but never overwrites a user-owned title.
     AutoTitleUpdated(Option<String>),
@@ -2617,6 +2652,12 @@ pub enum DriverEvent {
     /// session for is still running. The turn stays open — the wake's
     /// `TurnStarted` continues it — and the session shows it is waiting.
     TurnParked,
+    /// Clear only the active turn's provider output before an authoritative
+    /// replay, such as Claude's assistant.supersedes replacement.
+    TurnOutputReset,
+    /// The provider discarded its conversation context. Local history remains
+    /// readable, but old native checkpoints no longer address this context.
+    ConversationReset,
     TextDelta(String),
     /// Legacy streams without provider-owned reasoning block identities.
     ReasoningDelta(String),
@@ -3049,14 +3090,18 @@ pub enum BackgroundWorkEvent {
 
 /// A slash command a live provider process advertised for its session.
 ///
-/// Claude's init handshake reports bare names; ACP agents report names with
-/// descriptions. Sessions persisted by earlier builds stored plain strings,
-/// which the untagged repr still accepts.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+/// Claude's initialize response includes descriptions, scope and argument
+/// hints; older init handshakes report bare names. Sessions persisted by
+/// earlier builds stored plain strings, which the untagged repr still accepts.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct ReportedCommand {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::composer::CommandScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3067,6 +3112,10 @@ enum ReportedCommandRepr {
         name: String,
         #[serde(default)]
         description: String,
+        #[serde(default)]
+        scope: Option<crate::composer::CommandScope>,
+        #[serde(default)]
+        argument_hint: Option<String>,
     },
 }
 
@@ -3076,8 +3125,19 @@ impl From<ReportedCommandRepr> for ReportedCommand {
             ReportedCommandRepr::Name(name) => Self {
                 name,
                 description: String::new(),
+                ..Self::default()
             },
-            ReportedCommandRepr::Full { name, description } => Self { name, description },
+            ReportedCommandRepr::Full {
+                name,
+                description,
+                scope,
+                argument_hint,
+            } => Self {
+                name,
+                description,
+                scope,
+                argument_hint,
+            },
         }
     }
 }
@@ -3158,6 +3218,12 @@ pub struct UserInputQuestion {
     /// to edit existing text (Pi's extension `editor` dialog).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill: Option<String>,
+    /// A user-opened browser step for an MCP URL elicitation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
+    /// MCP schemas may allow the field to be left unanswered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -5020,6 +5086,62 @@ pub fn compact_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replacing_provider_output_preserves_prompts_steers_and_prior_turns() {
+        use super::*;
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        session.begin_turn("Previous prompt");
+        session.push_message(MessageRole::Assistant, "Previous reply");
+        session.finish_active_turn(TurnStatus::Completed);
+        let turn_id = session.begin_turn("Current prompt");
+        session.push_message(MessageRole::Assistant, "Abandoned attempt");
+        session.push_user_message_with_presentation("Steering", None, Vec::new());
+        session.transcript_blocks.push(TranscriptBlock {
+            after_message: 5,
+            turn_id: Some(turn_id),
+            activities: vec![ActivityItem::new(
+                Some("tool".into()),
+                ActivityKind::Tool,
+                "Abandoned tool",
+                None,
+                true,
+            )],
+        });
+        session.clear_active_turn_output();
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Previous prompt",
+                "Previous reply",
+                "Current prompt",
+                "Steering"
+            ]
+        );
+        assert_eq!(session.turns.len(), 2);
+        assert_eq!(session.active_turn_id(), Some(turn_id));
+        assert!(session.transcript_blocks.is_empty());
+    }
+
+    #[test]
+    fn reported_commands_accept_legacy_names_and_keep_new_metadata() {
+        use super::ReportedCommand;
+        let legacy: ReportedCommand = serde_json::from_str("\"compact\"").unwrap();
+        assert_eq!(legacy.name, "compact");
+        assert!(legacy.scope.is_none());
+        let command: ReportedCommand = serde_json::from_value(serde_json::json!({"name":"review","description":"Review code","scope":"Skill","argument_hint":"[path]"})).unwrap();
+        assert_eq!(command.scope, Some(crate::composer::CommandScope::Skill));
+        assert_eq!(command.argument_hint.as_deref(), Some("[path]"));
+        assert_eq!(
+            serde_json::from_value::<ReportedCommand>(serde_json::to_value(&command).unwrap())
+                .unwrap(),
+            command
+        );
+    }
+
     use super::*;
 
     #[test]

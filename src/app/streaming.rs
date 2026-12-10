@@ -283,6 +283,15 @@ impl Raku {
                     session.agent_preset = agent_preset;
                 }
             }
+            DriverEvent::PermissionModeUpdated { mode, plan_mode } => {
+                if let Some(session) = self.state.session_mut(session_id) {
+                    if let Some(mode) = mode {
+                        session.runtime_mode = mode;
+                    }
+                    session.plan_mode = plan_mode;
+                    self.state.mark_session_dirty(session_id);
+                }
+            }
             DriverEvent::AutoTitleUpdated(title) => {
                 // A quoted side chat's explicit title still wins in display.
                 if let Some(session) = self.state.session_mut(session_id) {
@@ -299,6 +308,31 @@ impl Raku {
                     // The drain has no `Context`; the frame loop rebuilds the
                     // drawn index when it sees this.
                     self.composer_sources_stale = true;
+                }
+            }
+            DriverEvent::TurnOutputReset => {
+                let previous_kinds = self.snapshot_selected_transcript_rows(session_id);
+                if let Some(session) = self.state.session_mut(session_id) {
+                    session.clear_active_turn_output();
+                }
+                runtime.stream_phase = None;
+                self.state.mark_session_dirty(session_id);
+                if let Some(previous_kinds) = previous_kinds.as_deref() {
+                    self.splice_active_transcript_rows_after_visibility_change(previous_kinds);
+                }
+            }
+            DriverEvent::ConversationReset => {
+                runtime.pending_permission = None;
+                runtime.pending_user_input = None;
+                runtime.stream_phase = None;
+                self.clear_blocking_plan(session_id);
+                if let Some(session) = self.state.session_mut(session_id) {
+                    session.context_usage = None;
+                    session.context_usage_pending = true;
+                    for turn in &mut session.turns {
+                        turn.provider_resume_at = None;
+                    }
+                    self.state.mark_session_dirty(session_id);
                 }
             }
             DriverEvent::TurnStarted => {

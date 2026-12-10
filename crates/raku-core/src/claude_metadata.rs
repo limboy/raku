@@ -45,6 +45,9 @@ pub(crate) fn initialize(
             "--mcp-config",
             r#"{"mcpServers":{}}"#,
             "--strict-mcp-config",
+            // Catalog discovery must not run user/project SessionStart hooks.
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
             "--setting-sources",
             setting_sources,
         ])
@@ -123,4 +126,42 @@ fn terminate_child(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn catalog_probes_disable_hooks_while_preserving_the_command_catalog() {
+        let directory =
+            std::env::temp_dir().join(format!("raku-claude-catalog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let binary = directory.join("claude");
+        std::fs::write(&binary, r#"#!/bin/sh
+hooks_disabled=false
+previous=''
+for arg in "$@"; do
+    if [ "$previous" = '--settings' ] && [ "$arg" = '{"disableAllHooks":true}' ]; then
+        hooks_disabled=true
+    fi
+    previous="$arg"
+done
+[ "$hooks_disabled" = true ] || exit 1
+IFS= read -r request
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"raku-initialize-catalog","response":{"commands":[{"name":"project-skill"}],"models":[{"value":"configured-model"}]}}}'
+"#).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let response = initialize(&binary, Some(&directory), "user,project,local").unwrap();
+        assert_eq!(
+            response.pointer("/response/response/commands/0/name"),
+            Some(&json!("project-skill"))
+        );
+        assert_eq!(
+            response.pointer("/response/response/models/0/value"),
+            Some(&json!("configured-model"))
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

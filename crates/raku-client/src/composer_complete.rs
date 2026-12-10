@@ -26,12 +26,20 @@ pub fn merge_reported_commands(
             if known.description.is_empty() {
                 known.description = report.description.clone();
             }
+            if let Some(scope) = report.scope
+                && matches!(known.scope, CommandScope::Builtin | CommandScope::Skill)
+            {
+                known.scope = scope;
+            }
+            if report.argument_hint.is_some() {
+                known.argument_hint = report.argument_hint.clone();
+            }
         } else {
             merged.push(SlashCommand {
                 name: report.name.clone(),
                 description: report.description.clone(),
-                scope: CommandScope::Builtin,
-                argument_hint: None,
+                scope: report.scope.unwrap_or(CommandScope::Builtin),
+                argument_hint: report.argument_hint.clone(),
                 template: None,
             });
         }
@@ -400,6 +408,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rich_reported_commands_reach_native_completion_with_scope_and_arguments() {
+        let discovered = [SlashCommand {
+            name: "review".into(),
+            description: String::new(),
+            scope: CommandScope::Builtin,
+            argument_hint: None,
+            template: None,
+        }];
+        let reported = [
+            ReportedCommand {
+                name: "review".into(),
+                description: "Review code".into(),
+                scope: Some(CommandScope::Skill),
+                argument_hint: Some("[files]".into()),
+            },
+            ReportedCommand {
+                name: "audit".into(),
+                description: "Review code".into(),
+                scope: Some(CommandScope::Skill),
+                argument_hint: Some("[files]".into()),
+            },
+        ];
+        let merged = merge_reported_commands(&discovered, &reported);
+        assert_eq!(merged.len(), 2);
+        for command in merged {
+            assert_eq!(command.scope, CommandScope::Skill);
+            assert_eq!(command.description, "Review code");
+            assert_eq!(command.argument_hint.as_deref(), Some("[files]"));
+        }
+    }
+
+    #[test]
     fn merged_command_picker_puts_builtins_first_and_skills_last() {
         let discovered = vec![
             command("deploy", CommandScope::Skill),
@@ -411,6 +451,7 @@ mod tests {
         let reported = vec![ReportedCommand {
             name: "compact".into(),
             description: "Free up context".into(),
+            ..Default::default()
         }];
 
         let merged = merge_reported_commands(&discovered, &reported);

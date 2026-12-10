@@ -1722,18 +1722,7 @@ impl Raku {
             else {
                 return;
             };
-            let Some(question) = pending.current_question() else {
-                return;
-            };
-            let answered = pending
-                .custom_answers
-                .get(&question.id)
-                .is_some_and(|answer| !answer.trim().is_empty())
-                || pending
-                    .selections
-                    .get(&question.id)
-                    .is_some_and(|answers| !answers.is_empty());
-            if !answered {
+            if !pending.can_advance() {
                 return;
             }
             if pending.question_index + 1 < pending.questions.len() {

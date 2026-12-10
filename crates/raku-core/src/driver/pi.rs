@@ -595,6 +595,8 @@ fn pi_user_input_request(value: &Value) -> Option<(String, Vec<UserInputQuestion
                 fixed_options: false,
                 placeholder: None,
                 prefill: None,
+                external_url: None,
+                optional: false,
             })
         })
         .collect();
@@ -711,6 +713,8 @@ fn pi_extension_dialog(
             fixed_options,
             placeholder,
             prefill,
+            external_url: None,
+            optional: false,
         },
     ))
 }
@@ -2720,6 +2724,8 @@ fn publish_commands(
         .map(|command| ReportedCommand {
             name: command.name,
             description: command.description,
+            scope: Some(command.scope),
+            argument_hint: command.argument_hint,
         })
         .collect();
     let _ = events.send(DriverEvent::AvailableCommands(commands));
@@ -3480,6 +3486,8 @@ mod tests {
                     fixed_options: false,
                     placeholder: None,
                     prefill: None,
+                    external_url: None,
+                    optional: false,
                 },
                 UserInputQuestion {
                     id: "2".into(),
@@ -3490,6 +3498,8 @@ mod tests {
                     fixed_options: false,
                     placeholder: None,
                     prefill: None,
+                    external_url: None,
+                    optional: false,
                 },
             ]
         );

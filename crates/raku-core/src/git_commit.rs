@@ -105,6 +105,12 @@ pub fn generate_message(
         .current_dir(cwd)
         .env("NO_COLOR", "1")
         .env("CI", "1");
+    if invocation.provider == ProviderKind::Claude {
+        crate::claude_cli::isolate_generation(
+            &mut command,
+            crate::claude_cli::features(&invocation.binary),
+        );
+    }
     let result = run_capture(&mut command, AGENT_TIMEOUT).with_context(|| {
         format!(
             "{} could not generate a commit message",

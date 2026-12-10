@@ -2735,3 +2735,23 @@ group.replying_to:
   en: "Replying to %{name}"
 group.cancel_reply:
   en: "Cancel reply"
+errors.claude_mcp_form_unsupported:
+  en: "Claude Code requested an MCP input form Raku could not display."
+errors.claude_session_writes_lost:
+  en: "Claude Code could not save session data (%{code}). Resuming may lose part of the conversation."
+errors.claude_response_incomplete:
+  en: "Claude Code's response was interrupted and may be incomplete."
+errors.claude_turn_failed:
+  en: "Claude Code could not complete the turn."
+user_input.elicitation_continue:
+  en: "Continue"
+user_input.elicitation_decline:
+  en: "Decline"
+user_input.elicitation_url_completed:
+  en: "Continue after completing the request at this URL"
+user_input.optional:
+  en: "Optional"
+errors.claude_effort_failed:
+  en: "Could not change Claude Code effort. Restart the session to apply it."
+errors.claude_mcp_answer_invalid:
+  en: "Check the form answers and try again. The MCP request is still waiting."

@@ -50,18 +50,29 @@ impl Raku {
             .iter()
             .find(|option| !option.allow)
             .map(|option| option.id.clone());
-        let mut buttons = div().flex().items_center().gap(px(8.0)).mt(px(10.0));
+        let mut buttons = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .mt(px(10.0));
         for option in &permission.options {
             let request_id = request_id.clone();
             let option_id = option.id.clone();
             let allow = option.allow;
+            let focus = self.transcript_control_focus(
+                format!("permission-{}-{}", permission.request_id, option.id),
+                cx,
+            );
             buttons = buttons.child(
                 div()
                     .id(SharedString::from(format!(
                         "permission-{}-{}",
                         permission.request_id, option.id
                     )))
+                    .track_focus(&focus)
                     .tab_index(0)
+                    .tab_stop(true)
                     .focus_visible(|style| style.border_color(theme.accent))
                     .h(px(28.0))
                     .px(px(13.0))
@@ -281,7 +292,7 @@ impl Raku {
             .custom_answers
             .get(&question.id)
             .is_some_and(|answer| !answer.trim().is_empty());
-        let can_continue = has_custom || !selected.is_empty();
+        let can_continue = pending.can_advance();
         let is_last = pending.question_index + 1 == pending.questions.len();
         let request_id = pending.request_id.clone();
         let question_index = pending.question_index;
@@ -531,6 +542,11 @@ impl Raku {
                                 .text_color(theme.text_tertiary)
                                 .child(SharedString::from(question.header.clone())),
                         )
+                        .children(question.optional.then(|| {
+                            div()
+                                .text_color(theme.text_tertiary)
+                                .child(tr!("user_input.optional"))
+                        }))
                         .children(progress),
                 )
                 .child(
@@ -543,6 +559,40 @@ impl Raku {
                         .whitespace_normal()
                         .child(SharedString::from(question.question.clone())),
                 )
+                .children(question.external_url.as_ref().map(|url| {
+                    let target = url.clone();
+                    let focus = self.transcript_control_focus(
+                        format!("user-input-{request_id}-{question_index}-external-url"),
+                        cx,
+                    );
+                    div()
+                        .id("user-input-external-url")
+                        .track_focus(&focus)
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .mt(px(6.0))
+                        .min_h(px(28.0))
+                        .px(px(6.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .focus_visible(|style| style.border_color(theme.accent))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .text_color(theme.accent)
+                        .hover(|style| style.bg(theme.overlay))
+                        .tooltip(Tooltip::text(url.clone()))
+                        .child(icon("icons/external-link.svg", 12.0, theme.accent))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(SharedString::from(url.clone())),
+                        )
+                        .on_activation(cx, move |_, _, cx| cx.open_url(&target))
+                }))
                 .children((!question.options.is_empty()).then_some(options))
                 .children(
                     (!question.fixed_options || question.options.is_empty()).then(|| {

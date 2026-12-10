@@ -99,6 +99,12 @@ fn generate(prompt: &str, invocation: &AgentInvocation) -> anyhow::Result<String
         .current_dir(&cwd)
         .env("NO_COLOR", "1")
         .env("CI", "1");
+    if invocation.provider == ProviderKind::Claude {
+        crate::claude_cli::isolate_generation(
+            &mut command,
+            crate::claude_cli::features(&invocation.binary),
+        );
+    }
     let name = invocation.provider.display_name();
     let output = run_capture(&mut command, TIMEOUT)
         .with_context(|| format!("{name} could not generate text"))?;

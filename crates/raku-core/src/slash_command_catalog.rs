@@ -142,24 +142,84 @@ fn discover_pi(binary: &Path, project_root: &Path) -> Option<Vec<SlashCommand>> 
     Some(parse_pi_commands(&value))
 }
 
-fn parse_claude_commands(value: &Value) -> Vec<SlashCommand> {
-    value
+pub(crate) fn parse_claude_commands(value: &Value) -> Vec<SlashCommand> {
+    let entries = value
         .pointer("/response/response/commands")
         .or_else(|| value.get("commands"))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .collect::<Vec<_>>();
+    let commands = entries
+        .iter()
         .filter_map(|entry| {
             command(
                 entry.get("name")?.as_str()?,
                 entry.get("description").and_then(Value::as_str),
-                CommandScope::Builtin,
+                if entry.get("builtin").and_then(Value::as_bool) == Some(true) {
+                    CommandScope::Builtin
+                } else {
+                    CommandScope::Skill
+                },
                 entry.get("argumentHint").and_then(Value::as_str),
                 None,
             )
         })
         .take(COMMAND_CATALOG_CAP)
-        .collect()
+        .collect::<Vec<_>>();
+    // Older CLIs can list both a skill and a builtin under one name. In that
+    // wire format the builtin is the command Claude actually resolves.
+    let mut canonical = Vec::<SlashCommand>::new();
+    for candidate in commands {
+        if let Some(known) = canonical
+            .iter_mut()
+            .find(|known| known.name == candidate.name)
+        {
+            if candidate.scope == CommandScope::Builtin {
+                *known = candidate;
+            }
+        } else {
+            canonical.push(candidate);
+        }
+    }
+    let mut commands = canonical;
+    // An actual command name always wins over another command's alias.
+    let mut names = commands
+        .iter()
+        .map(|command| command.name.clone())
+        .collect::<std::collections::HashSet<_>>();
+    for entry in entries {
+        let Some(original) = entry.get("name").and_then(Value::as_str).and_then(|name| {
+            commands
+                .iter()
+                .find(|command| command.name == name)
+                .cloned()
+        }) else {
+            continue;
+        };
+        for alias in entry
+            .get("aliases")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if commands.len() >= COMMAND_CATALOG_CAP {
+                break;
+            }
+            if let Some(alias) = command(
+                alias,
+                Some(&original.description),
+                original.scope,
+                original.argument_hint.as_deref(),
+                None,
+            ) && names.insert(alias.name.clone())
+            {
+                commands.push(alias);
+            }
+        }
+    }
+    commands
 }
 
 fn parse_codex_command_features(value: &Value) -> Vec<SlashCommand> {
@@ -409,7 +469,7 @@ mod tests {
             "response": {
                 "request_id": "raku-command-catalog",
                 "response": {"commands": [
-                    {"name": "compact", "description": "Compact context", "argumentHint": "[focus]"},
+                    {"name": "compact", "description": "Compact context", "argumentHint": "[focus]", "builtin": true},
                     {"name": "  ", "description": "ignored"}
                 ]}
             }
@@ -419,6 +479,31 @@ mod tests {
         assert_eq!(commands[0].description, "Compact context");
         assert_eq!(commands[0].argument_hint.as_deref(), Some("[focus]"));
         assert_eq!(commands[0].scope, CommandScope::Builtin);
+    }
+
+    #[test]
+    fn claude_skills_and_aliases_keep_their_scope_and_explicit_names_win() {
+        let commands = parse_claude_commands(&json!({"commands": [
+            {"name":"usage","description":"Account usage","builtin":true,"aliases":["cost","review"]},
+            {"name":"review","description":"Project skill","argumentHint":"[files]","aliases":["audit"]}
+        ]}));
+        let find = |name| {
+            commands
+                .iter()
+                .find(|command| command.name == name)
+                .unwrap()
+        };
+        assert_eq!(find("cost").scope, CommandScope::Builtin);
+        assert_eq!(find("review").scope, CommandScope::Skill);
+        assert_eq!(find("audit").description, "Project skill");
+        assert_eq!(find("audit").argument_hint.as_deref(), Some("[files]"));
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.name == "review")
+                .count(),
+            1
+        );
     }
 
     #[test]
