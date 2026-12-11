@@ -16,6 +16,17 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.3.0] - 2026-12-12
+
+- Add a project picker to the composer, plus a New task button and an All projects choice in the sidebar
+- Add queued follow-up messages to side chats and subagents, with edit, remove, and send-now controls
+- Show an hourglass on tasks waiting on subagents, and surface a subagent's pending approval on its task
+- Add Codex support for MCP input requests, secret answers, network and additional permission approvals, and one-time command approvals
+- Apply Codex model, reasoning effort, service tier, and plan mode changes to the running session without restarting it
+- Send attached images and audio natively to Codex, including when steering a running turn
+- Show more Codex activity and notices, including tool progress, review mode, hooks, authentication recovery, and safety checks
+- Improve Codex usage limits, session resume and history import, and rewind
+
 ## [3.2.12] - 2026-12-10
 
 - Add Antigravity session forking and send attached images with Antigravity prompts
