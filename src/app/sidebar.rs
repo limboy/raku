@@ -1273,12 +1273,9 @@ impl Raku {
             return div().into_any_element();
         };
         // A subagent or group member waiting for approval is answered from
-        // this row's task, so the row says it is waiting.
-        let status = if session.is_busy() && self.awaits_child_approval(session_id) {
-            SessionStatus::Waiting
-        } else {
-            session.status
-        };
+        // this row's task, so the row says it is waiting; a task waiting on
+        // its subagents shows the hourglass.
+        let status = self.session_indicator_status(session);
         let selected = sidebar_session_selected(
             self.state.selected_session,
             self.pending_session_activation

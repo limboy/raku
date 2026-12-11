@@ -499,6 +499,16 @@ impl BackgroundWorkRegistry {
         })
     }
 
+    /// A provider-native subagent the running turn is blocked on, such as
+    /// Claude's foreground `Agent` call.
+    fn has_live_foreground_subagent(&self) -> bool {
+        self.items.values().any(|item| {
+            !item.background
+                && item.status.is_live()
+                && item.key.kind == BackgroundWorkKind::Subagent
+        })
+    }
+
     fn counts(&self) -> (usize, usize) {
         self.items
             .values()
@@ -744,6 +754,35 @@ impl Raku {
         self.background_work
             .get(&session_id)
             .is_some_and(BackgroundWorkRegistry::has_live_parking_work)
+    }
+
+    /// The status a task's indicator shows. A task whose agent is only
+    /// waiting on subagents — blocked on a call, or settled with Raku
+    /// subagents still running in the background — shows the hourglass a
+    /// parked turn does, and a subagent's pending approval shows as the
+    /// task's own. Reads small in-memory maps only, so rows may call it.
+    pub(super) fn session_indicator_status(&self, session: &AgentSession) -> SessionStatus {
+        if session.is_busy() && self.awaits_child_approval(session.id) {
+            return SessionStatus::Waiting;
+        }
+        match session.status {
+            SessionStatus::Working
+                if self.has_blocking_subagent_calls(session.id)
+                    || self
+                        .background_work
+                        .get(&session.id)
+                        .is_some_and(BackgroundWorkRegistry::has_live_foreground_subagent) =>
+            {
+                SessionStatus::Background
+            }
+            SessionStatus::Idle
+                if session.active_compaction.is_none()
+                    && self.live_subagent_count(session.id) > 0 =>
+            {
+                SessionStatus::Background
+            }
+            status => status,
+        }
     }
 
     /// Live processes and agents for the header badge. Agents include the
