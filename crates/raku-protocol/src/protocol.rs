@@ -19,9 +19,9 @@ use crate::skills::SkillsCatalog;
 use crate::usage::PlanUsage;
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-// v24 adds provider permission-mode, conversation-reset and output-replacement
-// events. Older clients cannot decode those event kinds.
-pub const PROTOCOL_VERSION: u32 = 24;
+// v25 adds provider request-resolved and secret user-input fields.
+// Older clients cannot decode those event kinds.
+pub const PROTOCOL_VERSION: u32 = 25;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 /// Limit on messages before the daemon has authenticated the client,
 /// including the hello and its replay cursors.

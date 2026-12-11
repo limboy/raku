@@ -11,6 +11,7 @@
 //! app entity stores.
 
 use std::io::Write as _;
+use std::path::Path;
 use std::process::Stdio;
 
 #[cfg(target_os = "macos")]
@@ -122,7 +123,13 @@ fn profile_plan_label(body: &Value) -> Option<String> {
 /// Fetch the ChatGPT account's Codex rate limits: `~/.codex/auth.json` holds
 /// the OAuth token and account id, and the ChatGPT backend answers with the
 /// same primary/secondary windows the CLI's own status view shows. Blocking.
-pub fn fetch_codex_plan_usage() -> anyhow::Result<PlanUsage> {
+pub fn fetch_codex_plan_usage(binary: Option<&Path>) -> anyhow::Result<PlanUsage> {
+    if let Some(binary) = binary
+        && let Ok(response) = crate::codex_session::read_account_rate_limits(binary)
+        && let Some(usage) = parse_codex_rate_limits_rpc(&response)
+    {
+        return Ok(usage);
+    }
     let path = dirs::home_dir()
         .ok_or_else(|| anyhow!(tr!("usage_error.no_home_directory")))?
         .join(".codex/auth.json");
@@ -624,21 +631,169 @@ fn push_codex_windows(windows: &mut Vec<PlanWindow>, rate_limit: &Value, scope: 
             .get("limit_window_seconds")
             .and_then(Value::as_i64)
             .map(|seconds| seconds / 60);
-        let base = window_label_from_minutes(minutes);
-        let label = match scope {
-            Some(name) => {
-                let suffix = tr!("usage.limit_suffix");
-                let period = base.strip_suffix(&suffix).unwrap_or(&base);
-                tr!("usage.scoped_limit", period = period, name = name)
-            }
-            None => base,
-        };
         windows.push(PlanWindow {
-            label,
+            label: format_codex_window_label(minutes, scope),
             percent: percent.clamp(0.0, 100.0),
             resets_at: window.get("reset_at").and_then(Value::as_i64),
         });
     }
+}
+
+fn format_codex_window_label(minutes: Option<i64>, scope: Option<&str>) -> String {
+    let base = window_label_from_minutes(minutes);
+    match scope {
+        Some(name) => {
+            let suffix = tr!("usage.limit_suffix");
+            let period = base.strip_suffix(&suffix).unwrap_or(&base);
+            tr!("usage.scoped_limit", period = period, name = name)
+        }
+        None => base,
+    }
+}
+
+fn is_spark_limit(limit_id: Option<&str>, limit_name: Option<&str>) -> bool {
+    [limit_id, limit_name]
+        .into_iter()
+        .flatten()
+        .any(|value| value.to_ascii_lowercase().contains("spark"))
+}
+
+fn push_codex_snapshot_windows(
+    windows: &mut Vec<PlanWindow>,
+    snapshot: &Value,
+    scope: Option<&str>,
+) {
+    for key in ["primary", "secondary"] {
+        let Some(window) = snapshot.get(key).filter(|window| !window.is_null()) else {
+            continue;
+        };
+        let Some(percent) = window.get("usedPercent").and_then(Value::as_f64) else {
+            continue;
+        };
+        windows.push(PlanWindow {
+            label: format_codex_window_label(
+                window.get("windowDurationMins").and_then(Value::as_i64),
+                scope,
+            ),
+            percent: percent.clamp(0.0, 100.0),
+            resets_at: window.get("resetsAt").and_then(Value::as_i64),
+        });
+    }
+}
+
+/// Map a single `account/rateLimits/updated` `RateLimitSnapshot` into Raku's
+/// quota rows, skipping Spark bonus lanes and scoping non-`codex` buckets.
+pub(crate) fn codex_rate_limit_snapshot_usage(snapshot: Option<&Value>) -> Option<PlanUsage> {
+    let snapshot = snapshot.filter(|value| !value.is_null())?;
+    let limit_id = snapshot.get("limitId").and_then(Value::as_str);
+    let limit_name = snapshot
+        .get("limitName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if is_spark_limit(limit_id, limit_name) {
+        return None;
+    }
+    let scope = match limit_id {
+        None | Some("codex") => None,
+        Some(id) => Some(limit_name.unwrap_or(id)),
+    };
+    let mut windows = Vec::new();
+    push_codex_snapshot_windows(&mut windows, snapshot, scope);
+    if windows.is_empty() {
+        return None;
+    }
+    Some(PlanUsage {
+        plan_label: openai_plan_label(snapshot.get("planType").and_then(Value::as_str)),
+        windows,
+    })
+}
+
+/// Parse an `account/rateLimits/read` RPC response (`GetAccountRateLimitsResponse`).
+pub(crate) fn parse_codex_rate_limits_rpc(response: &Value) -> Option<PlanUsage> {
+    let result = response.get("result").unwrap_or(response);
+    let by_id = result
+        .get("rateLimitsByLimitId")
+        .and_then(Value::as_object);
+    let codex_bucket = by_id
+        .and_then(|map| map.get("codex"))
+        .filter(|value| !value.is_null());
+    let primary = codex_bucket.or_else(|| {
+        let fallback = result.get("rateLimits").filter(|value| !value.is_null())?;
+        let fallback_id = fallback.get("limitId").and_then(Value::as_str);
+        let duplicate_in_by_id = fallback_id.is_some_and(|id| {
+            by_id.is_some_and(|map| {
+                map.contains_key(id)
+                    || map
+                        .values()
+                        .any(|snap| snap.get("limitId").and_then(Value::as_str) == Some(id))
+            })
+        });
+        (!duplicate_in_by_id).then_some(fallback)
+    });
+
+    let mut windows = Vec::new();
+    let mut plan_type = None;
+    let mut primary_limit_id = None;
+    if let Some(primary) = primary {
+        plan_type = primary.get("planType").and_then(Value::as_str);
+        let limit_id = primary.get("limitId").and_then(Value::as_str);
+        let limit_name = primary
+            .get("limitName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        primary_limit_id = limit_id.or(codex_bucket.map(|_| "codex"));
+        if !is_spark_limit(limit_id, limit_name) {
+            let scope = match limit_id {
+                None | Some("codex") => None,
+                Some(id) => Some(limit_name.unwrap_or(id)),
+            };
+            push_codex_snapshot_windows(&mut windows, primary, scope);
+        }
+    }
+
+    if let Some(map) = by_id {
+        let mut keys = map.keys().collect::<Vec<_>>();
+        keys.sort();
+        for key in keys {
+            if key == "codex" {
+                continue;
+            }
+            let snapshot = &map[key];
+            if snapshot.is_null() {
+                continue;
+            }
+            let limit_id = snapshot
+                .get("limitId")
+                .and_then(Value::as_str)
+                .or(Some(key.as_str()));
+            if primary_limit_id.is_some_and(|pid| pid == key.as_str() || limit_id == Some(pid)) {
+                continue;
+            }
+            if plan_type.is_none() {
+                plan_type = snapshot.get("planType").and_then(Value::as_str);
+            }
+            let limit_name = snapshot
+                .get("limitName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            if is_spark_limit(limit_id, limit_name) {
+                continue;
+            }
+            let scope = limit_name.unwrap_or(key.as_str());
+            push_codex_snapshot_windows(&mut windows, snapshot, Some(scope));
+        }
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+    Some(PlanUsage {
+        plan_label: openai_plan_label(plan_type),
+        windows,
+    })
 }
 
 /// "5-hour limit" / "Weekly limit" from a window duration, shared by the
@@ -672,10 +827,23 @@ pub fn openai_plan_label(plan: Option<&str>) -> Option<String> {
             "plus" => "Plus",
             "pro" => "Pro (20x)",
             "prolite" | "pro_lite" => "Pro (5x)",
+            "promax" | "pro_max" => "Pro Max",
             "team" => "Team",
-            "business" | "self_serve_business_usage_based" => "Business",
-            "enterprise" | "ent26" | "enterprise_cbp_usage_based" => "Enterprise",
+            "business"
+            | "self_serve_business_prolite"
+            | "self_serve_business_usage_based" => "Business",
+            "enterprise"
+            | "ent26"
+            | "enterprise_cbp_automation"
+            | "enterprise_cbp_usage_based"
+            | "hc_consumption"
+            | "law"
+            | "finserv" => "Enterprise",
             "edu" | "education" | "k12" => "Edu",
+            "edu_plus" => "Edu Plus",
+            "edu_pro" => "Edu Pro",
+            "sci" => "Science",
+            "sci_plus" => "Science Plus",
             _ => return None,
         }
         .to_owned(),
@@ -1403,5 +1571,79 @@ mod tests {
         // depends on the machine's zone, so assert only the shape.
         let far = reset_label(now + 3 * 24 * 3600, now);
         assert!(far.starts_with("Resets ") && !far.contains(" in "), "{far}");
+    }
+
+    #[test]
+    fn codex_rpc_rate_limits_and_snapshot_filtering_handle_buckets_and_plans() {
+        let rpc = serde_json::json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "limitName": null,
+                "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": 1700000100},
+                "secondary": {"usedPercent": 45, "windowDurationMins": 10080, "resetsAt": 1700000200},
+                "planType": "promax"
+            },
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "limitId": "codex",
+                    "limitName": null,
+                    "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": 1700000100},
+                    "secondary": {"usedPercent": 45, "windowDurationMins": 10080, "resetsAt": 1700000200},
+                    "planType": "promax"
+                },
+                "gpt_6_spark": {
+                    "limitId": "gpt_6_spark",
+                    "limitName": "GPT-6-Codex-Spark",
+                    "primary": {"usedPercent": 99, "windowDurationMins": 10080, "resetsAt": 1700000300},
+                    "secondary": null,
+                    "planType": "promax"
+                },
+                "codex_bengalfox": {
+                    "limitId": "codex_bengalfox",
+                    "limitName": "GPT-6-Max",
+                    "primary": {"usedPercent": 12, "windowDurationMins": 10080, "resetsAt": 1700000400},
+                    "secondary": null,
+                    "planType": "promax"
+                }
+            }
+        });
+        let usage = parse_codex_rate_limits_rpc(&rpc).unwrap();
+        assert_eq!(usage.plan_label.as_deref(), Some("Pro Max"));
+        assert_eq!(usage.windows.len(), 3);
+        assert_eq!(usage.windows[0].label, "5-hour limit");
+        assert_eq!(usage.windows[1].label, "Weekly limit");
+        assert_eq!(usage.windows[2].label, "Weekly · GPT-6-Max");
+
+        assert!(codex_rate_limit_snapshot_usage(rpc.pointer("/rateLimitsByLimitId/gpt_6_spark")).is_none());
+        let scoped = codex_rate_limit_snapshot_usage(rpc.pointer("/rateLimitsByLimitId/codex_bengalfox")).unwrap();
+        assert_eq!(scoped.windows.len(), 1);
+        assert_eq!(scoped.windows[0].label, "Weekly · GPT-6-Max");
+        assert_eq!(openai_plan_label(Some("sci_plus")).as_deref(), Some("Science Plus"));
+        assert_eq!(openai_plan_label(Some("edu_pro")).as_deref(), Some("Edu Pro"));
+        assert_eq!(openai_plan_label(Some("finserv")).as_deref(), Some("Enterprise"));
+
+        // When rateLimitsByLimitId omits "codex" and result.rateLimits points to
+        // one of the by-id buckets, it must not emit a duplicate unscoped row.
+        let rpc_without_codex = serde_json::json!({
+            "rateLimits": {
+                "limitId": "codex_bengalfox",
+                "limitName": "GPT-6-Max",
+                "primary": {"usedPercent": 12, "windowDurationMins": 10080, "resetsAt": 1700000400},
+                "secondary": null,
+                "planType": "promax"
+            },
+            "rateLimitsByLimitId": {
+                "codex_bengalfox": {
+                    "limitId": "codex_bengalfox",
+                    "limitName": "GPT-6-Max",
+                    "primary": {"usedPercent": 12, "windowDurationMins": 10080, "resetsAt": 1700000400},
+                    "secondary": null,
+                    "planType": "promax"
+                }
+            }
+        });
+        let usage = parse_codex_rate_limits_rpc(&rpc_without_codex).unwrap();
+        assert_eq!(usage.windows.len(), 1);
+        assert_eq!(usage.windows[0].label, "Weekly · GPT-6-Max");
     }
 }

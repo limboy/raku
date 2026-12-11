@@ -429,8 +429,16 @@ impl Raku {
 /// past the window reads as full rather than an impossible percentage.
 /// Fold a partial snapshot into the panel's: lanes it reports replace the
 /// same-labelled rows in place, new lanes append, and rows or a plan name it
-/// does not carry survive.
-pub(super) fn merge_plan_usage(existing: &mut PlanUsage, update: PlanUsage) {
+/// does not carry survive. When the plan tier itself changes (e.g. account
+/// switch), replace the snapshot wholesale so stale rows drop immediately;
+/// returns `true` when that happened so the caller can trigger a full refresh.
+pub(super) fn merge_plan_usage(existing: &mut PlanUsage, update: PlanUsage) -> bool {
+    if let (Some(old), Some(new)) = (&existing.plan_label, &update.plan_label)
+        && old != new
+    {
+        *existing = update;
+        return true;
+    }
     if update.plan_label.is_some() {
         existing.plan_label = update.plan_label;
     }
@@ -444,6 +452,7 @@ pub(super) fn merge_plan_usage(existing: &mut PlanUsage, update: PlanUsage) {
             None => existing.windows.push(window),
         }
     }
+    false
 }
 
 /// USD with cent precision; sub-cent spend reads as "< $0.01" rather than a
@@ -938,6 +947,72 @@ mod tests {
                 window: Some(0),
             }),
             None
+        );
+    }
+
+    #[test]
+    fn codex_sparse_bucket_updates_preserve_plan_label_and_other_buckets() {
+        let row = |label: &str, percent: f64| crate::usage::PlanWindow {
+            label: label.to_owned(),
+            percent,
+            resets_at: Some(1),
+        };
+        let mut existing = PlanUsage {
+            plan_label: Some("Pro Max".into()),
+            windows: vec![
+                row("5-hour limit", 15.0),
+                row("Weekly limit", 40.0),
+                row("Weekly · GPT-6-Max", 10.0),
+            ],
+        };
+        assert!(!merge_plan_usage(
+            &mut existing,
+            PlanUsage {
+                plan_label: None,
+                windows: vec![row("Weekly · GPT-6-Max", 28.0)],
+            },
+        ));
+        assert_eq!(existing.plan_label.as_deref(), Some("Pro Max"));
+        let rows: Vec<_> = existing
+            .windows
+            .iter()
+            .map(|window| (window.label.as_str(), window.percent))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("5-hour limit", 15.0),
+                ("Weekly limit", 40.0),
+                ("Weekly · GPT-6-Max", 28.0),
+            ]
+        );
+
+        // Same plan tier keeps existing rows on partial update.
+        assert!(!merge_plan_usage(
+            &mut existing,
+            PlanUsage {
+                plan_label: Some("Pro Max".into()),
+                windows: vec![row("5-hour limit", 20.0)],
+            },
+        ));
+        assert_eq!(existing.windows.len(), 3);
+
+        // Switching plan tier drops stale model-scoped rows and replaces label.
+        assert!(merge_plan_usage(
+            &mut existing,
+            PlanUsage {
+                plan_label: Some("Plus".into()),
+                windows: vec![row("5-hour limit", 5.0)],
+            },
+        ));
+        assert_eq!(existing.plan_label.as_deref(), Some("Plus"));
+        assert_eq!(
+            existing
+                .windows
+                .iter()
+                .map(|w| (w.label.as_str(), w.percent))
+                .collect::<Vec<_>>(),
+            [("5-hour limit", 5.0)]
         );
     }
 }

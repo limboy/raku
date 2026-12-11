@@ -175,6 +175,19 @@ pub(crate) fn encoded_images(text: &str, cwd: &Path) -> Vec<(String, &'static st
         .collect()
 }
 
+/// Resolve relative `@path` media mentions cleanly without reading or
+/// base64-encoding file bytes, for transports that accept native local paths.
+pub(crate) fn media_paths(
+    text: &str,
+    cwd: &Path,
+    include_audio: bool,
+) -> Vec<(PromptMediaKind, PathBuf)> {
+    media_mentions(text, cwd, include_audio, false)
+        .into_iter()
+        .map(|(kind, path, _mime)| (kind, path))
+        .collect()
+}
+
 /// The mentioned media files (images, and optionally audio / PDF / video) read
 /// and base64-encoded. Blocking I/O: call on a transport worker, never the UI
 /// thread.
@@ -309,6 +322,27 @@ mod tests {
         assert_eq!(all[2].mime, "application/pdf");
         assert_eq!(all[3].kind, PromptMediaKind::Video);
         assert_eq!(all[3].mime, "video/mp4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_paths_resolves_local_image_and_audio_paths_without_encoding() {
+        let dir = scratch("media-paths");
+        png(&dir.join("shot.png"), 16);
+        std::fs::write(dir.join("note.wav"), b"RIFF").unwrap();
+        let prompt = "Check @shot.png @note.wav @missing.png";
+
+        assert_eq!(
+            media_paths(prompt, &dir, false),
+            vec![(PromptMediaKind::Image, dir.join("shot.png"))]
+        );
+        assert_eq!(
+            media_paths(prompt, &dir, true),
+            vec![
+                (PromptMediaKind::Image, dir.join("shot.png")),
+                (PromptMediaKind::Audio, dir.join("note.wav")),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

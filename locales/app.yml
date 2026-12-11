@@ -2761,3 +2761,45 @@ errors.claude_effort_failed:
   en: "Could not change Claude Code effort. Restart the session to apply it."
 errors.claude_mcp_answer_invalid:
   en: "Check the form answers and try again. The MCP request is still waiting."
+user_input.secret:
+  en: "Secret"
+errors.codex_mcp_form_unsupported:
+  en: "Codex requested an MCP input form Raku could not display."
+permission.allow_host:
+  en: "Always allow %{host}"
+permission.deny_host:
+  en: "Always deny %{host}"
+permission.network_access:
+  en: "Network access"
+permission.additional_permissions:
+  en: "Additional permissions"
+permission.human_command_approval:
+  en: "One-time command approval"
+permission.stdin_approval:
+  en: "Terminal input approval"
+activity.mcp_tool_progress:
+  en: "MCP tool progress"
+activity.sleep_duration:
+  en: "Wait %{duration}"
+activity.waiting:
+  en: "Waiting"
+activity.entered_review_mode:
+  en: "Entered review mode"
+activity.exited_review_mode:
+  en: "Exited review mode"
+notice.codex_hook_failed:
+  en: "Hook %{event} %{status}."
+notice.codex_auto_approval_blocked:
+  en: "Auto-approval review stopped"
+notice.codex_strict_review_required:
+  en: "Strict review required for remaining approvals in this turn."
+notice.codex_auth_recovery_started:
+  en: "Recovering %{provider} authentication…"
+notice.codex_auth_recovery_completed:
+  en: "Recovered %{provider} authentication."
+notice.codex_safety_buffering:
+  en: "Safety checks are buffering %{model} output."
+notice.codex_safety_buffering_with_faster:
+  en: "Safety checks are buffering %{model} output; %{faster} is available."
+notice.codex_mcp_reauth_required:
+  en: "MCP server %{name} requires re-authentication"

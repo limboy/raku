@@ -1054,6 +1054,10 @@ impl PendingUserInput {
         self.questions.get(self.question_index)
     }
 
+    fn current_question_is_secret(&self) -> bool {
+        self.current_question().is_some_and(|question| question.secret)
+    }
+
     fn can_advance(&self) -> bool {
         self.current_question().is_some_and(|question| {
             question.optional

@@ -113,6 +113,10 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
                 "delivery": delivery,
             }),
         ),
+        DriverEvent::RequestResolved { request_id } => (
+            "requestResolved",
+            json!({ "requestId": request_id }),
+        ),
         DriverEvent::SteerAccepted { message } => ("steerAccepted", json!({ "message": message })),
         DriverEvent::SteerRejected { message, reason } => (
             "steerRejected",
@@ -245,6 +249,12 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
                 delivery: request.delivery,
             }
         }
+        "requestResolved" => {
+            let resolved: RequestResolvedWire = serde_json::from_value(payload)?;
+            DriverEvent::RequestResolved {
+                request_id: resolved.request_id,
+            }
+        }
         "steerAccepted" => {
             let steer: AcceptedSteerWire = serde_json::from_value(payload)?;
             DriverEvent::SteerAccepted {
@@ -351,6 +361,12 @@ struct UserInputWire {
     questions: Vec<UserInputQuestion>,
     #[serde(default)]
     delivery: UserInputDelivery,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestResolvedWire {
+    request_id: String,
 }
 
 #[derive(Deserialize)]
@@ -553,6 +569,7 @@ mod tests {
                     prefilled_selections: Vec::new(),
                     external_url: None,
                     optional: false,
+                    secret: true,
                 },
                 UserInputQuestion {
                     id: "notes".into(),
@@ -566,6 +583,7 @@ mod tests {
                     prefilled_selections: Vec::new(),
                     external_url: None,
                     optional: false,
+                    secret: false,
                 },
             ],
             delivery: UserInputDelivery::CancellableRequest,
@@ -586,8 +604,20 @@ mod tests {
         assert_eq!(questions[0].id, "deployment");
         assert_eq!(questions[0].options[0].label, "Preview");
         assert!(questions[0].fixed_options);
+        assert!(questions[0].secret);
         assert!(!questions[1].fixed_options);
+        assert!(!questions[1].secret);
         assert_eq!(questions[1].placeholder.as_deref(), Some("Type notes"));
         assert_eq!(questions[1].prefill.as_deref(), Some("Line 1\nLine 2\n"));
+
+        let resolved_wire = event_to_wire(DriverEvent::RequestResolved {
+            request_id: "request-1".into(),
+        })
+        .unwrap();
+        assert_eq!(resolved_wire.kind, "requestResolved");
+        assert!(matches!(
+            event_from_wire(resolved_wire).unwrap(),
+            DriverEvent::RequestResolved { request_id } if request_id == "request-1"
+        ));
     }
 }

@@ -323,7 +323,11 @@ impl Raku {
             }
             DriverEvent::ConversationReset => {
                 runtime.pending_permission = None;
-                runtime.pending_user_input = None;
+                if runtime.pending_user_input.take().is_some()
+                    && self.state.selected_session == Some(session_id)
+                {
+                    self.set_user_input_field(None, false, cx);
+                }
                 runtime.stream_phase = None;
                 self.clear_blocking_plan(session_id);
                 if let Some(session) = self.state.session_mut(session_id) {
@@ -638,7 +642,11 @@ impl Raku {
                 } else if self.accepts_turn_output(session_id) && !questions.is_empty() {
                     let pending = PendingUserInput::new(request_id, questions, delivery);
                     if self.state.selected_session == Some(session_id) {
-                        self.set_user_input_field(Some(pending.answer_field()), cx);
+                        self.set_user_input_field(
+                            Some(pending.answer_field()),
+                            pending.current_question_is_secret(),
+                            cx,
+                        );
                     }
                     runtime.pending_user_input = Some(pending);
                     // An async question does not block the provider: its turn
@@ -660,6 +668,25 @@ impl Raku {
                     // form to answer it; cancel immediately so the provider
                     // does not wait forever.
                     runtime.driver.respond_user_input(request_id, Vec::new());
+                }
+            }
+            DriverEvent::RequestResolved { request_id } => {
+                let blocking_plan = self
+                    .pending_plans
+                    .get(&session_id)
+                    .is_some_and(|plan| plan.request_id.is_some());
+                let (cleared_user_input, status_changed) = resolve_pending_request(
+                    &mut runtime.pending_permission,
+                    &mut runtime.pending_user_input,
+                    blocking_plan,
+                    self.state.session_mut(session_id),
+                    &request_id,
+                );
+                if cleared_user_input && self.state.selected_session == Some(session_id) {
+                    self.set_user_input_field(None, false, cx);
+                }
+                if status_changed {
+                    self.state.mark_session_dirty(session_id);
                 }
             }
             DriverEvent::SteerAccepted { message } => {
@@ -773,11 +800,17 @@ impl Raku {
                 {
                     let key = usage_meter::PlanUsageKey::Provider(provider);
                     match self.plan_usage.get_mut(&key) {
-                        // Claude's turn events carry only the lanes the
-                        // response did; keep the endpoint's plan name and
-                        // per-model rows around them.
-                        Some(existing) if provider == ProviderKind::Claude => {
-                            usage_meter::merge_plan_usage(existing, usage);
+                        // Claude's turn events and Codex's sparse rolling
+                        // `account/rateLimits/updated` notifications can omit
+                        // the plan name or unaffected limit buckets; merge into
+                        // the existing snapshot instead of wiping them.
+                        Some(existing)
+                            if matches!(provider, ProviderKind::Claude | ProviderKind::Codex) =>
+                        {
+                            if usage_meter::merge_plan_usage(existing, usage) {
+                                self.plan_usage_checked_at.remove(&key);
+                                self.plan_usage_stale.insert(key);
+                            }
                         }
                         _ => {
                             self.plan_usage.insert(key, usage);
@@ -979,6 +1012,9 @@ impl Raku {
                     .is_some_and(|pending| pending.delivery.is_blocking())
                 {
                     runtime.pending_user_input = None;
+                    if self.state.selected_session == Some(session_id) {
+                        self.set_user_input_field(None, false, cx);
+                    }
                 }
                 // The agent may have edited files or switched branches, so the
                 // cached view of the workspace is no longer trustworthy. This
@@ -1055,7 +1091,11 @@ impl Raku {
                 self.complete_turn_blocks(session_id);
                 runtime.stream_phase = None;
                 runtime.pending_permission = None;
-                runtime.pending_user_input = None;
+                if runtime.pending_user_input.take().is_some()
+                    && self.state.selected_session == Some(session_id)
+                {
+                    self.set_user_input_field(None, false, cx);
+                }
                 self.clear_blocking_plan(session_id);
                 let needs_fallback = !self.turn_has_assistant_message(session_id);
                 let failure_detail = runtime.last_driver_error.take();
@@ -1614,6 +1654,48 @@ pub(super) fn update_session_activity(
     );
     session.updated_at = unix_time();
     (id, true)
+}
+
+pub(super) fn resolve_pending_request(
+    pending_permission: &mut Option<PendingPermission>,
+    pending_user_input: &mut Option<PendingUserInput>,
+    blocking_plan: bool,
+    session: Option<&mut AgentSession>,
+    request_id: &str,
+) -> (bool, bool) {
+    let mut cleared = false;
+    let mut cleared_user_input = false;
+    if pending_permission
+        .as_ref()
+        .is_some_and(|permission| permission.request_id == request_id)
+    {
+        *pending_permission = None;
+        cleared = true;
+    }
+    if pending_user_input
+        .as_ref()
+        .is_some_and(|input| input.request_id == request_id && input.delivery.is_blocking())
+    {
+        *pending_user_input = None;
+        cleared = true;
+        cleared_user_input = true;
+    }
+    let mut status_changed = false;
+    if cleared
+        && pending_permission.is_none()
+        && pending_user_input.is_none()
+        && !blocking_plan
+        && let Some(session) = session
+        && session.status == SessionStatus::Waiting
+    {
+        session.status = if session.active_turn_id().is_some() {
+            SessionStatus::Working
+        } else {
+            SessionStatus::Idle
+        };
+        status_changed = true;
+    }
+    (cleared_user_input, status_changed)
 }
 
 #[cfg(test)]

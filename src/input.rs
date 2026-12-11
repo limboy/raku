@@ -712,6 +712,7 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     mode: FieldMode,
     read_only: bool,
+    masked: bool,
     /// Enter submits this multi-line field instead of inserting a newline;
     /// Shift+Enter still breaks the line. (One-line fields always submit.)
     submit_on_enter: bool,
@@ -863,6 +864,7 @@ impl TextInput {
             focus_handle,
             mode: FieldMode::SingleLine,
             read_only: false,
+            masked: false,
             submit_on_enter: false,
             auto_height: false,
             auto_height_min: AUTO_HEIGHT_MIN,
@@ -1121,6 +1123,53 @@ impl TextInput {
         self.read_only = read_only;
     }
 
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        if self.masked != masked {
+            self.masked = masked;
+            self.vertical_navigation = None;
+            self.caret_reconciled = None;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    fn content_offset_to_display(&self, offset: usize) -> usize {
+        let clamped = clamp_char_boundary(&self.content, offset);
+        if !self.masked {
+            return clamped;
+        }
+        self.content[..clamped]
+            .chars()
+            .map(|ch| if ch == '\n' { 1 } else { MASK_CHAR.len_utf8() })
+            .sum()
+    }
+
+    fn display_offset_to_content(&self, display_offset: usize) -> usize {
+        if !self.masked {
+            return clamp_char_boundary(&self.content, display_offset);
+        }
+        let mut display = 0;
+        for (byte_index, ch) in self.content.char_indices() {
+            if display >= display_offset {
+                return byte_index;
+            }
+            display += if ch == '\n' { 1 } else { MASK_CHAR.len_utf8() };
+        }
+        self.content.len()
+    }
+
+    fn content_range_to_display(&self, range: &Range<usize>) -> Range<usize> {
+        self.content_offset_to_display(range.start)..self.content_offset_to_display(range.end)
+    }
+
+    fn display_len(&self) -> usize {
+        self.content_offset_to_display(self.content.len())
+    }
+
     /// Re-tokenize after a content change. Cheap for a composer (no language),
     /// one linear pass for a code editor.
     fn refresh_highlight(&mut self) {
@@ -1349,7 +1398,7 @@ impl TextInput {
     /// field has painted once.
     pub fn position_for_offset(&self, offset: usize) -> Option<(Point<Pixels>, Pixels)> {
         let layout = self.last_layout.as_ref()?;
-        let position = layout.position_for_index(offset.min(self.content.len()))?;
+        let position = layout.position_for_index(self.content_offset_to_display(offset))?;
         Some((position, layout.line_height()))
     }
 
@@ -1503,7 +1552,7 @@ impl TextInput {
         let Some(layout) = self
             .last_layout
             .as_ref()
-            .filter(|layout| layout.len() == self.content.len())
+            .filter(|layout| layout.len() == self.display_len())
             .cloned()
         else {
             // The field normally has a current layout whenever it can receive
@@ -1534,7 +1583,7 @@ impl TextInput {
         let (current_row, goal_x) = if let Some(navigation) = continuing {
             (navigation.visual_row, navigation.goal_x)
         } else {
-            let Some(position) = layout.position_for_index(anchor) else {
+            let Some(position) = layout.position_for_index(self.content_offset_to_display(anchor)) else {
                 self.vertical_navigation = None;
                 cx.propagate();
                 return;
@@ -1560,11 +1609,12 @@ impl TextInput {
             return;
         }
 
-        let Some((offset, cursor_x)) = visual_row_offset_for_x(&layout, target_row, goal_x) else {
+        let Some((display_offset, cursor_x)) = visual_row_offset_for_x(&layout, target_row, goal_x) else {
             self.vertical_navigation = None;
             cx.propagate();
             return;
         };
+        let offset = self.display_offset_to_content(display_offset);
 
         let previous_range = self.selected_range.clone();
         let previous_row = continuing.map(|navigation| navigation.visual_row);
@@ -1579,7 +1629,7 @@ impl TextInput {
         // Paint and subsequent vertical movement must use that actual caret.
         let (target_row, cursor_x) = if self.cursor_offset() != offset {
             layout
-                .position_for_index(self.cursor_offset())
+                .position_for_index(self.content_offset_to_display(self.cursor_offset()))
                 .map(|position| {
                     (
                         ((position.y - bounds.top()) / layout.line_height()) as usize,
@@ -1669,7 +1719,7 @@ impl TextInput {
         let layout = self
             .last_layout
             .as_ref()
-            .filter(|layout| layout.len() == self.content.len())?;
+            .filter(|layout| layout.len() == self.display_len())?;
         let row_count = visual_row_count(layout);
         if row_count == 0 {
             return None;
@@ -1688,12 +1738,13 @@ impl TextInput {
             })
             .map(|navigation| navigation.visual_row)
             .or_else(|| {
-                let position = layout.position_for_index(cursor)?;
+                let position = layout.position_for_index(self.content_offset_to_display(cursor))?;
                 let row = ((position.y - bounds.top()) / layout.line_height()) as usize;
                 Some(row.min(row_count - 1))
             })?;
         let goal_x = if to_end { layout_width } else { px(0.) };
-        let (offset, cursor_x) = visual_row_offset_for_x(layout, row, goal_x)?;
+        let (display_offset, cursor_x) = visual_row_offset_for_x(layout, row, goal_x)?;
+        let offset = self.display_offset_to_content(display_offset);
         Some((
             offset,
             VerticalNavigation {
@@ -2121,6 +2172,9 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         if self.selected_range.is_empty() {
             // Nothing here to copy. The composer holds focus almost all the
             // time, so propagating lets an outer handler — the transcript's
@@ -2132,6 +2186,9 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(self.selected_clipboard());
             // Like paste, a cut never coalesces with surrounding deletions.
@@ -2330,10 +2387,10 @@ impl TextInput {
         let Some(layout) = self.last_layout.as_ref() else {
             return 0;
         };
-        layout
+        let display_index = layout
             .index_for_position(position)
-            .unwrap_or_else(|index| index)
-            .min(self.content.len())
+            .unwrap_or_else(|index| index);
+        self.display_offset_to_content(display_index)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -2498,6 +2555,24 @@ impl TextInput {
             .find_map(|(index, _)| (index > offset).then_some(index))
             .unwrap_or(self.content.len())
     }
+}
+
+const MASK_CHAR: char = '•';
+
+fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    let mut boundary = offset.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
+}
+
+fn masked_display_text(content: &str) -> String {
+    let mut masked = String::with_capacity(content.len() * MASK_CHAR.len_utf8());
+    for ch in content.chars() {
+        masked.push(if ch == '\n' { '\n' } else { MASK_CHAR });
+    }
+    masked
 }
 
 /// Atoms that fit `content`, sorted, with any overlap dropped.
@@ -2695,8 +2770,8 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
-        let start = layout.position_for_index(range.start)?;
-        let end = layout.position_for_index(range.end)?;
+        let start = layout.position_for_index(self.content_offset_to_display(range.start))?;
+        let end = layout.position_for_index(self.content_offset_to_display(range.end))?;
         let line_height = layout.line_height();
         if start.y == end.y {
             Some(Bounds::from_corners(
@@ -2718,10 +2793,10 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let layout = self.last_layout.as_ref()?;
-        let utf8_index = layout
+        let display_index = layout
             .index_for_position(point)
-            .unwrap_or_else(|index| index)
-            .min(self.content.len());
+            .unwrap_or_else(|index| index);
+        let utf8_index = self.display_offset_to_content(display_index);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -2879,9 +2954,9 @@ impl InputElement {
             (
                 input.is_visually_focused(window),
                 (
-                    input.selected_range.start,
-                    input.cursor_offset(),
-                    input.selected_range.end,
+                    input.content_offset_to_display(input.selected_range.start),
+                    input.content_offset_to_display(input.cursor_offset()),
+                    input.content_offset_to_display(input.selected_range.end),
                 ),
                 !input.content.is_empty() && input.selected_range == (0..input.content.len()),
                 input.scroll_offset,
@@ -3158,6 +3233,11 @@ impl Element for InputElement {
         let style = window.text_style();
         let theme = Theme::current(cx);
         let content_is_empty = content.is_empty();
+        let masked = input.masked;
+        let display_selected = (!content_is_empty).then(|| input.content_range_to_display(&input.selected_range));
+        let display_marked = (!content_is_empty)
+            .then(|| input.marked_range.as_ref().map(|range| input.content_range_to_display(range)))
+            .flatten();
         let (display_text, text_color, selected_range, marked_range) = if content_is_empty {
             (
                 input.placeholder.clone(),
@@ -3165,12 +3245,19 @@ impl Element for InputElement {
                 None,
                 None,
             )
+        } else if masked {
+            (
+                SharedString::from(masked_display_text(&content)),
+                style.color,
+                display_selected.as_ref(),
+                display_marked.as_ref(),
+            )
         } else {
             (
                 content,
                 style.color,
-                Some(&input.selected_range),
-                input.marked_range.as_ref(),
+                display_selected.as_ref(),
+                display_marked.as_ref(),
             )
         };
         let base_run = TextRun {
@@ -3182,7 +3269,7 @@ impl Element for InputElement {
             strikethrough: None,
         };
         let palette = crate::md::render::Palette::from_theme(&theme);
-        let search = if content_is_empty {
+        let search = if content_is_empty || masked {
             SearchPaint::none()
         } else {
             SearchPaint {
@@ -3202,7 +3289,7 @@ impl Element for InputElement {
             selected_range,
             marked_range,
             theme.inverse.opacity(0.18),
-            if content_is_empty {
+            if content_is_empty || masked {
                 &[]
             } else {
                 &input.highlight
@@ -3267,7 +3354,7 @@ impl Element for InputElement {
                         layout.bounds().top() + layout.line_height() * navigation.visual_row as f32,
                     )
                 })
-                .or_else(|| layout.position_for_index(cursor));
+                .or_else(|| layout.position_for_index(input.content_offset_to_display(cursor)));
             let quad = (input.selected_range.is_empty() && cursor_visible)
                 .then_some(cursor_position)
                 .flatten()
@@ -3279,7 +3366,7 @@ impl Element for InputElement {
                 });
             let follow = input.auto_height.then(|| {
                 (
-                    (cursor, input.content.len(), layout.bounds().size.width),
+                    (cursor, input.display_len(), layout.bounds().size.width),
                     input.caret_reconciled,
                     input.scroll_handle.clone(),
                 )
@@ -3311,12 +3398,16 @@ impl Element for InputElement {
         let input = self.input.read(cx);
         let focus_handle = input.focus_handle.clone();
         let visually_focused = input.is_visually_focused(window);
-        let content_len = input.content.len();
-        let trailing_hint = input
-            .trailing_hint
-            .as_ref()
-            .filter(|hint| content_len > 0 && hint.for_content == input.content)
-            .map(|hint| hint.hint.clone());
+        let content_len = input.display_len();
+        let trailing_hint = (!input.masked)
+            .then(|| {
+                input
+                    .trailing_hint
+                    .as_ref()
+                    .filter(|hint| !input.content.is_empty() && hint.for_content == input.content)
+                    .map(|hint| hint.hint.clone())
+            })
+            .flatten();
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
@@ -3456,7 +3547,7 @@ impl Render for TextInput {
             "composer-context-menu",
             &self.context_menu,
             move |cx| {
-                let (has_selection, has_content, all_selected, read_only, extras) = {
+                let (has_selection, has_content, all_selected, read_only, masked, extras) = {
                     let input = context_menu_input.read(cx);
                     let has_selection = !input.selected_range.is_empty();
                     let has_content = !input.content.is_empty();
@@ -3466,7 +3557,7 @@ impl Render for TextInput {
                     let extras = input
                         .context_menu_extras
                         .clone()
-                        .filter(|_| has_selection)
+                        .filter(|_| has_selection && !input.masked)
                         .map(|extras| {
                             (
                                 extras,
@@ -3478,6 +3569,7 @@ impl Render for TextInput {
                         has_content,
                         all_selected,
                         input.read_only,
+                        input.masked,
                         extras,
                     )
                 };
@@ -3506,7 +3598,8 @@ impl Render for TextInput {
                 let mut items = Vec::new();
                 // A read-only field cannot cut or paste; offering the entries
                 // disabled would only advertise edits it never takes.
-                if !read_only {
+                // A masked secret field never leaks characters through cut or copy.
+                if !read_only && !masked {
                     items.push(
                         MenuItem::new(
                             tr!("menu.cut"),
@@ -3518,16 +3611,18 @@ impl Render for TextInput {
                         .disabled(!has_selection),
                     );
                 }
-                items.push(
-                    MenuItem::new(
-                        tr!("menu.copy"),
-                        run(&context_menu_input, |input, window, cx| {
-                            input.copy(&Copy, window, cx)
-                        }),
-                    )
-                    .icon("icons/copy.svg")
-                    .disabled(!has_selection),
-                );
+                if !masked {
+                    items.push(
+                        MenuItem::new(
+                            tr!("menu.copy"),
+                            run(&context_menu_input, |input, window, cx| {
+                                input.copy(&Copy, window, cx)
+                            }),
+                        )
+                        .icon("icons/copy.svg")
+                        .disabled(!has_selection),
+                    );
+                }
                 if !read_only {
                     items.push(
                         MenuItem::new(
@@ -5262,6 +5357,40 @@ mod tests {
         });
         cx.read_entity(&composer, |composer, cx| {
             assert_eq!(composer.content(cx), format!("keep this draft\n{text}"));
+        });
+    }
+
+    #[gpui::test]
+    fn masked_input_translates_offsets_and_blocks_copy_and_cut(cx: &mut TestAppContext) {
+        let (input, cx) = setup_input(cx, "abc\n🔑中", px(300.));
+        input.update(cx, |input, cx| {
+            input.set_masked(true, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(super::masked_display_text("abc\ndef"), "•••\n•••");
+
+        input.read_with(cx, |input, _| {
+            assert!(input.is_masked());
+            // "abc\n🔑中" has byte boundaries 0, 1, 2, 3, 4, 8, 11.
+            // Masked display "•••\n••" has boundaries 0, 3, 6, 9, 10, 13, 16.
+            assert_eq!(input.display_len(), 16);
+            for offset in [0, 1, 2, 3, 4, 8, 11] {
+                let display = input.content_offset_to_display(offset);
+                assert_eq!(input.display_offset_to_content(display), offset);
+            }
+            assert_eq!(input.content_offset_to_display(4), 10);
+            assert_eq!(input.content_offset_to_display(8), 13);
+        });
+
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into())));
+        cx.simulate_keystrokes("secondary-a secondary-c secondary-x");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("sentinel".to_owned())
+        );
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.content(), "abc\n🔑中");
         });
     }
 }

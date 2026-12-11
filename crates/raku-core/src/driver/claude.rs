@@ -3434,6 +3434,7 @@ fn request_user_input(
                 prefilled_selections: Vec::new(),
                 external_url: None,
                 optional: false,
+                secret: false,
             })
         })
         .collect::<Vec<_>>();

@@ -45,6 +45,7 @@ fn user_input_optional_mcp_fields_can_be_skipped_without_relaxing_other_question
         prefilled_selections: Vec::new(),
         external_url: None,
         optional: true,
+        secret: false,
     };
     let pending = PendingUserInput::new(
         "form".into(),
@@ -82,6 +83,7 @@ fn prefilled_selections_seed_fixed_options_instead_of_custom_answers() {
             prefilled_selections: vec!["true".into()],
             external_url: None,
             optional: true,
+            secret: false,
         },
         UserInputQuestion {
             id: "tags".into(),
@@ -104,6 +106,7 @@ fn prefilled_selections_seed_fixed_options_instead_of_custom_answers() {
             prefilled_selections: vec!["a".into(), "b".into()],
             external_url: None,
             optional: false,
+            secret: false,
         },
     ];
     let pending = PendingUserInput::new(
@@ -138,6 +141,7 @@ fn structured_user_input_preserves_question_order_and_custom_answer_precedence()
             prefilled_selections: Vec::new(),
             external_url: None,
             optional: false,
+            secret: false,
         },
         UserInputQuestion {
             id: "notes".into(),
@@ -151,6 +155,7 @@ fn structured_user_input_preserves_question_order_and_custom_answer_precedence()
             prefilled_selections: Vec::new(),
             external_url: None,
             optional: false,
+            secret: false,
         },
     ];
     let mut pending =
@@ -197,6 +202,7 @@ fn a_free_text_question_seeds_its_answer_field() {
             prefilled_selections: Vec::new(),
             external_url: None,
             optional: false,
+            secret: false,
         };
     let mut pending = PendingUserInput::new(
         "request-1".into(),
@@ -2804,4 +2810,111 @@ fn compact_command_only_matches_exact_command_and_keeps_focus_instructions() {
     );
     assert_eq!(compact_invocation("/compaction"), None);
     assert_eq!(compact_invocation("explain /compact"), None);
+}
+
+#[test]
+fn request_resolved_clears_matching_prompt_and_restores_session_status() {
+    use super::streaming::resolve_pending_request;
+    use raku_protocol::model::PendingPermission;
+
+    let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+    session.begin_turn("Test");
+    session.status = SessionStatus::Waiting;
+
+    let mut permission = Some(PendingPermission {
+        request_id: "perm-1".into(),
+        title: "Approval".into(),
+        detail: "ls".into(),
+        options: Vec::new(),
+    });
+    let mut user_input = Some(PendingUserInput::new(
+        "input-1".into(),
+        vec![UserInputQuestion {
+            id: "q1".into(),
+            header: "Question".into(),
+            question: "Token?".into(),
+            options: Vec::new(),
+            multi_select: false,
+            fixed_options: false,
+            placeholder: None,
+            prefill: None,
+            prefilled_selections: Vec::new(),
+            external_url: None,
+            optional: false,
+            secret: true,
+        }],
+        UserInputDelivery::CancellableRequest,
+    ));
+
+    // Unrelated ID leaves both prompts and Waiting status untouched.
+    let (cleared_input, status_changed) = resolve_pending_request(
+        &mut permission,
+        &mut user_input,
+        false,
+        Some(&mut session),
+        "other-id",
+    );
+    assert!(!cleared_input);
+    assert!(!status_changed);
+    assert!(permission.is_some());
+    assert!(user_input.is_some());
+    assert_eq!(session.status, SessionStatus::Waiting);
+
+    // Resolving permission while user_input remains open keeps Waiting status.
+    let (cleared_input, status_changed) = resolve_pending_request(
+        &mut permission,
+        &mut user_input,
+        false,
+        Some(&mut session),
+        "perm-1",
+    );
+    assert!(!cleared_input);
+    assert!(!status_changed);
+    assert!(permission.is_none());
+    assert!(user_input.is_some());
+    assert_eq!(session.status, SessionStatus::Waiting);
+
+    // Resolving remaining user_input restores Working because turn is active.
+    let (cleared_input, status_changed) = resolve_pending_request(
+        &mut permission,
+        &mut user_input,
+        false,
+        Some(&mut session),
+        "input-1",
+    );
+    assert!(cleared_input);
+    assert!(status_changed);
+    assert!(user_input.is_none());
+    assert_eq!(session.status, SessionStatus::Working);
+
+    // Non-blocking message-delivery questions are answered as chat follow-ups and
+    // must not be cleared by an early `serverRequest/resolved` event.
+    let mut async_input = Some(PendingUserInput::new(
+        "async-1".into(),
+        vec![UserInputQuestion {
+            id: "q2".into(),
+            header: "Question".into(),
+            question: "Pick one".into(),
+            options: Vec::new(),
+            multi_select: false,
+            fixed_options: false,
+            placeholder: None,
+            prefill: None,
+            prefilled_selections: Vec::new(),
+            external_url: None,
+            optional: false,
+            secret: false,
+        }],
+        UserInputDelivery::Message,
+    ));
+    let (cleared_input, status_changed) = resolve_pending_request(
+        &mut permission,
+        &mut async_input,
+        false,
+        Some(&mut session),
+        "async-1",
+    );
+    assert!(!cleared_input);
+    assert!(!status_changed);
+    assert!(async_input.is_some());
 }

@@ -318,7 +318,9 @@ impl Backend for RakuBackend {
                         crate::usage::fetch_claude_plan_usage(cli_version.as_deref())?,
                     ),
                     crate::model::ProviderKind::Codex => {
-                        Some(crate::usage::fetch_codex_plan_usage()?)
+                        Some(crate::usage::fetch_codex_plan_usage(
+                            self.provider_binary(provider).ok().as_deref(),
+                        )?)
                     }
                     crate::model::ProviderKind::Antigravity => {
                         let binary = self.provider_binary(provider)?;
@@ -520,22 +522,6 @@ impl Backend for RakuBackend {
                         sessions: Vec::new(),
                     });
                 };
-                // Discovery is deliberately provider-scoped. Opening Resume
-                // must not start every installed agent CLI, and another
-                // provider is queried only after the user explicitly picks it.
-                let mut sessions = match provider {
-                    ProviderKind::Claude => crate::claude_session::list_provider_sessions(limit)?,
-                    ProviderKind::Codex => {
-                        crate::codex_session::list_provider_sessions(&binary, limit)?
-                    }
-                    ProviderKind::Pi => crate::pi_session::list_provider_sessions(provider, limit)?,
-                    ProviderKind::Antigravity => Vec::new(),
-                };
-                sessions.sort_by(|a, b| {
-                    b.updated_at
-                        .cmp(&a.updated_at)
-                        .then_with(|| a.title.cmp(&b.title))
-                });
                 let imported = {
                     let state = self.task_state.lock();
                     state
@@ -545,6 +531,29 @@ impl Backend for RakuBackend {
                         .map(|cursor| (cursor.provider(), cursor.native_id().to_owned()))
                         .collect::<HashSet<_>>()
                 };
+                let excluded_codex_ids = imported
+                    .iter()
+                    .filter(|(imported_provider, _)| *imported_provider == ProviderKind::Codex)
+                    .map(|(_, id)| id.clone())
+                    .collect::<Vec<_>>();
+                // Discovery is deliberately provider-scoped. Opening Resume
+                // must not start every installed agent CLI, and another
+                // provider is queried only after the user explicitly picks it.
+                let mut sessions = match provider {
+                    ProviderKind::Claude => crate::claude_session::list_provider_sessions(limit)?,
+                    ProviderKind::Codex => crate::codex_session::list_provider_sessions(
+                        &binary,
+                        limit,
+                        &excluded_codex_ids,
+                    )?,
+                    ProviderKind::Pi => crate::pi_session::list_provider_sessions(provider, limit)?,
+                    ProviderKind::Antigravity => Vec::new(),
+                };
+                sessions.sort_by(|a, b| {
+                    b.updated_at
+                        .cmp(&a.updated_at)
+                        .then_with(|| a.title.cmp(&b.title))
+                });
                 sessions.retain(|session| {
                     !imported.contains(&(session.provider(), session.cursor.native_id().to_owned()))
                 });
@@ -1891,6 +1900,10 @@ fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
                 "delivery": delivery,
             }),
         ),
+        DriverEvent::RequestResolved { request_id } => (
+            "requestResolved",
+            json!({ "requestId": request_id }),
+        ),
         DriverEvent::SteerAccepted { message } => ("steerAccepted", json!({ "message": message })),
         DriverEvent::SteerRejected { message, reason } => (
             "steerRejected",
@@ -2023,6 +2036,12 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
                 delivery: request.delivery,
             }
         }
+        "requestResolved" => {
+            let resolved: RequestResolvedWire = serde_json::from_value(payload)?;
+            DriverEvent::RequestResolved {
+                request_id: resolved.request_id,
+            }
+        }
         "steerAccepted" => {
             let steer: AcceptedSteerWire = serde_json::from_value(payload)?;
             DriverEvent::SteerAccepted {
@@ -2129,6 +2148,12 @@ struct UserInputWire {
     questions: Vec<crate::model::UserInputQuestion>,
     #[serde(default)]
     delivery: crate::model::UserInputDelivery,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestResolvedWire {
+    request_id: String,
 }
 
 #[derive(Deserialize)]
@@ -2707,6 +2732,9 @@ mod tests {
                 id: "block".into(),
                 timestamp_ms: 42000,
                 content: Some("final summary".into()),
+            },
+            DriverEvent::RequestResolved {
+                request_id: "req-42".into(),
             },
         ] {
             let wire = event_to_wire(event).unwrap();

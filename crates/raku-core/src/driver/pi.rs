@@ -598,6 +598,7 @@ fn pi_user_input_request(value: &Value) -> Option<(String, Vec<UserInputQuestion
                 prefilled_selections: Vec::new(),
                 external_url: None,
                 optional: false,
+                secret: false,
             })
         })
         .collect();
@@ -717,6 +718,7 @@ fn pi_extension_dialog(
             prefilled_selections: Vec::new(),
             external_url: None,
             optional: false,
+            secret: false,
         },
     ))
 }
@@ -3491,6 +3493,7 @@ mod tests {
                     prefilled_selections: Vec::new(),
                     external_url: None,
                     optional: false,
+                    secret: false,
                 },
                 UserInputQuestion {
                     id: "2".into(),
@@ -3504,6 +3507,7 @@ mod tests {
                     prefilled_selections: Vec::new(),
                     external_url: None,
                     optional: false,
+                    secret: false,
                 },
             ]
         );

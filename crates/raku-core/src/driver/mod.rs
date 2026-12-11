@@ -7,6 +7,7 @@ mod claude;
 mod codex;
 mod compaction;
 mod context_inspection;
+mod mcp_elicitation;
 mod pi;
 mod prompt_images;
 mod support;

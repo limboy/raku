@@ -30,11 +30,10 @@ const MAX_ERROR_CHARS: usize = 4_000;
 // to the lowest effort that tier's API accepts, whatever the session selected.
 const CLAUDE_COMMIT_MODEL: &str = "claude-haiku-4-5";
 const CLAUDE_COMMIT_EFFORT: &str = "low";
-const CODEX_COMMIT_MODEL: &str = "gpt-5.6-luna";
+const CODEX_COMMIT_MODEL: &str = "gpt-6-luna";
 // `codex exec` has no effort flag, so the config override is the only route.
-// `none` is the floor: `minimal` is rejected by the API for this model with
-// `unsupported_value`, listing `none` as the lowest it accepts.
-const CODEX_COMMIT_EFFORT: &str = r#"model_reasoning_effort="none""#;
+// `low` is the floor: `gpt-6-luna` supports `low` through `max`.
+const CODEX_COMMIT_EFFORT: &str = r#"model_reasoning_effort="low""#;
 const AGY_COMMIT_MODEL: &str = "gemini-3.8-flash";
 const AGY_COMMIT_EFFORT: &str = "low";
 
@@ -99,6 +98,13 @@ pub fn generate_message(
         invocation.reasoning_effort.as_deref(),
         &prompt,
     );
+    let mut args = args;
+    if invocation.provider == ProviderKind::Codex {
+        crate::codex_cli::insert_exec_isolation(
+            &mut args,
+            crate::codex_cli::exec_features(&invocation.binary),
+        );
+    }
     let mut command = crate::command_env::command(&invocation.binary);
     command
         .args(args)

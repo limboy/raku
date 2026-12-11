@@ -396,10 +396,25 @@ fn loaded_detail(item: &Value) -> Option<String> {
 
 /// Codex's `thread/tokenUsage/updated` `tokenUsage` object. Codex reports
 /// counters, not categories; `last` is the newest model call.
-pub(crate) fn codex_breakdown(token_usage: Option<&Value>) -> ContextBreakdown {
+pub(crate) fn codex_breakdown(
+    token_usage: Option<&Value>,
+    instruction_sources: &[String],
+) -> ContextBreakdown {
     let last = token_usage.and_then(|usage| usage.get("last"));
     let total = token_usage.and_then(|usage| usage.get("total"));
     let mut sections = Vec::new();
+    let mut seen_sources = std::collections::HashSet::new();
+    let source_rows = instruction_sources
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !path.trim().is_empty() && seen_sources.insert(*path))
+        .map(|path| row(path.to_owned(), None, 0))
+        .collect::<Vec<_>>();
+    push_section(
+        &mut sections,
+        tr!("context_inspector.section_memory_files"),
+        source_rows,
+    );
     if let Some(total) = total {
         push_section(
             &mut sections,
@@ -670,15 +685,23 @@ mod tests {
             "total": {"inputTokens": 40000, "cachedInputTokens": 30000, "outputTokens": 1200, "reasoningOutputTokens": 500, "totalTokens": 41200},
             "modelContextWindow": 272000
         });
-        let breakdown = codex_breakdown(Some(&usage));
+        let breakdown = codex_breakdown(
+            Some(&usage),
+            &["/Users/limboy/.codex/AGENTS.md".into(), "/repo/AGENTS.md".into()],
+        );
         assert_eq!(breakdown.total_tokens, Some(9300));
         assert_eq!(breakdown.window, Some(272000));
         assert_eq!(breakdown.token_split.cache_read, Some(8000));
         assert_eq!(breakdown.token_split.reasoning, Some(120));
         assert!(breakdown.categories.is_empty());
-        assert_eq!(breakdown.sections.len(), 1);
+        assert_eq!(breakdown.sections.len(), 2);
+        assert_eq!(
+            breakdown.sections[0].title,
+            tr!("context_inspector.section_memory_files")
+        );
+        assert_eq!(breakdown.sections[0].rows.len(), 2);
 
-        let empty = codex_breakdown(None);
+        let empty = codex_breakdown(None, &[]);
         assert!(empty.token_split.is_empty());
         assert!(empty.sections.is_empty());
     }

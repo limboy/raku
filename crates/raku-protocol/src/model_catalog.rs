@@ -4,16 +4,16 @@ use crate::model::{ProviderKind, ProviderModel, ProviderModelOption};
 
 pub fn fallback_models(provider: ProviderKind) -> Vec<ProviderModel> {
     match provider {
-        // Mirrors Codex 0.166's `model/list`: `ultra` only where the model
+        // Mirrors Codex 0.177's `model/list`: `ultra` only where the model
         // advertises it, and the fast tier under its canonical `priority` id.
         ProviderKind::Codex => [
+            ("gpt-6.2-sol", "GPT-6.2-Sol", true, "low"),
+            ("gpt-6.2-astra", "GPT-6.2-Astra", true, "low"),
+            ("gpt-6.1-terra", "GPT-6.1 Terra", true, "low"),
             ("gpt-6.1-sol", "GPT-6.1-Sol", true, "low"),
             ("gpt-6-astra", "GPT-6-Astra", true, "low"),
-            ("gpt-6.1-terra", "GPT-6.1-Terra", true, "low"),
             ("gpt-6-sol", "GPT-6-Sol", true, "medium"),
             ("gpt-6-luna", "GPT-6-Luna", false, "medium"),
-            ("gpt-5.6-sol", "GPT-5.6-Sol", true, "low"),
-            ("gpt-5.6-terra", "GPT-5.6-Terra", true, "medium"),
             ("gpt-5.6-luna", "GPT-5.6-Luna", false, "medium"),
         ]
         .into_iter()

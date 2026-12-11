@@ -29,9 +29,9 @@ use crate::driver::{
 };
 use crate::model::{
     ActivityItem, ActivityKind, BackgroundWorkEvent, BackgroundWorkItem, BackgroundWorkKey,
-    BackgroundWorkKind, BackgroundWorkStatus, DriverEvent, GoalOperation, PermissionOption,
-    PlanStep, ProviderResumeCursor, RuntimeMode, ThreadGoal, ThreadGoalStatus, UserInputAnswer,
-    UserInputDelivery, UserInputOption, UserInputQuestion, unix_time_millis,
+    BackgroundWorkKind, BackgroundWorkStatus, DriverEvent, GoalOperation, NoticeLevel,
+    PermissionOption, PlanStep, ProviderResumeCursor, RuntimeMode, ThreadGoal, ThreadGoalStatus,
+    UserInputAnswer, UserInputDelivery, UserInputOption, UserInputQuestion, unix_time_millis,
 };
 
 enum CommandMessage {
@@ -73,8 +73,31 @@ enum CommandMessage {
         key: BackgroundWorkKey,
         control_id: String,
     },
+    FetchTurnsPage {
+        cursor: String,
+    },
+    RetryLegacyResume(Value),
+    FetchInitialTurns,
+    ReadThreadTurns,
+    RetryWithoutAudio(PendingAudioRequest),
+    RefreshSkills,
+    Raw(Value),
     GeneratedTitle(String),
     Shutdown,
+}
+
+enum PendingAudioRequest {
+    TurnStart(Value),
+    TurnSteer { params: Value, text: String },
+}
+
+enum PendingCodexApproval {
+    Permissions {
+        granted: Value,
+    },
+    CommandExecution {
+        decisions: HashMap<String, Value>,
+    },
 }
 
 struct CodexTitleRequest {
@@ -89,6 +112,8 @@ struct CodexTitleGeneration {
 
 #[derive(Default)]
 struct BackgroundRpcState {
+    cwd: PathBuf,
+    instruction_sources: Vec<String>,
     compactions: HashMap<u64, ContextCompaction>,
     /// Kept through the lifecycle, since the RPC acknowledgement may precede
     /// or follow the native maintenance turn.
@@ -103,6 +128,19 @@ struct BackgroundRpcState {
     thread_model: Option<String>,
     context_tools: HashMap<u64, Box<ContextToolsRequest>>,
     context_generation: u64,
+    turns_list_rpcs: HashSet<u64>,
+    turns_pages_fetched: usize,
+    initial_turns_list_rpcs: HashSet<u64>,
+    read_thread_turns_rpcs: HashSet<u64>,
+    open_thread_rpc_id: Option<u64>,
+    is_resumed_thread: bool,
+    legacy_resume_params: Option<Value>,
+    audio_unsupported: bool,
+    pending_audio_turns: HashMap<u64, PendingAudioRequest>,
+    skills_list_rpcs: HashSet<u64>,
+    quiet_rpcs: HashSet<u64>,
+    pending_approvals: HashMap<String, PendingCodexApproval>,
+    pending_elicitations: HashMap<String, Value>,
 }
 
 struct ContextToolsRequest {
@@ -118,6 +156,11 @@ enum PendingBackgroundRpc {
     List,
     Stop(BackgroundWorkKey),
     ContextTools(Box<ContextToolsRequest>),
+    TurnsPage,
+    InitialTurnsList,
+    ReadThreadTurns,
+    SkillsList,
+    Quiet,
 }
 
 /// Raku-originated `thread/goal/*` requests awaiting their responses, plus
@@ -153,6 +196,16 @@ impl BackgroundRpcState {
             Some(PendingBackgroundRpc::List)
         } else if let Some(request) = self.context_tools.remove(&id) {
             Some(PendingBackgroundRpc::ContextTools(request))
+        } else if self.turns_list_rpcs.remove(&id) {
+            Some(PendingBackgroundRpc::TurnsPage)
+        } else if self.initial_turns_list_rpcs.remove(&id) {
+            Some(PendingBackgroundRpc::InitialTurnsList)
+        } else if self.read_thread_turns_rpcs.remove(&id) {
+            Some(PendingBackgroundRpc::ReadThreadTurns)
+        } else if self.skills_list_rpcs.remove(&id) {
+            Some(PendingBackgroundRpc::SkillsList)
+        } else if self.quiet_rpcs.remove(&id) {
+            Some(PendingBackgroundRpc::Quiet)
         } else {
             self.stops.remove(&id).map(PendingBackgroundRpc::Stop)
         }
@@ -266,7 +319,10 @@ impl CodexDriver {
             (usize, Sender<Result<(), String>>),
         >::new()));
         let pending_steers = Arc::new(Mutex::new(HashMap::<u64, String>::new()));
-        let background_rpcs = Arc::new(Mutex::new(BackgroundRpcState::default()));
+        let background_rpcs = Arc::new(Mutex::new(BackgroundRpcState {
+            cwd: cwd.clone(),
+            ..Default::default()
+        }));
         let goal_rpcs = Arc::new(Mutex::new(GoalRpcState::default()));
         let title_generation = Arc::new(Mutex::new(CodexTitleGeneration {
             enabled: provider_session_id.is_none() && !subagent.child,
@@ -284,6 +340,7 @@ impl CodexDriver {
         let writer_goal_rpcs = goal_rpcs.clone();
         let writer_title_generation = title_generation.clone();
         let writer_events = events.clone();
+        let writer_cwd = cwd.clone();
         let cwd_string = cwd.display().to_string();
         thread::Builder::new()
             .name("raku-codex-writer".into())
@@ -299,7 +356,8 @@ impl CodexDriver {
                             "version": env!("CARGO_PKG_VERSION")
                         },
                         "capabilities": {
-                            "experimentalApi": true
+                            "experimentalApi": true,
+                            "requiredHumanApproval": true
                         }
                     }
                 });
@@ -345,19 +403,31 @@ impl CodexDriver {
                 let mut agents_note = (delegates && provider_session_id.is_some())
                     .then(|| crate::model::subagent_agents_note(&subagent.agents));
                 let open_thread = if let Some(thread_id) = provider_session_id {
-                    let mut params = json!({
+                    let mut legacy_params = json!({
                         "threadId": thread_id,
                         "cwd": cwd_string,
                         "approvalPolicy": approval_policy,
                         "sandbox": sandbox,
                         "approvalsReviewer": approvals_reviewer,
-                        "developerInstructions": developer_instructions
+                        "developerInstructions": developer_instructions,
                     });
                     if let Some(model) = model.as_deref() {
-                        params["model"] = json!(model);
+                        legacy_params["model"] = json!(model);
                     }
                     if let Some(service_tier) = service_tier.as_deref() {
-                        params["serviceTier"] = json!(service_tier);
+                        legacy_params["serviceTier"] = json!(service_tier);
+                    }
+                    let mut params = legacy_params.clone();
+                    params["excludeTurns"] = json!(true);
+                    params["initialTurnsPage"] = json!({
+                        "limit": 100,
+                        "sortDirection": "desc",
+                        "itemsView": "summary"
+                    });
+                    {
+                        let mut bg = writer_background_rpcs.lock();
+                        bg.is_resumed_thread = true;
+                        bg.legacy_resume_params = Some(legacy_params);
                     }
                     json!({
                         "method": "thread/resume",
@@ -457,11 +527,13 @@ impl CodexDriver {
                             next_request_id += 1;
                             let mut params = turn_start_params(
                                 &thread_id,
-                                text,
+                                text.clone(),
                                 approval_policy,
                                 approvals_reviewer,
                                 sandbox,
                             );
+                            let include_audio = !writer_background_rpcs.lock().audio_unsupported;
+                            params["input"] = json!(codex_turn_input(&text, &writer_cwd, include_audio));
                             if let Some(note) = agents_note.take()
                                 && let Some(input) = params["input"].as_array_mut()
                             {
@@ -500,6 +572,12 @@ impl CodexDriver {
                                     collaboration_mode_dirty = plan_mode;
                                 }
                             }
+                            if let Some(fallback) = strip_local_audio(&params) {
+                                writer_background_rpcs
+                                    .lock()
+                                    .pending_audio_turns
+                                    .insert(next_request_id, PendingAudioRequest::TurnStart(fallback));
+                            }
                             json!({
                                 "method": "turn/start",
                                 "id": next_request_id,
@@ -525,29 +603,46 @@ impl CodexDriver {
                             };
                             next_request_id += 1;
                             let request_id = next_request_id;
+                            let include_audio = !writer_background_rpcs.lock().audio_unsupported;
+                            let input = codex_turn_input(&text, &writer_cwd, include_audio);
+                            let steer_params = json!({
+                                "threadId": thread_id,
+                                "expectedTurnId": expected_turn_id,
+                                "input": input
+                            });
+                            if let Some(fallback) = strip_local_audio(&steer_params) {
+                                writer_background_rpcs.lock().pending_audio_turns.insert(
+                                    request_id,
+                                    PendingAudioRequest::TurnSteer {
+                                        params: fallback,
+                                        text: text.clone(),
+                                    },
+                                );
+                            }
                             writer_pending_steers
                                 .lock()
                                 .insert(request_id, text.clone());
                             let message = json!({
                                 "method": "turn/steer",
                                 "id": request_id,
-                                "params": {
-                                    "threadId": thread_id,
-                                    "expectedTurnId": expected_turn_id,
-                                    "input": [{"type": "text", "text": text}]
-                                }
+                                "params": steer_params
                             });
-                            if let Err(error) = write_json_line(&mut stdin, &message)
-                                && let Some(text) = writer_pending_steers.lock().remove(&request_id)
-                            {
-                                let _ = writer_events.send(DriverEvent::SteerRejected {
-                                    message: text,
-                                    reason: tr!(
-                                        "errors.provider_transport_write",
-                                        provider = "Codex",
-                                        error = error
-                                    ),
-                                });
+                            if let Err(error) = write_json_line(&mut stdin, &message) {
+                                writer_background_rpcs
+                                    .lock()
+                                    .pending_audio_turns
+                                    .remove(&request_id);
+                                if let Some(text) = writer_pending_steers.lock().remove(&request_id)
+                                {
+                                    let _ = writer_events.send(DriverEvent::SteerRejected {
+                                        message: text,
+                                        reason: tr!(
+                                            "errors.provider_transport_write",
+                                            provider = "Codex",
+                                            error = error
+                                        ),
+                                    });
+                                }
                             }
                             continue;
                         }
@@ -570,25 +665,71 @@ impl CodexDriver {
                             option_id,
                         } => {
                             let id = parse_rpc_id(&request_id);
-                            json!({
-                                "id": id,
-                                "result": {"decision": option_id}
-                            })
+                            let pending = writer_background_rpcs
+                                .lock()
+                                .pending_approvals
+                                .remove(&request_id);
+                            match pending {
+                                Some(PendingCodexApproval::Permissions { granted }) => {
+                                    let (permissions, scope) = match option_id.as_str() {
+                                        "accept" => (granted, "turn"),
+                                        "acceptForSession" => (granted, "session"),
+                                        _ => (json!({}), "turn"),
+                                    };
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "permissions": permissions,
+                                            "scope": scope
+                                        }
+                                    })
+                                }
+                                Some(PendingCodexApproval::CommandExecution { mut decisions }) => {
+                                    let decision = decisions
+                                        .remove(&option_id)
+                                        .unwrap_or_else(|| json!(option_id));
+                                    json!({
+                                        "id": id,
+                                        "result": {"decision": decision}
+                                    })
+                                }
+                                None => json!({
+                                    "id": id,
+                                    "result": {"decision": option_id}
+                                }),
+                            }
                         }
                         CommandMessage::RespondUserInput {
                             request_id,
                             answers,
                         } => {
-                            let answers = answers
-                                .into_iter()
-                                .map(|answer| {
-                                    (answer.question_id, json!({"answers": answer.answers}))
+                            let id = parse_rpc_id(&request_id);
+                            if let Some(elicitation) = writer_background_rpcs
+                                .lock()
+                                .pending_elicitations
+                                .remove(&request_id)
+                            {
+                                let mut result = super::mcp_elicitation::elicitation_response(
+                                    &elicitation,
+                                    &answers,
+                                );
+                                if let Some(object) = result.as_object_mut() {
+                                    object.entry("content").or_insert(Value::Null);
+                                    object.entry("_meta").or_insert(Value::Null);
+                                }
+                                json!({"id": id, "result": result})
+                            } else {
+                                let answers = answers
+                                    .into_iter()
+                                    .map(|answer| {
+                                        (answer.question_id, json!({"answers": answer.answers}))
+                                    })
+                                    .collect::<serde_json::Map<_, _>>();
+                                json!({
+                                    "id": id,
+                                    "result": {"answers": answers}
                                 })
-                                .collect::<serde_json::Map<_, _>>();
-                            json!({
-                                "id": parse_rpc_id(&request_id),
-                                "result": {"answers": answers}
-                            })
+                            }
                         }
                         CommandMessage::RespondSubagent { request_id, result } => json!({
                             "id": parse_rpc_id(&request_id),
@@ -657,11 +798,82 @@ impl CodexDriver {
                             continue;
                         }
                         CommandMessage::Options(options) => {
+                            let plan_changed = plan_mode != options.plan_mode;
+                            let settings_changed = model != options.model
+                                || reasoning_effort != options.reasoning_effort
+                                || service_tier != options.service_tier
+                                || plan_changed;
+                            if plan_changed {
+                                collaboration_mode_dirty = true;
+                            }
                             model = options.model;
                             reasoning_effort = options.reasoning_effort;
                             service_tier = options.service_tier;
                             plan_mode = options.plan_mode;
-                            continue;
+                            if !settings_changed {
+                                continue;
+                            }
+                            let Some(active_thread_id) = writer_thread_id.lock().clone() else {
+                                continue;
+                            };
+                            next_request_id += 1;
+                            let thread_req_id = next_request_id;
+                            let mut thread_params = json!({
+                                "threadId": active_thread_id,
+                                "model": model,
+                                "effort": reasoning_effort,
+                                "serviceTier": service_tier,
+                            });
+                            if plan_changed {
+                                let mode_model = model
+                                    .clone()
+                                    .or_else(|| writer_background_rpcs.lock().thread_model.clone());
+                                if let Some(mode_model) = mode_model {
+                                    thread_params["collaborationMode"] = collaboration_mode_params(
+                                        plan_mode,
+                                        &mode_model,
+                                        reasoning_effort.as_deref(),
+                                    );
+                                }
+                            }
+                            writer_background_rpcs
+                                .lock()
+                                .quiet_rpcs
+                                .insert(thread_req_id);
+                            let thread_msg = json!({
+                                "method": "thread/settings/update",
+                                "id": thread_req_id,
+                                "params": thread_params,
+                            });
+                            if let Err(error) = write_json_line(&mut stdin, &thread_msg) {
+                                let _ = writer_events.send(DriverEvent::Error(tr!(
+                                    "errors.provider_transport_write",
+                                    provider = "Codex",
+                                    error = error
+                                )));
+                                break;
+                            }
+                            if let Some(active_turn_id) = writer_turn_id.lock().clone() {
+                                next_request_id += 1;
+                                let turn_req_id = next_request_id;
+                                writer_background_rpcs
+                                    .lock()
+                                    .quiet_rpcs
+                                    .insert(turn_req_id);
+                                json!({
+                                    "method": "turn/settings/update",
+                                    "id": turn_req_id,
+                                    "params": {
+                                        "threadId": active_thread_id,
+                                        "turnId": active_turn_id,
+                                        "model": model,
+                                        "effort": reasoning_effort,
+                                        "serviceTier": service_tier,
+                                    }
+                                })
+                            } else {
+                                continue;
+                            }
                         }
                         CommandMessage::Goal(operation) => {
                             let quiet = matches!(operation, GoalOperation::Refresh);
@@ -697,7 +909,7 @@ impl CodexDriver {
                                     json!({
                                         "method": "thread/goal/clear",
                                         "id": request_id,
-                                        "params": {"threadId": thread_id}
+                                        "params": {"threadId": thread_id, "origin": "user"}
                                     }),
                                 ),
                                 GoalOperation::Set {
@@ -709,7 +921,7 @@ impl CodexDriver {
                                     json!({
                                         "method": "thread/goal/clear",
                                         "id": request_id,
-                                        "params": {"threadId": thread_id}
+                                        "params": {"threadId": thread_id, "origin": "user"}
                                     }),
                                 ),
                                 GoalOperation::Set {
@@ -736,7 +948,14 @@ impl CodexDriver {
                                 let _ = writer_events.send(DriverEvent::RakuToolsUpdated(Box::new(tools.clone())));
                             }
                             let usage = writer_token_usage.lock().clone();
-                            let breakdown = Box::new(super::context_inspection::codex_breakdown(usage.as_ref()));
+                            let instruction_sources = writer_background_rpcs
+                                .lock()
+                                .instruction_sources
+                                .clone();
+                            let breakdown = Box::new(super::context_inspection::codex_breakdown(
+                                usage.as_ref(),
+                                &instruction_sources,
+                            ));
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
                                 let _ = writer_events.send(DriverEvent::ContextBreakdownUpdated(breakdown));
                                 continue;
@@ -810,6 +1029,136 @@ impl CodexDriver {
                                 }
                             })
                         }
+                        CommandMessage::FetchTurnsPage { cursor } => {
+                            let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
+                                continue;
+                            };
+                            let Some(req_id) = ({
+                                let mut bg = writer_background_rpcs.lock();
+                                if bg.turns_pages_fetched >= 50 {
+                                    None
+                                } else {
+                                    bg.turns_pages_fetched += 1;
+                                    next_request_id += 1;
+                                    bg.turns_list_rpcs.insert(next_request_id);
+                                    Some(next_request_id)
+                                }
+                            }) else {
+                                continue;
+                            };
+                            json!({
+                                "method": "thread/turns/list",
+                                "id": req_id,
+                                "params": {
+                                    "threadId": thread_id,
+                                    "cursor": cursor,
+                                    "limit": 100,
+                                    "sortDirection": "desc",
+                                    "itemsView": "summary"
+                                }
+                            })
+                        }
+                        CommandMessage::RetryLegacyResume(params) => {
+                            next_request_id += 1;
+                            {
+                                let mut bg = writer_background_rpcs.lock();
+                                bg.open_thread_rpc_id = Some(next_request_id);
+                                bg.is_resumed_thread = false;
+                            }
+                            json!({
+                                "method": "thread/resume",
+                                "id": next_request_id,
+                                "params": params
+                            })
+                        }
+                        CommandMessage::FetchInitialTurns => {
+                            let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
+                                continue;
+                            };
+                            next_request_id += 1;
+                            {
+                                let mut bg = writer_background_rpcs.lock();
+                                bg.turns_pages_fetched = 0;
+                                bg.initial_turns_list_rpcs.insert(next_request_id);
+                            }
+                            json!({
+                                "method": "thread/turns/list",
+                                "id": next_request_id,
+                                "params": {
+                                    "threadId": thread_id,
+                                    "limit": 100,
+                                    "sortDirection": "desc",
+                                    "itemsView": "summary"
+                                }
+                            })
+                        }
+                        CommandMessage::ReadThreadTurns => {
+                            let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
+                                continue;
+                            };
+                            next_request_id += 1;
+                            writer_background_rpcs
+                                .lock()
+                                .read_thread_turns_rpcs
+                                .insert(next_request_id);
+                            json!({
+                                "method": "thread/read",
+                                "id": next_request_id,
+                                "params": {
+                                    "threadId": thread_id,
+                                    "includeTurns": true
+                                }
+                            })
+                        }
+                        CommandMessage::RetryWithoutAudio(request) => match request {
+                            PendingAudioRequest::TurnStart(params) => {
+                                next_request_id += 1;
+                                json!({
+                                    "method": "turn/start",
+                                    "id": next_request_id,
+                                    "params": params
+                                })
+                            }
+                            PendingAudioRequest::TurnSteer { params, text } => {
+                                next_request_id += 1;
+                                let request_id = next_request_id;
+                                writer_pending_steers
+                                    .lock()
+                                    .insert(request_id, text);
+                                let message = json!({
+                                    "method": "turn/steer",
+                                    "id": request_id,
+                                    "params": params
+                                });
+                                if let Err(error) = write_json_line(&mut stdin, &message)
+                                    && let Some(text) =
+                                        writer_pending_steers.lock().remove(&request_id)
+                                {
+                                    let _ = writer_events.send(DriverEvent::SteerRejected {
+                                        message: text,
+                                        reason: tr!(
+                                            "errors.provider_transport_write",
+                                            provider = "Codex",
+                                            error = error
+                                        ),
+                                    });
+                                }
+                                continue;
+                            }
+                        },
+                        CommandMessage::RefreshSkills => {
+                            next_request_id += 1;
+                            writer_background_rpcs
+                                .lock()
+                                .skills_list_rpcs
+                                .insert(next_request_id);
+                            json!({
+                                "method": "skills/list",
+                                "id": next_request_id,
+                                "params": {"cwds": [cwd_string]}
+                            })
+                        }
+                        CommandMessage::Raw(raw) => raw,
                         CommandMessage::GeneratedTitle(title) => {
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
                                 continue;
@@ -865,6 +1214,15 @@ impl CodexDriver {
                                 Ok(value) => {
                                     if value.get("method").and_then(Value::as_str)
                                         == Some("thread/tokenUsage/updated")
+                                        && value
+                                            .pointer("/params/threadId")
+                                            .and_then(Value::as_str)
+                                            .is_none_or(|msg_tid| {
+                                                reader_thread_id
+                                                    .lock()
+                                                    .as_deref()
+                                                    .is_none_or(|active| msg_tid == active)
+                                            })
                                         && let Some(usage) = value.pointer("/params/tokenUsage")
                                     {
                                         *reader_token_usage.lock() = Some(usage.clone());
@@ -1006,6 +1364,64 @@ fn codex_sandbox_policy(sandbox: &str) -> Value {
     }
 }
 
+fn codex_turn_input(text: &str, cwd: &Path, include_audio: bool) -> Vec<Value> {
+    let mut input = vec![json!({"type": "text", "text": text})];
+    for (kind, path) in super::prompt_images::media_paths(text, cwd, include_audio) {
+        let path = path.to_string_lossy();
+        match kind {
+            super::prompt_images::PromptMediaKind::Image => {
+                input.push(json!({"type": "localImage", "path": path}));
+            }
+            super::prompt_images::PromptMediaKind::Audio => {
+                input.push(json!({"type": "localAudio", "path": path}));
+            }
+            super::prompt_images::PromptMediaKind::Pdf
+            | super::prompt_images::PromptMediaKind::Video => {}
+        }
+    }
+    input
+}
+
+fn strip_local_audio(params: &Value) -> Option<Value> {
+    let input = params.get("input")?.as_array()?;
+    let mut removed = false;
+    let filtered = input
+        .iter()
+        .filter(|item| {
+            let is_audio = item.get("type").and_then(Value::as_str) == Some("localAudio");
+            if is_audio {
+                removed = true;
+            }
+            !is_audio
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if !removed {
+        return None;
+    }
+    let mut stripped = params.clone();
+    stripped["input"] = Value::Array(filtered);
+    Some(stripped)
+}
+
+fn is_codex_audio_input_error(value: &Value) -> (bool, bool) {
+    let code = value.pointer("/error/code").and_then(Value::as_i64);
+    let message = value
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let schema_missing_audio = code == Some(-32602)
+        && (message.contains("localaudio") || message.contains("unknown variant"));
+    let should_retry = schema_missing_audio
+        || code == Some(-32602)
+        || message.contains("localaudio")
+        || message.contains("unknown variant")
+        || message.contains("audio")
+        || message.contains("unsupported");
+    (should_retry, schema_missing_audio)
+}
+
 fn turn_start_params(
     thread_id: &str,
     text: String,
@@ -1048,7 +1464,7 @@ fn goal_set_params(
     objective: Option<String>,
     status: Option<ThreadGoalStatus>,
 ) -> Value {
-    let mut params = json!({"threadId": thread_id});
+    let mut params = json!({"threadId": thread_id, "origin": "user"});
     if let Some(objective) = objective {
         params["objective"] = json!(objective);
     }
@@ -1252,7 +1668,7 @@ const CODEX_TITLE_INSTRUCTIONS: &str = concat!(
     "Return only a plain title of at most six words, or a similarly short phrase in languages without spaces. ",
     "Do not use tools, quotes, markdown, labels, emoji, or ending punctuation."
 );
-const CODEX_TITLE_MODEL: &str = "gpt-5.6-luna";
+const CODEX_TITLE_MODEL: &str = "gpt-6-luna";
 const CODEX_TITLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn is_codex_turn_started(value: &Value, thread_id: Option<&str>) -> bool {
@@ -1270,6 +1686,8 @@ fn codex_title_thread_params(cwd: &Path) -> Value {
         "approvalsReviewer": "user",
         "sandbox": "read-only",
         "model": CODEX_TITLE_MODEL,
+        "allowProviderModelFallback": true,
+        "environments": [],
         "serviceName": "raku-title",
         "baseInstructions": CODEX_TITLE_INSTRUCTIONS,
         "developerInstructions": CODEX_TITLE_INSTRUCTIONS,
@@ -1301,25 +1719,71 @@ fn codex_title_turn_params(thread_id: &str, user_message: &str) -> Value {
 /// Codex Desktop's client-owned behavior with an isolated ephemeral turn, then
 /// hand the result back to the main writer for `thread/name/set`.
 fn generate_codex_title(binary: &Path, cwd: &Path, prompt: &str) -> anyhow::Result<String> {
+    let features = crate::codex_cli::app_server_features(binary);
+    if features.disable_feature {
+        let (result, thread_opened) = generate_codex_title_once(binary, cwd, prompt, features);
+        if result.is_ok() || thread_opened {
+            return result;
+        }
+        return generate_codex_title_once(
+            binary,
+            cwd,
+            prompt,
+            crate::codex_cli::CodexAppServerFeatures::default(),
+        )
+        .0;
+    }
+    generate_codex_title_once(binary, cwd, prompt, features).0
+}
+
+fn generate_codex_title_once(
+    binary: &Path,
+    cwd: &Path,
+    prompt: &str,
+    features: crate::codex_cli::CodexAppServerFeatures,
+) -> (anyhow::Result<String>, bool) {
+    let mut thread_opened = false;
     let mut command = crate::command_env::command(binary);
-    let command = command
-        .args(["app-server", "--stdio"])
+    command.args(["app-server", "--stdio"]);
+    crate::codex_cli::isolate_app_server(&mut command, features);
+    command
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child =
-        crate::command_env::spawn(command).context("failed to start Codex title generation")?;
-    let mut stdin = child
+    let mut child = match crate::command_env::spawn(&mut command)
+        .context("failed to start Codex title generation")
+    {
+        Ok(child) => child,
+        Err(error) => return (Err(error), false),
+    };
+    let mut stdin = match child
         .stdin
         .take()
-        .ok_or_else(|| anyhow!("Codex title generation stdin is unavailable"))?;
-    let stdout = child
+        .ok_or_else(|| anyhow!("Codex title generation stdin is unavailable"))
+    {
+        Ok(stdin) => stdin,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (Err(error), false);
+        }
+    };
+    let stdout = match child
         .stdout
         .take()
-        .ok_or_else(|| anyhow!("Codex title generation stdout is unavailable"))?;
+        .ok_or_else(|| anyhow!("Codex title generation stdout is unavailable"))
+    {
+        Ok(stdout) => stdout,
+        Err(error) => {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return (Err(error), false);
+        }
+    };
     let (messages, message_rx) = unbounded::<Value>();
-    let reader = thread::Builder::new()
+    let reader = match thread::Builder::new()
         .name("raku-codex-title-reader".into())
         .spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -1327,7 +1791,15 @@ fn generate_codex_title(binary: &Path, cwd: &Path, prompt: &str) -> anyhow::Resu
                     let _ = messages.send(value);
                 }
             }
-        })?;
+        }) {
+        Ok(reader) => reader,
+        Err(error) => {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return (Err(error.into()), false);
+        }
+    };
 
     let result = (|| -> anyhow::Result<String> {
         write_json_line(
@@ -1377,6 +1849,7 @@ fn generate_codex_title(binary: &Path, cwd: &Path, prompt: &str) -> anyhow::Resu
                     .ok_or_else(|| anyhow!("Codex returned no title thread ID"))?
                     .to_owned();
                 title_thread_id = Some(thread_id.clone());
+                thread_opened = true;
                 write_json_line(
                     &mut stdin,
                     &json!({
@@ -1426,7 +1899,7 @@ fn generate_codex_title(binary: &Path, cwd: &Path, prompt: &str) -> anyhow::Resu
     let _ = child.kill();
     let _ = child.wait();
     let _ = reader.join();
-    result
+    (result, thread_opened)
 }
 
 fn normalize_codex_title(raw: &str) -> Option<String> {
@@ -1620,6 +2093,9 @@ struct CodexStreamState {
     /// appending to one assistant message until the stream changes phase,
     /// so the second needs its own paragraph break.
     open_text_message: Option<String>,
+    /// Snapshot of currently running items keyed by item ID so delta/progress
+    /// notifications preserve the item's title, tool metadata, and arguments.
+    active_items: HashMap<String, Value>,
 }
 
 impl CodexStreamState {
@@ -1632,6 +2108,7 @@ impl CodexStreamState {
         self.streamed_messages.clear();
         self.untracked_message_delta = false;
         self.open_text_message = None;
+        self.active_items.clear();
     }
 
     /// Text for agent message `id` is about to reach the transcript. When it
@@ -2076,12 +2553,107 @@ fn handle_codex_message(
                     )));
                 }
             }
+            PendingBackgroundRpc::TurnsPage => {
+                if value.pointer("/error").is_some_and(|e| !e.is_null()) {
+                    return;
+                }
+                if let Some(turns) = value.pointer("/result/data").and_then(Value::as_array) {
+                    ingest_codex_turns_page(turns, turn_ids, background_rpcs);
+                }
+                if let Some(cursor) = value
+                    .pointer("/result/nextCursor")
+                    .and_then(Value::as_str)
+                    .filter(|cursor| !cursor.is_empty())
+                {
+                    let _ = commands.send(CommandMessage::FetchTurnsPage {
+                        cursor: cursor.to_owned(),
+                    });
+                }
+            }
+            PendingBackgroundRpc::InitialTurnsList => {
+                if value.pointer("/error").is_some_and(|e| !e.is_null()) {
+                    let _ = commands.send(CommandMessage::ReadThreadTurns);
+                    return;
+                }
+                if let Some(turns) = value.pointer("/result/data").and_then(Value::as_array) {
+                    ingest_codex_turns_page(turns, turn_ids, background_rpcs);
+                }
+                if let Some(cursor) = value
+                    .pointer("/result/nextCursor")
+                    .and_then(Value::as_str)
+                    .filter(|cursor| !cursor.is_empty())
+                {
+                    let _ = commands.send(CommandMessage::FetchTurnsPage {
+                        cursor: cursor.to_owned(),
+                    });
+                }
+            }
+            PendingBackgroundRpc::ReadThreadTurns => {
+                if value.pointer("/error").is_some_and(|e| !e.is_null()) {
+                    return;
+                }
+                if let Some(turns) = value
+                    .pointer("/result/thread/turns")
+                    .and_then(Value::as_array)
+                {
+                    ingest_codex_chronological_turns(turns, turn_ids, background_rpcs);
+                }
+            }
+            PendingBackgroundRpc::SkillsList => {
+                if value.pointer("/error").is_some_and(|e| !e.is_null()) {
+                    return;
+                }
+                if value.pointer("/result/data").is_some() {
+                    let cwd = background_rpcs.lock().cwd.clone();
+                    let commands_list =
+                        crate::slash_command_catalog::codex_reported_skills(&value, &cwd);
+                    let _ = events.send(DriverEvent::AvailableCommands(commands_list));
+                }
+            }
+            PendingBackgroundRpc::Quiet => {}
         }
         return;
     }
+    let open_id = background_rpcs.lock().open_thread_rpc_id.unwrap_or(1);
+    let pending_audio = if is_response
+        && let Some(id) = value.get("id").and_then(Value::as_u64)
+        && id != open_id
+    {
+        background_rpcs
+            .lock()
+            .pending_audio_turns
+            .remove(&id)
+            .map(|req| (id, req))
+    } else {
+        None
+    };
+    if let Some((id, pending_audio)) = pending_audio {
+        if value.pointer("/error").is_some_and(|e| !e.is_null()) {
+            let (should_retry, disable_permanently) = is_codex_audio_input_error(&value);
+            if should_retry {
+                if disable_permanently {
+                    background_rpcs.lock().audio_unsupported = true;
+                }
+                if matches!(pending_audio, PendingAudioRequest::TurnSteer { .. }) {
+                    pending_steers.lock().remove(&id);
+                }
+                let _ = commands.send(CommandMessage::RetryWithoutAudio(pending_audio));
+                return;
+            }
+        }
+        match pending_audio {
+            PendingAudioRequest::TurnStart(_) => {
+                if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
+                    let _ = events.send(DriverEvent::Error(error.to_owned()));
+                }
+                return;
+            }
+            PendingAudioRequest::TurnSteer { .. } => {}
+        }
+    }
     if is_response
         && let Some(id) = value.get("id").and_then(Value::as_u64)
-        && id != 1
+        && id != open_id
         && let Some(message) = pending_steers.lock().remove(&id)
     {
         if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
@@ -2097,7 +2669,7 @@ fn handle_codex_message(
 
     if is_response
         && let Some(id) = value.get("id").and_then(Value::as_u64)
-        && id != 1
+        && id != open_id
         && let Some((turns, response)) = pending_rollbacks.lock().remove(&id)
     {
         let result = value
@@ -2117,28 +2689,79 @@ fn handle_codex_message(
         return;
     }
 
-    if is_response && value.get("id").and_then(Value::as_u64) == Some(1) {
+    if is_response && value.get("id").and_then(Value::as_u64) == Some(open_id) {
         if let Some(id) = value.pointer("/result/thread/id").and_then(Value::as_str) {
-            background_rpcs.lock().compaction_turn_ids = value
-                .pointer("/result/thread/turns")
+            let has_initial_page = value
+                .pointer("/result/initialTurnsPage/data")
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|turn| crate::codex_session::is_compaction_turn(turn))
-                .filter_map(|turn| turn.get("id").and_then(Value::as_str).map(str::to_owned))
-                .collect();
-            *turn_ids.lock() = value
-                .pointer("/result/thread/turns")
+                .is_some();
+            if let Some(page_turns) = value
+                .pointer("/result/initialTurnsPage/data")
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|turn| turn.get("id").and_then(Value::as_str).map(str::to_owned))
-                .collect();
-            background_rpcs.lock().thread_model = value
-                .pointer("/result/model")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            {
+                let mut chrono_turns = page_turns.iter().collect::<Vec<_>>();
+                chrono_turns.reverse();
+                background_rpcs.lock().compaction_turn_ids = chrono_turns
+                    .iter()
+                    .copied()
+                    .filter(|turn| crate::codex_session::is_compaction_turn(turn))
+                    .filter_map(|turn| turn.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect();
+                *turn_ids.lock() = chrono_turns
+                    .iter()
+                    .filter_map(|turn| turn.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect();
+                if let Some(cursor) = value
+                    .pointer("/result/initialTurnsPage/nextCursor")
+                    .and_then(Value::as_str)
+                    .filter(|cursor| !cursor.is_empty())
+                {
+                    background_rpcs.lock().turns_pages_fetched = 0;
+                    let _ = commands.send(CommandMessage::FetchTurnsPage {
+                        cursor: cursor.to_owned(),
+                    });
+                }
+            } else {
+                background_rpcs.lock().compaction_turn_ids = value
+                    .pointer("/result/thread/turns")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|turn| crate::codex_session::is_compaction_turn(turn))
+                    .filter_map(|turn| turn.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect();
+                *turn_ids.lock() = value
+                    .pointer("/result/thread/turns")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|turn| turn.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect();
+            }
+            let is_resumed_thread = {
+                let mut bg = background_rpcs.lock();
+                bg.legacy_resume_params = None;
+                bg.thread_model = value
+                    .pointer("/result/model")
+                    .or_else(|| value.pointer("/result/collaborationMode/settings/model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                bg.instruction_sources = value
+                    .pointer("/result/instructionSources")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                bg.is_resumed_thread
+            };
+            let should_fetch_initial_turns =
+                !has_initial_page && is_resumed_thread && turn_ids.lock().is_empty();
             *thread_id.lock() = Some(id.to_owned());
+            if should_fetch_initial_turns {
+                let _ = commands.send(CommandMessage::FetchInitialTurns);
+            }
             if let Some(title) = value
                 .pointer("/result/thread/name")
                 .and_then(Value::as_str)
@@ -2155,7 +2778,12 @@ fn handle_codex_message(
             // once so the client shows it without waiting for a notification.
             let _ = commands.send(CommandMessage::Goal(GoalOperation::Refresh));
         } else if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
-            let _ = events.send(DriverEvent::Error(error.to_owned()));
+            let fallback = background_rpcs.lock().legacy_resume_params.take();
+            if let Some(fallback_params) = fallback {
+                let _ = commands.send(CommandMessage::RetryLegacyResume(fallback_params));
+            } else {
+                let _ = events.send(DriverEvent::Error(error.to_owned()));
+            }
         }
         return;
     }
@@ -2167,6 +2795,19 @@ fn handle_codex_message(
         return;
     };
     let params = value.get("params").cloned().unwrap_or(Value::Null);
+
+    if let Some(msg_thread_id) = params.get("threadId").and_then(Value::as_str)
+        && let Some(active_thread_id) = thread_id.lock().as_deref()
+        && msg_thread_id != active_thread_id
+    {
+        if let Some(raw_id) = value.get("id").filter(|id| !id.is_null()) {
+            let _ = commands.send(CommandMessage::Raw(foreign_thread_request_rejection(
+                method,
+                raw_id.clone(),
+            )));
+        }
+        return;
+    }
 
     if method.starts_with("item/")
         && let Some(item) = stream_state.retry.settle(false)
@@ -2281,6 +2922,55 @@ fn handle_codex_message(
                 ));
             }
         }
+        "item/fileChange/patchUpdated" => {
+            if stream_state.maintenance_turn {
+                return;
+            }
+            if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
+                let mut item = stream_state
+                    .active_items
+                    .get(item_id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "fileChange", "id": item_id}));
+                item["changes"] = params.get("changes").cloned().unwrap_or(Value::Null);
+                stream_state.active_items.insert(item_id.to_owned(), item.clone());
+                emit_codex_item_activity(&item, false, events);
+            }
+        }
+        "item/mcpToolCall/progress" => {
+            if stream_state.maintenance_turn {
+                return;
+            }
+            if let (Some(item_id), Some(message)) = (
+                params.get("itemId").and_then(Value::as_str),
+                params.get("message").and_then(Value::as_str).filter(|m| !m.trim().is_empty()),
+            ) {
+                let activity = if let Some(started) = stream_state.active_items.get(item_id) {
+                    ActivityItem::new(
+                        Some(item_id.to_owned()),
+                        ActivityKind::Tool,
+                        codex_item_title(started),
+                        Some(message.to_owned()),
+                        false,
+                    )
+                    .with_tool_name(started.get("tool").and_then(Value::as_str))
+                    .with_mcp_server(started.get("server").and_then(Value::as_str))
+                    .with_arguments(codex_item_arguments(started))
+                    .with_activity_source(Some(started))
+                    .with_output(Some(message.to_owned()))
+                } else {
+                    ActivityItem::new(
+                        Some(item_id.to_owned()),
+                        ActivityKind::Tool,
+                        tr!("activity.mcp_tool_progress"),
+                        Some(message.to_owned()),
+                        false,
+                    )
+                    .with_output(Some(message.to_owned()))
+                };
+                let _ = events.send(DriverEvent::RichActivity(activity));
+            }
+        }
         "item/started" | "item/completed" => {
             if let Some(item) = params.get("item") {
                 if item.get("type").and_then(Value::as_str) == Some("plan") {
@@ -2349,6 +3039,15 @@ fn handle_codex_message(
                 }
                 stream_state.capture_citations(item);
                 let complete = method == "item/completed";
+                if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+                    if complete {
+                        stream_state.active_items.remove(item_id);
+                    } else {
+                        stream_state
+                            .active_items
+                            .insert(item_id.to_owned(), item.clone());
+                    }
+                }
                 if complete && item.get("type").and_then(Value::as_str) == Some("agentMessage") {
                     if let Some(text) = stream_state.unstreamed_message_text(item) {
                         if let Some(id) = item.get("id").and_then(Value::as_str) {
@@ -2404,28 +3103,7 @@ fn handle_codex_message(
                         work,
                     )));
                 }
-                let kind = codex_activity_kind(item);
-                if let Some(kind) = kind {
-                    let title = codex_item_title(item);
-                    let output = codex_item_output(item);
-                    let image_urls = codex_item_image_urls(item);
-                    let detail = codex_item_detail(item, output.as_deref());
-                    let activity = ActivityItem::new(
-                        item.get("id").and_then(Value::as_str).map(str::to_owned),
-                        kind,
-                        title,
-                        detail,
-                        complete,
-                    )
-                    .with_tool_name(item.get("tool").and_then(Value::as_str))
-                    .with_mcp_server(item.get("server").and_then(Value::as_str))
-                    .with_arguments(codex_item_arguments(item))
-                    .with_activity_source(Some(item))
-                    .with_output(output)
-                    .with_image_urls(image_urls)
-                    .with_failed(codex_item_failed(item));
-                    let _ = events.send(DriverEvent::RichActivity(activity));
-                }
+                emit_codex_item_activity(item, complete, events);
             }
         }
         "turn/completed" => {
@@ -2438,10 +3116,7 @@ fn handle_codex_message(
             if let Some(item) = stream_state.retry.settle(status == "failed") {
                 let _ = events.send(DriverEvent::RichActivity(item));
             }
-            let error = params
-                .pointer("/turn/error/message")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let error = format_codex_turn_error(params.pointer("/turn/error"));
             if stream_state
                 .compaction
                 .current
@@ -2505,6 +3180,18 @@ fn handle_codex_message(
                 let _ = events.send(DriverEvent::PlanUsageUpdated(plan));
             }
         }
+        "thread/settings/updated" => {
+            if let Some(updated_model) = params
+                .pointer("/threadSettings/model")
+                .and_then(Value::as_str)
+                .filter(|model| !model.trim().is_empty())
+            {
+                background_rpcs.lock().thread_model = Some(updated_model.to_owned());
+            }
+        }
+        "skills/changed" => {
+            let _ = commands.send(CommandMessage::RefreshSkills);
+        }
         "thread/goal/updated" => {
             if params.get("threadId").and_then(Value::as_str) == thread_id.lock().as_deref()
                 && let Some(goal) = params.get("goal").and_then(parse_thread_goal)
@@ -2563,12 +3250,166 @@ fn handle_codex_message(
                 let _ = events.send(DriverEvent::RichActivity(item));
             }
         }
+        "guardianWarning" => {
+            if let Some(message) = params
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+            {
+                let _ = events.send(DriverEvent::ExtensionNotice {
+                    level: NoticeLevel::Warning,
+                    message: message.to_owned(),
+                });
+            }
+        }
+        "configWarning" => {
+            if let Some(message) = format_codex_summary_notice(&params, true) {
+                let _ = events.send(DriverEvent::ExtensionNotice {
+                    level: NoticeLevel::Warning,
+                    message,
+                });
+            }
+        }
+        "deprecationNotice" => {
+            if let Some(message) = format_codex_summary_notice(&params, false) {
+                let _ = events.send(DriverEvent::ExtensionNotice {
+                    level: NoticeLevel::Info,
+                    message,
+                });
+            }
+        }
+        "hook/completed" => {
+            if let Some(message) = format_hook_failure_notice(&params) {
+                let _ = events.send(DriverEvent::ExtensionNotice {
+                    level: NoticeLevel::Warning,
+                    message,
+                });
+            }
+        }
+        "item/autoApprovalReview/completed" => {
+            if let Some(message) = format_auto_approval_review_notice(&params) {
+                let _ = events.send(DriverEvent::ExtensionNotice {
+                    level: NoticeLevel::Warning,
+                    message,
+                });
+            }
+        }
+        "autoApprovalReview/strictReviewRequired" => {
+            let _ = events.send(DriverEvent::ExtensionNotice {
+                level: NoticeLevel::Info,
+                message: tr!("notice.codex_strict_review_required"),
+            });
+        }
+        "modelProvider/authRecoveryStarted" | "modelProvider/authRecoveryCompleted" => {
+            let provider = params
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|provider| !provider.is_empty())
+                .unwrap_or("Codex");
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if method == "modelProvider/authRecoveryStarted" {
+                        tr!("notice.codex_auth_recovery_started", provider = provider)
+                    } else {
+                        tr!("notice.codex_auth_recovery_completed", provider = provider)
+                    }
+                });
+            let _ = events.send(DriverEvent::ExtensionNotice {
+                level: NoticeLevel::Info,
+                message,
+            });
+        }
+        "model/safetyBuffering/updated" => {
+            if params.get("showBufferingUi").and_then(Value::as_bool) == Some(true) {
+                let model = params
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex");
+                let faster = params
+                    .get("fasterModel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|faster| !faster.is_empty());
+                let message = match faster {
+                    Some(faster) => tr!(
+                        "notice.codex_safety_buffering_with_faster",
+                        model = model,
+                        faster = faster
+                    ),
+                    None => tr!("notice.codex_safety_buffering", model = model),
+                };
+                let _ = events.send(DriverEvent::ExtensionNotice {
+                    level: NoticeLevel::Info,
+                    message,
+                });
+            }
+        }
         "mcpServer/startupStatus/updated"
             if params.get("status").and_then(Value::as_str) == Some("failed") =>
         {
-            if let Some(message) = params.get("error").and_then(Value::as_str) {
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("MCP");
-                let _ = events.send(DriverEvent::Error(format!("{name}: {message}")));
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("MCP");
+            let error_text = params
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            if params.get("failureReason").and_then(Value::as_str) == Some("reauthenticationRequired")
+            {
+                let mut message = tr!("notice.codex_mcp_reauth_required", name = name);
+                if let Some(error_text) = error_text {
+                    message.push_str(": ");
+                    message.push_str(error_text);
+                }
+                let _ = events.send(DriverEvent::ExtensionNotice {
+                    level: NoticeLevel::Warning,
+                    message,
+                });
+            } else if let Some(error_text) = error_text {
+                let _ = events.send(DriverEvent::Error(format!("{name}: {error_text}")));
+            }
+        }
+        "serverRequest/resolved" => {
+            if let Some(request_id) = params.get("requestId").map(rpc_id_string) {
+                {
+                    let mut bg = background_rpcs.lock();
+                    bg.pending_approvals.remove(&request_id);
+                    bg.pending_elicitations.remove(&request_id);
+                }
+                let _ = events.send(DriverEvent::RequestResolved { request_id });
+            }
+        }
+        "mcpServer/elicitation/request" if value.get("id").is_some() => {
+            let request_id = rpc_id_string(value.get("id").unwrap());
+            if let Some((questions, pending)) = super::mcp_elicitation::build_pending(&params) {
+                background_rpcs
+                    .lock()
+                    .pending_elicitations
+                    .insert(request_id.clone(), pending);
+                let _ = events.send(DriverEvent::UserInputRequested {
+                    request_id,
+                    questions,
+                    delivery: UserInputDelivery::CancellableRequest,
+                });
+            } else {
+                let _ = commands.send(CommandMessage::Raw(json!({
+                    "id": parse_rpc_id(&request_id),
+                    "result": {
+                        "action": "cancel",
+                        "content": Value::Null,
+                        "_meta": Value::Null
+                    }
+                })));
+                let _ = events.send(DriverEvent::ExtensionNotice {
+                    level: NoticeLevel::Warning,
+                    message: tr!("errors.codex_mcp_form_unsupported"),
+                });
             }
         }
         "item/tool/call"
@@ -2588,10 +3429,31 @@ fn handle_codex_message(
             ));
         }
         "item/tool/requestUserInput" if value.get("id").is_some() => {
+            let request_id = rpc_id_string(value.get("id").unwrap());
             let questions = codex_user_input_questions(&params);
-            if !questions.is_empty() {
+            let is_blocking = params
+                .get("isBlocking")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let has_secret = questions.iter().any(|question| question.secret);
+            if questions.is_empty() {
+                let _ = commands.send(CommandMessage::Raw(json!({
+                    "id": parse_rpc_id(&request_id),
+                    "result": {"answers": {}}
+                })));
+            } else if !is_blocking && !has_secret {
+                let _ = commands.send(CommandMessage::Raw(json!({
+                    "id": parse_rpc_id(&request_id),
+                    "result": {"answers": {}}
+                })));
                 let _ = events.send(DriverEvent::UserInputRequested {
-                    request_id: rpc_id_string(value.get("id").unwrap()),
+                    request_id,
+                    questions,
+                    delivery: UserInputDelivery::Message,
+                });
+            } else {
+                let _ = events.send(DriverEvent::UserInputRequested {
+                    request_id,
                     questions,
                     delivery: UserInputDelivery::Request,
                 });
@@ -2599,29 +3461,7 @@ fn handle_codex_message(
         }
         method if value.get("id").is_some() && method.contains("requestApproval") => {
             let request_id = rpc_id_string(value.get("id").unwrap());
-            let (title, detail) = approval_copy(method, &params);
-            let _ = events.send(DriverEvent::Permission {
-                request_id,
-                title,
-                detail,
-                options: vec![
-                    PermissionOption {
-                        id: "accept".into(),
-                        label: tr!("permission.allow_once"),
-                        allow: true,
-                    },
-                    PermissionOption {
-                        id: "acceptForSession".into(),
-                        label: tr!("permission.allow_for_session"),
-                        allow: true,
-                    },
-                    PermissionOption {
-                        id: "decline".into(),
-                        label: tr!("common.deny"),
-                        allow: false,
-                    },
-                ],
-            });
+            handle_codex_approval(method, &request_id, &params, background_rpcs, events);
         }
         _ => {}
     }
@@ -2651,7 +3491,7 @@ fn codex_user_input_questions(params: &Value) -> Vec<UserInputQuestion> {
                 .filter(|header| !header.trim().is_empty())
                 .unwrap_or("Question")
                 .to_owned();
-            let options = question
+            let options: Vec<UserInputOption> = question
                 .get("options")
                 .and_then(Value::as_array)
                 .into_iter()
@@ -2673,17 +3513,25 @@ fn codex_user_input_questions(params: &Value) -> Vec<UserInputQuestion> {
                 id,
                 header,
                 question: text.to_owned(),
+                fixed_options: !options.is_empty()
+                    && !question
+                        .get("isOther")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
                 options,
                 // Codex's current request schema is single-select. Keeping
                 // this explicit lets the shared UI support providers that do
                 // ask for multiple choices without changing the wire shape.
                 multi_select: false,
-                fixed_options: false,
                 placeholder: None,
                 prefill: None,
                 prefilled_selections: Vec::new(),
                 external_url: None,
                 optional: false,
+                secret: question
+                    .get("isSecret")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             })
         })
         .collect()
@@ -2707,7 +3555,7 @@ fn codex_async_user_input(item: &Value) -> Option<DriverEvent> {
             if text.is_empty() {
                 return None;
             }
-            let options = question
+            let options: Vec<UserInputOption> = question
                 .get("options")
                 .and_then(Value::as_array)
                 .into_iter()
@@ -2732,6 +3580,7 @@ fn codex_async_user_input(item: &Value) -> Option<DriverEvent> {
                 prefilled_selections: Vec::new(),
                 external_url: None,
                 optional: false,
+                secret: false,
             })
         })
         .collect();
@@ -2746,35 +3595,517 @@ fn codex_async_user_input(item: &Value) -> Option<DriverEvent> {
 }
 
 /// Map an `account/rateLimits/updated` snapshot into the panel's plan rows.
-/// The primary window is the short lane (300 min on ChatGPT plans), the
-/// secondary the weekly one; both carry a percent and a unix reset time.
 fn codex_plan_usage(snapshot: Option<&Value>) -> Option<crate::usage::PlanUsage> {
-    let snapshot = snapshot?;
-    let mut windows = Vec::new();
-    for key in ["primary", "secondary"] {
-        let Some(window) = snapshot.get(key).filter(|window| !window.is_null()) else {
+    crate::usage::codex_rate_limit_snapshot_usage(snapshot)
+}
+
+fn ingest_codex_turns<'a>(
+    turns: impl Iterator<Item = &'a Value>,
+    turn_ids: &Mutex<Vec<String>>,
+    background_rpcs: &Mutex<BackgroundRpcState>,
+) {
+    let mut page_turn_ids = Vec::new();
+    let mut compaction_ids = Vec::new();
+    for turn in turns {
+        let Some(id) = turn.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let Some(percent) = window.get("usedPercent").and_then(Value::as_f64) else {
-            continue;
-        };
-        windows.push(crate::usage::PlanWindow {
-            label: crate::usage::window_label_from_minutes(
-                window.get("windowDurationMins").and_then(Value::as_i64),
-            ),
-            percent: percent.clamp(0.0, 100.0),
-            resets_at: window.get("resetsAt").and_then(Value::as_i64),
-        });
+        if crate::codex_session::is_compaction_turn(turn) {
+            compaction_ids.push(id.to_owned());
+        }
+        page_turn_ids.push(id.to_owned());
     }
-    if windows.is_empty() {
+    if !compaction_ids.is_empty() {
+        background_rpcs
+            .lock()
+            .compaction_turn_ids
+            .extend(compaction_ids);
+    }
+    if !page_turn_ids.is_empty() {
+        let mut current = turn_ids.lock();
+        let existing = current.iter().cloned().collect::<HashSet<_>>();
+        let older = page_turn_ids
+            .into_iter()
+            .filter(|id| !existing.contains(id))
+            .collect::<Vec<_>>();
+        if !older.is_empty() {
+            current.splice(0..0, older);
+        }
+    }
+}
+
+fn ingest_codex_turns_page(
+    turns: &[Value],
+    turn_ids: &Mutex<Vec<String>>,
+    background_rpcs: &Mutex<BackgroundRpcState>,
+) {
+    ingest_codex_turns(turns.iter().rev(), turn_ids, background_rpcs);
+}
+
+fn ingest_codex_chronological_turns(
+    turns: &[Value],
+    turn_ids: &Mutex<Vec<String>>,
+    background_rpcs: &Mutex<BackgroundRpcState>,
+) {
+    ingest_codex_turns(turns.iter(), turn_ids, background_rpcs);
+}
+
+fn emit_codex_item_activity(item: &Value, complete: bool, events: &impl DriverEventSink) {
+    let Some(kind) = codex_activity_kind(item) else {
+        return;
+    };
+    let title = codex_item_title(item);
+    let output = codex_item_output(item);
+    let image_urls = codex_item_image_urls(item);
+    let detail = codex_item_detail(item, output.as_deref());
+    let tool_name = match item.get("type").and_then(Value::as_str) {
+        Some("subAgentActivity") => Some("sub_agent_activity"),
+        _ => item.get("tool").and_then(Value::as_str),
+    };
+    let activity = ActivityItem::new(
+        item.get("id").and_then(Value::as_str).map(str::to_owned),
+        kind,
+        title,
+        detail,
+        complete,
+    )
+    .with_tool_name(tool_name)
+    .with_mcp_server(item.get("server").and_then(Value::as_str))
+    .with_arguments(codex_item_arguments(item))
+    .with_activity_source(Some(item))
+    .with_output(output)
+    .with_image_urls(image_urls)
+    .with_failed(codex_item_failed(item));
+    let _ = events.send(DriverEvent::RichActivity(activity));
+}
+
+fn foreign_thread_request_rejection(method: &str, id: Value) -> Value {
+    match method {
+        "item/permissions/requestApproval" => {
+            json!({"id": id, "result": {"permissions": {}, "scope": "turn"}})
+        }
+        method if method.contains("requestApproval") => {
+            json!({"id": id, "result": {"decision": "decline"}})
+        }
+        "item/tool/requestUserInput" => {
+            json!({"id": id, "result": {"answers": {}}})
+        }
+        "mcpServer/elicitation/request" => {
+            json!({
+                "id": id,
+                "result": {
+                    "action": "cancel",
+                    "content": Value::Null,
+                    "_meta": Value::Null
+                }
+            })
+        }
+        "item/tool/call" => {
+            json!({
+                "id": id,
+                "result": {
+                    "contentItems": [{
+                        "type": "inputText",
+                        "text": "Tool calls from subagent threads are not supported by this client."
+                    }],
+                    "success": false
+                }
+            })
+        }
+        _ => json!({
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Unsupported server request for background thread: {method}")
+            }
+        }),
+    }
+}
+
+fn format_codex_turn_error(error: Option<&Value>) -> Option<String> {
+    let error = error.filter(|value| !value.is_null())?;
+    let mut parts = Vec::new();
+    if let Some(message) = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    {
+        parts.push(message.to_owned());
+    }
+    if let Some(details) = error
+        .get("additionalDetails")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|details| !details.is_empty())
+        && parts.first().is_none_or(|msg| !msg.contains(details))
+    {
+        parts.push(details.to_owned());
+    }
+    if let Some(explanation) = error
+        .pointer("/misalignment/detailedExplanation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|explanation| !explanation.is_empty())
+        && parts.iter().all(|part| !part.contains(explanation))
+    {
+        parts.push(explanation.to_owned());
+    }
+    if let Some(info) = error.get("codexErrorInfo").filter(|info| !info.is_null())
+        && let Some(obj) = info.as_object()
+    {
+        for (variant, inner) in obj {
+            if let Some(code) = inner.get("httpStatusCode").and_then(Value::as_u64) {
+                parts.push(format!("{variant} (HTTP {code})"));
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn format_codex_summary_notice(params: &Value, include_path: bool) -> Option<String> {
+    let summary = params
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())?;
+    let mut parts = vec![summary.to_owned()];
+    if let Some(details) = params
+        .get("details")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        parts.push(details.to_owned());
+    }
+    if include_path
+        && let Some(path) = params
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    {
+        parts.push(path.to_owned());
+    }
+    Some(parts.join("\n"))
+}
+
+fn format_hook_failure_notice(params: &Value) -> Option<String> {
+    let run = params.get("run")?;
+    let status = run.get("status").and_then(Value::as_str)?;
+    if !matches!(status, "failed" | "blocked" | "stopped") {
         return None;
     }
-    Some(crate::usage::PlanUsage {
-        plan_label: crate::usage::openai_plan_label(
-            snapshot.get("planType").and_then(Value::as_str),
-        ),
-        windows,
+    let event_name = run
+        .get("eventName")
+        .and_then(Value::as_str)
+        .unwrap_or("Hook");
+    let detail = run
+        .get("statusMessage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            run.get("entries")
+                .and_then(Value::as_array)
+                .and_then(|entries| {
+                    entries.iter().find_map(|entry| {
+                        entry
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                    })
+                })
+        });
+    Some(match detail {
+        Some(detail) => format!("{event_name} ({status}): {detail}"),
+        None => tr!("notice.codex_hook_failed", event = event_name, status = status),
     })
+}
+
+fn format_auto_approval_review_notice(params: &Value) -> Option<String> {
+    let review = params.get("review")?;
+    let status = review.get("status").and_then(Value::as_str)?;
+    if !matches!(status, "denied" | "timedOut" | "aborted") {
+        return None;
+    }
+    let rationale = review
+        .get("rationale")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    Some(match rationale {
+        Some(rationale) => format!("{} ({status}): {rationale}", tr!("notice.codex_auto_approval_blocked")),
+        None => format!("{} ({status})", tr!("notice.codex_auto_approval_blocked")),
+    })
+}
+
+fn handle_codex_approval(
+    method: &str,
+    request_id: &str,
+    params: &Value,
+    background_rpcs: &Mutex<BackgroundRpcState>,
+    events: &impl DriverEventSink,
+) {
+    if method == "item/permissions/requestApproval" {
+        let mut granted = serde_json::Map::new();
+        if let Some(perms) = params.get("permissions") {
+            if let Some(network) = perms.get("network").filter(|v| v.is_object()) {
+                granted.insert("network".into(), network.clone());
+            }
+            if let Some(fs_perm) = perms.get("fileSystem").filter(|v| v.is_object()) {
+                granted.insert("fileSystem".into(), fs_perm.clone());
+            }
+        }
+        background_rpcs.lock().pending_approvals.insert(
+            request_id.to_owned(),
+            PendingCodexApproval::Permissions {
+                granted: Value::Object(granted),
+            },
+        );
+        let (title, detail) = permissions_approval_copy(params);
+        let _ = events.send(DriverEvent::Permission {
+            request_id: request_id.to_owned(),
+            title,
+            detail,
+            options: vec![
+                PermissionOption {
+                    id: "accept".into(),
+                    label: tr!("permission.allow_once"),
+                    allow: true,
+                },
+                PermissionOption {
+                    id: "acceptForSession".into(),
+                    label: tr!("permission.allow_for_session"),
+                    allow: true,
+                },
+                PermissionOption {
+                    id: "decline".into(),
+                    label: tr!("common.deny"),
+                    allow: false,
+                },
+            ],
+        });
+        return;
+    }
+
+    if method == "item/commandExecution/requestApproval" {
+        let is_human = params.get("kind").and_then(Value::as_str) == Some("humanCommand");
+        let mut decisions = HashMap::new();
+        let mut options = Vec::new();
+        let mut has_decline = false;
+        let mut cancel_decision: Option<Value> = None;
+
+        if let Some(available) = params.get("availableDecisions").and_then(Value::as_array) {
+            for (index, entry) in available.iter().enumerate() {
+                match entry.as_str() {
+                    Some("accept") => {
+                        decisions.insert("accept".into(), json!("accept"));
+                        options.push(PermissionOption {
+                            id: "accept".into(),
+                            label: tr!("permission.allow_once"),
+                            allow: true,
+                        });
+                    }
+                    Some("acceptForSession") if !is_human => {
+                        decisions.insert("acceptForSession".into(), json!("acceptForSession"));
+                        options.push(PermissionOption {
+                            id: "acceptForSession".into(),
+                            label: tr!("permission.allow_for_session"),
+                            allow: true,
+                        });
+                    }
+                    Some("decline") => {
+                        has_decline = true;
+                        decisions.insert("decline".into(), json!("decline"));
+                        options.push(PermissionOption {
+                            id: "decline".into(),
+                            label: tr!("common.deny"),
+                            allow: false,
+                        });
+                    }
+                    Some("cancel") => {
+                        cancel_decision = Some(json!("cancel"));
+                    }
+                    _ if !is_human => {
+                        if let Some(obj) = entry.as_object() {
+                            if obj.contains_key("acceptWithExecpolicyAmendment") {
+                                let id = format!("execpolicy:{index}");
+                                decisions.insert(id.clone(), entry.clone());
+                                options.push(PermissionOption {
+                                    id,
+                                    label: tr!("permission.always_allow"),
+                                    allow: true,
+                                });
+                            } else if let Some(amendment) =
+                                obj.get("applyNetworkPolicyAmendment")
+                            {
+                                let rule = amendment
+                                    .get("network_policy_amendment")
+                                    .unwrap_or(amendment);
+                                let host = rule
+                                    .get("host")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("host");
+                                let action = rule
+                                    .get("action")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("allow");
+                                let id = format!("network:{index}");
+                                let allow = action != "deny";
+                                let label = if allow {
+                                    tr!("permission.allow_host", host = host)
+                                } else {
+                                    tr!("permission.deny_host", host = host)
+                                };
+                                decisions.insert(id.clone(), entry.clone());
+                                options.push(PermissionOption { id, label, allow });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !has_decline && let Some(cancel) = cancel_decision {
+            has_decline = true;
+            decisions.insert("cancel".into(), cancel);
+            options.push(PermissionOption {
+                id: "cancel".into(),
+                label: tr!("common.deny"),
+                allow: false,
+            });
+        }
+
+        if options.is_empty() {
+            decisions.insert("accept".into(), json!("accept"));
+            options.push(PermissionOption {
+                id: "accept".into(),
+                label: tr!("permission.allow_once"),
+                allow: true,
+            });
+            if !is_human {
+                decisions.insert("acceptForSession".into(), json!("acceptForSession"));
+                options.push(PermissionOption {
+                    id: "acceptForSession".into(),
+                    label: tr!("permission.allow_for_session"),
+                    allow: true,
+                });
+            }
+            decisions.insert("decline".into(), json!("decline"));
+            options.push(PermissionOption {
+                id: "decline".into(),
+                label: tr!("common.deny"),
+                allow: false,
+            });
+        } else if !has_decline {
+            decisions.insert("decline".into(), json!("decline"));
+            options.push(PermissionOption {
+                id: "decline".into(),
+                label: tr!("common.deny"),
+                allow: false,
+            });
+        }
+
+        background_rpcs.lock().pending_approvals.insert(
+            request_id.to_owned(),
+            PendingCodexApproval::CommandExecution { decisions },
+        );
+        let (title, detail) = approval_copy(method, params);
+        let _ = events.send(DriverEvent::Permission {
+            request_id: request_id.to_owned(),
+            title,
+            detail,
+            options,
+        });
+        return;
+    }
+
+    let (title, detail) = approval_copy(method, params);
+    let _ = events.send(DriverEvent::Permission {
+        request_id: request_id.to_owned(),
+        title,
+        detail,
+        options: vec![
+            PermissionOption {
+                id: "accept".into(),
+                label: tr!("permission.allow_once"),
+                allow: true,
+            },
+            PermissionOption {
+                id: "acceptForSession".into(),
+                label: tr!("permission.allow_for_session"),
+                allow: true,
+            },
+            PermissionOption {
+                id: "decline".into(),
+                label: tr!("common.deny"),
+                allow: false,
+            },
+        ],
+    });
+}
+
+fn permissions_approval_copy(params: &Value) -> (String, String) {
+    let mut parts = Vec::new();
+    if let Some(reason) = params
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        parts.push(reason.to_owned());
+    }
+    if params
+        .pointer("/permissions/network/enabled")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        parts.push(tr!("permission.network_access"));
+    }
+    if let Some(fs_perm) = params.pointer("/permissions/fileSystem") {
+        for key in ["read", "write"] {
+            if let Some(paths) = fs_perm.get(key).and_then(Value::as_array) {
+                let list = paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !list.is_empty() {
+                    parts.push(format!("{key}: {list}"));
+                }
+            }
+        }
+        if let Some(entries) = fs_perm.get("entries").and_then(Value::as_array) {
+            let list = entries
+                .iter()
+                .filter_map(|entry| {
+                    let access = entry.get("access").and_then(Value::as_str)?;
+                    let path = entry.get("path")?.to_string();
+                    Some(format!("{access}: {path}"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !list.is_empty() {
+                parts.push(list);
+            }
+        }
+    }
+    if let Some(cwd) = params.get("cwd").and_then(Value::as_str)
+        && parts.is_empty()
+    {
+        parts.push(cwd.to_owned());
+    }
+    (
+        tr!("permission.agent_asks_for_permission"),
+        if parts.is_empty() {
+            tr!("permission.additional_permissions")
+        } else {
+            parts.join("\n")
+        },
+    )
 }
 
 fn codex_activity_kind(item: &Value) -> Option<ActivityKind> {
@@ -2794,6 +4125,15 @@ fn codex_activity_kind(item: &Value) -> Option<ActivityKind> {
         Some(ActivityKind::Search)
     } else if item_type.contains("plan") || item_type.contains("todo") {
         Some(ActivityKind::Plan)
+    } else if item_type == "subagentactivity" {
+        Some(ActivityKind::Tool)
+    } else if item_type == "imageview" {
+        Some(ActivityKind::FileRead)
+    } else if item_type == "sleep"
+        || item_type == "enteredreviewmode"
+        || item_type == "exitedreviewmode"
+    {
+        Some(ActivityKind::Tool)
     } else if item_type.contains("tool") || item_type.contains("collab") {
         Some(
             item.get("tool")
@@ -2819,6 +4159,39 @@ fn codex_item_title(item: &Value) -> String {
     }
     if item.get("type").and_then(Value::as_str) == Some("webSearch") {
         return codex_web_search_title(item);
+    }
+    match item.get("type").and_then(Value::as_str) {
+        Some("imageView") => {
+            return non_empty_string(item.get("path"))
+                .map(|path| {
+                    let name = Path::new(path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(path);
+                    tr!("activity.read_named_file", file = name)
+                })
+                .unwrap_or_else(|| tr!("activity.read_file"));
+        }
+        Some("sleep") => {
+            return match item.get("durationMs").and_then(Value::as_u64).filter(|ms| *ms > 0) {
+                Some(ms) => tr!("activity.sleep_duration", duration = format_duration_ms(ms)),
+                None => tr!("activity.waiting"),
+            };
+        }
+        Some("enteredReviewMode") => return tr!("activity.entered_review_mode"),
+        Some("exitedReviewMode") => return tr!("activity.exited_review_mode"),
+        Some("subAgentActivity") => {
+            let action = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(split_camel_case)
+                .unwrap_or_else(|| tr!("activity.activity"));
+            if let Some(path) = non_empty_string(item.get("agentPath")) {
+                return format!("{path} · {action}");
+            }
+            return action;
+        }
+        _ => {}
     }
     if item.get("type").and_then(Value::as_str) == Some("mcpToolCall")
         && let Some(title) = item
@@ -2941,6 +4314,24 @@ fn codex_item_arguments(item: &Value) -> Option<String> {
                 .as_ref()
                 .and_then(format_activity_json)
         }
+        Some("subAgentActivity") => {
+            let mut arguments = serde_json::Map::new();
+            for key in ["kind", "agentPath", "agentThreadId", "model", "reasoningEffort"] {
+                if let Some(val) = item.get(key).filter(|val| !val.is_null()) {
+                    arguments.insert(key.into(), val.clone());
+                }
+            }
+            (!arguments.is_empty())
+                .then(|| Value::Object(arguments))
+                .as_ref()
+                .and_then(format_activity_json)
+        }
+        Some("sleep") => item
+            .get("durationMs")
+            .filter(|val| !val.is_null())
+            .map(|ms| json!({"durationMs": ms}))
+            .as_ref()
+            .and_then(format_activity_json),
         _ => None,
     }
 }
@@ -3033,6 +4424,10 @@ fn codex_item_output(item: &Value) -> Option<String> {
             };
             non_empty_activity_text(text)
         }
+        Some("enteredReviewMode" | "exitedReviewMode") => item
+            .get("review")
+            .and_then(Value::as_str)
+            .and_then(|review| non_empty_activity_text(review.to_owned())),
         _ => None,
     }
 }
@@ -3078,8 +4473,33 @@ fn is_image_content_item(item: &Value) -> bool {
     )
 }
 
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        if ms % 1_000 == 0 {
+            format!("{}s", ms / 1_000)
+        } else {
+            format!("{:.1}s", ms as f64 / 1_000.0)
+        }
+    } else {
+        let secs = ms / 1_000;
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    }
+}
+
 fn codex_item_failed(item: &Value) -> bool {
-    item.get("status").and_then(Value::as_str) == Some("failed")
+    matches!(
+        item.get("status").and_then(Value::as_str),
+        Some("failed" | "declined" | "interrupted")
+    ) || (item.get("type").and_then(Value::as_str) == Some("subAgentActivity")
+        && item.get("kind").and_then(Value::as_str) == Some("interrupted"))
         || item.get("success").and_then(Value::as_bool) == Some(false)
         || item.get("error").is_some_and(|error| !error.is_null())
         || item
@@ -3110,11 +4530,49 @@ fn non_empty_activity_text(value: String) -> Option<String> {
 
 fn approval_copy(method: &str, params: &Value) -> (String, String) {
     if method.contains("commandExecution") {
-        let command = params
+        let title = match params.get("kind").and_then(Value::as_str) {
+            Some("humanCommand") => tr!("permission.human_command_approval"),
+            Some("writeStdin") => tr!("permission.stdin_approval"),
+            _ => "Command approval".into(),
+        };
+        let mut parts = Vec::new();
+        if let Some(command) = params
             .get("command")
             .and_then(Value::as_str)
-            .unwrap_or("Run a command");
-        ("Command approval".into(), command.into())
+            .filter(|cmd| !cmd.trim().is_empty())
+        {
+            parts.push(command.to_owned());
+        }
+        if let Some(net) = params.get("networkApprovalContext").filter(|v| v.is_object())
+            && let Some(host) = net.get("host").and_then(Value::as_str)
+        {
+            let proto = net
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("https");
+            parts.push(format!("{proto}://{host}"));
+        }
+        if let Some(reason) = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.trim().is_empty())
+        {
+            parts.push(reason.to_owned());
+        }
+        if let Some(cwd) = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|cwd| !cwd.trim().is_empty())
+            && parts.len() <= 1
+        {
+            parts.push(cwd.to_owned());
+        }
+        let detail = if parts.is_empty() {
+            "Run a command".into()
+        } else {
+            parts.join("\n")
+        };
+        (title, detail)
     } else {
         let reason = params
             .get("reason")
@@ -3797,11 +5255,12 @@ mod tests {
         let request = context_tools_page(
             id,
             Box::new(ContextToolsRequest {
-                breakdown: Box::new(super::super::context_inspection::codex_breakdown(Some(
-                    &json!({
+                breakdown: Box::new(super::super::context_inspection::codex_breakdown(
+                    Some(&json!({
                         "last": {"totalTokens": 42}
-                    }),
-                ))),
+                    })),
+                    &[],
+                )),
                 thread_id: "thread-1".into(),
                 servers: Vec::new(),
                 cursors: HashSet::new(),
@@ -4074,7 +5533,7 @@ mod tests {
         let thread = codex_title_thread_params(Path::new("/tmp/project"));
         let turn = codex_title_turn_params("title-thread", "Fix task titles");
 
-        assert_eq!(thread["model"], "gpt-5.6-luna");
+        assert_eq!(thread["model"], "gpt-6-luna");
         assert_eq!(turn["effort"], "low");
         assert_eq!(
             turn["input"],
@@ -5466,5 +6925,770 @@ mod tests {
             }}}),
         ]);
         assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn codex_0177_thread_filter_and_server_request_resolved_behavior() {
+        let harness = GoalHarness::new();
+        let mut stream = CodexStreamState::default();
+        *harness.thread_id.lock() = Some("thread-active".into());
+
+        // Foreign thread events are ignored cleanly.
+        handle_codex_message(
+            json!({"method": "item/agentMessage/delta", "params": {"threadId": "thread-other", "itemId": "m-foreign", "delta": "secret"}}),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert!(harness.received.try_iter().next().is_none());
+
+        // Active thread elicitation + serverRequest/resolved lifecycle.
+        handle_codex_message(
+            json!({
+                "method": "mcpServer/elicitation/request",
+                "id": 77,
+                "params": {
+                    "threadId": "thread-active",
+                    "turnId": "turn-1",
+                    "serverName": "github",
+                    "mode": "form",
+                    "message": "Authorize scope",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "repo": {"type": "string", "title": "Repository"}
+                        },
+                        "required": ["repo"]
+                    }
+                }
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert!(harness.background.lock().pending_elicitations.contains_key("77"));
+
+        handle_codex_message(
+            json!({
+                "method": "serverRequest/resolved",
+                "params": {"threadId": "thread-active", "requestId": 77}
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert!(!harness.background.lock().pending_elicitations.contains_key("77"));
+
+        let events: Vec<_> = harness.received.try_iter().collect();
+        assert!(matches!(
+            &events[0],
+            DriverEvent::UserInputRequested { request_id, .. } if request_id == "77"
+        ));
+        assert!(matches!(
+            &events[1],
+            DriverEvent::RequestResolved { request_id } if request_id == "77"
+        ));
+    }
+
+    #[test]
+    fn codex_0177_permissions_and_command_execution_decisions_are_tracked() {
+        let harness = GoalHarness::new();
+        let mut stream = CodexStreamState::default();
+
+        handle_codex_message(
+            json!({
+                "method": "item/permissions/requestApproval",
+                "id": 88,
+                "params": {
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "itemId": "item-1",
+                    "environmentId": null,
+                    "startedAtMs": 1,
+                    "cwd": "/tmp",
+                    "reason": "Need network",
+                    "permissions": {
+                        "network": {"enabled": true},
+                        "fileSystem": {"read": ["/etc/hosts"], "write": null}
+                    }
+                }
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert!(matches!(
+            harness.background.lock().pending_approvals.get("88"),
+            Some(PendingCodexApproval::Permissions { granted })
+                if granted["network"]["enabled"] == true
+                && granted["fileSystem"]["read"][0] == "/etc/hosts"
+        ));
+
+        // Human command forces one-time decision even if availableDecisions included session/policy.
+        handle_codex_message(
+            json!({
+                "method": "item/commandExecution/requestApproval",
+                "id": 89,
+                "params": {
+                    "kind": "humanCommand",
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "itemId": "item-2",
+                    "startedAtMs": 1,
+                    "environmentId": null,
+                    "command": "rm -rf /tmp/x",
+                    "availableDecisions": [
+                        "accept",
+                        "acceptForSession",
+                        {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["rm"]}},
+                        "decline"
+                    ]
+                }
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+
+        // Normal command preserves execpolicy & network policy amendments.
+        handle_codex_message(
+            json!({
+                "method": "item/commandExecution/requestApproval",
+                "id": 90,
+                "params": {
+                    "kind": "command",
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "itemId": "item-3",
+                    "startedAtMs": 1,
+                    "environmentId": null,
+                    "command": "curl https://api.github.com",
+                    "networkApprovalContext": {"host": "api.github.com", "protocol": "https"},
+                    "availableDecisions": [
+                        "accept",
+                        {"applyNetworkPolicyAmendment": {"network_policy_amendment": {"host": "api.github.com", "action": "allow"}}},
+                        "decline"
+                    ]
+                }
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+
+        let events: Vec<_> = harness.received.try_iter().collect();
+        let DriverEvent::Permission { options: human_opts, .. } = &events[1] else {
+            panic!("expected humanCommand permission: {events:?}");
+        };
+        assert_eq!(
+            human_opts.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["accept", "decline"]
+        );
+        let DriverEvent::Permission { options: net_opts, detail: net_detail, .. } = &events[2] else {
+            panic!("expected network permission: {events:?}");
+        };
+        assert!(net_detail.contains("https://api.github.com"));
+        assert!(net_opts.iter().any(|o| o.id.starts_with("network:")));
+    }
+
+    #[test]
+    fn codex_0177_items_user_input_flags_and_notifications_behave_cleanly() {
+        let harness = GoalHarness::new();
+        let mut stream = CodexStreamState::default();
+
+        // requestUserInput with isSecret: true and isBlocking: false must stay a
+        // blocking Request (and NOT auto-reply {"answers": {}}) so secrets never land in chat.
+        handle_codex_message(
+            json!({
+                "method": "item/tool/requestUserInput",
+                "id": 101,
+                "params": {
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "itemId": "q1",
+                    "isBlocking": false,
+                    "questions": [{
+                        "id": "token",
+                        "header": "Token",
+                        "question": "Paste API token",
+                        "isOther": false,
+                        "isSecret": true,
+                        "options": [{"label": "Use env", "description": "Read env"}]
+                    }]
+                }
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert!(harness.command_rx.try_recv().is_err());
+
+        // Non-secret non-blocking requestUserInput auto-replies and emits Message delivery.
+        handle_codex_message(
+            json!({
+                "method": "item/tool/requestUserInput",
+                "id": 102,
+                "params": {
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "itemId": "q2",
+                    "isBlocking": false,
+                    "questions": [{
+                        "id": "choice",
+                        "header": "Choice",
+                        "question": "Continue?",
+                        "isOther": true,
+                        "isSecret": false,
+                        "options": [{"label": "Yes", "description": "Proceed"}]
+                    }]
+                }
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert!(matches!(
+            harness.command_rx.try_recv(),
+            Ok(CommandMessage::Raw(raw)) if raw["id"] == 102 && raw["result"]["answers"] == json!({})
+        ));
+
+        // New ThreadItem variants + declined status
+        for frame in [
+            json!({"method": "item/completed", "params": {"item": {
+                "type": "subAgentActivity",
+                "id": "sa1",
+                "kind": "interrupted",
+                "agentThreadId": "child-1",
+                "agentPath": "reviewer",
+                "model": "gpt-6.2-sol",
+                "reasoningEffort": "medium"
+            }}}),
+            json!({"method": "item/completed", "params": {"item": {
+                "type": "imageView",
+                "id": "iv1",
+                "path": "/tmp/diagram.png"
+            }}}),
+            json!({"method": "item/completed", "params": {"item": {
+                "type": "sleep",
+                "id": "sl1",
+                "durationMs": 2000
+            }}}),
+            json!({"method": "item/completed", "params": {"item": {
+                "type": "enteredReviewMode",
+                "id": "rm1",
+                "review": "Checking auth patch"
+            }}}),
+            json!({"method": "item/completed", "params": {"item": {
+                "type": "commandExecution",
+                "id": "cmd-declined",
+                "command": "rm -rf /tmp/y",
+                "status": "declined"
+            }}}),
+            json!({"method": "item/fileChange/patchUpdated", "params": {
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "itemId": "fc1",
+                "changes": [{"path": "src/lib.rs", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@"}]
+            }}),
+            json!({"method": "item/mcpToolCall/progress", "params": {
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "itemId": "mcp1",
+                "message": "Fetching rows..."
+            }}),
+            json!({"method": "hook/completed", "params": {
+                "threadId": "thread-1",
+                "run": {"id": "h1", "eventName": "PreToolUse", "status": "blocked", "statusMessage": "Denied by policy", "entries": []}
+            }}),
+            json!({"method": "autoApprovalReview/strictReviewRequired", "params": {
+                "threadId": "thread-1", "turnId": "turn-1", "startedAtMs": 1
+            }}),
+            json!({"method": "guardianWarning", "params": {
+                "threadId": "thread-1", "message": "Potential credential exposure"
+            }}),
+            json!({"method": "configWarning", "params": {
+                "summary": "Deprecated setting", "details": "Use model_provider instead", "path": "config.toml"
+            }}),
+            json!({"method": "modelProvider/authRecoveryStarted", "params": {
+                "threadId": "thread-1", "turnId": "turn-1", "provider": "openai", "message": ""
+            }}),
+            json!({"method": "model/safetyBuffering/updated", "params": {
+                "threadId": "thread-1", "turnId": "turn-1", "model": "gpt-6.2-sol", "useCases": [], "reasons": [], "showBufferingUi": true, "fasterModel": "gpt-6-luna"
+            }}),
+            json!({"method": "mcpServer/startupStatus/updated", "params": {
+                "name": "linear", "status": "failed", "failureReason": "reauthenticationRequired", "error": "token expired"
+            }}),
+            json!({"method": "skills/changed", "params": {}}),
+            json!({"method": "turn/completed", "params": {"turn": {
+                "id": "turn-1",
+                "status": "failed",
+                "error": {
+                    "message": "Request failed",
+                    "additionalDetails": "Upstream 502",
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 502}}
+                }
+            }}}),
+        ] {
+            handle_codex_message(
+                frame,
+                &harness.thread_id,
+                &harness.turn_id,
+                &harness.turn_ids,
+                &harness.rollbacks,
+                &harness.steers,
+                &harness.background,
+                &harness.goals,
+                &harness.commands,
+                &harness.events,
+                &mut stream,
+            );
+        }
+
+        let events: Vec<_> = harness.received.try_iter().collect();
+        let DriverEvent::UserInputRequested { questions, delivery, .. } = &events[0] else {
+            panic!("expected secret user input: {events:?}");
+        };
+        assert_eq!(*delivery, UserInputDelivery::Request);
+        assert!(questions[0].fixed_options);
+        assert!(questions[0].secret);
+
+        let DriverEvent::UserInputRequested { questions: q2, delivery: d2, .. } = &events[1] else {
+            panic!("expected nonblocking non-secret user input: {events:?}");
+        };
+        assert_eq!(*d2, UserInputDelivery::Message);
+        assert!(!q2[0].secret);
+
+        let DriverEvent::RichActivity(subagent_act) = &events[2] else {
+            panic!("expected subAgentActivity: {events:?}");
+        };
+        assert!(!subagent_act.is_subagent());
+        assert!(subagent_act.failed);
+
+        let DriverEvent::RichActivity(img_view) = &events[3] else {
+            panic!("expected imageView: {events:?}");
+        };
+        assert_eq!(img_view.kind, ActivityKind::FileRead);
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DriverEvent::RichActivity(item) if item.source_id.as_deref() == Some("cmd-declined") && item.failed
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DriverEvent::RichActivity(item) if item.source_id.as_deref() == Some("fc1") && !item.file_changes.is_empty() && !item.complete
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DriverEvent::RichActivity(item) if item.source_id.as_deref() == Some("mcp1") && item.detail.as_deref() == Some("Fetching rows...")
+        )));
+
+        assert!(events.iter().any(|e| matches!(e, DriverEvent::TurnFinished { success: false, summary: Some(s) } if s.contains("HTTP 502"))));
+        assert!(events.iter().any(|e| matches!(e, DriverEvent::ExtensionNotice { level: NoticeLevel::Warning, message } if message.contains("PreToolUse"))));
+        assert!(events.iter().any(|e| matches!(e, DriverEvent::ExtensionNotice { level: NoticeLevel::Warning, message } if message.contains("linear"))));
+        assert!(events.iter().any(|e| matches!(e, DriverEvent::ExtensionNotice { level: NoticeLevel::Info, message } if message.contains("gpt-6-luna"))));
+    }
+
+    #[test]
+    fn codex_0177_paginated_resume_and_title_params_work() {
+        let harness = GoalHarness::new();
+        let mut stream = CodexStreamState::default();
+
+        handle_codex_message(
+            json!({
+                "id": 1,
+                "result": {
+                    "thread": {"id": "thread-paginated", "turns": []},
+                    "model": "gpt-6.2-sol",
+                    "instructionSources": ["/repo/AGENTS.md"],
+                    "initialTurnsPage": {
+                        "data": [
+                            {"id": "t3", "status": "completed", "items": []},
+                            {"id": "t2", "status": "completed", "items": []}
+                        ],
+                        "nextCursor": "page-2"
+                    }
+                }
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert_eq!(*harness.turn_ids.lock(), vec!["t2", "t3"]);
+        assert_eq!(
+            harness.background.lock().instruction_sources,
+            vec!["/repo/AGENTS.md"]
+        );
+
+        // Simulate receiving page 2 via turns/list
+        harness.background.lock().turns_list_rpcs.insert(55);
+        handle_codex_message(
+            json!({
+                "id": 55,
+                "result": {
+                    "data": [
+                        {"id": "t1", "status": "completed", "items": []}
+                    ],
+                    "nextCursor": null
+                }
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert_eq!(*harness.turn_ids.lock(), vec!["t1", "t2", "t3"]);
+
+        let title_params = codex_title_thread_params(Path::new("/tmp"));
+        assert_eq!(title_params["model"], "gpt-6-luna");
+        assert_eq!(title_params["allowProviderModelFallback"], true);
+        assert_eq!(title_params["environments"], json!([]));
+
+        let dir = std::env::temp_dir().join(format!("raku-codex-media-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        let audio = dir.join("clip.wav");
+        fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(&audio, b"RIFF").unwrap();
+        let input = codex_turn_input("See @shot.png and @clip.wav", &dir, true);
+        assert_eq!(input[0]["type"], "text");
+        assert_eq!(input[1]["type"], "localImage");
+        assert_eq!(input[2]["type"], "localAudio");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn final_turn_errors_do_not_duplicate_into_driver_error_events() {
+        let events = feed_codex_messages(vec![
+            json!({
+                "method": "error",
+                "params": {"threadId": "thread-1", "turnId": "turn-1", "willRetry": false, "error": {"message": "boom"}}
+            }),
+            json!({
+                "method": "turn/completed",
+                "params": {"turn": {"id": "turn-1", "status": "failed", "error": {"message": "boom"}}}
+            }),
+        ]);
+        assert!(!events.iter().any(|e| matches!(e, DriverEvent::Error(_))));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DriverEvent::TurnFinished { success: false, summary: Some(s) } if s == "boom"
+        )));
+
+        let legacy = feed_codex_messages(vec![json!({
+            "method": "error",
+            "params": {"threadId": "thread-1", "willRetry": false, "message": "legacy"}
+        })]);
+        assert!(matches!(
+            &legacy[..],
+            [DriverEvent::Error(msg)] if msg == "legacy"
+        ));
+    }
+
+    #[test]
+    fn foreign_thread_requests_are_replied_with_rejection_and_zero_events() {
+        let harness = GoalHarness::new();
+        let mut stream = CodexStreamState::default();
+        *harness.thread_id.lock() = Some("thread-active".into());
+
+        for frame in [
+            json!({"method": "item/permissions/requestApproval", "id": 11, "params": {"threadId": "thread-other"}}),
+            json!({"method": "item/commandExecution/requestApproval", "id": 12, "params": {"threadId": "thread-other"}}),
+            json!({"method": "item/tool/requestUserInput", "id": 13, "params": {"threadId": "thread-other"}}),
+            json!({"method": "mcpServer/elicitation/request", "id": 14, "params": {"threadId": "thread-other"}}),
+            json!({"method": "item/tool/call", "id": 15, "params": {"threadId": "thread-other", "tool": "subagent"}}),
+            json!({"method": "custom/unknownRequest", "id": "req-16", "params": {"threadId": "thread-other"}}),
+        ] {
+            handle_codex_message(
+                frame,
+                &harness.thread_id,
+                &harness.turn_id,
+                &harness.turn_ids,
+                &harness.rollbacks,
+                &harness.steers,
+                &harness.background,
+                &harness.goals,
+                &harness.commands,
+                &harness.events,
+                &mut stream,
+            );
+        }
+
+        assert!(harness.received.try_iter().next().is_none());
+        let replies = harness
+            .command_rx
+            .try_iter()
+            .map(|cmd| match cmd {
+                CommandMessage::Raw(raw) => raw,
+                other => panic!("expected Raw reply, got {:?}", std::mem::discriminant(&other)),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(replies.len(), 6);
+        assert_eq!(replies[0]["result"], json!({"permissions": {}, "scope": "turn"}));
+        assert_eq!(replies[1]["result"], json!({"decision": "decline"}));
+        assert_eq!(replies[2]["result"], json!({"answers": {}}));
+        assert_eq!(
+            replies[3]["result"],
+            json!({"action": "cancel", "content": null, "_meta": null})
+        );
+        assert_eq!(replies[4]["result"]["success"], false);
+        assert_eq!(replies[5]["id"], "req-16");
+        assert_eq!(replies[5]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn thread_resume_fallbacks_recover_turns_and_retry_legacy_resume() {
+        // (a) Empty turns without initialTurnsPage -> FetchInitialTurns -> ReadThreadTurns
+        let harness = GoalHarness::new();
+        let mut stream = CodexStreamState::default();
+        harness.background.lock().is_resumed_thread = true;
+        handle_codex_message(
+            json!({
+                "id": 1,
+                "result": {"thread": {"id": "thread-1", "turns": []}}
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert!(
+            harness
+                .command_rx
+                .try_iter()
+                .any(|cmd| matches!(cmd, CommandMessage::FetchInitialTurns))
+        );
+
+        harness.background.lock().initial_turns_list_rpcs.insert(21);
+        handle_codex_message(
+            json!({"id": 21, "error": {"code": -32601, "message": "Method not found"}}),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert!(
+            harness
+                .command_rx
+                .try_iter()
+                .any(|cmd| matches!(cmd, CommandMessage::ReadThreadTurns))
+        );
+
+        harness.background.lock().read_thread_turns_rpcs.insert(22);
+        handle_codex_message(
+            json!({
+                "id": 22,
+                "result": {
+                    "thread": {
+                        "turns": [
+                            {"id": "t1", "items": []},
+                            {"id": "t2", "items": []}
+                        ]
+                    }
+                }
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert_eq!(*harness.turn_ids.lock(), vec!["t1", "t2"]);
+
+        // (b) thread/resume error triggers RetryLegacyResume without emitting DriverEvent::Error
+        let retry_harness = GoalHarness::new();
+        let mut retry_stream = CodexStreamState::default();
+        retry_harness.background.lock().legacy_resume_params = Some(json!({"threadId": "t"}));
+        handle_codex_message(
+            json!({"id": 1, "error": {"code": -32602, "message": "unknown field initialTurnsPage"}}),
+            &retry_harness.thread_id,
+            &retry_harness.turn_id,
+            &retry_harness.turn_ids,
+            &retry_harness.rollbacks,
+            &retry_harness.steers,
+            &retry_harness.background,
+            &retry_harness.goals,
+            &retry_harness.commands,
+            &retry_harness.events,
+            &mut retry_stream,
+        );
+        assert!(retry_harness.received.try_iter().next().is_none());
+        assert!(matches!(
+            retry_harness.command_rx.try_recv(),
+            Ok(CommandMessage::RetryLegacyResume(params)) if params["threadId"] == "t"
+        ));
+    }
+
+    #[test]
+    fn local_audio_rejection_retries_preserving_images_and_marks_unsupported() {
+        let harness = GoalHarness::new();
+        let mut stream = CodexStreamState::default();
+
+        let start_params = json!({
+            "threadId": "thread-1",
+            "input": [
+                {"type": "text", "text": "check @img.png @clip.wav"},
+                {"type": "localImage", "path": "/tmp/img.png"},
+                {"type": "localAudio", "path": "/tmp/clip.wav"}
+            ]
+        });
+        let start_fallback = strip_local_audio(&start_params).unwrap();
+        harness.background.lock().pending_audio_turns.insert(
+            31,
+            PendingAudioRequest::TurnStart(start_fallback),
+        );
+        handle_codex_message(
+            json!({"id": 31, "error": {"code": -32602, "message": "unknown variant `localAudio`"}}),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert!(harness.background.lock().audio_unsupported);
+        assert!(harness.received.try_iter().next().is_none());
+        match harness.command_rx.try_recv() {
+            Ok(CommandMessage::RetryWithoutAudio(PendingAudioRequest::TurnStart(params))) => {
+                let items = params["input"].as_array().unwrap();
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0]["type"], "text");
+                assert_eq!(items[1]["type"], "localImage");
+            }
+            _ => panic!("expected TurnStart retry without audio"),
+        }
+
+        let steer_params = json!({
+            "threadId": "thread-1",
+            "expectedTurnId": "turn-1",
+            "input": [
+                {"type": "text", "text": "steer @img.png @clip.wav"},
+                {"type": "localImage", "path": "/tmp/img.png"},
+                {"type": "localAudio", "path": "/tmp/clip.wav"}
+            ]
+        });
+        let steer_fallback = strip_local_audio(&steer_params).unwrap();
+        harness.steers.lock().insert(32, "steer @img.png @clip.wav".into());
+        harness.background.lock().pending_audio_turns.insert(
+            32,
+            PendingAudioRequest::TurnSteer {
+                params: steer_fallback,
+                text: "steer @img.png @clip.wav".into(),
+            },
+        );
+        handle_codex_message(
+            json!({"id": 32, "error": {"code": -32602, "message": "audio input unsupported"}}),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+        assert!(!harness.steers.lock().contains_key(&32));
+        assert!(harness.received.try_iter().next().is_none());
+        match harness.command_rx.try_recv() {
+            Ok(CommandMessage::RetryWithoutAudio(PendingAudioRequest::TurnSteer { params, text })) => {
+                assert_eq!(text, "steer @img.png @clip.wav");
+                let items = params["input"].as_array().unwrap();
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[1]["type"], "localImage");
+            }
+            _ => panic!("expected TurnSteer retry without audio"),
+        }
     }
 }

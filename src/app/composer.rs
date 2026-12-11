@@ -548,6 +548,12 @@ impl Raku {
                                 .text_color(theme.text_tertiary)
                                 .child(tr!("user_input.optional"))
                         }))
+                        .children(question.secret.then(|| {
+                            div()
+                                .text_size(sp(SMALL_UI_FONT_SIZE))
+                                .text_color(theme.text_tertiary)
+                                .child(tr!("user_input.secret"))
+                        }))
                         .children(progress),
                 )
                 .child(

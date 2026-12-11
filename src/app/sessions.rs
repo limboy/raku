@@ -1591,8 +1591,11 @@ impl Raku {
         let field = self
             .selected_runtime()
             .and_then(|runtime| runtime.pending_user_input.as_ref())
-            .map(PendingUserInput::answer_field);
-        self.set_user_input_field(field, cx);
+            .map(|pending| (pending.answer_field(), pending.current_question_is_secret()));
+        match field {
+            Some((field, masked)) => self.set_user_input_field(Some(field), masked, cx),
+            None => self.set_user_input_field(None, false, cx),
+        }
     }
 
     /// Show a question's answer and placeholder in the shared answer field;
@@ -1600,11 +1603,13 @@ impl Raku {
     pub(super) fn set_user_input_field(
         &self,
         field: Option<(String, String)>,
+        masked: bool,
         cx: &mut Context<Self>,
     ) {
         let (answer, placeholder) =
             field.unwrap_or_else(|| (String::new(), tr!("user_input.other_placeholder")));
         self.user_input_answer.update(cx, |input, cx| {
+            input.set_masked(masked, cx);
             input.set_placeholder(placeholder, cx);
             input.set_content(answer, cx);
         });
@@ -1743,7 +1748,7 @@ impl Raku {
             else {
                 return;
             };
-            self.set_user_input_field(None, cx);
+            self.set_user_input_field(None, false, cx);
             match pending.delivery {
                 UserInputDelivery::Request | UserInputDelivery::CancellableRequest => {
                     let answers = pending.answers();
@@ -1762,6 +1767,9 @@ impl Raku {
                 // work it should shape. An idle session starts a new turn, and
                 // one that cannot be steered falls back to the queue.
                 UserInputDelivery::Message => {
+                    if pending.questions.iter().any(|question| question.secret) {
+                        return;
+                    }
                     let message = pending.answer_message();
                     self.steer_composer_submission(ComposerSubmission::plain(message), cx);
                 }
@@ -1789,7 +1797,7 @@ impl Raku {
         }) else {
             return;
         };
-        self.set_user_input_field(None, cx);
+        self.set_user_input_field(None, false, cx);
         if pending.delivery == UserInputDelivery::CancellableRequest {
             if let Some(runtime) = self.runtimes.get(&session_id) {
                 runtime

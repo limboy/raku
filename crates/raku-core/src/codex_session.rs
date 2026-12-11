@@ -29,47 +29,123 @@ fn write_json_line(writer: &mut impl Write, value: &Value) -> std::io::Result<()
     writer.flush()
 }
 
-fn app_server_request(binary: &Path, request: Value) -> anyhow::Result<Value> {
-    let cwd = crate::session_catalog::catalog_working_directory()?;
-    app_server_request_in(binary, &cwd, request)
+struct CodexAppServerClient {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    rx: mpsc::Receiver<Value>,
+    reader: std::thread::JoinHandle<()>,
+    next_id: u64,
 }
 
-fn app_server_request_in(binary: &Path, cwd: &Path, request: Value) -> anyhow::Result<Value> {
-    let mut command = crate::command_env::command(binary);
-    let command = command
-        .args(["app-server", "--stdio"])
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = crate::command_env::spawn(command)
-        .with_context(|| format!("could not start {} app-server", binary.display()))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("Codex app-server stdin is unavailable"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("Codex app-server stdout is unavailable"))?;
-    let (tx, rx) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(value) = serde_json::from_str::<Value>(&line)
-                && tx.send(value).is_err()
-            {
-                break;
+impl CodexAppServerClient {
+    fn start(binary: &Path, cwd: &Path, isolate: bool) -> anyhow::Result<Self> {
+        let features = if isolate {
+            crate::codex_cli::app_server_features(binary)
+        } else {
+            crate::codex_cli::CodexAppServerFeatures::default()
+        };
+        if features.disable_feature {
+            match Self::start_once(binary, cwd, features) {
+                Ok(client) => return Ok(client),
+                Err(_) => {
+                    return Self::start_once(
+                        binary,
+                        cwd,
+                        crate::codex_cli::CodexAppServerFeatures::default(),
+                    );
+                }
             }
         }
-    });
+        Self::start_once(binary, cwd, features)
+    }
 
-    let deadline = Instant::now() + RPC_TIMEOUT;
-    let receive_response = |id| -> anyhow::Result<Value> {
+    fn start_once(
+        binary: &Path,
+        cwd: &Path,
+        features: crate::codex_cli::CodexAppServerFeatures,
+    ) -> anyhow::Result<Self> {
+        let mut command = crate::command_env::command(binary);
+        command.args(["app-server", "--stdio"]);
+        crate::codex_cli::isolate_app_server(&mut command, features);
+        command
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = crate::command_env::spawn(&mut command)
+            .with_context(|| format!("could not start {} app-server", binary.display()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("Codex app-server stdin is unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("Codex app-server stdout is unavailable"))?;
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(value) = serde_json::from_str::<Value>(&line)
+                    && tx.send(value).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut client = Self {
+            child,
+            stdin: Some(stdin),
+            rx,
+            reader,
+            next_id: 0,
+        };
+        let init_result = (|| -> anyhow::Result<()> {
+            client.raw_request(
+                0,
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "raku",
+                        "title": "Raku",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": { "experimentalApi": true }
+                }),
+            )?;
+            let stdin = client
+                .stdin
+                .as_mut()
+                .ok_or_else(|| anyhow!("Codex app-server stdin closed"))?;
+            write_json_line(stdin, &json!({"method": "initialized", "params": {}}))?;
+            Ok(())
+        })();
+        if let Err(error) = init_result {
+            let _ = client.finish();
+            return Err(error);
+        }
+        Ok(client)
+    }
+
+    fn raw_request(&mut self, id: u64, method: &str, params: Value) -> anyhow::Result<Value> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("Codex app-server stdin closed"))?;
+        write_json_line(
+            stdin,
+            &json!({
+                "method": method,
+                "id": id,
+                "params": params,
+            }),
+        )?;
+        let deadline = Instant::now() + RPC_TIMEOUT;
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or_else(|| anyhow!("Codex app-server session request timed out"))?;
-            let value = rx
+            let value = self
+                .rx
                 .recv_timeout(remaining)
                 .map_err(|_| anyhow!("Codex app-server session request timed out"))?;
             if value.get("method").is_none() && value.get("id").and_then(Value::as_u64) == Some(id)
@@ -80,57 +156,67 @@ fn app_server_request_in(binary: &Path, cwd: &Path, request: Value) -> anyhow::R
                 return Ok(value);
             }
         }
-    };
-    let response = (|| -> anyhow::Result<Value> {
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "method": "initialize",
-                "id": 0,
-                "params": {
-                    "clientInfo": {
-                        "name": "raku",
-                        "title": "Raku",
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "capabilities": { "experimentalApi": true }
-                }
-            }),
-        )?;
-        receive_response(0)?;
-        write_json_line(&mut stdin, &json!({"method": "initialized", "params": {}}))?;
-        write_json_line(&mut stdin, &request)?;
-        receive_response(1)
-    })();
+    }
 
-    // A fork response still leaves a live writer in this app-server. Let EOF
-    // flush and close it before handing the new thread to another process.
-    // Also wait for stdout to close: the configured CLI may wrap Codex in Node.
-    drop(stdin);
-    let shutdown_deadline = Instant::now() + RPC_TIMEOUT;
-    let shutdown = (|| -> anyhow::Result<()> {
-        loop {
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    bail!("Codex app-server exited with {status}");
+    fn request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.raw_request(id, method, params)
+    }
+
+    fn finish(mut self) -> anyhow::Result<()> {
+        // A fork response still leaves a live writer in this app-server. Let EOF
+        // flush and close it before handing the new thread to another process.
+        // Also wait for stdout to close: the configured CLI may wrap Codex in Node.
+        self.stdin.take();
+        let shutdown_deadline = Instant::now() + RPC_TIMEOUT;
+        let shutdown = (|| -> anyhow::Result<()> {
+            loop {
+                if let Some(status) = self.child.try_wait()? {
+                    if !status.success() {
+                        bail!("Codex app-server exited with {status}");
+                    }
+                    if self.reader.is_finished() {
+                        return Ok(());
+                    }
                 }
-                if reader.is_finished() {
-                    return Ok(());
+                if Instant::now() >= shutdown_deadline {
+                    bail!("Codex app-server did not finish closing its session");
                 }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            if Instant::now() >= shutdown_deadline {
-                bail!("Codex app-server did not finish closing its session");
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        })();
+        if shutdown.is_err() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-    })();
-    if shutdown.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        if self.reader.is_finished() {
+            let _ = self.reader.join();
+        }
+        shutdown
     }
-    if reader.is_finished() {
-        let _ = reader.join();
-    }
+}
+
+fn app_server_request_in(binary: &Path, cwd: &Path, request: Value) -> anyhow::Result<Value> {
+    let mut client = CodexAppServerClient::start(binary, cwd, false)?;
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing Codex app-server method"))?;
+    let id = request.get("id").and_then(Value::as_u64).unwrap_or(1);
+    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    let response = client.raw_request(id, method, params);
+    let shutdown = client.finish();
+    let response = response?;
+    shutdown?;
+    Ok(response)
+}
+
+pub(crate) fn read_account_rate_limits(binary: &Path) -> anyhow::Result<Value> {
+    let cwd = crate::session_catalog::catalog_working_directory()?;
+    let mut client = CodexAppServerClient::start(binary, &cwd, true)?;
+    let response = client.request("account/rateLimits/read", json!({}));
+    let shutdown = client.finish();
     let response = response?;
     shutdown?;
     Ok(response)
@@ -245,23 +331,38 @@ fn parse_session_summaries(response: &Value, limit: usize) -> Vec<ProviderSessio
 pub fn list_provider_sessions(
     binary: &Path,
     limit: usize,
+    excluded_thread_ids: &[String],
 ) -> anyhow::Result<Vec<ProviderSessionSummary>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let response = app_server_request(
-        binary,
-        json!({
-            "method": "thread/list",
-            "id": 1,
-            "params": {
+    let cwd = crate::session_catalog::catalog_working_directory()?;
+    let mut client = CodexAppServerClient::start(binary, &cwd, true)?;
+    let mut modern_params = json!({
+        "limit": limit,
+        "sortKey": "updated_at",
+        "sortDirection": "desc",
+        "sourceKinds": ["cli"],
+        "useStateDbOnly": true
+    });
+    if !excluded_thread_ids.is_empty() {
+        modern_params["excludedThreadIds"] = json!(excluded_thread_ids);
+    }
+    let response = match client.request("thread/list", modern_params) {
+        Ok(response) => Ok(response),
+        Err(_) => client.request(
+            "thread/list",
+            json!({
                 "limit": limit,
                 "sortKey": "updated_at",
                 "sortDirection": "desc",
                 "sourceKinds": ["cli"]
-            }
-        }),
-    )?;
+            }),
+        ),
+    };
+    let shutdown = client.finish();
+    let response = response?;
+    shutdown?;
     Ok(parse_session_summaries(&response, limit))
 }
 
@@ -296,12 +397,35 @@ pub(crate) fn is_compaction_turn(turn: &Value) -> bool {
         })
 }
 
+#[cfg(test)]
 fn parse_session_history(response: &Value, visible_turn_limit: usize) -> ProviderSessionHistory {
     let native_turns = response
         .pointer("/result/thread/turns")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
+    parse_session_history_turns(native_turns, visible_turn_limit)
+}
+
+pub(crate) fn reconstruct_desc_turn_pages(pages: Vec<Vec<Value>>) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut desc_turns = Vec::new();
+    for turn in pages.into_iter().flatten() {
+        if let Some(id) = turn.get("id").and_then(Value::as_str)
+            && !seen.insert(id.to_owned())
+        {
+            continue;
+        }
+        desc_turns.push(turn);
+    }
+    desc_turns.reverse();
+    desc_turns
+}
+
+fn parse_session_history_turns(
+    native_turns: &[Value],
+    visible_turn_limit: usize,
+) -> ProviderSessionHistory {
     let first_visible_turn = native_turns
         .iter()
         .filter(|turn| !is_compaction_turn(turn))
@@ -420,9 +544,46 @@ fn retain_recent_messages(history: &mut ProviderSessionHistory, visible_turn_lim
         .retain(|message| message.turn_id.is_some_and(|id| retained.contains(&id)));
 }
 
-/// Load the complete native turn sequence so Raku's provider turn counts stay
-/// aligned for later fork and rollback operations. Only recent display text is
-/// retained; Codex remains authoritative for the full conversation context.
+struct DescTurnPageCollector {
+    pages: Vec<Vec<Value>>,
+    seen_ids: std::collections::HashSet<String>,
+    non_compaction_count: usize,
+    limit: usize,
+}
+
+impl DescTurnPageCollector {
+    fn new(limit: usize) -> Self {
+        Self {
+            pages: Vec::new(),
+            seen_ids: std::collections::HashSet::new(),
+            non_compaction_count: 0,
+            limit,
+        }
+    }
+
+    fn push_page(&mut self, turns: Vec<Value>) -> bool {
+        for turn in &turns {
+            if let Some(id) = turn.get("id").and_then(Value::as_str)
+                && !self.seen_ids.insert(id.to_owned())
+            {
+                continue;
+            }
+            if !is_compaction_turn(turn) {
+                self.non_compaction_count += 1;
+            }
+        }
+        self.pages.push(turns);
+        self.non_compaction_count >= self.limit
+    }
+
+    fn into_chronological_turns(self) -> Vec<Value> {
+        reconstruct_desc_turn_pages(self.pages)
+    }
+}
+
+/// Load recent native turns for import. Codex fork and rollback count from the
+/// tail, so paginated import stops once `visible_turn_limit` non-compaction
+/// turns are gathered (with `thread/read` fallback on older CLIs).
 pub fn provider_session_history(
     binary: &Path,
     thread_id: &str,
@@ -431,18 +592,62 @@ pub fn provider_session_history(
     if thread_id.trim().is_empty() || visible_turn_limit == 0 {
         return Ok(ProviderSessionHistory::default());
     }
-    let response = app_server_request(
-        binary,
-        json!({
-            "method": "thread/read",
-            "id": 1,
-            "params": {
+    const MAX_TURN_PAGES: usize = 50;
+    let cwd = crate::session_catalog::catalog_working_directory()?;
+    let mut client = CodexAppServerClient::start(binary, &cwd, true)?;
+    let turns_result: anyhow::Result<Vec<Value>> = (|| {
+        let mut collector = DescTurnPageCollector::new(visible_turn_limit);
+        let mut cursor: Option<String> = None;
+        for page_idx in 0..MAX_TURN_PAGES {
+            let mut params = json!({
                 "threadId": thread_id,
-                "includeTurns": true
+                "limit": 100,
+                "sortDirection": "desc",
+                "itemsView": "summary"
+            });
+            if let Some(cursor) = cursor.as_deref() {
+                params["cursor"] = json!(cursor);
             }
-        }),
-    )?;
-    let mut history = parse_session_history(&response, visible_turn_limit);
+            match client.request("thread/turns/list", params) {
+                Ok(page) => {
+                    let turns = page
+                        .pointer("/result/data")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let enough = collector.push_page(turns);
+                    cursor = page
+                        .pointer("/result/nextCursor")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .filter(|next| !next.is_empty());
+                    if enough || cursor.is_none() {
+                        break;
+                    }
+                }
+                Err(_) if page_idx == 0 => {
+                    let legacy = client.request(
+                        "thread/read",
+                        json!({
+                            "threadId": thread_id,
+                            "includeTurns": true
+                        }),
+                    )?;
+                    return Ok(legacy
+                        .pointer("/result/thread/turns")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(collector.into_chronological_turns())
+    })();
+    let shutdown = client.finish();
+    let turns = turns_result?;
+    shutdown?;
+    let mut history = parse_session_history_turns(&turns, visible_turn_limit);
     retain_recent_messages(&mut history, visible_turn_limit);
     Ok(history)
 }
@@ -586,5 +791,113 @@ mod tests {
         assert_eq!(history.messages[1].content, "later");
         assert_eq!(history.messages[0].turn_id, Some(history.turns[1].id));
         assert_eq!(history.turns[1].turn_count, 2);
+    }
+
+    #[test]
+    fn reconstructs_chronological_turns_from_descending_pages() {
+        let pages = vec![
+            vec![
+                json!({"id": "01900000-0000-7000-8000-000000000003", "status": "completed", "items": [
+                    {"type": "userMessage", "id": "u3", "content": [{"type": "text", "text": "third"}]},
+                    {"type": "agentMessage", "id": "a3", "text": "three"}
+                ]}),
+                json!({"id": "01900000-0000-7000-8000-000000000002", "status": "completed", "items": [
+                    {"type": "userMessage", "id": "u2", "content": [{"type": "text", "text": "second"}]},
+                    {"type": "agentMessage", "id": "a2", "text": "two"}
+                ]}),
+            ],
+            vec![
+                json!({"id": "01900000-0000-7000-8000-000000000002", "status": "completed", "items": []}),
+                json!({"id": "01900000-0000-7000-8000-000000000001", "status": "completed", "items": [
+                    {"type": "userMessage", "id": "u1", "content": [{"type": "text", "text": "first"}]},
+                    {"type": "agentMessage", "id": "a1", "text": "one"}
+                ]}),
+            ],
+        ];
+        let turns = reconstruct_desc_turn_pages(pages);
+        assert_eq!(turns.len(), 3);
+        let history = parse_session_history_turns(&turns, usize::MAX);
+        assert_eq!(history.messages.len(), 6);
+        assert_eq!(history.messages[0].content, "first");
+        assert_eq!(history.messages[2].content, "second");
+        assert_eq!(history.messages[4].content, "third");
+    }
+
+    #[test]
+    fn turn_page_collector_stops_early_and_deduplicates_compaction_and_boundary_turns() {
+        let mut collector = DescTurnPageCollector::new(3);
+        assert!(!collector.push_page(vec![
+            json!({"id": "t4", "status": "completed", "items": []}),
+            json!({"id": "compaction", "items": [{"type": "contextCompaction"}]}),
+            json!({"id": "t3", "status": "completed", "items": []}),
+        ]));
+        assert_eq!(collector.non_compaction_count, 2);
+
+        // Overlapping t3 should not double-count; t2 reaches limit=3 and stops paging.
+        assert!(collector.push_page(vec![
+            json!({"id": "t3", "status": "completed", "items": []}),
+            json!({"id": "t2", "status": "completed", "items": []}),
+            json!({"id": "t1", "status": "completed", "items": []}),
+        ]));
+        let turns = collector.into_chronological_turns();
+        let ids = turns
+            .iter()
+            .filter_map(|t| t.get("id").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["t1", "t2", "t3", "compaction", "t4"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_server_client_places_disable_after_subcommand_and_falls_back_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "raku-codex-session-cli-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let args_log = dir.join("args.log");
+        let script = dir.join("codex");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = 'app-server' ] && [ \"$2\" = '--help' ]; then\n\
+                   echo 'Usage: codex app-server [OPTIONS]'\n\
+                   echo '  --disable <FEATURE>'\n\
+                   exit 0\n\
+                 fi\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = '--disable' ]; then\n\
+                     exit 2\n\
+                   fi\n\
+                 done\n\
+                 while IFS= read -r line; do\n\
+                   case \"$line\" in\n\
+                     *'\"initialize\"'*) printf '%s\\n' '{{\"id\":0,\"result\":{{}}}}' ;;\n\
+                   esac\n\
+                 done\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let client = CodexAppServerClient::start(&script, &dir, true).unwrap();
+        client.finish().unwrap();
+
+        let logged = std::fs::read_to_string(&args_log).unwrap();
+        let lines = logged.lines().collect::<Vec<_>>();
+        assert!(lines.iter().any(|line| {
+            line.starts_with("app-server --stdio --disable hooks --disable apps --disable plugins")
+        }));
+        assert!(lines.iter().any(|line| *line == "app-server --stdio"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

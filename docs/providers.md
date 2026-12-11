@@ -234,53 +234,82 @@ turned out to already serve a session protocol; nobody had looked.
 ## Codex CLI
 
 **Launch** — `codex app-server --stdio`
-([driver/codex.rs:164](../crates/raku-core/src/driver/codex.rs#L164)).
+([driver/codex.rs](../crates/raku-core/src/driver/codex.rs)). Auxiliary
+metadata/title/one-shot runs (`codex_session.rs`, `generate_codex_title`,
+`text_generation.rs`, `git_commit.rs`) probe CLI flags via
+[codex_cli.rs](../crates/raku-core/src/codex_cli.rs) and pass `--ignore-rules`
+(for `codex exec`) and repeatable `--disable hooks --disable apps --disable
+plugins` when supported, without passing `--ignore-user-config` so custom
+provider/gateway config remains intact.
 
 **Protocol** — newline-delimited JSON-RPC over stdio, genuinely bidirectional:
-Codex can send Raku requests (approvals) and Raku answers them by id. Three
-threads: writer (owns stdin and the command queue), reader (parses stdout),
-stderr collector; a fourth waits on the process and emits `ProcessExited`.
+Codex can send Raku requests (approvals, user input, MCP elicitations) and Raku
+answers them by id. Three threads: writer (owns stdin and the command queue),
+reader (parses stdout), stderr collector; a fourth waits on the process and
+emits `ProcessExited`.
 
 **Lifetime** — long-lived: one app-server serves the whole session, staying
-resident and idle between turns. It ends when the runtime is dropped — pressing
-Stop, changing a launch option, deleting the session, or quitting — by closing
-its stdin, never by a signal. See
+resident and idle between turns. Changing `model`, `reasoning_effort`,
+`service_tier`, or `plan_mode` on an open thread sends live
+`thread/settings/update` and (when mid-turn) `turn/settings/update` RPCs so the
+process stays alive; changing `RuntimeMode` still restarts the runtime to apply
+fresh `approvalPolicy` / `sandbox` / `approvalsReviewer`. It ends when dropped by
+closing stdin, never by a signal. See
 [Runtime lifetime in the app](#runtime-lifetime-in-the-app).
 
 **Handshake**
 
-1. `initialize` (id `0`) with `clientInfo` and `capabilities.experimentalApi`.
+1. `initialize` (id `0`) with `clientInfo` and `capabilities: {experimentalApi: true, requiredHumanApproval: true}`.
 2. `initialized`.
 3. `thread/start` or `thread/resume` (id `1`) with `cwd`, `approvalPolicy`,
    `sandbox`, `approvalsReviewer`, and optional `model` / `serviceTier`.
+   `thread/resume` requests `excludeTurns: true` plus `initialTurnsPage`
+   (descending `summary` view) and backfills older turn IDs via
+   `thread/turns/list`, falling back to `result.thread.turns[]` on older CLIs.
+   `result.instructionSources` populates loaded `AGENTS.md` / instruction rows
+   in the Context inspector.
 
 The reply to id `1` carries `result.thread.id` (→ `Connected` with a
-`ProviderResumeCursor::Codex`) and `result.thread.turns[]`, whose ids are
-retained because `thread/fork` needs a `lastTurnId`.
+`ProviderResumeCursor::Codex`), `result.model`, and turn IDs retained in
+chronological order because `thread/fork` needs `lastTurnId` and `thread/revert`
+needs `beforeTurnId`.
 
-**Per turn** — `turn/start` with `threadId`, `input: [{type: "text", …}]`,
+**Per turn** — `turn/start` with `threadId`, `input: [{type: "text", …}]` plus
+native `localImage` and `localAudio` entries for resolved `@path` mentions,
 `approvalPolicy`, `approvalsReviewer`, `sandboxPolicy`, and optional `model`,
-`effort`, `serviceTier`.
+`effort`, `serviceTier`. Title generation (`generate_codex_title`) and commit
+messages default to `gpt-6-luna` (with `allowProviderModelFallback: true` and
+`environments: []` for ephemeral title threads).
 
-**Inbound stream** ([driver/codex.rs:851](../crates/raku-core/src/driver/codex.rs#L882)):
+**Inbound stream** ([driver/codex.rs](../crates/raku-core/src/driver/codex.rs)):
 
 | Method | Becomes |
 | --- | --- |
 | `turn/started` | `TurnStarted` (records the turn id) |
 | `item/agentMessage/delta`, `item/plan/delta` | `TextDelta` |
 | `item/completed` with a `plan` item | `TextDelta` if the plan never streamed, then `PlanProposed { request_id: None }` |
-| `item/reasoning/summaryTextDelta`, `item/reasoning/textDelta` | `ReasoningDelta` |
-| `item/started`, `item/completed` | `RichActivity` (command, patch, web search, plan, MCP tool) |
-| `turn/completed` | `TurnFinished { success: status == "completed" }` |
-| `error`, `mcpServer/startupStatus/updated` (failed) | `Error` |
+| `item/reasoning/summaryTextDelta`, `item/reasoning/textDelta` | `ReasoningDelta` / `ReasoningBlockDelta` |
+| `item/started`, `item/completed`, `item/fileChange/patchUpdated`, `item/mcpToolCall/progress` | `RichActivity` (command, patch, web search, plan, MCP tool, `subAgentActivity`, `imageView`, `sleep`, review mode transitions; marks `declined`/`interrupted` as failed) |
+| `turn/completed` | `TurnFinished { success: status == "completed" }` with rich `TurnError` details |
+| `error`, `mcpServer/startupStatus/updated` (failed) | `Error` (or `ExtensionNotice` when `failureReason == "reauthenticationRequired"`) |
+| `hook/completed` (failed/blocked/stopped), `item/autoApprovalReview/completed`, `autoApprovalReview/strictReviewRequired`, `guardianWarning`, `configWarning`, `deprecationNotice`, `modelProvider/authRecovery*`, `model/safetyBuffering/updated` | `ExtensionNotice` |
+| `skills/changed` | Refreshes `AvailableCommands` via `skills/list` |
+| `thread/settings/updated` | Updates cached `thread_model` |
+| `account/rateLimits/updated` | `PlanUsageUpdated` (filters out promotional Spark lanes and scopes non-`codex` buckets for sparse merge) |
 | `*requestApproval*` (a request, has an `id`) | `Permission` |
+| `mcpServer/elicitation/request`, `item/tool/requestUserInput` | `UserInputRequested` (`isBlocking`, `isOther`, `isSecret`, MCP form/URL) |
+| `serverRequest/resolved` | `RequestResolved` (clears resolved approval/question prompts) |
 
-**Approvals** — Codex is the only provider with a real approval channel. The
-request becomes a `Permission` event with `accept` / `acceptForSession` /
-`decline`, and the answer is written back as a JSON-RPC *response*:
-`{"id": <original>, "result": {"decision": …}}`. Because JSON-RPC ids are
-per-peer, the reader only treats method-less messages as replies to Raku's own
-requests ([driver/codex.rs:779](../crates/raku-core/src/driver/codex.rs#L809)).
+Thread-scoped notifications carry `threadId` filtering so notifications belonging
+to other threads on a shared server do not mutate the active session.
+
+**Approvals** — Codex supports command, file change, and scoped additional
+permission approvals (`item/permissions/requestApproval` returning granted
+`permissions` + `"turn" | "session"` scope). `item/commandExecution/requestApproval`
+respects `availableDecisions` (including execpolicy and network policy
+amendments) and enforces one-time decisions (`accept` / `decline`) for
+`kind: "humanCommand"`. Because JSON-RPC ids are per-peer, the reader only
+treats method-less messages as replies to Raku's own requests.
 
 **Cancel** — `turn/interrupt {threadId, turnId}`.
 
@@ -295,12 +324,13 @@ Native history import retains their original message boundaries too. Other
 providers can use their own image-generation tools; recognized image tools
 share the same image row and output handling.
 
-**Steer** — `turn/steer {threadId, expectedTurnId, input}`. The RPC response
-resolves the pending steer to `SteerAccepted`, or to `SteerRejected` with the
-CLI's reason when the expected turn no longer matches — the server-side check
-that makes Codex the one provider whose steer cannot race a settling turn.
+**Steer** — `turn/steer {threadId, expectedTurnId, input}` (with native
+`localImage`/`localAudio` attachments). The RPC response resolves the pending
+steer to `SteerAccepted`, or to `SteerRejected` with the CLI's reason when the
+expected turn no longer matches — the server-side check that makes Codex the one
+provider whose steer cannot race a settling turn.
 
-**Rewind** — `thread/rollback {threadId, numTurns}`, in place; the cursor is
+**Rewind** — `thread/revert {threadId, beforeTurnId}`, in place; the cursor is
 unchanged. **Branch** — `thread/fork {threadId, lastTurnId}` returns a new
 thread id. Both are synchronous from the UI's perspective: the command carries a
 response channel and blocks up to 15 s.
@@ -308,11 +338,15 @@ response channel and blocks up to 15 s.
 **Citations** — Codex marks web citations with private-use characters
 (`U+E200`/`U+E201`/`U+E202`). They are buffered across deltas and rewritten into
 markdown links against the `webSearch` results captured earlier in the turn;
-unknown markers are dropped. Private control markers never reach the transcript
-([driver/codex.rs:660](../crates/raku-core/src/driver/codex.rs#L690)).
+unknown markers are dropped. Private control markers never reach the transcript.
 
-**Models** — a throwaway app-server, `model/list` paged via `nextCursor`, up to
-32 pages ([model_catalog.rs:367](../crates/raku-core/src/model_catalog.rs#L367)).
+**Models, usage & session discovery** — `model/list` paged via `nextCursor`, up
+to 32 pages ([model_catalog.rs](../crates/raku-core/src/model_catalog.rs)).
+Quota polling prefers `account/rateLimits/read` over app-server (falling back to
+`~/.codex/auth.json` + `/wham/usage`). Resume session listing passes
+`useStateDbOnly: true` and `excludedThreadIds` (falling back for older CLIs), and
+history import paginates `thread/turns/list` (`itemsView: "summary"`) with
+`thread/read` fallback.
 
 ---
 

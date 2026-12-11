@@ -88,14 +88,21 @@ fn generate(prompt: &str, invocation: &AgentInvocation) -> anyhow::Result<String
     // A neutral directory keeps project instructions, hooks, and trust prompts
     // out of a request that needs none of them.
     let cwd = std::env::temp_dir();
+    let mut args = arguments(
+        invocation.provider,
+        invocation.model.as_deref(),
+        invocation.reasoning_effort.as_deref(),
+        prompt,
+    );
+    if invocation.provider == ProviderKind::Codex {
+        crate::codex_cli::insert_exec_isolation(
+            &mut args,
+            crate::codex_cli::exec_features(&invocation.binary),
+        );
+    }
     let mut command = crate::command_env::command(&invocation.binary);
     command
-        .args(arguments(
-            invocation.provider,
-            invocation.model.as_deref(),
-            invocation.reasoning_effort.as_deref(),
-            prompt,
-        ))
+        .args(args)
         .current_dir(&cwd)
         .env("NO_COLOR", "1")
         .env("CI", "1");

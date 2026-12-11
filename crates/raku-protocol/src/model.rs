@@ -2714,6 +2714,11 @@ pub enum DriverEvent {
         questions: Vec<UserInputQuestion>,
         delivery: UserInputDelivery,
     },
+    /// A pending server-to-client approval or input request was resolved,
+    /// timed out, or cancelled server-side.
+    RequestResolved {
+        request_id: String,
+    },
     /// The provider accepted a steering message into the running turn.
     SteerAccepted {
         message: String,
@@ -3228,6 +3233,9 @@ pub struct UserInputQuestion {
     /// MCP schemas may allow the field to be left unanswered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
+    /// Whether the provider marked the answer as sensitive input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

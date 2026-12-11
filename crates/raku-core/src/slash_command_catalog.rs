@@ -266,7 +266,7 @@ fn parse_codex_command_features(value: &Value) -> Vec<SlashCommand> {
         .collect()
 }
 
-fn parse_codex_skills(value: &Value, project_root: &Path) -> Vec<SlashCommand> {
+pub(crate) fn parse_codex_skills(value: &Value, project_root: &Path) -> Vec<SlashCommand> {
     let data = value.pointer("/result/data").and_then(Value::as_array);
     let cwd = project_root.to_string_lossy();
     let entries = data.into_iter().flatten();
@@ -309,6 +309,21 @@ fn parse_codex_skills(value: &Value, project_root: &Path) -> Vec<SlashCommand> {
             )
         })
         .take(COMMAND_CATALOG_CAP)
+        .collect()
+}
+
+pub(crate) fn codex_reported_skills(
+    value: &Value,
+    project_root: &Path,
+) -> Vec<crate::model::ReportedCommand> {
+    parse_codex_skills(value, project_root)
+        .into_iter()
+        .map(|command| crate::model::ReportedCommand {
+            name: command.name,
+            description: command.description,
+            scope: Some(command.scope),
+            argument_hint: command.argument_hint,
+        })
         .collect()
 }
 
