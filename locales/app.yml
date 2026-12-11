@@ -394,8 +394,12 @@ session.new_task:
 
 sidebar.pinned:
   en: Pinned
+sidebar.new_task:
+  en: New task (%{shortcut})
 sidebar.filter_project:
   en: Filter by project (%{shortcut})
+sidebar.all_projects:
+  en: All projects
 sidebar.search_tasks:
   en: Search tasks (%{shortcut})
 sidebar.options:
@@ -459,6 +463,8 @@ project.no_project_name:
   en: No project
 project.none_found:
   en: No projects found
+project.choose_project:
+  en: choose a project
 project.default_folder:
   en: Default folder
 project.project_lower:

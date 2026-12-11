@@ -1,8 +1,12 @@
-//! The project picker behind the sidebar selector: a filter field over a
-//! virtualized project list, with the no-project action pinned above it and
+//! The project picker behind the sidebar selector and the composer footer's
+//! project chip: a filter field over a virtualized project list, with the
+//! no-project action (and, in the sidebar, "All projects") pinned above it and
 //! the add-project action below it so a long list can never push them out of
-//! reach. Rows are only ranked while the panel is open; a closed picker costs
-//! what any other closed menu does.
+//! reach.
+//!
+//! The triggers never have their panels open together, so they share one
+//! filter field, one keyboard cursor and one list. Rows are only ranked while
+//! a panel is open; a closed picker costs what any other closed menu does.
 
 use gpui::ElementId;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -15,18 +19,48 @@ const PROJECT_PICKER_ROW_HEIGHT: f32 = 26.0;
 /// Rows drawn before the list scrolls. Whole rows only: the edge fade is the
 /// cue that more follow.
 const PROJECT_PICKER_VISIBLE_ROWS: f32 = 11.0;
-/// The panel width before the trigger has recorded its bounds. Once it has,
-/// the panel matches the trigger, which spans the sidebar between its insets.
+/// The sidebar panel's width before its trigger has recorded its bounds.
+/// Once it has, the panel matches the trigger, which spans the sidebar
+/// between its insets.
 const PROJECT_PICKER_WIDTH: f32 = 300.0;
-const PROJECT_PICKER_MENU_ID: &str = "sidebar-project";
-/// The sidebar's heading select spans the history's width.
-const PROJECT_PICKER_ALIGN: MenuAlign = MenuAlign::BelowLeft;
+/// The composer footer's panel, matching the branch picker beside it.
+const COMPOSER_PROJECT_PICKER_WIDTH: f32 = 240.0;
 
-fn project_picker_panel_width(handle: &ContextMenuHandle) -> Pixels {
-    handle
-        .trigger_bounds()
-        .map(|bounds| bounds.size.width)
-        .unwrap_or(px(PROJECT_PICKER_WIDTH))
+/// Where a picker is drawn, which decides its anchoring and what a choice
+/// does: the sidebar's filters the history (and picks the active project),
+/// the composer's only picks the active project.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProjectPickerSite {
+    Sidebar,
+    Composer,
+}
+
+impl ProjectPickerSite {
+    fn menu_id(self) -> &'static str {
+        match self {
+            Self::Sidebar => "sidebar-project",
+            Self::Composer => "workspace-project",
+        }
+    }
+
+    fn align(self) -> MenuAlign {
+        match self {
+            // The sidebar's heading select spans the history's width.
+            Self::Sidebar => MenuAlign::BelowLeft,
+            // The composer footer sits at the bottom of the window.
+            Self::Composer => MenuAlign::AboveLeft,
+        }
+    }
+
+    fn panel_width(self, handle: &ContextMenuHandle) -> Pixels {
+        match self {
+            Self::Sidebar => handle
+                .trigger_bounds()
+                .map(|bounds| bounds.size.width)
+                .unwrap_or(px(PROJECT_PICKER_WIDTH)),
+            Self::Composer => px(COMPOSER_PROJECT_PICKER_WIDTH),
+        }
+    }
 }
 
 /// A project row in the picker, with its activity-derived ordering and ongoing status.
@@ -38,10 +72,11 @@ pub(super) struct ProjectPickerEntry {
     pub finished: bool,
 }
 
-/// A keyboard-reachable target, in drawn order: no project, each project and
-/// its remove button, then new project.
+/// A keyboard-reachable target, in drawn order: all projects (the sidebar
+/// only), no project, each project and its remove button, then new project.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProjectPickerAction {
+    AllProjects,
     Select(Uuid),
     Remove(Uuid),
     NewProject,
@@ -59,35 +94,54 @@ impl Raku {
         if self.settings_page.is_some() {
             return;
         }
-        let handle = self.project_picker_handle(cx);
+        let site = ProjectPickerSite::Sidebar;
+        let handle = self.project_picker_handle(site, cx);
         // A keyboard toggle produces no mouse-down for another open menu's
         // dismiss-on-down-out to see, so close the rest here.
         let other_open: Vec<_> = self
             .menus
             .borrow()
             .iter()
-            .filter(|(id, other)| id.as_ref() != PROJECT_PICKER_MENU_ID && other.is_open())
+            .filter(|(id, other)| id.as_ref() != site.menu_id() && other.is_open())
             .map(|(_, other)| other.clone())
             .collect();
         let toggle = move |window: &mut Window, cx: &mut App| {
             for menu in other_open {
                 menu.close(window, cx);
             }
-            crate::ui::menu::toggle_popover(&handle, PROJECT_PICKER_ALIGN, window, cx);
+            crate::ui::menu::toggle_popover(&handle, site.align(), window, cx);
         };
         // The picker's toggle observers update this entity, so the toggle
         // has to run after this listener releases it.
         window.defer(cx, toggle);
     }
 
-    /// The sidebar picker's menu handle. Opening resets the filter and the
+    /// The composer chip's label: the active project, including an explicit
+    /// label for a task without a project.
+    pub(super) fn project_picker_label(&self) -> String {
+        self.selected_project()
+            .map(|project| {
+                if project.is_projectless() {
+                    tr!("project.no_project_name")
+                } else {
+                    project.display_name()
+                }
+            })
+            .unwrap_or_else(|| tr!("project.choose_project"))
+    }
+
+    /// The menu handle for `site`'s picker. Opening resets the filter and the
     /// keyboard cursor and hands focus to the field; closing returns focus to
-    /// the sidebar trigger.
-    pub(super) fn project_picker_handle(&self, cx: &mut Context<Self>) -> ContextMenuHandle {
+    /// the sidebar trigger or the composer.
+    pub(super) fn project_picker_handle(
+        &self,
+        site: ProjectPickerSite,
+        cx: &mut Context<Self>,
+    ) -> ContextMenuHandle {
         let weak = cx.entity().downgrade();
         let search = self.project_search.clone();
         let search_focus = search.read(cx).focus_handle(cx);
-        self.menu_handle_with(PROJECT_PICKER_MENU_ID, cx, move |open, window, cx| {
+        self.menu_handle_with(site.menu_id(), cx, move |open, window, cx| {
             let _ = weak.update(cx, |this, cx| {
                 this.project_picker_highlight = None;
                 if open {
@@ -96,11 +150,14 @@ impl Raku {
                     this.project_picker_row_cache.borrow_mut().clear();
                     search.update(cx, |input, cx| input.clear(cx));
                 } else {
-                    let focus = this
-                        .menus
-                        .borrow()
-                        .get(PROJECT_PICKER_MENU_ID)
-                        .map(|handle| handle.trigger_focus_handle().clone());
+                    let focus = match site {
+                        ProjectPickerSite::Sidebar => this
+                            .menus
+                            .borrow()
+                            .get(site.menu_id())
+                            .map(|handle| handle.trigger_focus_handle().clone()),
+                        ProjectPickerSite::Composer => Some(this.composer_focus(cx)),
+                    };
                     if let Some(focus) = focus {
                         window.focus(&focus, cx);
                     }
@@ -120,16 +177,32 @@ impl Raku {
         &self,
         trigger: E,
         handle: &ContextMenuHandle,
+        site: ProjectPickerSite,
         cx: &mut Context<Self>,
     ) -> AnyElement
     where
         E: ParentElement + Styled + InteractiveElement + IntoElement + 'static,
     {
         let theme = Theme::current(cx);
-        // The picker filters the history and chooses the active project.
-        let (selected_project, projectless_selected) = match self.sidebar_project_filter() {
-            SidebarProjectFilter::Project(id) => (Some(id), false),
-            SidebarProjectFilter::NoProject => (None, true),
+        // The sidebar's picker marks what the history shows; the composer's
+        // marks the active project.
+        let sidebar = site == ProjectPickerSite::Sidebar;
+        let filter = if sidebar {
+            self.sidebar_project_filter()
+        } else {
+            match self.selected_project() {
+                Some(project) if !project.is_projectless() => {
+                    SidebarProjectFilter::Project(project.id)
+                }
+                Some(_) => SidebarProjectFilter::NoProject,
+                // Nothing chosen yet: no row carries the check.
+                None => SidebarProjectFilter::All,
+            }
+        };
+        let (selected_project, projectless_selected, all_selected) = match filter {
+            SidebarProjectFilter::Project(id) => (Some(id), false, false),
+            SidebarProjectFilter::NoProject => (None, true, false),
+            SidebarProjectFilter::All => (None, false, sidebar),
         };
         // Projectless workspaces never appear as rows; their finished turns
         // surface on the pinned "No project" action instead. The dot is
@@ -139,16 +212,22 @@ impl Raku {
         let projectless_finished = self.state.projects.iter().any(|project| {
             project.is_projectless() && self.finished_project_ids.contains(&project.id)
         });
-        // "No project" stays pinned above the list, but a query filters it
-        // by its label like any project name.
+        // "All projects" (the sidebar only) and "No project" stay pinned
+        // above the list, but a query filters them by their labels like any
+        // project name.
+        let all_projects_label = tr!("sidebar.all_projects");
         let no_project_label = tr!("project.no_project_name");
-        let show_no_project = !handle.is_open()
-            || no_project_matches_query(
-                &no_project_label,
-                self.project_search.read(cx).content(),
-                &mut self.project_picker_matcher.borrow_mut(),
-            );
-        let leading = usize::from(show_no_project);
+        let pinned_matches = |label: &str| {
+            !handle.is_open()
+                || no_project_matches_query(
+                    label,
+                    self.project_search.read(cx).content(),
+                    &mut self.project_picker_matcher.borrow_mut(),
+                )
+        };
+        let show_all_projects = sidebar && pinned_matches(&all_projects_label);
+        let show_no_project = pinned_matches(&no_project_label);
+        let leading = usize::from(show_all_projects) + usize::from(show_no_project);
         let projectless_status = if handle.is_open() {
             projectless_picker_status(&self.state.projects, &self.state.sessions)
         } else {
@@ -170,9 +249,10 @@ impl Raku {
             self.sync_project_picker_rows(&projects);
         }
         let actions = Rc::new(
-            show_no_project
-                .then_some(ProjectPickerAction::NoProject)
+            show_all_projects
+                .then_some(ProjectPickerAction::AllProjects)
                 .into_iter()
+                .chain(show_no_project.then_some(ProjectPickerAction::NoProject))
                 .chain(projects.iter().flat_map(|entry| {
                     [
                         ProjectPickerAction::Select(entry.id),
@@ -193,7 +273,7 @@ impl Raku {
         popover(
             trigger,
             handle,
-            PROJECT_PICKER_ALIGN,
+            site.align(),
             move |popover, _window, _cx| {
                 let rows = if projects.is_empty() {
                     div()
@@ -350,6 +430,7 @@ impl Raku {
                                     let _ = select_weak.update(cx, |this, cx| {
                                         this.apply_project_picker_action(
                                             ProjectPickerAction::Select(project_id),
+                                            site,
                                             cx,
                                         );
                                     });
@@ -418,7 +499,7 @@ impl Raku {
                             popover.close(window, cx);
                             window.refresh();
                             let _ = weak.update(cx, |this, cx| {
-                                this.apply_project_picker_action(action, cx);
+                                this.apply_project_picker_action(action, site, cx);
                             });
                         })
                 };
@@ -443,7 +524,7 @@ impl Raku {
                 div()
                     .tab_group()
                     .tab_stop(false)
-                    .w(project_picker_panel_width(popover))
+                    .w(site.panel_width(popover))
                     // A deferred panel inherits its trigger's text style.
                     // Pin the rows' metrics for the filter field.
                     .text_size(sp(13.0))
@@ -483,7 +564,7 @@ impl Raku {
                             window.refresh();
                         }
                         let _ = confirm_weak.update(cx, |this, cx| {
-                            this.apply_project_picker_action(action, cx);
+                            this.apply_project_picker_action(action, site, cx);
                         });
                     })
                     .child(
@@ -506,6 +587,16 @@ impl Raku {
                                     .child(div().flex_1().min_w_0().child(search.clone())),
                             ),
                     )
+                    .when(show_all_projects, |element| {
+                        element.child(pinned_row(
+                            ProjectPickerAction::AllProjects,
+                            "project-picker-all",
+                            all_projects_label.clone(),
+                            all_selected,
+                            false,
+                            None,
+                        ))
+                    })
                     .when(show_no_project, |element| {
                         element
                             .child(pinned_row(
@@ -569,15 +660,36 @@ impl Raku {
         cx.notify();
     }
 
-    fn apply_project_picker_action(&mut self, action: ProjectPickerAction, cx: &mut Context<Self>) {
+    fn apply_project_picker_action(
+        &mut self,
+        action: ProjectPickerAction,
+        site: ProjectPickerSite,
+        cx: &mut Context<Self>,
+    ) {
+        // "All projects" only widens the sidebar history. Choosing a project
+        // (or none) there narrows the history back to following the active
+        // project; the composer's choice leaves the history's mode alone.
+        if site == ProjectPickerSite::Sidebar {
+            let all_projects = match action {
+                ProjectPickerAction::AllProjects => Some(true),
+                ProjectPickerAction::Select(_) | ProjectPickerAction::NoProject => Some(false),
+                ProjectPickerAction::NewProject | ProjectPickerAction::Remove(_) => None,
+            };
+            if let Some(all_projects) = all_projects
+                && self.sidebar_all_projects != all_projects
+            {
+                self.sidebar_all_projects = all_projects;
+                cx.notify();
+            }
+        }
         // A choice configures an unsent task, carrying its draft to the new
         // project. From an existing conversation it starts a task in the new
-        // project, leaving that conversation's draft in place. The sidebar
-        // history follows the active project, so it changes with the choice.
+        // project, leaving that conversation's draft in place.
         let carry_draft = self
             .selected_session()
             .is_some_and(|session| !session.has_started() && !session.is_busy());
         match action {
+            ProjectPickerAction::AllProjects => {}
             ProjectPickerAction::Select(project_id) => {
                 if self.state.selected_project == Some(project_id) {
                     return;
@@ -649,7 +761,8 @@ fn remove_project_picker_row(project_id: Uuid, rows: &mut Vec<Uuid>, list: &List
 
 /// Arrows keep the existing row navigation. Tab visits the inline remove
 /// controls too, with the search field retaining focus for filtering.
-/// `leading` counts the pinned "No project" action heading the list.
+/// `leading` counts the pinned actions ("All projects", "No project") heading
+/// the list.
 fn next_project_picker_highlight(
     current: Option<usize>,
     leading: usize,
@@ -679,7 +792,7 @@ fn is_project_remove_slot(index: usize, leading: usize, row_count: usize) -> boo
     index >= leading && index < leading + row_count * 2 && (index - leading) % 2 == 1
 }
 
-/// Whether the pinned "No project" action survives `query`: always without
+/// Whether a pinned action ("All projects", "No project") survives `query`: always without
 /// one, otherwise by the same fuzzy match the project rows use.
 fn no_project_matches_query(label: &str, query: &str, matcher: &mut Matcher) -> bool {
     let query = query.trim();

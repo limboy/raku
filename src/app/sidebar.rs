@@ -191,10 +191,12 @@ fn sort_sidebar_sessions(sessions: &mut Vec<&AgentSession>, ordering: SidebarOrd
     }
 }
 
-/// What the sidebar history shows: one project's tasks, or the shared
-/// projectless history.
+/// What the sidebar history shows: every task, one project's tasks, or the
+/// shared projectless history.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SidebarProjectFilter {
+    /// Every task, with and without a project, minus removed projects.
+    All,
     Project(Uuid),
     /// Projectless tasks have separate workspaces but share one history.
     NoProject,
@@ -204,6 +206,7 @@ pub(super) enum SidebarProjectFilter {
 fn selected_sidebar_sessions<'a>(
     sessions: &'a [AgentSession],
     projects: &[Project],
+    removed_project_ids: &HashSet<Uuid>,
     filter: SidebarProjectFilter,
     projectless_root: Option<&Path>,
     ordering: SidebarOrdering,
@@ -213,6 +216,7 @@ fn selected_sidebar_sessions<'a>(
         .filter(|project| {
             let projectless = sidebar_project_is_projectless(project, projectless_root);
             match filter {
+                SidebarProjectFilter::All => projectless || !removed_project_ids.contains(&project.id),
                 SidebarProjectFilter::Project(id) => project.id == id && !projectless,
                 SidebarProjectFilter::NoProject => projectless,
             }
@@ -665,19 +669,24 @@ impl Raku {
         )
     }
 
-    /// What the history shows: always the active project, or the shared
-    /// "No project" history for a projectless task or no selection at all.
+    /// What the history shows: every task when "All projects" is chosen,
+    /// otherwise the active project, or the shared "No project" history for a
+    /// projectless task or no selection at all.
     pub(super) fn sidebar_project_filter(&self) -> SidebarProjectFilter {
+        if self.sidebar_all_projects {
+            return SidebarProjectFilter::All;
+        }
         match self.selected_project() {
             Some(project) if !project.is_projectless() => SidebarProjectFilter::Project(project.id),
             _ => SidebarProjectFilter::NoProject,
         }
     }
 
-    /// The history's heading: one project's tasks, or the shared
+    /// The history's heading: every task, one project's, or the shared
     /// "No project" history.
     fn sidebar_filter_title(&self) -> String {
         match self.sidebar_project_filter() {
+            SidebarProjectFilter::All => tr!("sidebar.all_projects"),
             SidebarProjectFilter::NoProject => tr!("project.no_project_name"),
             SidebarProjectFilter::Project(project_id) => self
                 .state
@@ -691,7 +700,7 @@ impl Raku {
 
     fn render_sidebar_project_filter(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
-        let handle = self.project_picker_handle(cx);
+        let handle = self.project_picker_handle(ProjectPickerSite::Sidebar, cx);
         let open = handle.is_open();
         // The history's heading doubles as its project select: an outlined
         // field with the current filter's name and a trailing caret, spanning
@@ -734,7 +743,44 @@ impl Raku {
                 10.5,
                 theme.text_secondary,
             )));
-        self.render_project_picker(trigger, &handle, cx)
+        self.render_project_picker(trigger, &handle, ProjectPickerSite::Sidebar, cx)
+    }
+
+    fn render_sidebar_new_task(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        div()
+            .id("sidebar-new-task")
+            .tab_index(0)
+            .size(px(TITLEBAR_BUTTON_SIZE))
+            .flex_none()
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .hover(|element| element.bg(theme.overlay))
+            .active(|element| element.bg(theme.overlay_strong))
+            .tooltip(Tooltip::text(tr!(
+                "sidebar.new_task",
+                shortcut = crate::platform::primary_shortcut("⌘N", "Ctrl+N")
+            )))
+            .child(icon("icons/compose.svg", 20.0, theme.text))
+            // The titlebar drags the window from a mouse-down; a press here
+            // must stay a click.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.new_session_action(&NewSession, window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.new_session_action(&NewSession, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
     }
 
     pub(super) fn render_sidebar(
@@ -744,11 +790,14 @@ impl Raku {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
-        // A narrow sidebar leaves no room for the update button beside the
-        // fixed window navigation, so it moves beside the project filter
-        // instead.
-        let update_in_titlebar =
-            width >= self.window_navigation_width(window, cx) + TITLEBAR_BUTTON_SIZE + 20.0;
+        // The New task button always fits beside the fixed window navigation
+        // at the minimum width. A narrow sidebar leaves no room for the update
+        // button too, so it moves beside the project filter instead.
+        let update_in_titlebar = width
+            >= self.window_navigation_width(window, cx)
+                + TITLEBAR_BUTTON_SIZE * 2.0
+                + TITLEBAR_NAVIGATION_GAP
+                + 20.0;
 
         let rows = self.sidebar_rows_cached();
         let shortcuts = sidebar_session_shortcuts(&rows);
@@ -802,7 +851,8 @@ impl Raku {
                         .tab_stop(false)
                         .when(update_in_titlebar, |titlebar| {
                             titlebar.children(self.render_sidebar_update(cx))
-                        }),
+                        })
+                        .child(self.render_sidebar_new_task(cx)),
                     cx,
                 ),
             )
@@ -880,6 +930,7 @@ impl Raku {
         let mut fingerprint = mix(
             0x51de_ba5e_5eed_c0de,
             match filter {
+                SidebarProjectFilter::All => 0,
                 SidebarProjectFilter::Project(_) => 1,
                 SidebarProjectFilter::NoProject => 2,
             },
@@ -931,6 +982,7 @@ impl Raku {
         let sessions = selected_sidebar_sessions(
             &self.state.sessions,
             &self.state.projects,
+            &self.state.removed_project_ids,
             self.sidebar_project_filter(),
             projectless_root.as_deref(),
             self.state.sidebar_ordering,
@@ -2283,6 +2335,7 @@ mod tests {
             let history = selected_sidebar_sessions(
                 &sessions,
                 &projects,
+                &HashSet::new(),
                 SidebarProjectFilter::Project(projects[0].id),
                 None,
                 ordering,
@@ -2313,6 +2366,7 @@ mod tests {
         let history = selected_sidebar_sessions(
             &sessions,
             &projects,
+            &HashSet::new(),
             SidebarProjectFilter::Project(projects[0].id),
             None,
             SidebarOrdering::Newest,
@@ -2474,12 +2528,18 @@ mod tests {
             started(projects[0].id, 20),
             AgentSession::new(projects[0].id, ProviderKind::Codex),
         ];
-        let history = |selected, ordering| {
-            let selected = SidebarProjectFilter::Project(selected);
-            selected_sidebar_sessions(&sessions, &projects, selected, None, ordering)
+        let filtered = |removed: &HashSet<Uuid>, filter, ordering| {
+            selected_sidebar_sessions(&sessions, &projects, removed, filter, None, ordering)
                 .iter()
                 .map(|session| session.id)
                 .collect::<Vec<_>>()
+        };
+        let history = |selected, ordering| {
+            filtered(
+                &HashSet::new(),
+                SidebarProjectFilter::Project(selected),
+                ordering,
+            )
         };
 
         assert_eq!(
@@ -2496,6 +2556,23 @@ mod tests {
         );
         assert!(history(projects[2].id, SidebarOrdering::Newest).is_empty());
         assert!(history(Uuid::new_v4(), SidebarOrdering::Newest).is_empty());
+        // "All projects" shows every project's tasks, minus removed projects.
+        assert_eq!(
+            filtered(
+                &HashSet::new(),
+                SidebarProjectFilter::All,
+                SidebarOrdering::Newest
+            ),
+            vec![sessions[1].id, sessions[2].id, sessions[0].id]
+        );
+        assert_eq!(
+            filtered(
+                &HashSet::from([projects[1].id]),
+                SidebarProjectFilter::All,
+                SidebarOrdering::Newest
+            ),
+            vec![sessions[2].id, sessions[0].id]
+        );
     }
 
     #[test]
@@ -2520,6 +2597,7 @@ mod tests {
             selected_sidebar_sessions(
                 &sessions,
                 &projects,
+                &HashSet::new(),
                 filter,
                 Some(root),
                 SidebarOrdering::Newest,
@@ -2535,6 +2613,10 @@ mod tests {
         assert_eq!(
             history(SidebarProjectFilter::Project(projects[0].id)),
             vec![sessions[0].id]
+        );
+        assert_eq!(
+            history(SidebarProjectFilter::All),
+            vec![sessions[2].id, sessions[1].id, sessions[0].id]
         );
     }
 
@@ -2560,7 +2642,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_rename_projectless_tasks_stay_in_the_no_project_history() {
+    fn pre_rename_projectless_tasks_stay_listed_after_their_project_is_removed() {
         let root = Path::new("/Users/me/.raku/projects");
         let mut project = Project::from_path(PathBuf::from(
             "/Users/me/.waku/projects/2026-10-25/new-chat-4",
@@ -2569,16 +2651,20 @@ mod tests {
         let mut session = AgentSession::new(project.id, ProviderKind::Pi);
         session.push_message(MessageRole::User, "Started task");
         let projects = [project];
+        let removed = HashSet::from([projects[0].id]);
         let sessions = [session];
 
-        let listed = selected_sidebar_sessions(
-            &sessions,
-            &projects,
-            SidebarProjectFilter::NoProject,
-            Some(root),
-            SidebarOrdering::Newest,
-        );
-        assert_eq!(listed.len(), 1);
+        for filter in [SidebarProjectFilter::All, SidebarProjectFilter::NoProject] {
+            let listed = selected_sidebar_sessions(
+                &sessions,
+                &projects,
+                &removed,
+                filter,
+                Some(root),
+                SidebarOrdering::Newest,
+            );
+            assert_eq!(listed.len(), 1, "{filter:?}");
+        }
     }
 
     #[test]

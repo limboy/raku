@@ -1687,6 +1687,9 @@ pub struct Raku {
     sidebar_row_cache: RefCell<Vec<SidebarRow>>,
     /// Filter whose rows and scroll position are currently displayed.
     sidebar_row_project: Cell<Option<SidebarProjectFilter>>,
+    /// "All projects" is chosen in the sidebar's project select, so the
+    /// history lists every task instead of following the active project.
+    sidebar_all_projects: bool,
     /// Fingerprint + snapshot pair backing `sidebar_rows_cached`.
     sidebar_rows_fingerprint: Cell<Option<u64>>,
     sidebar_rows_snapshot: RefCell<Rc<Vec<SidebarRow>>>,
@@ -1908,6 +1911,7 @@ pub use image_preview::init as init_image_preview_keys;
 pub use routine_dialog::init as init_routine_dialog_keys;
 pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;
+use project_picker::ProjectPickerSite;
 use sidebar::{SidebarDateBoundaries, SidebarProjectFilter, SidebarRow};
 pub use skills_page::init as init_skills_keys;
 use streaming::*;
@@ -3240,6 +3244,7 @@ impl Raku {
                 sidebar_scrollbar: ScrollbarState::new(),
                 sidebar_row_cache: RefCell::new(Vec::new()),
                 sidebar_row_project: Cell::new(None),
+                sidebar_all_projects: false,
                 sidebar_rows_fingerprint: Cell::new(None),
                 sidebar_rows_snapshot: RefCell::new(Rc::new(Vec::new())),
                 sidebar_session_shortcuts_visible: window.is_window_active()

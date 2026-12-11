@@ -191,7 +191,9 @@ common.remove: 移除
 common.rename: 重命名
 session.new_task: 新任务
 sidebar.pinned: 已置顶
+sidebar.new_task: 新建任务（%{shortcut}）
 sidebar.filter_project: 按项目筛选（%{shortcut}）
+sidebar.all_projects: 所有项目
 sidebar.search_tasks: 搜索任务（%{shortcut}）
 sidebar.options: 侧边栏选项
 sidebar.grouping: 分组
@@ -223,6 +225,7 @@ project.remove: 移除项目
 project.no_project: 不使用项目
 project.no_project_name: 无项目
 project.none_found: 未找到项目
+project.choose_project: 选择项目
 project.default_folder: 默认文件夹
 project.project_lower: 项目
 project.without_a_project: 不使用项目
