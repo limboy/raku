@@ -20,8 +20,8 @@ The CLI is a **thin control-plane, launcher, and headless runner**—not a TUI.
 - **Terminal-to-Desktop handoff**: `raku open [path|session-id]` (and `raku .`)
   to focus Raku Desktop on a project or session.
 - **Cross-provider inspection & export**: list, search, show, delete, and export
-  unified Raku tasks across Claude Code, Codex CLI, and Pi, plus inspect plan
-  usage and provider health—all scriptable with `--json`.
+  unified Raku tasks across Claude Code, Codex CLI, Pi, and Antigravity, plus
+  inspect plan usage and provider health—all scriptable with `--json`.
 - **Single-daemon concurrency**: Desktop and CLI attach to the same local
   `raku-daemon` process so live sessions stay synchronized and SQLite never sees
   split-brain writers.
@@ -49,18 +49,18 @@ transcript persistence.
 
 | Phase | Deliverable | Key Risk / Dependency | Size |
 |---|---|---|---|
-| 0 | `crates/raku-cli` scaffold, `raku open` / `raku .`, `raku://open`, bundle packaging & "Install CLI" | Safe URL validation; `raku` name clash with Rakudo; version alignment across Sparkle updates | M |
-| 1 | Shared daemon discovery (`service.json` + `daemon.lock`) & idle-exit lifecycle | Correct idle accounting (turns, not runtimes); `⌘Q` clean shutdown; `raku-debug-daemon` hot-swap; `StageRestore` | M |
-| 2 | Read-only/admin commands + shared `session_export` | None beyond Phase 1 | S |
-| 3 | Daemon-owned transcript reducer (single writer for turn content) | Extracting the reducer out of `src/app/runtime.rs` (~3.9k lines, entangled with UI state) without regressing streaming performance | XL |
-| 4 | Headless `raku run` + live control (`attach`, `steer`, `cancel`); settings consolidation | Non-interactive permission handling; `--no-save` (4a) can ship right after Phase 1 | L |
+| 0 | `crates/raku-cli` scaffold, `raku open` / `raku .`, `raku://open`, shared `session_link`, bundle packaging & "Install CLI" | Safe URL validation; `raku` name clash with Rakudo (macOS) and with Desktop's own `raku` binary (Linux/Windows); version alignment across Sparkle updates | M |
+| 1 | Shared daemon discovery (`service.json` + sibling `.lock`), idle-exit lifecycle, `Hello` event opt-out & version-independent status/shutdown | Correct idle accounting (turns, not runtimes); `⌘Q` clean shutdown; `raku-debug-daemon` hot-swap; `StageRestore` swap locking; Debug Pi resource lookup | M |
+| 2 | Read-only/admin commands, shared `session_export`, cascade `RemoveSession` | Filtering child sessions (`!is_child()`); per-provider `FetchPlanUsage` requirements | S |
+| 3 | Daemon-owned transcript reducer (single writer for turn content) | Extracting the reducer out of `src/app/runtime.rs` (~3.9k lines, entangled with UI state) + daemon-triggered checkpoints without regressing streaming performance | XL |
+| 4 | Headless `raku run` + live control (`attach`, `steer`, `cancel`); settings consolidation | Non-interactive permission/subagent handling; `--no-save` (4a) can ship right after Phase 1 | L |
 | 5 *(optional)* | Daemon-owned routines (`raku routine list/run`) | Moving scheduler from `src/app/routines.rs` into `raku-core` | M |
 
 ---
 
 ## 2. Current Architectural Gaps
 
-Five concrete seams in the current codebase must be addressed rather than
+Eight concrete seams in the current codebase must be addressed rather than
 worked around:
 
 1. **Private child daemon with no discovery**
@@ -73,34 +73,65 @@ worked around:
    when `--parent-pid` is set. No external client can discover or attach to it,
    and spawning a second daemon against the same `app.db` risks SQLite
    contention and diverged in-memory `PersistedState`.
-2. **Provider runtimes outlive their clients**
+2. **Handshake rejects version mismatches before any RPC & replays all journals on connect**
+   ([crates/raku-core/src/server.rs](../crates/raku-core/src/server.rs)):
+   `handle_connection` immediately closes the WebSocket with `Rejected` when
+   `protocol_version != PROTOCOL_VERSION`, so a newer client cannot send a
+   normal `Request` (`DaemonStatus`) or `Shutdown` to an older daemon. In
+   addition, `Hub::subscribe` unconditionally replays up to
+   `MAX_QUEUED_MESSAGES_PER_SUBSCRIBER` (16,384) events across all active
+   runtimes on every `Hello` under `self.state.lock()`—which would flood every
+   one-shot CLI command (`tasks list`, `daemon status`, `discover()`) and stall
+   Desktop's event hub.
+3. **Provider runtimes outlive their clients**
    ([crates/raku-core/src/daemon.rs](../crates/raku-core/src/daemon.rs)):
    `RakuBackend::sessions` holds one live `DriverHandle` per open task. Entries
    are removed only by `CloseSession`, `RemoveSession`, or a replacing `Start`—
    never on client disconnect. Today that is harmless because the daemon dies
    with Desktop; in a shared daemon it means "live runtimes" can never be used
    as an idle signal.
-3. **Client-owned transcript assembly**
-   ([src/app/runtime.rs](../src/app/runtime.rs)):
+4. **Client-owned transcript assembly & subagent orchestration**
+   ([src/app/runtime.rs](../src/app/runtime.rs),
+   [src/app/subagents.rs](../src/app/subagents.rs)):
    `raku-daemon` streams `WireDriverEvent`s and persists checkpoints, blobs, and
    `SaveTaskState` pushes, but **the Desktop client** projects `DriverEvent`s
-   into `AgentSession` messages/transcript blocks and pushes them back via
-   `SaveTaskState`. `SaveTaskState` is already merge-only at the session level
-   (a stale snapshot cannot delete another client's tasks), but within a single
-   session it is last-writer-wins. A turn that finishes with no client
-   connected is computed and then lost.
-4. **Settings split between `app.json` and `DaemonSettings`**
+   into `AgentSession` messages/transcript blocks, triggers turn checkpoints,
+   and orchestrates `subagentRequested` child sessions. `SaveTaskState` is
+   already merge-only at the session level (a stale snapshot cannot delete
+   another client's tasks), but within a single session it is last-writer-wins.
+   A turn that finishes with no client connected is computed and then lost.
+5. **Settings split between `app.json` and `DaemonSettings`**
    ([crates/raku-client/src/persistence.rs](../crates/raku-client/src/persistence.rs),
    [crates/raku-protocol/src/settings.rs](../crates/raku-protocol/src/settings.rs)):
    Provider overrides and system prompts live in daemon-owned settings
    (`DaemonSettings`), while default provider, remembered model traits, and
    `subagents: Vec<SubagentDefinition>` live in Desktop's `app.json`.
-5. **Desktop-only helpers & scheduler**:
+6. **Desktop-only helpers, non-cascading delete & scheduler**:
    - [src/session_export.rs](../src/session_export.rs) has zero GPUI
-     dependencies (it only uses `AgentSession` and friends, which already live
-     in `raku-protocol`) but sits in the desktop crate.
+     dependencies—it only uses `raku-protocol` types plus
+     [src/session_link.rs](../src/session_link.rs) (`session_link::url`)—but
+     both sit in the desktop crate.
+   - `Command::RemoveSession` in `crates/raku-core/src/daemon.rs` deletes only
+     the single target session; cascading removal of side chats, subagents, and
+     group members currently lives in Desktop ([src/app/sessions.rs](../src/app/sessions.rs)).
    - [src/app/routines.rs](../src/app/routines.rs) owns the 15-second routine
      scheduler, so routines stop when Desktop closes.
+7. **Debug resource resolution depends on Desktop's `RAKU_APP_EXECUTABLE`**
+   ([crates/raku-core/src/resources.rs](../crates/raku-core/src/resources.rs),
+   [crates/raku-core/src/driver/pi.rs](../crates/raku-core/src/driver/pi.rs)):
+   In Debug builds, `raku-debug-daemon` lives in `target/debug/` rather than
+   inside `Raku Debug.app/Contents/MacOS/`. Pi extensions (`resources/pi/*.ts`)
+   currently resolve via `RAKU_APP_EXECUTABLE` passed by Desktop; if a Debug
+   CLI spawns the daemon first, `current_exe()` resolves a nonexistent
+   `target/Resources/pi/` path and silently breaks Pi extensions for all
+   clients.
+8. **Cross-platform Desktop packaging & single-instance gaps**
+   ([scripts/bundle-linux.sh](../scripts/bundle-linux.sh),
+   [scripts/bundle-windows.ts](../scripts/bundle-windows.ts),
+   [src/lib.rs](../src/lib.rs)):
+   On Linux (`bin/raku`) and Windows (`raku.exe`), the Desktop GUI binary
+   already owns the `raku` executable name, and deep links are only read from
+   cold-start `std::env::args()` with no single-instance forwarder.
 
 ---
 
@@ -111,13 +142,13 @@ worked around:
 Add a new workspace member `crates/raku-cli` to root [Cargo.toml](../Cargo.toml):
 
 ```text
-crates/raku-protocol   (wire types, AgentSession model, session_export, session reducer, protocol version)
+crates/raku-protocol   (wire types, AgentSession model, session_link, session_export, session_reducer, protocol version)
        ▲
        │
 crates/raku-client     (DaemonClient, service discovery, DaemonSupervisor, AppSettings)
   ▲         ▲
   │         │
-raku (GPUI) crates/raku-cli   (bin: `raku-cli`, installed as `raku`; never depends on raku-core or gpui)
+raku (GPUI) crates/raku-cli   (bin: `raku-cli`; symlinked as `raku` on macOS; never depends on raku-core or gpui)
 
 crates/raku-daemon     (bin: `raku-daemon` / `raku-debug-daemon` over crates/raku-core)
 ```
@@ -125,6 +156,14 @@ crates/raku-daemon     (bin: `raku-daemon` / `raku-debug-daemon` over crates/rak
 Use `clap` (derive) plus `clap_complete` for `raku-cli`; avoid `tokio` and
 `gpui`. `raku-client` is already synchronous/thread-based with `tungstenite` +
 `crossbeam-channel`, so `raku-cli` needs no async runtime.
+
+**Cross-platform binary naming:** on macOS the GUI binary inside the bundle is
+`Raku.app/Contents/MacOS/Raku`, so `Raku.app/Contents/MacOS/raku-cli` can be
+symlinked as `/usr/local/bin/raku` without colliding with Desktop. On Linux
+(`bin/raku`) and Windows (`raku.exe`), the Desktop GUI binary currently owns
+the `raku` name; package the CLI binary as `raku-cli` alongside it until the
+naming decision in §7 (either keeping `raku-cli` on Linux/Windows or renaming
+the GUI binary to `raku-desktop`) is settled.
 
 ### 3.2 File Locations
 
@@ -135,34 +174,54 @@ from the same checkout resolves the same `temp/` directory.
 | File | Release | Debug |
 |---|---|---|
 | Task store | `<data_local_dir>/Raku/app.db` (macOS: `~/Library/Application Support/Raku/`) | `<repo>/temp/app.db` |
-| `daemon.lock` *(new)* | next to `app.db` | `<repo>/temp/daemon.lock` |
-| `service.json` *(new)* | next to `app.db` | `<repo>/temp/service.json` |
+| `service.json` *(new)* | next to `app.db` (`<data>/service.json`) | `<repo>/temp/service.json` |
+| Daemon lock *(new)* | sibling of `<data>` (`sibling(data, ".lock")`, e.g. `Raku.lock`) | `<repo>/temp.lock` |
 | Daemon settings | `~/.raku/settings.json` | `<repo>/temp/daemon-settings.json` |
 | Desktop settings | `~/.raku/app.json` | `<repo>/temp/app.json` |
+| Desktop UI state | `<data_local_dir>/Raku/state.json` | `<repo>/temp/state.json` |
 
 `<data_local_dir>` is `dirs::data_local_dir()`: `~/.local/share` on Linux,
-`%LOCALAPPDATA%` on Windows. The lock and registration live beside `app.db`
-because `app.db` is the resource the lock protects.
+`%LOCALAPPDATA%` on Windows.
 
-**Data-dir override (`RAKU_DATA_DIR`, tests / CI)** does not exist today. Adding
-it touches every path resolver, and all of them must honor it together or the
-CLI and daemon will silently disagree:
-- `raku_core::persistence::StateStore::default_path`
+The lock file lives as a **sibling** of `<data>` (matching `.restore`,
+`.previous`, and `.trash-*` in `crates/raku-protocol/src/backup.rs`) rather
+than inside `<data>`. `restore::apply_staged()` renames the entire `<data>`
+directory to `.previous` and moves `.restore` into place; a sibling lock lets
+`apply_staged()` hold the exclusive lock across the swap without racing a
+concurrent CLI startup and without failing on Windows with a sharing violation.
+
+**Data-dir override (`RAKU_DATA_DIR`, tests / CI)** does not exist today. When
+set, all daemon and desktop state files resolve directly under
+`<RAKU_DATA_DIR>` (`app.db`, `daemon-settings.json`, `app.json`, `state.json`,
+`service.json`, `daemon-connection.log`, `model-catalog.json`), with the lock
+at `sibling(data_dir, ".lock")`, so tests never touch the user's real `~/.raku/`
+or `<data_local_dir>/Raku/`. Adding it touches every path resolver, and all of
+them must delegate to one shared resolver in `raku-protocol` (alongside
+`identity.rs`):
+- `raku_core::persistence::StateStore::default_path` **and** its duplicate in
+  `raku_client::persistence::StateStore::default_path` (deduplicate into
+  `raku-protocol`)
 - `raku_protocol::settings::DaemonSettings::default_path`
 - `raku_client::persistence::default_app_settings_path` / `default_app_state_path`
+- `raku_client::diagnostics` (`daemon-connection.log`), `raku_client::restore`,
+  and `raku_client::legacy_data`
+- `raku_core::model_catalog` and `src/app/context_inspector.rs`
 - a new `raku-daemon --data-dir <PATH>` flag, which the spawning client passes
   explicitly (never relying on env inheritance alone)
 - `raku_client::service::service_paths()`
 
-Put the resolution in one function in `raku-protocol` (alongside
-`identity.rs`) and make every caller use it.
+Desktop-only browser profiles (`src/browser.rs`) and updater staging
+(`src/updater.rs`, `src/updater/linux.rs`) remain outside `RAKU_DATA_DIR`.
 
-### 3.3 Shared Single-Daemon Lifecycle (`service.json` + `daemon.lock`)
+### 3.3 Shared Single-Daemon Lifecycle (`service.json` + sibling `.lock`)
 
 Adopt OpenCode's `service.json` discovery pattern, adapted so **macOS `⌘Q` does
 not leak idle daemons and provider subprocesses** when no CLI is active.
 
 #### Registration Schema (`service.json`, mode `0600` on Unix / owner-only ACL on Windows)
+
+`ServiceRegistration` uses `#[serde(rename_all = "camelCase")]` (matching
+`DaemonReady`):
 
 ```json
 {
@@ -171,7 +230,7 @@ not leak idle daemons and provider subprocesses** when no CLI is active.
   "pid": 12345,
   "protocolVersion": 26,
   "daemonVersion": "3.2.12",
-  "mode": "on_demand",
+  "mode": "onDemand",
   "executable": "/Applications/Raku.app/Contents/MacOS/raku-daemon",
   "startedAt": 1765400000
 }
@@ -179,24 +238,51 @@ not leak idle daemons and provider subprocesses** when no CLI is active.
 
 - Written atomically (`service.json.tmp` created with `0600` before writing
   bytes, then `rename` into place) **only after** `raku-daemon` acquires an
-  exclusive lock on `daemon.lock` and binds its loopback listener.
+  exclusive lock on the sibling `.lock` file and binds its loopback listener.
 - Removed on clean daemon shutdown (only if the file still carries this daemon's
   `pid` + `token`).
+- Excluded from `restore::finalize()`'s carryover copy from `.previous` so a
+  backup restore never resurrects a stale `service.json`.
 - Never log `token` in `daemon-connection.log` or CLI verbose output.
 - **Trust boundary**: the OS user. Any process running as that user can read
   `service.json` and drive the daemon. This is accepted: such a process can
   already read `app.db` and run the provider CLIs directly. The token's job is
   to keep other users and browser-originated loopback requests out.
 
+#### Handshake Event Opt-Out & Version-Mismatch Management (Protocol v26)
+
+Two protocol adjustments in `crates/raku-protocol` + `crates/raku-core/src/server.rs`
+prevent CLI connections from overloading the daemon or getting locked out across
+upgrades:
+
+1. **Opt-in event subscription on `Hello`**: add
+   `#[serde(default)] pub subscribe_events: bool` (or an `EventSubscription`
+   enum defaulting to `All`) to `ClientMessage::Hello`. Desktop subscribes to
+   `All`; one-shot CLI commands (`discover()`, `daemon status`, `tasks list`,
+   `show`, `search`, `export`, `delete`, `projects`, `providers`, `usage`) pass
+   `None` so `Hub::subscribe` skips the up-to-16,384-event journal replay and
+   avoids holding `HubState`'s lock or risking a 1.5s probe timeout.
+2. **Version-independent management handshake**: today `handle_connection`
+   rejects any `Hello` with `protocol_version != PROTOCOL_VERSION` and closes
+   the socket before any RPC can run. Starting in v26, allow a
+   token-authenticated `ClientMessage::Control { token, action: Status | Shutdown }`
+   (or handle `DaemonStatus` / `Shutdown` before strict protocol-version
+   rejection, with `ServerMessage::ControlStatus { pid, mode, daemon_version,
+   protocol_version, subscribers, busy_turns, live_runtimes }`). This
+   management frame is frozen as wire-stable (additive optional fields only), so
+   any future v27+ client can inspect and cleanly shut down a running v26 daemon
+   without sharing its full RPC schema.
+
 #### Idle Accounting
 
 Idle-exit must be based on **work in progress**, not on live runtimes (see gap
-2). Track three counters:
+3). Track three counters:
 
 - `subscribers`: connected, authenticated WebSockets.
-- `busy_turns`: runtimes with a turn in progress. A runtime becomes busy on
-  `Prompt` / `Steer` / `Compact` and idle on its terminal turn event
-  (completed / cancelled / failed) or when its driver exits.
+- `busy_turns`: runtimes with a turn in progress (and any live detached
+  `BackgroundWork` belonging to a session, matching `src/app/quit.rs`). A
+  runtime becomes busy on `Prompt` / `Steer` / `Compact` and idle on its
+  terminal turn event (completed / cancelled / failed) or when its driver exits.
 - `live_runtimes`: entries in `RakuBackend::sessions` (reported, not used for
   idle decisions).
 
@@ -214,12 +300,18 @@ When `subscribers` drops to `0` and stays there for the grace window:
     subscriber is declined/cancelled after `orphan_input_timeout` (default
     `5 min`) so it cannot pin the daemon forever.
 
+Update Desktop's `request_quit` prompt ([src/app/quit.rs](../src/app/quit.rs))
+to match each phase: in Phase 1, keep warning when turns will be cancelled (if
+Desktop is the last subscriber); in Phase 3, busy turns survive `⌘Q`, so the
+prompt only warns when a turn is waiting on interactive input (or omits the
+destructive-stop warning).
+
 #### Daemon Modes (`raku-daemon`)
 
 Replace `--parent-pid`-only ownership with three explicit modes:
 
 1. **`--on-demand` (default for Desktop & shared CLI startup)**:
-   - Acquires `daemon.lock`, binds `127.0.0.1:0`, writes `service.json`.
+   - Acquires the sibling `.lock`, binds `127.0.0.1:0`, writes `service.json`.
    - **Startup deadline**: if no client completes `Hello` within `30s` of
      startup, exit. This covers a spawner that dies before connecting.
    - After a client has connected: exit cleanly (removing `service.json`) once
@@ -230,11 +322,11 @@ Replace `--parent-pid`-only ownership with three explicit modes:
      Desktop quits, the daemon stays alive until that turn ends and the CLI
      disconnects.
 2. **`--service` (opt-in persistent background daemon via `raku daemon start`)**:
-   - Same `daemon.lock` + `service.json`, detached from the caller's terminal,
+   - Same sibling `.lock` + `service.json`, detached from the caller's terminal,
      does **not** exit when idle (idle runtimes are still reaped).
    - Stopped explicitly via `raku daemon stop` or replaced on version upgrade.
 3. **`--private` (legacy/isolated fallback for `--standalone` or tests)**:
-   - Does not touch `daemon.lock` or `service.json`; keeps `--parent-pid`
+   - Does not touch the sibling `.lock` or `service.json`; keeps `--parent-pid`
      monitoring and today's stdout `DaemonReady` handshake.
 
 `allow_shutdown` stays `true` in all three modes (it is currently tied to
@@ -247,8 +339,9 @@ Mirror OpenCode's `discover` / `ensure` split:
 - **`discover()`** (read-only, never spawns):
   1. Read `service.json` (refusing it on Unix unless owned by the current user
      with mode `0600`).
-  2. Perform a fast `Hello` handshake (timeout `1.5s`) to verify liveness,
-     authentication, and `protocol_version`.
+  2. Send a fast token-authenticated `Control::Status` probe (timeout `1.5s`,
+     no event subscription / journal replay) to verify liveness, authentication,
+     and `protocol_version`.
   3. Return `Discovered::Ready(endpoint)` | `Discovered::VersionMismatch(info)` |
      `Discovered::Missing` (including stale PID / recycled PID / dead socket).
 - **`ensure(policy)`** (idempotent attach-or-start):
@@ -256,10 +349,10 @@ Mirror OpenCode's `discover` / `ensure` split:
   2. If `Ready`: connect and return.
   3. If `VersionMismatch` (old daemon still running after a Sparkle update or
      `raku-debug-daemon` rebuild):
-     - Ask the old daemon for `DaemonStatus` (this command is kept
-       wire-stable across versions; see Phase 1).
-     - **Idle** (`busy_turns == 0`): send `Shutdown`, wait up to `3s` for
-       `daemon.lock` to be released, spawn the current binary.
+     - Use the `ControlStatus` returned by the version-independent probe above.
+     - **Idle** (`busy_turns == 0`): send authenticated `Control::Shutdown`,
+       wait up to `3s` for the sibling `.lock` to be released, spawn the current
+       binary.
      - **Busy**, Desktop policy: do not kill another client's turn. Show
        "Finishing N running task(s) from the previous version…" and retry
        `ensure()` when the old daemon idles out. The user can force it.
@@ -271,24 +364,34 @@ Mirror OpenCode's `discover` / `ensure` split:
        `stderr` and continue.
   4. If `Missing`: spawn `raku-daemon --on-demand` (or `--service` for
      `raku daemon start`) with `--data-dir` when overridden, then poll
-     `service.json` + `Hello` until ready (up to `15s`). Because `daemon.lock`
-     serializes startup, simultaneous clients elect one winner; losers exit
-     cleanly and every client attaches to the winner.
+     `service.json` + `Control::Status` until ready (up to `15s`). Because the
+     sibling `.lock` serializes startup, simultaneous clients elect one winner;
+     losers exit cleanly and every client attaches to the winner.
 - **One-shot CLI commands** (`tasks`, `usage`, `providers`, `run`): attach to
   any running daemon (Desktop's or `--service`), or spawn an `--on-demand`
   daemon that exits `3s` after the CLI disconnects. No lingering daemons from
   scripts/CI.
 
-#### Preserving `raku-debug-daemon` Hot-Swap & `StageRestore`
+#### Preserving `raku-debug-daemon` Hot-Swap, Debug Resources & `StageRestore`
 
 - **Dev hot-swap (`bun run dev`)**: `DaemonSupervisor` keeps watching
   `ExecutableStamp` on `raku-debug-daemon`. When the binary changes, it sends
   authenticated `Shutdown` and calls `ensure()` to launch the rebuilt daemon.
   Connected CLI clients see `ServerMessage::ShuttingDown` and reconnect.
-- **Backup restore (`StageRestore`)**: In `src/lib.rs`, `apply_staged()` runs
-  before connecting to the daemon. If a staged restore is pending and a
-  registered daemon is running, stop it first (`service::stop()`) before
-  replacing `app.db`, then start fresh.
+- **Debug Pi resources**: In `crates/raku-core/src/resources.rs`, add a
+  `#[cfg(debug_assertions)]` fallback to `<CARGO_MANIFEST_DIR>/../../resources`
+  when `RAKU_APP_EXECUTABLE` is unset so a `raku-debug-daemon` launched by the
+  CLI still finds `resources/pi/*.ts`.
+- **Backup restore (`StageRestore`)**:
+  - In `src/app/backup_settings.rs`, `stage_backup_restore` checks via
+    `DaemonStatus` whether another client has busy turns before calling
+    `supervisor.shutdown_for_relaunch()`, surfacing a clear error instead of
+    silently killing a CLI turn.
+  - In `src/lib.rs`, before `raku_client::restore::apply_staged()`, if a staged
+    restore is pending: call `service::stop()`, then acquire the exclusive
+    sibling `.lock` and hold it across `apply_staged()` so no CLI can spawn a
+    daemon mid-rename. `restore::finalize()` skips `service.json` when copying
+    unowned files from `.previous`.
 
 ---
 
@@ -312,6 +415,10 @@ raku .                                   # shorthand for `raku open .`
 raku open [PATH | SESSION_ID]            # focus Raku Desktop on project or session
 ```
 
+Subcommands take precedence over bare path shorthand (`raku tasks` runs the
+`tasks` subcommand; pass `raku open ./tasks` or `raku ./tasks` for a directory
+matching a subcommand name).
+
 ### 4.2 Daemon Management (Phase 2)
 
 ```sh
@@ -325,13 +432,13 @@ raku daemon restart [--force]            # stop + start `--service`
 
 ```sh
 raku projects list [--json]
-raku tasks list [--project <NAME|PATH|ID>] [--provider claude|codex|pi] [--limit N] [--json]
+raku tasks list [--project <NAME|PATH|ID>] [--provider claude|codex|pi|agy] [--limit N] [--json]
 raku tasks show <SESSION_ID_OR_PREFIX> [--json]
 raku tasks search <QUERY> [--limit N] [--json]
 raku tasks export <SESSION_ID_OR_PREFIX> [--scope all|conversation] [-o <FILE>]
 raku tasks delete <SESSION_ID_OR_PREFIX> [--yes]
 raku providers [--discover-models] [--json]
-raku usage [--provider claude|codex|pi] [--json]
+raku usage [--provider claude|codex|pi|agy] [--model <ID>] [--json]
 ```
 
 Notes:
@@ -339,19 +446,28 @@ Notes:
   `AgentSession::list_projection` (no transcripts). `tasks list`, `projects
   list`, and prefix resolution use only that. `tasks show` and `tasks export`
   then `HydrateSession` exactly one session. Never hydrate in a loop.
+- **Child sessions filtered**: `LoadTaskState` includes side chats, subagents,
+  and group members. `tasks list` and prefix resolution filter to top-level
+  tasks (`!session.is_child()`).
 - `<SESSION_ID_OR_PREFIX>` accepts a full UUID or an unambiguous prefix (like
   git short SHAs), failing cleanly on ambiguity and listing the candidates.
 - `tasks search` uses `SearchSessionMessages`.
-- `tasks delete` uses `RemoveSession`.
+- `tasks delete` uses `RemoveSession`, updated in `RakuBackend` to cascade to
+  child sessions (side chats, subagents, group members) so CLI deletion matches
+  Desktop and leaves no orphans in SQLite.
 - `tasks export` defaults to Markdown on `stdout` (pipe-friendly) or `-o <FILE>`
   (`-o -` is explicit stdout), using the shared `session_export` module.
+- `usage` queries `FetchPlanUsage`. Because Pi only supports plan usage for
+  `opencode-go/*` models and Antigravity accepts an optional model, pass
+  `--model <ID>` when specified and gracefully skip providers without an
+  available usage fetcher when `--provider` is omitted.
 
 ### 4.4 Headless Execution & Live Control (Phase 4)
 
 ```sh
 raku run [PROMPT...]                     # reads prompt from args or stdin when piped
   --cwd <PATH>                           # default: current working directory
-  --provider claude|codex|pi             # default: DaemonSettings default provider
+  --provider claude|codex|pi|agy         # default: DaemonSettings default provider
   --model <ID>                           # optional model override
   --reasoning <LEVEL>                    # optional reasoning effort
   --agent <SUBAGENT_NAME>                # resolve SubagentDefinition preset from DaemonSettings
@@ -388,6 +504,18 @@ allow navigation/focus actions—never prompt execution, shell commands, or
 permission changes.
 
 **Files to change:**
+- Move [src/session_link.rs](../src/session_link.rs) →
+  `crates/raku-protocol/src/session_link.rs` (only depends on `uuid` and
+  `identity::URL_SCHEME`) and extend the parser into an explicit `AppDeepLink`
+  enum:
+  - `AppDeepLink::Session(Uuid)` → `<scheme>://session/<uuid>` (existing; keep
+    paste-attachment behavior scoped to `Session` links only).
+  - `AppDeepLink::OpenPath(PathBuf)` → `<scheme>://open?path=...`. Must be
+    absolute, canonicalized on open, and an existing directory, otherwise
+    ignored. Any other host, action, or extra query key is ignored.
+  Sharing this module in `raku-protocol` lets `raku-cli` build the exact URLs
+  in Phase 0 and removes the last desktop-only dependency from
+  `session_export.rs` ahead of Phase 2.
 - Create `crates/raku-cli/`:
   - `Cargo.toml` (depends on `raku-protocol`, `raku-client`, `anyhow`, `clap`,
     `clap_complete`, `serde`, `serde_json`, `uuid`).
@@ -397,18 +525,13 @@ permission changes.
     `raku <dir>`:
     - Canonicalize the path, or parse the session UUID.
     - Build `<URL_SCHEME>://open?path=<percent-encoded-abs-path>` or
-      `<URL_SCHEME>://session/<uuid>` using
-      `raku_protocol::identity::URL_SCHEME` (`raku` / `raku-debug`).
-    - macOS: `open -b <bundle id> <url>` so the exact build opens.
-    - Linux: `xdg-open <url>`. Windows: `ShellExecuteW` with the URL.
+      `<URL_SCHEME>://session/<uuid>` via `raku_protocol::session_link`.
+    - macOS: `open -b <bundle id> <url>` so the exact build focuses or launches.
+    - Linux: `xdg-open <url>`. Windows: `ShellExecuteW` with the URL. *(Note:
+      in Phase 0, Linux/Windows only handle URLs on cold start; focusing an
+      already-running Desktop window on Linux/Windows is added in Phase 1 via
+      daemon-routed `OpenDeepLink`.)*
   - `src/commands/completions.rs`.
-- [src/session_link.rs](../src/session_link.rs)
-  - Extend the parser into an explicit `AppDeepLink` enum:
-    - `AppDeepLink::Session(Uuid)` → `<scheme>://session/<uuid>` (existing; keep
-      paste-attachment behavior scoped to `Session` links only).
-    - `AppDeepLink::OpenPath(PathBuf)` → `<scheme>://open?path=...`. Must be
-      absolute, canonicalized on open, and an existing directory, otherwise
-      ignored. Any other host, action, or extra query key is ignored.
 - [src/lib.rs](../src/lib.rs) & [src/app/](../src/app/)
   - Route `AppDeepLink::OpenPath(path)` through `on_open_urls` and cold-start
     args: activate the window, select the matching project if registered (or
@@ -422,7 +545,9 @@ permission changes.
 - [scripts/bundle-linux.sh](../scripts/bundle-linux.sh),
   [scripts/bundle-windows.ts](../scripts/bundle-windows.ts),
   [scripts/release.ts](../scripts/release.ts)
-  - Include `raku-cli` in release archives and notarization/verification checks.
+  - Include `raku-cli` (or `raku-cli.exe`) in release archives and
+    notarization/verification checks without colliding with Desktop's `bin/raku`
+    / `raku.exe` (see §7).
 - Desktop menu action `Install Command Line Tool…` (macOS app menu):
   - **Name clash check**: Rakudo (the Raku programming language, formerly
     Perl 6) installs its own `raku` executable, including via Homebrew. Before
@@ -452,24 +577,37 @@ permission changes.
 **Files to change:**
 - `crates/raku-protocol`
   - Add the shared data-dir resolver (§3.2), honoring `RAKU_DATA_DIR`, and
-    switch `StateStore::default_path`, `DaemonSettings::default_path`, and the
-    `raku-client` app-settings paths to it.
-  - Add `ServiceRegistration` (`address`, `token`, `pid`, `protocol_version`,
-    `daemon_version`, `mode`, `executable`, `started_at`).
-  - Add `Command::DaemonStatus` + `ResponsePayload::DaemonStatus { pid, mode,
-    daemon_version, protocol_version, subscribers, busy_turns, live_runtimes }`
-    and bump `PROTOCOL_VERSION` 25 → 26. Treat `DaemonStatus` as wire-stable
-    from now on (only additive optional fields) so a newer client can always
-    ask an older daemon whether it is busy before replacing it.
+    switch every path resolver (`raku-core` & `raku-client` `StateStore::default_path`,
+    `DaemonSettings::default_path`, `default_app_settings_path`,
+    `default_app_state_path`, `diagnostics`, `restore`, `legacy_data`,
+    `model_catalog`, `context_inspector`) to it.
+  - Add `ServiceRegistration` (`#[serde(rename_all = "camelCase")]`: `address`,
+    `token`, `pid`, `protocol_version`, `daemon_version`, `mode`, `executable`,
+    `started_at`).
+  - Add `subscribe_events` / `EventSubscription` to `ClientMessage::Hello`,
+    version-independent `ClientMessage::Control { token, action }` +
+    `ServerMessage::ControlStatus` (wire-stable from v26 onward),
+    `Command::DaemonStatus` + `ResponsePayload::DaemonStatus`, and
+    `Command::OpenDeepLink` + `ServerMessage::OpenDeepLink` (for cross-platform
+    single-instance `raku open` focus on Linux/Windows), bumping
+    `PROTOCOL_VERSION` 25 → 26.
+- [crates/raku-core/src/resources.rs](../crates/raku-core/src/resources.rs)
+  - Add `#[cfg(debug_assertions)]` fallback to `<CARGO_MANIFEST_DIR>/../../resources`
+    when `RAKU_APP_EXECUTABLE` is unset so Debug CLI-spawned daemons find
+    `resources/pi/*.ts`.
 - [crates/raku-core/src/daemon.rs](../crates/raku-core/src/daemon.rs)
   - Track per-runtime busy state (set on `Prompt` / `Steer` / `Compact`,
-    cleared on terminal turn events and driver exit); expose
-    `busy_turn_count()` and `live_runtime_count()`.
+    cleared on terminal turn events and driver exit, plus active detached
+    `BackgroundWork`); expose `busy_turn_count()` and `live_runtime_count()`.
   - Add `reap_idle_runtimes()` (same teardown as `CloseSession`) and
     `cancel_busy_turns()`.
 - [crates/raku-core/src/server.rs](../crates/raku-core/src/server.rs)
   - Extend `ServerOptions` with `idle_exit: Option<Duration>` and
     `startup_deadline: Option<Duration>` (`allow_shutdown` already exists).
+  - Honor `EventSubscription::None` in `Hub::subscribe` (skip journal replay
+    and live event broadcasts for one-shot CLI connections).
+  - Handle token-authenticated `ClientMessage::Control` (`Status` / `Shutdown`)
+    before strict `PROTOCOL_VERSION` rejection.
   - Expose `Hub::subscriber_count()`.
   - Implement the idle accounting in §3.3: grace window → reap idle runtimes →
     cancel busy turns (pre-Phase 3) → exit when `idle_exit` is set.
@@ -478,7 +616,7 @@ permission changes.
     `ShutdownSignal`).
 - [crates/raku-daemon/src/main.rs](../crates/raku-daemon/src/main.rs)
   - Add flags: `--on-demand`, `--service`, `--private`, `--data-dir <PATH>`.
-  - Take `daemon.lock` with `std::fs::File::try_lock()` (stable since Rust
+  - Take the sibling `.lock` with `std::fs::File::try_lock()` (stable since Rust
     1.89; works on Unix and Windows; released automatically on process death,
     which handles crashed daemons without stale-lock cleanup).
   - Write `service.json` atomically with `0600` after bind; remove it on
@@ -488,28 +626,41 @@ permission changes.
     environment. Keep removing the env var before spawning any child process.
 - [crates/raku-client/src/service.rs](../crates/raku-client/src/service.rs) *(new)*
   - `service_paths()`, `read_registration()`, `discover()`, `ensure(policy)`,
-    `stop(force)`.
-- [crates/raku-client/src/process.rs](../crates/raku-client/src/process.rs) &
-  [src/daemon.rs](../src/daemon.rs)
+    `stop(force)`, `lock_for_restore()`.
+- [crates/raku-client/src/restore.rs](../crates/raku-client/src/restore.rs) &
+  [src/app/backup_settings.rs](../src/app/backup_settings.rs)
+  - Exclude `service.json` in `restore::finalize()`.
+  - Check `DaemonStatus` before `shutdown_for_relaunch()` when staging a restore
+    so an active CLI turn isn't killed silently.
+- [crates/raku-client/src/process.rs](../crates/raku-client/src/process.rs),
+  [src/daemon.rs](../src/daemon.rs), & [src/app/quit.rs](../src/app/quit.rs)
   - `DaemonSupervisor` uses `service::ensure(DesktopPolicy)` instead of always
     owning a private `Child`.
   - Keep `ExecutableStamp` watching for `raku-debug-daemon` hot-swap
     (force-replace policy).
   - On Desktop exit, close the WebSocket without sending `Shutdown`; the
-    daemon's idle accounting reaps runtimes and exits.
+    daemon's idle accounting reaps runtimes and exits. Align `request_quit` with
+    whether Desktop is the last subscriber.
   - Surface the "finishing tasks from the previous version" state from the
     busy-mismatch policy.
 - [src/lib.rs](../src/lib.rs)
-  - Before `raku_client::restore::apply_staged()`, call `service::stop()` if a
-    staged restore exists so `app.db` is never swapped under a live daemon.
+  - Before `raku_client::restore::apply_staged()`, if a staged restore is
+    pending, call `service::stop()` and hold the sibling `.lock` across
+    `apply_staged()` so `app.db` and `<data>` are never swapped under a live
+    daemon.
+  - Subscribe Desktop to `ServerMessage::OpenDeepLink` so `raku open` focuses
+    the running window on Linux and Windows as well as macOS.
 
 **Phase 4a can ship here**: `raku run --no-save` streams events to stdout,
 never calls `SaveTaskState`, and so does not depend on Phase 3.
 
 **Verification gate:**
-- Launch Raku Debug → `temp/service.json` exists with mode `0600`, next to
-  `temp/app.db`.
-- A second `DaemonClient` using `service::discover()` receives the same
+- Launch Raku Debug → `temp/service.json` exists with mode `0600` next to
+  `temp/app.db`, and `temp.lock` exists as its sibling.
+- A second `DaemonClient` using `service::discover()` with `EventSubscription::None`
+  does not trigger journal replay and completes well within 1.5s even while
+  Desktop has active streaming sessions.
+- A second `DaemonClient` with `EventSubscription::All` receives the same
   `TaskStateChanged` broadcasts as Desktop.
 - Quit Raku Debug with several tasks open but idle → their provider
   subprocesses are reaped and `raku-debug-daemon` exits within ~3s, removing
@@ -522,6 +673,8 @@ never calls `SaveTaskState`, and so does not depend on Phase 3.
   deadline.
 - Edit `crates/raku-core` during `bun run dev` → `DaemonSupervisor` replaces
   `raku-debug-daemon` without relaunching `Raku Debug.app`.
+- Start `raku-debug-daemon` from the Debug CLI (before Desktop launches) → Pi
+  sessions still load `resources/pi/*.ts`.
 
 ---
 
@@ -529,29 +682,39 @@ never calls `SaveTaskState`, and so does not depend on Phase 3.
 
 **Files to change:**
 - Move [src/session_export.rs](../src/session_export.rs) →
-  `crates/raku-protocol/src/session_export.rs` (its only dependencies,
-  `AgentSession`, `ActivityItem`, `MessageAttachment`, `MessageRole`, already
-  live there) and update imports in `src/`. Zero behavior change to Desktop
-  export.
+  `crates/raku-protocol/src/session_export.rs` (now that `session_link` is in
+  `raku-protocol`, all its dependencies live there) and update imports in
+  `src/`. Zero behavior change to Desktop export.
+- [crates/raku-core/src/daemon.rs](../crates/raku-core/src/daemon.rs)
+  - Update `Command::RemoveSession` to cascade removal to child sessions (side
+    chats, subagents, group members) so CLI deletion matches Desktop.
 - `crates/raku-cli/`:
-  - `src/connect.rs`: resolves `--daemon` / `service::ensure(CliPolicy)`;
-    locates `raku-daemon` (sibling of canonicalized `current_exe()`, then
-    `target/debug/raku-debug-daemon` in Debug, then `$RAKU_DAEMON_PATH`).
+  - `src/connect.rs`: resolves `--daemon` / `service::ensure(CliPolicy)` using
+    `EventSubscription::None` for one-shot RPCs; locates `raku-daemon` (sibling
+    of canonicalized `current_exe()`, then `target/debug/raku-debug-daemon` in
+    Debug, then `$RAKU_DAEMON_PATH`).
   - `src/commands/daemon.rs`: `status`, `start`, `stop`, `restart`.
-  - `src/commands/tasks.rs`: `list`, `show`, `search`, `export`, `delete`.
+  - `src/commands/tasks.rs`: `list` (filtering `!is_child()`), `show`, `search`,
+    `export`, `delete`.
   - `src/commands/projects.rs`: `list`.
   - `src/commands/providers.rs`: `ProbeProvider` across configured providers.
-  - `src/commands/usage.rs`: `FetchPlanUsage`.
+  - `src/commands/usage.rs`: `FetchPlanUsage` (with optional `--model` and
+    graceful skip for providers without a usage fetcher).
   - `src/output.rs`: TTY-aware table formatter (no ANSI when piped or
     `NO_COLOR` is set) + `--json` emitter.
-  - `raku open` gains session-prefix resolution.
+  - `raku open` gains session-prefix resolution and routes through
+    `Command::OpenDeepLink` when a Desktop subscriber is connected, falling back
+    to OS app launch otherwise.
 
 **Verification gate:**
 - `raku tasks list`, `raku tasks search <q>`, `raku tasks export <id>`,
   `raku usage --json`, `raku daemon status` all work both while Raku Desktop is
   running (attaching to its daemon) and while it is closed (starting an
   `--on-demand` daemon that exits ~3s later).
-- `raku tasks list` sends exactly one `LoadTaskState` and no `HydrateSession`.
+- `raku tasks list` sends exactly one `LoadTaskState`, no `HydrateSession`, and
+  omits side chats/subagents/group members.
+- `raku tasks delete` on a session with side chats or subagents removes its
+  children cleanly from SQLite.
 
 ---
 
@@ -567,8 +730,13 @@ Desktop-only weakness: today a Desktop crash mid-turn loses the turn.
   `crates/raku-protocol/src/session_reducer.rs`. It must have no GPUI, clock,
   or I/O dependencies so the daemon and Desktop run byte-identical logic.
 - The daemon applies the reducer to its resident `AgentSession` for **every**
-  runtime it owns, whichever client started it. It persists at turn
+  persistent runtime it owns, whichever client started it, and triggers
+  `capture_turn_checkpoint` on turn completion directly inside `RakuBackend`
+  (rather than waiting for Desktop to request it). It persists at turn
   completion and at existing checkpoint boundaries, never per delta.
+- Add `ephemeral: bool` (`#[serde(default)]`) to `WireDriverStartOptions` so
+  `raku run --no-save` runtimes skip task-state persistence and
+  `TaskStateChanged` broadcasts.
 - **Field ownership**: the daemon becomes the single writer of turn content
   (`messages`, `transcript_blocks`, `turns`, `usage`, run status). Clients keep
   writing client metadata (title, project, pin/archive, drafts, UI state)
@@ -583,13 +751,17 @@ Desktop-only weakness: today a Desktop crash mid-turn loses the turn.
   unchanged; read [docs/performance.md](performance.md) before touching the
   event pump. Daemon-side reduction runs on the driver thread, off any UI.
 - Enable the post-Phase-3 idle rules in §3.3 (busy turns keep the daemon
-  alive; `orphan_input_timeout` for turns blocked on input).
+  alive; `orphan_input_timeout` for turns blocked on input) and update
+  [src/app/quit.rs](../src/app/quit.rs) so `⌘Q` reflects that turns survive
+  Desktop exit.
 
 **Verification gate:**
 - Desktop transcripts are identical before and after the migration for a
-  recorded event corpus covering Claude, Codex, and Pi (text, reasoning, tool
-  calls, citations, subagents, plan mode, compaction, cancel, error).
-- `SIGKILL` Desktop mid-turn, relaunch → the completed turn is present.
+  recorded event corpus covering Claude, Codex, Pi, and Antigravity (text,
+  reasoning, tool calls, citations, subagents, plan mode, compaction, cancel,
+  error).
+- `SIGKILL` Desktop mid-turn, relaunch → the completed turn and its checkpoint
+  are present.
 - Desktop and a second client open on the same session never overwrite each
   other's turn content.
 - Streaming a long transcript stays within the frame budget measured by the
@@ -605,13 +777,21 @@ traits needed for defaults, and `subagents: Vec<SubagentDefinition>` from
 them via `GetSettings`. The CLI never reads `app.json`, and remote/headless
 daemons do not depend on Desktop's file.
 
-**Execution:** `raku run` sends `Start` + `Prompt` and streams events. With
-Phase 3 in place the daemon persists the session; the CLI only renders.
+**Execution:** Make `WireDriverStartOptions::binary` `Option<PathBuf>` (daemon
+resolves via `provider_binary()` when `None`) so `raku run` can send `Start` +
+`Prompt` directly and stream events. With Phase 3 in place the daemon persists
+the session (unless `--no-save` sets `ephemeral: true`); the CLI only renders.
 
-**Non-interactive permissions & signals:**
+**Non-interactive permissions, subagents & signals:**
 - **Access policy**: default `--mode readonly`, matching the routine access
   default in [docs/routines.md](routines.md). Writes require an explicit
   `--mode auto|full`.
+- **Subagent delegation**: subagent orchestration currently lives in Desktop
+  ([src/app/subagents.rs](../src/app/subagents.rs)). Until it moves to the
+  daemon, headless `raku run` launches with `SubagentLaunch::default()` (do not
+  advertise delegation tools) so models never invoke an un-runnable tool and
+  abort the run. `--agent <SUBAGENT_NAME>` still works to select a preset's
+  provider/model/instructions/access policy for the headless run itself.
 - **Interactive provider requests** (`permissionRequested`,
   `userInputRequested`, `planProposed`, `subagentRequested`):
   - When `stdin` is not a TTY (or `--non-interactive`): decline immediately,
@@ -621,8 +801,9 @@ Phase 3 in place the daemon persists the session; the CLI only renders.
     `Respond` / `RespondUserInput` / `RespondPlan`.
 - **Signals**: on `SIGINT`/`SIGTERM`, send `Cancel`, wait up to `5s` for the
   terminal turn event, then exit `130`/`143`.
-- **Live control**: `tasks attach` uses `AttachSession` + replay cursors;
-  `steer` / `cancel` send `Steer` / `Cancel` to the attached runtime.
+- **Live control**: `tasks attach` connects with event subscription enabled and
+  uses `AttachSession` + replay cursors; `steer` / `cancel` send `Steer` /
+  `Cancel` to the attached runtime.
 
 **Verification gate:**
 - `echo "summarize README" | raku run --json` streams NDJSON and exits `0`; the
@@ -652,18 +833,22 @@ Every phase verifies the rows that apply to it before merging:
 
 | Scenario | Expected Behavior |
 |---|---|
-| Two CLI invocations + Desktop start simultaneously with no daemon running | `daemon.lock` elects one `raku-daemon`; losers exit without touching `service.json`; all three clients attach to the winner |
-| `service.json` points to a dead PID (or a recycled PID of another process) | `Hello` probe fails within `1.5s`; `ensure()` spawns a fresh daemon, which overwrites `service.json` under `daemon.lock` |
+| Two CLI invocations + Desktop start simultaneously with no daemon running | Sibling `.lock` elects one `raku-daemon`; losers exit without touching `service.json`; all three clients attach to the winner |
+| `service.json` points to a dead PID (or a recycled PID of another process) | `Control::Status` probe fails within `1.5s`; `ensure()` spawns a fresh daemon, which overwrites `service.json` under the sibling `.lock` |
+| One-shot CLI (`raku tasks list` / `daemon status`) while Desktop has busy streaming sessions | Connects with `EventSubscription::None`; skips journal replay, does not stall `HubState`, completes quickly |
 | Spawning client dies before connecting | Daemon exits at the `30s` startup deadline and removes `service.json` |
 | Desktop quits (`⌘Q`) with idle tasks open | Idle runtimes reaped after the grace window; daemon exits; no provider subprocesses left behind |
 | Desktop quits (`⌘Q`) while `raku run` is mid-turn | Before Phase 3: `raku run` keeps the daemon alive as a subscriber. After Phase 3: same, plus the turn is persisted even if `raku run` is killed |
 | Turn blocked on a permission prompt with no subscriber (post-Phase 3) | Declined/cancelled after `orphan_input_timeout`; daemon then idles out |
 | Desktop crashes (`SIGKILL`) while idle | OS closes the socket; `subscribers == 0`; runtimes reaped, daemon exits after `3s` |
-| Sparkle updates `Raku.app` while the old daemon is idle | Next launch / CLI call sees the mismatch, shuts down the old daemon, starts the new one; the symlinked CLI already points at the new binary |
+| Sparkle updates `Raku.app` while the old daemon is idle | Next launch / CLI call queries `Control::Status` despite version skew, shuts down the old daemon via `Control::Shutdown`, starts the new one; the symlinked CLI already points at the new binary |
 | Sparkle updates `Raku.app` while the old daemon has busy turns | Desktop waits and shows "finishing N task(s)…" (force available); CLI exits `3` naming the tasks; nothing is killed silently |
-| `StageRestore` pending on Desktop startup while a daemon is registered | `src/lib.rs` stops it via `service::stop()` before replacing `app.db` |
+| `StageRestore` pending on Desktop startup while a daemon is registered or CLI starts concurrently | `src/lib.rs` stops the daemon via `service::stop()` and holds the sibling `.lock` across `apply_staged()`; `restore::finalize()` never copies stale `service.json` |
+| Debug CLI starts `raku-debug-daemon` before Desktop launches | `resources.rs` debug fallback resolves `<repo>/resources/pi/*.ts`; Pi extensions work for both CLI and Desktop |
 | Debug build running alongside installed Release `Raku.app` | Full isolation: Release uses `<data_local_dir>/Raku/` + `~/.raku/` + `raku://`; Debug uses `<repo>/temp/` + `raku-debug://` |
-| `RAKU_DATA_DIR` set for a test | Daemon, Desktop, and CLI all resolve every file under it; nothing touches the real data dirs |
+| `RAKU_DATA_DIR` set for a test | Daemon, Desktop, and CLI all resolve every file under it (with sibling `.lock`); nothing touches `~/.raku/` or `<data_local_dir>/Raku/` |
+| `raku tasks delete` on a task with side chats or subagents | `Command::RemoveSession` cascades to child sessions; no orphan rows remain in SQLite |
+| `raku open` while Desktop is already running on Linux / Windows | Phase 1+ routes through `Command::OpenDeepLink` to focus the existing window instead of launching a second Desktop instance |
 | Malicious webpage triggers `raku://open?path=/etc` or `raku://run?...` | Unknown actions ignored; `open` at most focuses the UI, never executes prompts or tools |
 | Rakudo's `raku` already on `PATH` | "Install Command Line Tool" never overwrites it and offers the fallback name |
 | `raku tasks list \| head -n 5` | Clean exit on `BrokenPipe`, no panic stack trace |
@@ -674,8 +859,13 @@ Every phase verifies the rows that apply to it before merging:
 ## 7. Open Decisions
 
 - **Fallback command name when `raku` is taken** (Rakudo). Recommended: keep
-  `raku` as the default and, on a clash, let the install dialog suggest
+  `raku` as the default on macOS and, on a clash, let the install dialog suggest
   `raku-app` with an editable field. Needs a product decision before Phase 0
   ships.
+- **Linux & Windows CLI vs. Desktop executable naming**: Desktop currently ships
+  as `bin/raku` on Linux and `raku.exe` on Windows. Decide before cross-platform
+  CLI install ships whether to keep the CLI as `raku-cli` on those platforms or
+  rename the GUI executable to `raku-desktop` (updating `.desktop` / Inno Setup
+  shortcuts) so `raku` is consistently the CLI everywhere.
 - **`orphan_input_timeout` default** (`5 min` proposed): long enough to survive
   a Desktop relaunch, short enough not to hold provider processes overnight.
