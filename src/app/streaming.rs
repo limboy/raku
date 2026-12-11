@@ -736,7 +736,12 @@ impl Raku {
                     .unwrap_or((false, false));
                 if busy {
                     self.enqueue_follow_up_submission(session_id, submission, cx);
-                    if self.state.selected_session == Some(session_id) {
+                    let side_chat_visible = self.right_panel_visible
+                        && matches!(
+                            self.active_right_panel_surface(),
+                            Some(RightPanelSurface::SideChat { id, .. }) if *id == session_id
+                        );
+                    if self.state.selected_session == Some(session_id) || side_chat_visible {
                         self.show_toast(tr!(
                             "session.steer_rejected",
                             error = compact_driver_error(&reason)

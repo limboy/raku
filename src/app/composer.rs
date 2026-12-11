@@ -2603,13 +2603,15 @@ impl Raku {
         row
     }
 
-    /// The pending follow-up queue between the transcript and the composer: a
-    /// single card tucked against the composer's top edge, one row per queued
-    /// message. A row pulls its text back into the composer on click and
-    /// carries steer/remove/more controls on the right.
-    pub(super) fn render_queued_messages(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let session_id = self.state.selected_session?;
-        let session = self.selected_session()?;
+    /// The pending follow-up queue rows for any session (main task, side chat,
+    /// or subagent): optional extension status line, Pi pending steers, and
+    /// each queued message with edit, steer/send, remove, and more controls.
+    fn render_queued_messages_list(&self, session_id: Uuid, cx: &mut Context<Self>) -> Option<Div> {
+        let session = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)?;
         let runtime = self.runtimes.get(&session_id);
         // Only Pi holds a steer until the running step finishes; elsewhere
         // acceptance is immediate and a row would only flash.
@@ -2635,6 +2637,7 @@ impl Raku {
         }
         let theme = Theme::current(cx);
         let steerable = self.session_can_steer(session);
+        let sendable = self.session_can_send_queued_now(session);
         let mut list = div().flex().flex_col().py(px(4.0));
         if let Some(status_line) = status_line {
             list = list.child(
@@ -2672,7 +2675,9 @@ impl Raku {
             };
             list = list.child(
                 div()
-                    .id(SharedString::from(format!("pending-steer-{index}")))
+                    .id(SharedString::from(format!(
+                        "pending-steer-{session_id}-{index}"
+                    )))
                     .h(px(30.0))
                     .pl(px(12.0))
                     .pr(px(12.0))
@@ -2718,14 +2723,35 @@ impl Raku {
             // The row is a fixed-height single line; hard breaks in pasted
             // multi-line text would render as extra lines and spill out of it.
             let content = single_line_label(&raw_content);
-            let steer_control = steerable.then(|| {
+            let primary_action = if steerable {
+                Some((
+                    "icons/corner-down-right.svg",
+                    tr!("composer.steer"),
+                    tr!("composer.steer_current"),
+                ))
+            } else if sendable {
+                Some((
+                    "icons/arrow-up.svg",
+                    tr!("side_chat.send"),
+                    tr!("composer.send_now"),
+                ))
+            } else {
+                None
+            };
+            let action_control = primary_action.map(|(icon_path, label, tooltip)| {
+                let focus = self.transcript_control_focus(
+                    format!("queued-message-steer-{message_id}"),
+                    cx,
+                );
                 div()
                     .id(SharedString::from(format!(
                         "queued-message-steer-{message_id}"
                     )))
+                    .track_focus(&focus)
                     .h(px(24.0))
                     .px(px(7.0))
                     .rounded(px(6.0))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -2736,13 +2762,9 @@ impl Raku {
                     .active(|element| element.opacity(0.8))
                     .text_size(sp(SMALL_UI_FONT_SIZE))
                     .text_color(theme.text_secondary)
-                    .child(icon(
-                        "icons/corner-down-right.svg",
-                        11.0,
-                        theme.text_secondary,
-                    ))
-                    .child(tr!("composer.steer"))
-                    .tooltip(Tooltip::text(tr!("composer.steer_current")))
+                    .child(icon(icon_path, 11.0, theme.text_secondary))
+                    .child(label)
+                    .tooltip(Tooltip::text(tooltip))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.steer_queued_message(session_id, message_id, cx);
@@ -2797,12 +2819,19 @@ impl Raku {
                     ]
                 },
             );
+            let row_focus =
+                self.transcript_control_focus(format!("queued-message-{message_id}"), cx);
+            let remove_focus =
+                self.transcript_control_focus(format!("queued-message-remove-{message_id}"), cx);
             list = list.child(
                 div()
                     .id(SharedString::from(format!("queued-message-{message_id}")))
+                    .track_focus(&row_focus)
                     .h(px(30.0))
-                    .pl(px(12.0))
-                    .pr(px(6.0))
+                    .mx(px(4.0))
+                    .pl(px(8.0))
+                    .pr(px(2.0))
+                    .rounded(px(7.0))
                     .flex()
                     .items_center()
                     .gap(px(9.0))
@@ -2838,15 +2867,17 @@ impl Raku {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .children(steer_control)
+                            .children(action_control)
                             .child(
                                 div()
                                     .id(SharedString::from(format!(
                                         "queued-message-remove-{message_id}"
                                     )))
+                                    .track_focus(&remove_focus)
                                     .w(px(24.0))
                                     .h(px(24.0))
                                     .rounded(px(6.0))
@@ -2893,6 +2924,17 @@ impl Raku {
                     })),
             );
         }
+        Some(list)
+    }
+
+    /// The pending follow-up queue between the transcript and the composer: a
+    /// single card tucked against the composer's top edge, one row per queued
+    /// message. A row pulls its text back into the composer on click and
+    /// carries steer/remove/more controls on the right.
+    pub(super) fn render_queued_messages(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let session_id = self.state.selected_session?;
+        let list = self.render_queued_messages_list(session_id, cx)?;
+        let theme = Theme::current(cx);
         Some(
             div().flex_none().px(px(20.0)).child(
                 div()
@@ -2909,11 +2951,32 @@ impl Raku {
                             .border_r_1()
                             .border_color(theme.border)
                             .bg(theme.composer)
-                            // Row hover fills are full-width rectangles; clip
-                            // them to the card's rounded corners.
-                            .overflow_hidden()
                             .child(list),
                     ),
+            ),
+        )
+    }
+
+    /// The pending follow-up queue tucked against a side chat or subagent
+    /// composer's top edge in the right panel.
+    pub(super) fn render_side_chat_queued_messages(
+        &self,
+        session_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let list = self.render_queued_messages_list(session_id, cx)?;
+        let theme = Theme::current(cx);
+        Some(
+            div().flex_none().px(px(8.0)).child(
+                div()
+                    .rounded_tl(px(10.0))
+                    .rounded_tr(px(10.0))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(theme.border_strong)
+                    .bg(theme.composer)
+                    .child(list),
             ),
         )
     }

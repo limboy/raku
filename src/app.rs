@@ -2651,16 +2651,21 @@ impl Raku {
             cx.subscribe(
                 &side_chat_composer,
                 |this: &mut Self, _, event: &ComposerEvent, cx| match event {
-                    ComposerEvent::Submit(prompt, tokens)
-                    | ComposerEvent::SubmitSteer(prompt, tokens) => {
-                        this.submit_side_chat(prompt.clone(), tokens.clone(), cx);
+                    ComposerEvent::Submit(prompt, tokens) => {
+                        this.submit_side_chat(prompt.clone(), tokens.clone(), false, cx);
+                    }
+                    ComposerEvent::SubmitSteer(prompt, tokens) => {
+                        this.submit_side_chat(prompt.clone(), tokens.clone(), true, cx);
                     }
                     ComposerEvent::Edited => {
                         this.right_panel_pane.update(cx, |_, cx| cx.notify());
                     }
-                    ComposerEvent::SteerQueued
-                    | ComposerEvent::Focus
-                    | ComposerEvent::BackspaceOnEmpty => {}
+                    ComposerEvent::SteerQueued => {
+                        if let Some(id) = this.side_chat.composer_target {
+                            this.steer_oldest_queued_message_for(id, cx);
+                        }
+                    }
+                    ComposerEvent::Focus | ComposerEvent::BackspaceOnEmpty => {}
                 },
             )
             .detach();

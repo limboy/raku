@@ -598,6 +598,7 @@ composer.edit_in_composer: 入力欄で編集
 composer.steer: 指示を追加
 composer.steer_pending: 現在のステップの完了後に送信
 composer.remove_followup: キューから削除
+composer.send_now: 今すぐ送信
 user_input.other_placeholder: 別の回答を入力
 user_input.text_placeholder: 回答を入力
 user_input.confirm_yes: はい
@@ -1117,7 +1118,6 @@ side_chat.missing_description: "このサイドチャットは削除されまし
 side_chat.empty_description: "サイドチャットはプロジェクトを読み取れますが変更はしません。メインのエージェントからは見えません。"
 side_chat.stop: "停止"
 side_chat.send: "送信"
-side_chat.queued: "%{count} 件待機中"
 side_chat.thinking: "考え中…"
 side_chat.replying: "返信中…"
 side_chat.delete: "サイドチャットを削除"
@@ -1143,6 +1143,7 @@ subagent.title: "サブエージェント"
 subagent.badge: "エージェント"
 subagent.builtin: "組み込み"
 subagent.placeholder: "このサブエージェントに指示する…"
+subagent.followup_placeholder: "このサブエージェントにメッセージを送る…"
 subagent.loading: "サブエージェントを読み込み中…"
 subagent.missing: "サブエージェントを利用できません"
 subagent.missing_description: "このサブエージェントは削除されました。"

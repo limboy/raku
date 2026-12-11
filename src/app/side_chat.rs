@@ -24,13 +24,52 @@ const TITLE_CHARS: usize = 40;
 /// Bound on the quote a header chip's tooltip shows.
 const QUOTE_TOOLTIP_LIMIT: usize = 1200;
 
+/// Which placeholder text `SideChatState::composer` currently carries, so
+/// `render_side_chat_surface` updates the input entity only on transitions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SideChatPlaceholder {
+    #[default]
+    SideChat,
+    SubagentSteer,
+    SubagentQueue,
+    SubagentFollowUp,
+}
+
+impl SideChatPlaceholder {
+    fn label(self) -> String {
+        match self {
+            Self::SideChat => tr!("side_chat.placeholder"),
+            Self::SubagentSteer => tr!("subagent.placeholder"),
+            Self::SubagentQueue => tr!("composer.queue_placeholder"),
+            Self::SubagentFollowUp => tr!("subagent.followup_placeholder"),
+        }
+    }
+}
+
+fn side_chat_composer_placeholder(
+    is_subagent: bool,
+    busy: bool,
+    can_steer: bool,
+) -> SideChatPlaceholder {
+    if !is_subagent {
+        SideChatPlaceholder::SideChat
+    } else if !busy {
+        SideChatPlaceholder::SubagentFollowUp
+    } else if can_steer {
+        SideChatPlaceholder::SubagentSteer
+    } else {
+        SideChatPlaceholder::SubagentQueue
+    }
+}
+
 /// Everything the desktop keeps for side chats beyond their sessions.
 pub(super) struct SideChatState {
     /// One composer shared by every side chat; drafts swap in and out.
     pub(super) composer: Entity<ComposerInput>,
     pub(super) selection: TranscriptSelection,
     /// The side chat whose draft the composer currently holds.
-    composer_target: Option<Uuid>,
+    pub(super) composer_target: Option<Uuid>,
+    placeholder: std::cell::Cell<SideChatPlaceholder>,
     drafts: HashMap<Uuid, crate::persistence::ComposerDraft>,
     lists: RefCell<HashMap<Uuid, SideChatList>>,
     scrollbar: Rc<ScrollbarState>,
@@ -50,6 +89,7 @@ impl SideChatState {
             composer,
             selection: TranscriptSelection::default(),
             composer_target: None,
+            placeholder: std::cell::Cell::new(SideChatPlaceholder::SideChat),
             drafts: HashMap::new(),
             lists: RefCell::new(HashMap::new()),
             scrollbar: ScrollbarState::new(),
@@ -676,6 +716,20 @@ impl Raku {
         cx.notify();
     }
 
+    fn sync_side_chat_composer_placeholder(
+        &self,
+        placeholder: SideChatPlaceholder,
+        cx: &mut App,
+    ) {
+        if self.side_chat.placeholder.get() == placeholder {
+            return;
+        }
+        self.side_chat.placeholder.set(placeholder);
+        self.side_chat
+            .composer
+            .update(cx, |composer, cx| composer.set_placeholder(placeholder.label(), cx));
+    }
+
     /// Park the composer's text as the current side chat's draft and load
     /// `target`'s draft in its place.
     fn switch_side_chat_composer(&mut self, target: Option<Uuid>, cx: &mut Context<Self>) {
@@ -699,20 +753,40 @@ impl Raku {
             .and_then(|target| self.side_chat.drafts.get(&target).cloned())
             .unwrap_or_default();
         self.side_chat.composer_target = target;
-        let subagent = target
-            .and_then(|target| self.side_chat_session(target))
-            .is_some_and(AgentSession::is_subagent);
+        let placeholder = target
+            .and_then(|target| {
+                let session = self.side_chat_session(target)?;
+                let busy = session.is_busy() || self.submission_preparations.contains(&target);
+                Some(side_chat_composer_placeholder(
+                    session.is_subagent(),
+                    busy,
+                    self.session_can_steer(session),
+                ))
+            })
+            .unwrap_or(SideChatPlaceholder::SideChat);
+        self.sync_side_chat_composer_placeholder(placeholder, cx);
         self.side_chat.composer.update(cx, |composer, cx| {
-            composer.set_placeholder(
-                if subagent {
-                    tr!("subagent.placeholder")
-                } else {
-                    tr!("side_chat.placeholder")
-                },
-                cx,
-            );
             composer.set_content_with_atoms(next.text, next.tokens, cx);
         });
+    }
+
+    /// Put a queued side-chat or subagent message back into the right-panel
+    /// composer so the user can edit and resend it.
+    pub(super) fn restore_side_chat_submission(
+        &mut self,
+        session_id: Uuid,
+        submission: ComposerSubmission,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_side_chat_composer(Some(session_id), cx);
+        self.side_chat.drafts.remove(&session_id);
+        let content = submission.display_content.unwrap_or(submission.prompt);
+        self.side_chat.composer.update(cx, |composer, cx| {
+            composer.set_content_with_atoms(content, submission.tokens, cx);
+        });
+        let focus = self.side_chat.composer.read(cx).focus();
+        window.focus(&focus, cx);
     }
 
     /// Send the side-chat composer's prompt to its side chat.
@@ -720,6 +794,7 @@ impl Raku {
         &mut self,
         prompt: String,
         tokens: Vec<crate::composer_complete::PromptToken>,
+        prefer_steer: bool,
         cx: &mut Context<Self>,
     ) {
         let leading = prompt.len() - prompt.trim_start().len();
@@ -741,10 +816,11 @@ impl Raku {
         let busy = session.is_busy() || self.submission_preparations.contains(&id);
         let first = session.messages.is_empty() && session.turns.is_empty();
         if busy {
-            // A running subagent is steered: a queued follow-up would start
-            // only after its report went back to the task, and nobody would
-            // read the answer.
-            let steer = (session.is_subagent() && self.session_can_steer(session))
+            // A running subagent steers on Enter too: a queued follow-up waits
+            // for the running turn to finish. A regular side chat steers on
+            // the steer chord (`prefer_steer`) and queues on plain Enter.
+            let want_steer = prefer_steer || session.is_subagent();
+            let steer = (want_steer && self.session_can_steer(session))
                 .then(|| self.resolve_skill_submission(session.provider, &prompt, &tokens));
             self.side_chat.drafts.remove(&id);
             if let Some(provider_prompt) = steer
@@ -818,7 +894,7 @@ impl Raku {
         self.side_chat
             .composer
             .update(cx, |composer, cx| composer.clear(cx));
-        self.submit_side_chat(prompt, tokens, cx);
+        self.submit_side_chat(prompt, tokens, false, cx);
     }
 
     /// Disclose or hide a failed reply's provider detail, in the transcript
@@ -1088,14 +1164,18 @@ impl Raku {
             .and_then(|origin| origin.anchor.as_ref())
             .filter(|_| session.messages.is_empty() && session.turns.is_empty())
             .map(|anchor| (anchor.quote.clone(), anchor.source_path.clone()));
-        let queued = session.queued_messages.len();
+        let placeholder =
+            side_chat_composer_placeholder(session.is_subagent(), busy, self.session_can_steer(session));
         let (rows, tail_len) = Self::side_chat_rows(session, busy);
         let empty = rows.is_empty();
         if !loaded {
             self.ensure_session_loaded(id, cx);
         }
-        if !member && self.side_chat.composer_target != Some(id) {
-            self.switch_side_chat_composer(Some(id), cx);
+        if !member {
+            if self.side_chat.composer_target != Some(id) {
+                self.switch_side_chat_composer(Some(id), cx);
+            }
+            self.sync_side_chat_composer_placeholder(placeholder, cx);
         }
         let can_send = loaded
             && !self
@@ -1239,60 +1319,65 @@ impl Raku {
                 })
         };
 
-        let composer = div().flex_none().w_full().p(px(10.0)).child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(theme.border_strong)
-                .bg(theme.composer)
-                .pt(px(6.0))
-                .pb(px(6.0))
-                .pr(px(6.0))
-                .when_some(pending_quote, |card, (quote, source_path)| {
-                    card.child(div().px(px(10.0)).pt(px(4.0)).pb(px(2.0)).flex().child(
-                        side_chat_quote_chip(
-                            &theme,
-                            &format!("composer-{id}"),
-                            &quote,
-                            source_path.as_deref(),
-                        ),
-                    ))
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_end()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                // Center a short field beside the 28px action;
-                                // wrapped prompts keep the action at the bottom.
-                                .min_h(px(28.0))
-                                .max_h(px(180.0))
-                                .flex()
-                                .flex_col()
-                                .justify_center()
-                                .child(self.side_chat.composer.clone()),
-                        )
-                        .child(action),
-                )
-                .when(queued > 0, |composer| {
-                    composer.child(
+        let queued_card = self.render_side_chat_queued_messages(id, cx);
+        let composer = div()
+            .flex_none()
+            .w_full()
+            .px(px(10.0))
+            .pt(if queued_card.is_some() {
+                px(6.0)
+            } else {
+                px(10.0)
+            })
+            .pb(px(10.0))
+            .flex()
+            .flex_col()
+            .children(queued_card)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(theme.composer)
+                    .pt(px(6.0))
+                    .pb(px(6.0))
+                    .pr(px(6.0))
+                    .when_some(pending_quote, |card, (quote, source_path)| {
+                        card.child(div().px(px(10.0)).pt(px(4.0)).pb(px(2.0)).flex().child(
+                            side_chat_quote_chip(
+                                &theme,
+                                &format!("composer-{id}"),
+                                &quote,
+                                source_path.as_deref(),
+                            ),
+                        ))
+                    })
+                    .child(
                         div()
-                            .px(px(12.0))
-                            .text_size(sp(11.5))
-                            .text_color(theme.text_tertiary)
-                            .child(tr!("side_chat.queued", count = queued)),
-                    )
-                }),
-        );
+                            .w_full()
+                            .flex()
+                            .items_end()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    // Center a short field beside the 28px action;
+                                    // wrapped prompts keep the action at the bottom.
+                                    .min_h(px(28.0))
+                                    .max_h(px(180.0))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .child(self.side_chat.composer.clone()),
+                            )
+                            .child(action),
+                    ),
+            );
 
         div()
             .id(SharedString::from(format!("side-chat-surface-{id}")))
@@ -2410,5 +2495,33 @@ mod tests {
         assert!(!index.anchors.contains_key(&Uuid::nil()));
         assert!(!chat.is_listed_task());
         assert!(!chat.is_task_draft());
+    }
+
+    #[test]
+    fn subagent_composer_placeholder_reflects_steer_capability_and_state() {
+        assert_eq!(
+            side_chat_composer_placeholder(false, false, false),
+            SideChatPlaceholder::SideChat
+        );
+        assert_eq!(
+            side_chat_composer_placeholder(false, true, true),
+            SideChatPlaceholder::SideChat
+        );
+        assert_eq!(
+            side_chat_composer_placeholder(true, true, true),
+            SideChatPlaceholder::SubagentSteer
+        );
+        assert_eq!(
+            side_chat_composer_placeholder(true, true, false),
+            SideChatPlaceholder::SubagentQueue
+        );
+        assert_eq!(
+            side_chat_composer_placeholder(true, false, false),
+            SideChatPlaceholder::SubagentFollowUp
+        );
+        assert_eq!(
+            side_chat_composer_placeholder(true, false, true),
+            SideChatPlaceholder::SubagentFollowUp
+        );
     }
 }

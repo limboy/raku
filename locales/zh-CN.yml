@@ -572,6 +572,7 @@ composer.edit_in_composer: 在输入框中编辑
 composer.steer: 引导
 composer.steer_pending: 当前步骤完成后送达
 composer.remove_followup: 从队列中移除
+composer.send_now: 立即发送
 user_input.other_placeholder: 输入其他回答
 user_input.text_placeholder: 输入回答
 user_input.confirm_yes: 是
@@ -1069,7 +1070,6 @@ side_chat.missing_description: "此侧聊已被删除。"
 side_chat.empty_description: "侧聊可以读取项目，但不会修改它，主代理也看不到侧聊内容。"
 side_chat.stop: "停止"
 side_chat.send: "发送"
-side_chat.queued: "%{count} 条排队中"
 side_chat.thinking: "思考中…"
 side_chat.replying: "正在回复…"
 side_chat.delete: "删除侧聊"
@@ -1095,6 +1095,7 @@ subagent.title: "子智能体"
 subagent.badge: "智能体"
 subagent.builtin: "内置"
 subagent.placeholder: "引导此子智能体…"
+subagent.followup_placeholder: "给此子智能体发消息…"
 subagent.loading: "正在加载子智能体…"
 subagent.missing: "子智能体不可用"
 subagent.missing_description: "此子智能体已被删除。"

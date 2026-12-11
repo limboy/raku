@@ -1324,17 +1324,15 @@ impl Raku {
         }
     }
 
-    /// While Claude waits on a plan, a message from the composer is feedback
-    /// on that plan: the agent stays in plan mode and revises it. Returns
-    /// whether the submission was consumed that way.
-    pub(super) fn revise_pending_plan(
+    /// While Claude waits on a plan, a message from the composer (or a steered
+    /// queued follow-up) is feedback on that plan: the agent stays in plan
+    /// mode and revises it. Returns whether the submission was consumed.
+    pub(super) fn revise_pending_plan_for(
         &mut self,
+        session_id: Uuid,
         submission: &ComposerSubmission,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(session_id) = self.state.selected_session else {
-            return false;
-        };
         let Some(request_id) = self
             .pending_plans
             .get(&session_id)
@@ -1343,7 +1341,10 @@ impl Raku {
             return false;
         };
         let provider = self
-            .selected_session()
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
             .map(|session| session.provider)
             .unwrap_or_default();
         let feedback = self.resolve_skill_submission(
@@ -1370,10 +1371,23 @@ impl Raku {
             session.status = SessionStatus::Working;
             session.updated_at = unix_time();
         }
-        self.remeasure_transcript_tail();
+        if self.state.selected_session == Some(session_id) {
+            self.remeasure_transcript_tail();
+        }
         self.save();
         cx.notify();
         true
+    }
+
+    pub(super) fn revise_pending_plan(
+        &mut self,
+        submission: &ComposerSubmission,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session_id) = self.state.selected_session else {
+            return false;
+        };
+        self.revise_pending_plan_for(session_id, submission, cx)
     }
 
     pub(super) fn set_reasoning_effort(&mut self, effort: String, cx: &mut Context<Self>) {

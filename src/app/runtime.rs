@@ -2952,27 +2952,41 @@ impl Raku {
         self.submit_submission_for_session(session.id, submission, cx);
     }
 
-    /// Deliver a steering message into the running turn. Providers without a
-    /// live-turn transport (or a session that is not actively working) fall
-    /// back to queueing a follow-up.
-    pub(super) fn steer_composer_submission(
+    /// Deliver a steering message into the running turn of `session_id`.
+    /// Providers without a live-turn transport (or a session that is not
+    /// actively working) fall back to queueing a follow-up; an idle session
+    /// starts a fresh turn instead.
+    pub(super) fn steer_submission_for_session(
         &mut self,
+        session_id: Uuid,
         submission: ComposerSubmission,
         cx: &mut Context<Self>,
     ) {
-        if self.revise_pending_plan(&submission, cx) {
+        if self.revise_pending_plan_for(session_id, &submission, cx) {
             return;
         }
-        let Some(session) = self.selected_session().cloned() else {
+        let Some(session) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .cloned()
+        else {
             return;
         };
-        if !session.is_busy() {
-            self.submit_composer_submission(submission, cx);
+        if !session.is_busy() && !self.submission_preparations.contains(&session_id) {
+            if !session.is_child() && self.state.selected_session == Some(session_id) {
+                self.submit_composer_submission(submission, cx);
+            } else {
+                self.submit_submission_for_session(session_id, submission, cx);
+            }
             return;
         }
-        // The user wants the model's attention now: subagent calls it is
-        // blocked on return at once, and their reports follow as messages.
-        self.promote_subagent_calls(session.id);
+        if !session.is_child() {
+            // The user wants the model's attention now: subagent calls it is
+            // blocked on return at once, and their reports follow as messages.
+            self.promote_subagent_calls(session.id);
+        }
         // A turn that has not reached the provider yet cannot be steered; the
         // driver reports the outcome asynchronously via SteerAccepted or
         // SteerRejected once it is handed off.
@@ -2994,12 +3008,36 @@ impl Raku {
         cx.notify();
     }
 
+    /// Deliver a steering message into the selected task's running turn.
+    pub(super) fn steer_composer_submission(
+        &mut self,
+        submission: ComposerSubmission,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_id) = self.state.selected_session else {
+            return;
+        };
+        self.steer_submission_for_session(session_id, submission, cx);
+    }
+
     pub(super) fn session_can_steer(&self, session: &AgentSession) -> bool {
         session_has_active_provider_turn(session)
             && self
                 .runtimes
                 .get(&session.id)
                 .is_some_and(|runtime| runtime.driver.capabilities().steer)
+    }
+
+    /// Whether a queued message on `session` can start a fresh turn right now
+    /// without being dropped or silently re-queued behind an in-flight
+    /// preparation, fork, compaction, checkpoint, or goal start.
+    pub(super) fn session_can_send_queued_now(&self, session: &AgentSession) -> bool {
+        !session.is_busy()
+            && session.active_compaction.is_none()
+            && !self.submission_preparations.contains(&session.id)
+            && !self.response_fork_preparations.contains_key(&session.id)
+            && !self.ending_checkpoint_pending(session.id)
+            && !self.goal_runtime_starts.contains(&session.id)
     }
 
     /// Resolve presentation-preserving composer syntax immediately before a
@@ -3076,7 +3114,7 @@ impl Raku {
         cx.notify();
     }
 
-    /// Pop a queued message back into the composer so the user can edit and
+    /// Pop a queued message back into its composer so the user can edit and
     /// resubmit it.
     pub(super) fn edit_queued_message(
         &mut self,
@@ -3085,18 +3123,23 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(message) = self.state.session_mut(session_id).and_then(|session| {
+        let Some((is_child, message)) = self.state.session_mut(session_id).and_then(|session| {
             let index = session
                 .queued_messages
                 .iter()
                 .position(|message| message.id == message_id)?;
-            Some(session.queued_messages.remove(index))
+            Some((session.is_child(), session.queued_messages.remove(index)))
         }) else {
             return;
         };
-        self.restore_composer_submission(ComposerSubmission::from_queued_message(message), cx);
-        let focus_handle = self.composer_focus(cx);
-        window.focus(&focus_handle, cx);
+        let submission = ComposerSubmission::from_queued_message(message);
+        if is_child {
+            self.restore_side_chat_submission(session_id, submission, window, cx);
+        } else {
+            self.restore_composer_submission(submission, cx);
+            let focus_handle = self.composer_focus(cx);
+            window.focus(&focus_handle, cx);
+        }
         self.save();
         cx.notify();
     }
@@ -3111,6 +3154,9 @@ impl Raku {
         message_id: Uuid,
         cx: &mut Context<Self>,
     ) {
+        if self.response_fork_preparations.contains_key(&session_id) {
+            return;
+        }
         let Some(message) = self.state.session_mut(session_id).and_then(|session| {
             let index = session
                 .queued_messages
@@ -3121,22 +3167,46 @@ impl Raku {
             return;
         };
         self.save();
-        self.steer_composer_submission(ComposerSubmission::from_queued_message(message), cx);
+        self.steer_submission_for_session(
+            session_id,
+            ComposerSubmission::from_queued_message(message),
+            cx,
+        );
     }
 
-    /// Activate the same action as the oldest queued row's Steer control.
-    /// When that control is unavailable, leave the queue untouched rather
+    /// Activate the same action as the oldest queued row's primary control
+    /// (Steer while steerable, or Send when idle and ready) for `session_id`.
+    /// When neither control is available, leave the queue untouched rather
     /// than removing and re-queueing its first message at the back.
-    pub(super) fn steer_oldest_queued_message(&mut self, cx: &mut Context<Self>) {
-        let Some((session_id, message_id)) = self.selected_session().and_then(|session| {
-            if !self.session_can_steer(session) {
-                return None;
-            }
-            Some((session.id, session.queued_messages.first()?.id))
-        }) else {
+    pub(super) fn steer_oldest_queued_message_for(
+        &mut self,
+        session_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(message_id) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .and_then(|session| {
+                if !self.session_can_steer(session) && !self.session_can_send_queued_now(session) {
+                    return None;
+                }
+                Some(session.queued_messages.first()?.id)
+            })
+        else {
             return;
         };
         self.steer_queued_message(session_id, message_id, cx);
+    }
+
+    /// Activate the same action as the selected task's oldest queued row's
+    /// Steer control.
+    pub(super) fn steer_oldest_queued_message(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.state.selected_session else {
+            return;
+        };
+        self.steer_oldest_queued_message_for(session_id, cx);
     }
 
     /// Start the next queued follow-up as a fresh turn. Only called once a

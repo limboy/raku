@@ -1170,6 +1170,8 @@ composer.steer_pending:
   en: Sends after the current step
 composer.remove_followup:
   en: Remove from queue
+composer.send_now:
+  en: Send now
 composer.queued_message_actions:
   en: Follow-up actions
 user_input.other_placeholder:
@@ -2189,8 +2191,6 @@ side_chat.stop:
   en: "Stop"
 side_chat.send:
   en: "Send"
-side_chat.queued:
-  en: "%{count} queued"
 side_chat.thinking:
   en: "Thinking…"
 side_chat.replying:
@@ -2241,6 +2241,8 @@ subagent.builtin:
   en: "Built-in"
 subagent.placeholder:
   en: "Steer this subagent…"
+subagent.followup_placeholder:
+  en: "Message this subagent…"
 subagent.loading:
   en: "Loading subagent…"
 subagent.missing:
