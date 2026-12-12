@@ -30,7 +30,7 @@ for pi_extension in resources/pi/*.ts; do
   install -Dm644 "$pi_extension" \
     "$package_dir/share/raku/pi/$(basename "$pi_extension")"
 done
-install -Dm644 website/public/app-icon.png \
+install -Dm644 resources/linux/app-icon.png \
   "$package_dir/share/icons/hicolor/256x256/apps/sh.raku.png"
 install -Dm644 LICENSE "$package_dir/share/licenses/raku/LICENSE"
 

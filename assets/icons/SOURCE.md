@@ -62,8 +62,6 @@ Provider logos (`provider-agy.svg`, `provider-claude.svg`,
 `provider-openai.svg`, and `provider-pi.svg`) and polychrome file-type icons
 retain their own artwork.
 File-type icons have separate [source notes](file-types/SOURCE.md).
-The website uses `lucide-react` separately in `website/package.json` and the
-workspace `bun.lock`.
 
 To refresh the desktop set, replace the supplied SVGs in `ant/`, update
 `ANT_ICONS` to include every filename, and review the control aliases in
