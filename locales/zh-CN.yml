@@ -764,6 +764,8 @@ background.title: 后台工作
 background.description: 查看智能体启动的进程和子智能体
 background.processes: 后台进程
 background.agents: 子智能体
+background.sidebar_tooltip_process_one: "后台进程正在运行"
+background.sidebar_tooltip_process_many: "%{count} 个后台进程正在运行"
 background.process: 进程
 background.monitor: 监控
 background.subagent: 子智能体

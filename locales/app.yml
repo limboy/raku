@@ -1564,6 +1564,10 @@ background.processes:
   en: Background processes
 background.agents:
   en: Subagents
+background.sidebar_tooltip_process_one:
+  en: Background process running
+background.sidebar_tooltip_process_many:
+  en: "%{count} background processes running"
 background.process:
   en: Process
 background.monitor:

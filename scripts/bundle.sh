@@ -100,7 +100,9 @@ fi
 
 frameworks_directory="$contents/Frameworks"
 sparkle_framework="$frameworks_directory/Sparkle.framework"
-sparkle_stamp="$contents/.raku-sparkle-stamp"
+# The stamp lives beside the bundle, not inside it: codesign rejects any
+# unsigned file in Contents/ ("code object is not signed at all").
+sparkle_stamp="$bundle.sparkle-stamp"
 expected_sparkle_stamp="${sparkle_version}|${codesign_identity}"
 reuse_sparkle=0
 if [ "$profile" = "debug" ] && [ -d "$sparkle_framework" ] && [ -f "$sparkle_stamp" ]; then
@@ -111,7 +113,7 @@ if [ "$profile" = "debug" ] && [ -d "$sparkle_framework" ] && [ -f "$sparkle_sta
 fi
 
 if [ "$reuse_sparkle" = "0" ]; then
-  rm -rf "$bundle"
+  rm -rf "$bundle" "$sparkle_stamp"
 fi
 mkdir -p "$contents/MacOS" "$contents/Resources"
 # Unlink before copying so an in-use debug app keeps its mapped Mach-O inode

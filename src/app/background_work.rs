@@ -499,6 +499,22 @@ impl BackgroundWorkRegistry {
         })
     }
 
+    /// Detached shell processes and monitors still running. They never park
+    /// a turn, so an idle task shows them with their own indicator.
+    fn live_detached_process_count(&self) -> usize {
+        self.items
+            .values()
+            .filter(|item| {
+                item.background
+                    && item.status.is_live()
+                    && matches!(
+                        item.key.kind,
+                        BackgroundWorkKind::Process | BackgroundWorkKind::Monitor
+                    )
+            })
+            .count()
+    }
+
     /// A provider-native subagent the running turn is blocked on, such as
     /// Claude's foreground `Agent` call.
     fn has_live_foreground_subagent(&self) -> bool {
@@ -754,6 +770,14 @@ impl Raku {
         self.background_work
             .get(&session_id)
             .is_some_and(BackgroundWorkRegistry::has_live_parking_work)
+    }
+
+    /// Detached processes and monitors still running for a task. Reads one
+    /// small in-memory map, so rows may call it.
+    pub(super) fn session_live_detached_process_count(&self, session_id: Uuid) -> usize {
+        self.background_work
+            .get(&session_id)
+            .map_or(0, BackgroundWorkRegistry::live_detached_process_count)
     }
 
     /// The status a task's indicator shows. A task whose agent is only
@@ -2393,6 +2417,10 @@ mod tests {
         registry.upsert(monitor);
         assert!(registry.has_live_detached());
         assert!(!registry.has_live_parking_work());
+        assert_eq!(registry.live_detached_process_count(), 2);
+        registry.upsert(item("foreground", BackgroundWorkStatus::Running, false));
+        registry.upsert(item("finished", BackgroundWorkStatus::Completed, true));
+        assert_eq!(registry.live_detached_process_count(), 2);
 
         let mut subagent = BackgroundWorkItem::new(
             BackgroundWorkKind::Subagent,

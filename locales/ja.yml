@@ -801,6 +801,8 @@ background.title: バックグラウンド
 background.description: エージェントが起動したプロセスとサブエージェントを確認します
 background.processes: バックグラウンドプロセス
 background.agents: サブエージェント
+background.sidebar_tooltip_process_one: "バックグラウンドプロセスを実行中"
+background.sidebar_tooltip_process_many: "%{count} 件のバックグラウンドプロセスを実行中"
 background.process: プロセス
 background.monitor: モニター
 background.subagent: サブエージェント

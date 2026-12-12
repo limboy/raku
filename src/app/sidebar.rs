@@ -1305,8 +1305,18 @@ impl Raku {
                 status,
                 SessionStatus::Background | SessionStatus::Waiting | SessionStatus::Failed
             );
+        // Detached processes and monitors never park a turn (a dev watcher
+        // may run forever), so an idle task that still has one running shows
+        // a terminal glyph instead of the parked turn's hourglass.
+        let running_processes = if status == SessionStatus::Idle {
+            self.session_live_detached_process_count(session_id)
+        } else {
+            0
+        };
+        let show_process_indicator = running_processes > 0;
         let has_trailing_indicator = pinned
             || working
+            || show_process_indicator
             || matches!(
                 status,
                 SessionStatus::Background | SessionStatus::Waiting | SessionStatus::Failed
@@ -1460,6 +1470,29 @@ impl Raku {
                     })
                     .when(status == SessionStatus::Failed, |element| {
                         element.child(icon("icons/x-bold.svg", 12.0, status_color(&theme, status)))
+                    })
+                    .when(show_process_indicator, |element| {
+                        let tooltip = if running_processes == 1 {
+                            tr!("background.sidebar_tooltip_process_one")
+                        } else {
+                            tr!(
+                                "background.sidebar_tooltip_process_many",
+                                count = running_processes
+                            )
+                        };
+                        element.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "sidebar-background-process-{session_id}"
+                                )))
+                                .flex_none()
+                                .tooltip(Tooltip::text(tooltip))
+                                .child(icon(
+                                    "icons/terminal-square.svg",
+                                    12.0,
+                                    theme.text_tertiary,
+                                )),
+                        )
                     })
                     .when(show_routine_indicator, |element| {
                         if routine_checking {
