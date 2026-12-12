@@ -77,8 +77,9 @@ libc = "0.2"
 wry = { version = "0.56", features = ["devtools"] }
 block2 = "0.6"
 # Matches the version GPUI itself renders with, so RenderImage frames are the
-# same `image` types.
-image = "0.25"
+# same `image` types. Keep default features off so macOS does not pull in the
+# unused `ravif`/`rav1e` AVIF encoder; GPUI already enables the raster formats.
+image = { version = "0.25", default-features = false, features = ["png"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
   "std",
@@ -194,10 +195,16 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# Keep debug assertions and incremental builds for app code, but do not run
-# GPUI's text shaping and Taffy layout hot paths completely unoptimized.
+# Keep debug assertions and fast unoptimized incremental builds for workspace
+# code, while optimizing dependencies so GPUI's text shaping and Taffy layout
+# hot paths stay responsive. Disabling DWARF in dev avoids slow debuginfo
+# codegen across all crates and prevents macOS split-debuginfo from leaking
+# hundreds of megabytes of `.rcgu.o` files on every incremental rebuild; panics
+# still report exact file:line locations and demangled backtrace symbols.
+# Override with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` when running lldb.
 [profile.dev]
-opt-level = 1
+opt-level = 0
+debug = false
 
 [profile.dev.package."*"]
 opt-level = 2

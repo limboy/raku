@@ -309,26 +309,33 @@ async function build(target: BuildTarget): Promise<boolean> {
   }
 
   console.log(`[raku-dev] Building ${isMacOS ? "app bundle" : "app"}...`);
-  if (!(await buildDaemon())) {
-    console.error(
-      "[raku-dev] Daemon build failed; keeping the current app open.",
-    );
-    return false;
-  }
-  const result = isMacOS
-    ? await $`${join(root, "scripts/bundle.sh")} debug`.nothrow()
-    : await $`cargo build --package raku --bin raku`.nothrow();
-  if (result.exitCode !== 0) {
+  // Build both binaries in one workspace-unified Cargo invocation so shared
+  // crates (raku-protocol, objc2-foundation, serde, zerocopy, etc.) resolve one
+  // feature set instead of compiling and caching twice.
+  const cargoResult =
+    await $`cargo build --bin raku --bin raku-debug-daemon --features raku-daemon/dev-binary`.nothrow();
+  if (cargoResult.exitCode !== 0) {
     console.error("[raku-dev] Build failed; keeping the current app open.");
     return false;
+  }
+  if (isMacOS) {
+    const bundleResult = await $`${join(root, "scripts/bundle.sh")} debug`
+      .env({ ...process.env, RAKU_SKIP_CARGO_BUILD: "1" })
+      .nothrow();
+    if (bundleResult.exitCode !== 0) {
+      console.error("[raku-dev] Bundle failed; keeping the current app open.");
+      return false;
+    }
   }
   return true;
 }
 
 async function buildDaemon(): Promise<boolean> {
   console.log("[raku-dev] Building daemon...");
+  // Omit `--package raku-daemon` so Cargo unifies features across all workspace
+  // default-members while only compiling the `raku-debug-daemon` binary.
   const result =
-    await $`cargo build --package raku-daemon --features dev-binary --bin raku-debug-daemon`.nothrow();
+    await $`cargo build --bin raku-debug-daemon --features raku-daemon/dev-binary`.nothrow();
   if (result.exitCode !== 0) {
     console.error(
       "[raku-dev] Daemon build failed; keeping the current daemon running.",

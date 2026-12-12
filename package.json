@@ -4,6 +4,7 @@
   "scripts": {
     "dev": "bun ./scripts/dev.ts",
     "release": "bun ./scripts/release.ts",
+    "clean:target": "bun ./scripts/prune-target.ts",
     "db:generate": "drizzle-kit generate",
     "db:push": "drizzle-kit push",
     "vendor:pele": "bun ./scripts/vendor-pele.ts"

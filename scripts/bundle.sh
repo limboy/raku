@@ -67,7 +67,7 @@ if [ "${RAKU_SKIP_CARGO_BUILD:-0}" != "1" ]; then
   if [ "$profile" = "release" ]; then
     cargo build --release --package raku --bin raku --package raku-daemon --bin raku-daemon
   else
-    cargo build --package raku --bin raku
+    cargo build --bin raku
   fi
 fi
 
@@ -98,8 +98,25 @@ if [ ! -d "$sparkle_framework_source" ]; then
   mv "$sparkle_staging" "$sparkle_cache_entry"
 fi
 
-rm -rf "$bundle"
+frameworks_directory="$contents/Frameworks"
+sparkle_framework="$frameworks_directory/Sparkle.framework"
+sparkle_stamp="$contents/.raku-sparkle-stamp"
+expected_sparkle_stamp="${sparkle_version}|${codesign_identity}"
+reuse_sparkle=0
+if [ "$profile" = "debug" ] && [ -d "$sparkle_framework" ] && [ -f "$sparkle_stamp" ]; then
+  IFS= read -r cached_sparkle_stamp < "$sparkle_stamp" || cached_sparkle_stamp=""
+  if [ "$cached_sparkle_stamp" = "$expected_sparkle_stamp" ]; then
+    reuse_sparkle=1
+  fi
+fi
+
+if [ "$reuse_sparkle" = "0" ]; then
+  rm -rf "$bundle"
+fi
 mkdir -p "$contents/MacOS" "$contents/Resources"
+# Unlink before copying so an in-use debug app keeps its mapped Mach-O inode
+# until the dev watcher stops and relaunches it.
+rm -f "$contents/MacOS/$app_name"
 cp "$cargo_target_dir/$profile/raku" "$contents/MacOS/$app_name"
 if [ "$profile" = "release" ]; then
   cp "$cargo_target_dir/$profile/raku-daemon" "$daemon_executable"
@@ -112,19 +129,20 @@ cp "resources/$icon_file" "$contents/Resources/AppIcon.icns"
 # fallback for older systems; without the catalog the icon is wrapped in a
 # glass tile like a legacy icon.
 cp "resources/$icon_catalog" "$contents/Resources/Assets.car"
+rm -rf "$contents/Resources/pi"
 mkdir -p "$contents/Resources/pi"
 cp resources/pi/*.ts "$contents/Resources/pi/"
-frameworks_directory="$contents/Frameworks"
-sparkle_framework="$frameworks_directory/Sparkle.framework"
-mkdir -p "$frameworks_directory"
-cp -R "$sparkle_framework_source" "$sparkle_framework"
-# Raku is not sandboxed, so Sparkle's XPC services never run; drop them along
-# with the header and module folders so the shipped framework carries no dev
-# artifacts and no unsigned nested code.
-for sparkle_extra in XPCServices Headers PrivateHeaders Modules; do
-  rm -rf "$sparkle_framework/$sparkle_extra" \
-    "$sparkle_framework/Versions/B/$sparkle_extra"
-done
+if [ "$reuse_sparkle" = "0" ]; then
+  mkdir -p "$frameworks_directory"
+  cp -R "$sparkle_framework_source" "$sparkle_framework"
+  # Raku is not sandboxed, so Sparkle's XPC services never run; drop them along
+  # with the header and module folders so the shipped framework carries no dev
+  # artifacts and no unsigned nested code.
+  for sparkle_extra in XPCServices Headers PrivateHeaders Modules; do
+    rm -rf "$sparkle_framework/$sparkle_extra" \
+      "$sparkle_framework/Versions/B/$sparkle_extra"
+  done
+fi
 plutil -replace CFBundleDisplayName -string "$app_name" "$contents/Info.plist"
 plutil -replace CFBundleExecutable -string "$app_name" "$contents/Info.plist"
 plutil -replace CFBundleIconName -string "$icon_name" "$contents/Info.plist"
@@ -134,14 +152,23 @@ plutil -replace CFBundleURLTypes.0.CFBundleURLName -string "$bundle_identifier.s
 plutil -replace CFBundleURLTypes.0.CFBundleURLSchemes -json "[\"$url_scheme\"]" "$contents/Info.plist"
 # Finder info and resource forks on copied resources make codesign reject the
 # bundle as "detritus"; strip extended attributes before signing.
-xattr -cr "$bundle"
+if [ "$reuse_sparkle" = "0" ]; then
+  xattr -cr "$bundle"
+else
+  xattr -cr "$contents/MacOS/$app_name" "$contents/Info.plist" "$contents/Resources"
+fi
 # Sparkle's nested executables sign first, then the framework, then the app.
 # The app's hardened runtime enforces library validation, so the framework must
 # carry the same identity as the app or dlopen rejects it at launch.
 if [ "$codesign_identity" = "-" ]; then
-  codesign --force --sign - "$sparkle_framework/Versions/B/Autoupdate"
-  codesign --force --sign - "$sparkle_framework/Versions/B/Updater.app"
-  codesign --force --sign - "$sparkle_framework"
+  if [ "$reuse_sparkle" = "0" ]; then
+    codesign --force --sign - "$sparkle_framework/Versions/B/Autoupdate"
+    codesign --force --sign - "$sparkle_framework/Versions/B/Updater.app"
+    codesign --force --sign - "$sparkle_framework"
+    if [ "$profile" = "debug" ]; then
+      printf '%s\n' "$expected_sparkle_stamp" > "$sparkle_stamp"
+    fi
+  fi
   if [ "$profile" = "release" ]; then
     codesign --force --identifier "$bundle_identifier.daemon" --sign - "$daemon_executable"
   fi
@@ -162,9 +189,12 @@ elif [ "$profile" = "release" ]; then
   codesign --force --options runtime --timestamp --identifier "$bundle_identifier.daemon" --sign "$codesign_identity" "$daemon_executable"
   codesign --force --options runtime --timestamp --sign "$codesign_identity" "$bundle"
 else
-  codesign --force --options runtime --sign "$codesign_identity" "$sparkle_framework/Versions/B/Autoupdate"
-  codesign --force --options runtime --sign "$codesign_identity" "$sparkle_framework/Versions/B/Updater.app"
-  codesign --force --options runtime --sign "$codesign_identity" "$sparkle_framework"
+  if [ "$reuse_sparkle" = "0" ]; then
+    codesign --force --options runtime --sign "$codesign_identity" "$sparkle_framework/Versions/B/Autoupdate"
+    codesign --force --options runtime --sign "$codesign_identity" "$sparkle_framework/Versions/B/Updater.app"
+    codesign --force --options runtime --sign "$codesign_identity" "$sparkle_framework"
+    printf '%s\n' "$expected_sparkle_stamp" > "$sparkle_stamp"
+  fi
   codesign --force --options runtime --sign "$codesign_identity" "$bundle"
 fi
 if [ "$profile" = "release" ]; then

@@ -27,9 +27,3 @@ rustflags = ["-C", "target-feature=+crt-static"]
 # option. Spell it with a dash, not a slash, so `lld-link` also parses it.
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "link-arg=-arm64hazardfree"]
-
-[build]
-jobs = 4
-
-[profile.dev]
-debug = "line-tables-only"
