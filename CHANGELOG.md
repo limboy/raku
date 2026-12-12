@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.4.0] - 2026-12-12
+
+- Remove anonymous usage analytics and the Share anonymous usage data setting, so Raku no longer sends any telemetry
+
 ## [3.3.0] - 2026-12-12
 
 - Add a project picker to the composer, plus a New task button and an All projects choice in the sidebar
