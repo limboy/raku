@@ -78,6 +78,16 @@ use crate::{
     ToggleUsagePanel,
 };
 
+#[cfg(not(debug_assertions))]
+const ANALYTICS_ENDPOINT: Option<&str> = option_env!("RAKU_ANALYTICS_ENDPOINT");
+#[cfg(debug_assertions)]
+const ANALYTICS_ENDPOINT: Option<&str> = None;
+
+#[cfg(not(debug_assertions))]
+const ANALYTICS_WEBSITE_ID: Option<&str> = option_env!("RAKU_ANALYTICS_WEBSITE_ID");
+#[cfg(debug_assertions)]
+const ANALYTICS_WEBSITE_ID: Option<&str> = None;
+
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_CLEARANCE: f32 = 86.0;
 #[cfg(not(target_os = "macos"))]
@@ -2159,11 +2169,14 @@ impl Raku {
         // Chrome text is authored in `sp` rems against this fixed size; only
         // transcript prose has a size setting.
         window.set_rem_size(px(raku_client::persistence::DEFAULT_UI_FONT_SIZE));
-        let analytics = crate::analytics::Analytics::new(
-            state.language.locale(),
-            state.analytics_id,
-            state.analytics_enabled,
-        );
+        let analytics = crate::analytics::Analytics::new(crate::analytics::AnalyticsConfig {
+            app_version: env!("CARGO_PKG_VERSION"),
+            endpoint: ANALYTICS_ENDPOINT,
+            website_id: ANALYTICS_WEBSITE_ID,
+            language: state.language.locale(),
+            distinct_id: state.analytics_id,
+            sharing_enabled: state.analytics_enabled,
+        });
         analytics.track(crate::analytics::Event::AppLaunched {
             task_count: state
                 .sessions

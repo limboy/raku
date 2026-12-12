@@ -78,6 +78,15 @@ pub fn translate(key: &str) -> String {
     rust_i18n::t!(key).into_owned()
 }
 
+pub fn translate_cow(key: &'static str) -> std::borrow::Cow<'static, str> {
+    rust_i18n::t!(key)
+}
+
+pub fn translate_with(key: &str, patterns: &[&str], values: &[String]) -> String {
+    let template = rust_i18n::t!(key);
+    rust_i18n::replace_patterns(&template, patterns, values)
+}
+
 pub fn uses_east_asian_date_format() -> bool {
     locale_uses_east_asian_date_format(&rust_i18n::locale())
 }
@@ -208,6 +217,41 @@ mod tests {
         assert_eq!(
             &*rust_i18n::t!("providers.disabled_for_new_tasks", locale = "en"),
             "Disabled for new tasks"
+        );
+    }
+
+    #[test]
+    fn exported_translation_macros_cover_borrowed_and_interpolated_calls() {
+        let original_locale = rust_i18n::locale().to_string();
+        struct RestoreLocale(String);
+        impl Drop for RestoreLocale {
+            fn drop(&mut self) {
+                rust_i18n::set_locale(&self.0);
+            }
+        }
+        let _restore = RestoreLocale(original_locale);
+
+        set_language(AppLanguage::English);
+        assert_eq!(crate::tr!("settings.appearance"), "Appearance");
+        assert!(matches!(
+            crate::tr_cow!("settings.appearance"),
+            std::borrow::Cow::Borrowed("Appearance")
+        ));
+        assert_eq!(
+            crate::tr!("menu.about", app = "Raku"),
+            "About Raku"
+        );
+
+        set_language(AppLanguage::SimplifiedChinese);
+        assert_eq!(
+            crate::tr!("session.rewound", turn = 3),
+            "已回退到第 3 轮任务之前"
+        );
+
+        set_language(AppLanguage::Japanese);
+        assert_eq!(
+            crate::tr!("session.rewound", turn = 3),
+            "タスクをターン 3 の前まで巻き戻しました"
         );
     }
 }

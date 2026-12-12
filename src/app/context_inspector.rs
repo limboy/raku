@@ -1954,10 +1954,10 @@ mod tests {
         let path = std::env::temp_dir()
             .join(format!("raku-context-{}", Uuid::new_v4()))
             .join("snapshot.json");
-        let (release, wait) = futures::channel::oneshot::channel::<()>();
+        let (release, wait) = smol::channel::bounded::<()>(1);
         let mut writer = ContextSnapshotWriter {
             pending: Some(cx.background_executor.spawn(async move {
-                let _ = wait.await;
+                let _ = wait.recv().await;
             })),
         };
         for total in [1, 42] {
@@ -1973,7 +1973,7 @@ mod tests {
         drop(writer);
         cx.run_until_parked();
         assert!(!path.exists());
-        release.send(()).unwrap();
+        release.try_send(()).unwrap();
         cx.run_until_parked();
         let saved: ContextSnapshot =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

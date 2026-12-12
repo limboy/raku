@@ -1,0 +1,20 @@
+[package]
+name = "raku-input"
+version = "0.1.0"
+edition = "2024"
+description = "TextInput, ComposerInput, and TextField controls for Raku"
+license = "GPL-3.0-only"
+
+[dependencies]
+gpui = { workspace = true }
+raku-client = { path = "../raku-client" }
+raku-md = { path = "../raku-md" }
+raku-protocol = { path = "../raku-protocol" }
+raku-ui = { path = "../raku-ui" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+unicode-segmentation = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+gpui = { git = "https://github.com/limboy/zed", branch = "waku-webview", features = ["test-support"] }

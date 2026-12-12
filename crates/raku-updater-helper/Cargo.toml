@@ -1,0 +1,15 @@
+[package]
+name = "raku-updater-helper"
+version = "0.1.0"
+edition = "2024"
+description = "Linux rollback-safe update handoff helper for Raku"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "raku-updater"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = { workspace = true }
+dirs = { workspace = true }
+libc = { workspace = true }

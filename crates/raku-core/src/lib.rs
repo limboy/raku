@@ -6,16 +6,8 @@
 //! the transport-neutral contract in `raku-protocol`. Client applications
 //! intentionally depend on `raku-client` instead of this crate.
 
-rust_i18n::i18n!("../../locales", fallback = "en");
-
-macro_rules! tr {
-    ($key:expr) => {
-        crate::i18n::translate($key)
-    };
-    ($key:expr, $($args:tt)*) => {
-        rust_i18n::t!($key, $($args)*).into_owned()
-    };
-}
+#[macro_use]
+extern crate raku_protocol;
 
 pub mod attachments;
 pub mod backup;

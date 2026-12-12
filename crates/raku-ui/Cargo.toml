@@ -1,0 +1,30 @@
+[package]
+name = "raku-ui"
+version = "0.1.0"
+edition = "2024"
+description = "Shared GPUI theme, platform, assets, and core UI primitives for Raku"
+license = "GPL-3.0-only"
+
+[dependencies]
+anyhow = { workspace = true }
+gpui = { workspace = true }
+raku-protocol = { path = "../raku-protocol" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-user-notifications = { workspace = true }
+raw-window-handle = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = { workspace = true }
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+gpui = { git = "https://github.com/limboy/zed", branch = "waku-webview", features = ["test-support"] }
+image = { workspace = true }

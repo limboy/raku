@@ -248,7 +248,7 @@ impl Raku {
                         return image_from_bytes(bytes, format);
                     }
                     if web_image {
-                        use futures::AsyncReadExt as _;
+                        use futures_lite::AsyncReadExt as _;
                         let mut response =
                             http.get(&fetch_reference, ().into(), true).await.ok()?;
                         if !response.status().is_success() {

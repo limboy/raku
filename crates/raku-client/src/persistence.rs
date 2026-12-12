@@ -390,9 +390,7 @@ impl AppSettings {
     }
 }
 
-/// The size chrome is authored against. Fixed: the window's rem size, which
-/// every `sp` dimension resolves through.
-pub const DEFAULT_UI_FONT_SIZE: f32 = 14.0;
+pub use raku_protocol::persistence::DEFAULT_UI_FONT_SIZE;
 pub const DEFAULT_CODE_FONT_SIZE: f32 = 13.0;
 
 /// Transcript prose size, one of three steps rather than a free pixel value.

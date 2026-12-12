@@ -1,0 +1,18 @@
+[package]
+name = "raku-terminal"
+version = "0.1.0"
+edition = "2024"
+description = "Embedded GPUI terminal view backed by alacritty_terminal"
+license = "GPL-3.0-only"
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+anyhow = { workspace = true }
+crossbeam-channel = { workspace = true }
+dirs = { workspace = true }
+gpui = { workspace = true }
+parking_lot = { workspace = true }
+raku-client = { path = "../raku-client" }
+raku-protocol = { path = "../raku-protocol" }
+raku-ui = { path = "../raku-ui" }
+url = { workspace = true }

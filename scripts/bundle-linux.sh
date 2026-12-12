@@ -14,7 +14,8 @@ staging="$(mktemp -d)"
 trap 'rm -rf -- "$staging"' EXIT
 
 cargo build --locked --release \
-  --package raku --bin raku --bin raku-updater \
+  --package raku --bin raku \
+  --package raku-updater-helper --bin raku-updater \
   --package raku-daemon --bin raku-daemon
 
 package_dir="$staging/$package"

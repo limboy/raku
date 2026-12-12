@@ -267,6 +267,10 @@ pub struct SessionMessageMatch {
     pub snippet: String,
 }
 
+/// The size chrome is authored against. Fixed: the window's rem size, which
+/// every `sp` dimension resolves through.
+pub const DEFAULT_UI_FONT_SIZE: f32 = 14.0;
+
 #[cfg(test)]
 mod tests {
     use super::{ComposerDraftAttachment, ComposerDraftKey, ComposerDrafts};

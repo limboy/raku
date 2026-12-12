@@ -1,0 +1,33 @@
+[package]
+name = "raku-browser"
+version = "0.1.0"
+edition = "2024"
+description = "Embedded native browser surface for Raku"
+license = "GPL-3.0-only"
+
+[dependencies]
+gpui = { workspace = true }
+raku-input = { path = "../raku-input" }
+raku-protocol = { path = "../raku-protocol" }
+raku-ui = { path = "../raku-ui" }
+url = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true }
+dirs = { workspace = true }
+image = { workspace = true }
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-web-kit = { workspace = true }
+wry = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+dirs = { workspace = true }
+raw-window-handle = { workspace = true }
+webview2-com = { workspace = true }
+windows = { workspace = true }
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }

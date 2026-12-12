@@ -17,12 +17,24 @@ const _LOCALE_SOURCES: [&str; 3] = [
     include_str!("../../../locales/ja.yml"),
 ];
 
+#[macro_export]
 macro_rules! tr {
     ($key:expr) => {
-        crate::i18n::translate($key)
+        $crate::i18n::translate($key)
     };
-    ($key:expr, $($args:tt)*) => {
-        rust_i18n::t!($key, $($args)*).into_owned()
+    ($key:expr, $($name:ident = $value:expr),+ $(,)?) => {
+        $crate::i18n::translate_with(
+            $key,
+            &[$(stringify!($name)),+],
+            &[$($value.to_string()),+],
+        )
+    };
+}
+
+#[macro_export]
+macro_rules! tr_cow {
+    ($key:expr) => {
+        $crate::i18n::translate_cow($key)
     };
 }
 

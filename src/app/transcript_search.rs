@@ -568,11 +568,18 @@ fn query_has_prefix(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, rest: 
 mod tests {
     use super::*;
 
+    fn markdown_search_matches(
+        source: &str,
+        regex: &Regex,
+        cap: usize,
+    ) -> (Vec<md::render::TextSearchMatch>, bool) {
+        md::render::markdown_prompt_search_matches(source, &[], regex, cap)
+    }
+
     #[test]
     fn literal_find_is_case_insensitive_and_unicode_safe() {
         let regex = literal_find_regex("raku");
-        let (matches, limited) =
-            md::render::markdown_search_matches("Raku **raku** RAKU", &regex, 20);
+        let (matches, limited) = markdown_search_matches("Raku **raku** RAKU", &regex, 20);
         assert!(!limited);
         assert_eq!(
             matches
@@ -583,7 +590,7 @@ mod tests {
         );
 
         let regex = literal_find_regex("界");
-        let (matches, _) = md::render::markdown_search_matches("世**界** 世界", &regex, 20);
+        let (matches, _) = markdown_search_matches("世**界** 世界", &regex, 20);
         assert_eq!(matches.len(), 2);
         assert!(
             matches
@@ -595,15 +602,15 @@ mod tests {
     #[test]
     fn literal_find_matches_typographic_punctuation() {
         let regex = literal_find_regex("doesn't");
-        let (matches, _) = md::render::markdown_search_matches("It doesn't open.", &regex, 20);
+        let (matches, _) = markdown_search_matches("It doesn't open.", &regex, 20);
         assert_eq!(matches.len(), 1);
 
         let regex = literal_find_regex("wait...");
-        let (matches, _) = md::render::markdown_search_matches("Just wait... ok", &regex, 20);
+        let (matches, _) = markdown_search_matches("Just wait... ok", &regex, 20);
         assert_eq!(matches.len(), 1);
 
         let regex = literal_find_regex("a--b");
-        let (matches, _) = md::render::markdown_search_matches("a--b", &regex, 20);
+        let (matches, _) = markdown_search_matches("a--b", &regex, 20);
         assert_eq!(matches.len(), 1);
     }
 
@@ -611,7 +618,7 @@ mod tests {
     fn markdown_matches_use_the_renderers_element_ordinals() {
         let regex = literal_find_regex("needle");
         let source = "first\n\n> needle\n\n```txt\nneedle\n```";
-        let (matches, limited) = md::render::markdown_search_matches(source, &regex, 20);
+        let (matches, limited) = markdown_search_matches(source, &regex, 20);
         assert!(!limited);
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].ordinal, 1 << 16);
@@ -621,7 +628,7 @@ mod tests {
     #[test]
     fn transcript_search_cap_reports_more_results() {
         let regex = literal_find_regex("x");
-        let (matches, limited) = md::render::markdown_search_matches("xxxx", &regex, 3);
+        let (matches, limited) = markdown_search_matches("xxxx", &regex, 3);
         assert_eq!(matches.len(), 3);
         assert!(limited);
     }

@@ -4,6 +4,7 @@
 //! clients cannot accidentally reach daemon-owned filesystem, Git, database,
 //! or provider implementations.
 
+pub mod analytics;
 mod client;
 pub mod command_env;
 pub mod composer_complete;
@@ -12,7 +13,10 @@ pub mod driver;
 pub mod legacy_data;
 pub mod persistence;
 mod process;
+pub mod query;
 pub mod restore;
+pub mod session_export;
+pub mod session_link;
 mod workspace_client;
 
 pub use client::{DaemonClient, PendingResponse};
