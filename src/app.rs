@@ -78,16 +78,6 @@ use crate::{
     ToggleUsagePanel,
 };
 
-#[cfg(not(debug_assertions))]
-const ANALYTICS_ENDPOINT: Option<&str> = option_env!("RAKU_ANALYTICS_ENDPOINT");
-#[cfg(debug_assertions)]
-const ANALYTICS_ENDPOINT: Option<&str> = None;
-
-#[cfg(not(debug_assertions))]
-const ANALYTICS_WEBSITE_ID: Option<&str> = option_env!("RAKU_ANALYTICS_WEBSITE_ID");
-#[cfg(debug_assertions)]
-const ANALYTICS_WEBSITE_ID: Option<&str> = None;
-
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_CLEARANCE: f32 = 86.0;
 #[cfg(not(target_os = "macos"))]
@@ -1272,7 +1262,6 @@ pub struct Raku {
     /// Selection is committed only after this target's transcript arrives, so
     /// the currently visible task stays intact during daemon latency.
     pending_session_activation: Option<PendingSessionActivation>,
-    analytics: crate::analytics::Analytics,
     state: PersistedState,
     fonts: crate::theme::Fonts,
     /// Enumerated once on a worker; font menus only read this snapshot.
@@ -2169,27 +2158,6 @@ impl Raku {
         // Chrome text is authored in `sp` rems against this fixed size; only
         // transcript prose has a size setting.
         window.set_rem_size(px(raku_client::persistence::DEFAULT_UI_FONT_SIZE));
-        let analytics = crate::analytics::Analytics::new(crate::analytics::AnalyticsConfig {
-            app_version: env!("CARGO_PKG_VERSION"),
-            endpoint: ANALYTICS_ENDPOINT,
-            website_id: ANALYTICS_WEBSITE_ID,
-            language: state.language.locale(),
-            distinct_id: state.analytics_id,
-            sharing_enabled: state.analytics_enabled,
-        });
-        analytics.track(crate::analytics::Event::AppLaunched {
-            task_count: state
-                .sessions
-                .iter()
-                .filter(|session| session.is_listed_task())
-                .count(),
-            project_count: state
-                .projects
-                .iter()
-                .filter(|project| !project.is_projectless())
-                .count(),
-        });
-
         let transcript_text_size = px(state.transcript_font_size.px());
         let composer = cx.new(|cx| {
             let composer = ComposerInput::new(window, cx)
@@ -3022,7 +2990,6 @@ impl Raku {
                 daemon,
                 session_hydrations: HashSet::new(),
                 pending_session_activation: None,
-                analytics,
                 state,
                 fonts,
                 font_families: Rc::new(Vec::new()),

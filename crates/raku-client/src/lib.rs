@@ -4,7 +4,6 @@
 //! clients cannot accidentally reach daemon-owned filesystem, Git, database,
 //! or provider implementations.
 
-pub mod analytics;
 mod client;
 pub mod command_env;
 pub mod composer_complete;

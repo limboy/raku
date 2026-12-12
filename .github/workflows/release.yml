@@ -126,9 +126,6 @@ jobs:
             lipo "target/aarch64-apple-darwin/release/$executable" -verify_arch arm64
             ln -sf "../aarch64-apple-darwin/release/$executable" "target/release/$executable"
           done
-        env:
-          RAKU_ANALYTICS_ENDPOINT: ${{ secrets.WAKU_ANALYTICS_ENDPOINT }}
-          RAKU_ANALYTICS_WEBSITE_ID: ${{ secrets.WAKU_ANALYTICS_WEBSITE_ID }}
 
       - name: Save release build cache before packaging
         if: ${{ always() && steps.cargo-cache.outputs.cache-hit != 'true' && steps.cargo-cache.outputs.cache-primary-key != '' }}
@@ -197,8 +194,6 @@ jobs:
       - name: Release
         env:
           RAKU_SIGNING_IDENTITY: ${{ secrets.WAKU_SIGNING_IDENTITY || steps.certificate.outputs.identity }}
-          RAKU_ANALYTICS_ENDPOINT: ${{ secrets.WAKU_ANALYTICS_ENDPOINT }}
-          RAKU_ANALYTICS_WEBSITE_ID: ${{ secrets.WAKU_ANALYTICS_WEBSITE_ID }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
           RAKU_DOWNLOAD_URL_PREFIX: https://github.com/${{ github.repository }}/releases/download/${{ needs.version.outputs.tag }}/
         run: bun run release --local --skip-build

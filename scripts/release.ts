@@ -51,8 +51,6 @@ Options:
 
 Environment:
   RAKU_SIGNING_IDENTITY         Developer ID Application identity selector
-  RAKU_ANALYTICS_ENDPOINT       analytics endpoint embedded at build time
-  RAKU_ANALYTICS_WEBSITE_ID     analytics website ID embedded at build time
   RAKU_R2_REMOTE                rclone remote name (default: r2)
   RAKU_R2_BUCKET                R2 bucket name (default: raku-releases)
   RAKU_DOWNLOAD_URL_PREFIX      base URL served by the bucket
@@ -169,8 +167,6 @@ const notaryProfile =
   defaultNotaryProfile;
 const explicitBuildNumber =
   values["build-number"] ?? process.env.RAKU_BUILD_NUMBER;
-const analyticsEndpoint = process.env.RAKU_ANALYTICS_ENDPOINT?.trim();
-const analyticsWebsiteId = process.env.RAKU_ANALYTICS_WEBSITE_ID?.trim();
 const localOnly = values.local ?? false;
 const force = values.force ?? false;
 // Publishing requires a Developer ID-signed, notarized DMG, so the flags that
@@ -203,15 +199,6 @@ if (explicitBuildNumber && !/^\d+(?:\.\d+){0,2}$/.test(explicitBuildNumber)) {
 }
 if (!Number.isSafeInteger(historyCount) || historyCount < 0) {
   throw new Error("RAKU_HISTORY_COUNT must be a non-negative integer.");
-}
-if (
-  !values["skip-build"] &&
-  Boolean(analyticsEndpoint) !== Boolean(analyticsWebsiteId)
-) {
-  throw new Error(
-    "Set both RAKU_ANALYTICS_ENDPOINT and RAKU_ANALYTICS_WEBSITE_ID, " +
-      "or leave both unset to build without analytics.",
-  );
 }
 
 for (const tool of [
@@ -350,7 +337,7 @@ try {
       ? "Assembling the app bundle"
       : "Building and assembling the app bundle",
   );
-  await $`env RAKU_CODESIGN_IDENTITY=${identity} RAKU_ANALYTICS_ENDPOINT=${analyticsEndpoint ?? ""} RAKU_ANALYTICS_WEBSITE_ID=${analyticsWebsiteId ?? ""} RAKU_SKIP_CARGO_BUILD=${values["skip-build"] ? "1" : "0"} ${join(projectRoot, "scripts", "bundle.sh")} release`;
+  await $`env RAKU_CODESIGN_IDENTITY=${identity} RAKU_SKIP_CARGO_BUILD=${values["skip-build"] ? "1" : "0"} ${join(projectRoot, "scripts", "bundle.sh")} release`;
   for (const artifact of [
     join(contentsDirectory, "MacOS", executableName),
     bundledDaemonExecutable,

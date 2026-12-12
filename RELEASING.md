@@ -93,11 +93,8 @@ release.
 
 ### 2. Developer ID signing + notarization
 
-Copy `.env.example` to `.env` and replace the signing placeholder. Configure
-both analytics values to enable analytics, or leave both unset. Bun loads
-these values before Cargo compiles the release, so the analytics endpoint and
-website ID are embedded in the executable. The script notarizes with the
-`NOTARY` keychain profile by default. On a fresh machine:
+Copy `.env.example` to `.env` and replace the signing placeholder. The script
+notarizes with the `NOTARY` keychain profile by default. On a fresh machine:
 
 ```sh
 cp .env.example .env
@@ -197,8 +194,6 @@ Builds are Apple Silicon only; the appcast declares
 
 | Secret | Purpose |
 | --- | --- |
-| `RAKU_ANALYTICS_ENDPOINT` | optional with `RAKU_ANALYTICS_WEBSITE_ID`; analytics endpoint embedded at build time |
-| `RAKU_ANALYTICS_WEBSITE_ID` | optional with `RAKU_ANALYTICS_ENDPOINT`; omit both to disable analytics |
 | `RAKU_SIGNING_IDENTITY` | optional; overrides the imported Developer ID Application identity |
 | `APPLE_CERTIFICATE` | base64-encoded Developer ID Application `.p12` |
 | `APPLE_CERTIFICATE_PASSWORD` | password for that `.p12`; omit for an empty password |

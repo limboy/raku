@@ -627,11 +627,7 @@ impl Raku {
                 session.push_error_message(tr!("group.no_members"), None);
                 session.status = SessionStatus::Idle;
             }
-            self.finish_active_turn_with_analytics(
-                group_id,
-                TurnStatus::Failed,
-                crate::analytics::TurnOutcome::Failed,
-            );
+            self.finish_active_turn(group_id, TurnStatus::Failed);
             self.save();
             cx.notify();
             return;
@@ -1182,23 +1178,14 @@ impl Raku {
             .unwrap_or_default();
         // A round whose every addressed member was removed before answering
         // has neither a reply nor a failure: it was cut short, not failed.
-        let (status, outcome) = if round.stopped {
-            (
-                TurnStatus::Interrupted,
-                crate::analytics::TurnOutcome::Cancelled,
-            )
+        let status = if round.stopped {
+            TurnStatus::Interrupted
         } else if replies.iter().any(|ok| *ok) {
-            (
-                TurnStatus::Completed,
-                crate::analytics::TurnOutcome::Completed,
-            )
+            TurnStatus::Completed
         } else if !replies.is_empty() {
-            (TurnStatus::Failed, crate::analytics::TurnOutcome::Failed)
+            TurnStatus::Failed
         } else {
-            (
-                TurnStatus::Interrupted,
-                crate::analytics::TurnOutcome::Cancelled,
-            )
+            TurnStatus::Interrupted
         };
         if let Some(group) = self.state.session_mut(group_id) {
             group.status = if status == TurnStatus::Failed {
@@ -1210,12 +1197,13 @@ impl Raku {
         }
         let previous_kinds = self.snapshot_selected_transcript_rows(group_id);
         if round.retry.is_some() {
-            // The turn was already counted when it first settled.
+            // A retried round settled once already; settle it again without
+            // re-marking its task unread.
             if let Some(group) = self.state.session_mut(group_id) {
                 group.finish_active_turn(status);
             }
         } else {
-            self.finish_active_turn_with_analytics(group_id, status, outcome);
+            self.finish_active_turn(group_id, status);
         }
         if let Some(previous_kinds) = previous_kinds.as_deref() {
             self.splice_active_transcript_rows_after_visibility_change(previous_kinds);

@@ -20,9 +20,8 @@ use raku_browser::{
     WebviewSelectAll,
 };
 use raku_client::{
-    analytics, checkpoint, composer_complete, driver, git_branch, git_commit, i18n, identity,
-    model, model_catalog, persistence, projectless, query, session_export, session_link,
-    skills, usage,
+    checkpoint, composer_complete, driver, git_branch, git_commit, i18n, identity, model,
+    model_catalog, persistence, projectless, query, session_export, session_link, skills, usage,
 };
 use raku_input as input;
 use raku_md as md;

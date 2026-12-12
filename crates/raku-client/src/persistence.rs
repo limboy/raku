@@ -69,10 +69,6 @@ fn default_render_math() -> bool {
     true
 }
 
-fn default_analytics_enabled() -> bool {
-    false
-}
-
 fn default_provider() -> ProviderKind {
     ProviderKind::Codex
 }
@@ -282,7 +278,6 @@ pub struct PersistedWindowState {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppSettings {
-    pub analytics_enabled: bool,
     pub favorite_models: Vec<FavoriteModel>,
     pub model_picker_favorites_only: bool,
     pub theme: ThemePreference,
@@ -355,7 +350,6 @@ pub fn normalize_subagents(agents: &mut Vec<SubagentDefinition>) {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            analytics_enabled: default_analytics_enabled(),
             favorite_models: Vec::new(),
             model_picker_favorites_only: false,
             theme: ThemePreference::System,
@@ -381,7 +375,6 @@ impl Default for AppSettings {
 impl AppSettings {
     /// Retired desktop preferences must not revive from an older settings file.
     pub fn normalize_desktop_defaults(&mut self) {
-        self.analytics_enabled = false;
         self.render_math = true;
         self.side_chat_provider.get_or_insert(ProviderKind::Pi);
         self.side_chat_reasoning_effort
@@ -441,8 +434,6 @@ pub fn sanitized_code_font_size(size: f32) -> f32 {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct AppState {
     app_state_version: u32,
-    #[serde(default = "Uuid::new_v4")]
-    analytics_id: Uuid,
     #[serde(default)]
     selected_project: Option<Uuid>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
@@ -491,10 +482,6 @@ pub(crate) struct AppState {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PersistedState {
     pub version: u32,
-    #[serde(default = "Uuid::new_v4")]
-    pub analytics_id: Uuid,
-    #[serde(default = "default_analytics_enabled")]
-    pub analytics_enabled: bool,
     pub projects: Vec<Project>,
     pub sessions: Vec<AgentSession>,
     pub selected_project: Option<Uuid>,
@@ -611,8 +598,6 @@ impl PersistedState {
     pub fn empty() -> Self {
         Self {
             version: STATE_VERSION,
-            analytics_id: Uuid::new_v4(),
-            analytics_enabled: false,
             projects: Vec::new(),
             sessions: Vec::new(),
             selected_project: None,
@@ -894,7 +879,6 @@ impl PersistedState {
 
     fn app_settings(&self) -> AppSettings {
         let mut settings = AppSettings {
-            analytics_enabled: self.analytics_enabled,
             favorite_models: self.favorite_models.clone(),
             model_picker_favorites_only: self.model_picker_favorites_only,
             theme: self.theme,
@@ -921,7 +905,6 @@ impl PersistedState {
     fn app_state(&self) -> AppState {
         AppState {
             app_state_version: APP_STATE_VERSION,
-            analytics_id: self.analytics_id,
             selected_project: self.selected_project,
             removed_project_ids: self.removed_project_ids.clone(),
             selected_session: self.persistable_selected_session(),
@@ -947,7 +930,6 @@ impl PersistedState {
 
     fn apply_app_settings(&mut self, mut settings: AppSettings) {
         settings.normalize_desktop_defaults();
-        self.analytics_enabled = settings.analytics_enabled;
         self.favorite_models = settings.favorite_models;
         self.model_picker_favorites_only = settings.model_picker_favorites_only;
         self.theme = settings.theme;
@@ -980,7 +962,6 @@ impl PersistedState {
     }
 
     fn apply_app_state(&mut self, app_state: AppState) {
-        self.analytics_id = app_state.analytics_id;
         self.selected_project = app_state.selected_project;
         self.removed_project_ids = app_state.removed_project_ids;
         self.selected_session = app_state.selected_session;
@@ -1231,8 +1212,7 @@ pub fn load_or_create_app_settings() -> io::Result<AppSettings> {
         .map(|(bytes, _)| from_persisted_json::<AppSettings>(&bytes).map_err(to_io_error))
         .transpose()?
         .unwrap_or_default();
-    let needs_normalization = settings.analytics_enabled
-        || !settings.render_math
+    let needs_normalization = !settings.render_math
         || settings.side_chat_provider.is_none()
         || settings.side_chat_reasoning_effort.is_none();
     settings.normalize_desktop_defaults();
@@ -2185,19 +2165,17 @@ mod tests {
         )
         .unwrap();
         defaults.normalize_desktop_defaults();
-        assert!(!defaults.analytics_enabled);
         assert!(defaults.render_math);
 
         let mut restored = PersistedState::empty();
         restored.apply_app_settings(defaults);
-        assert!(!restored.analytics_enabled);
         assert!(restored.render_math);
-        // Saving any other setting also writes the fixed desktop defaults.
-        restored.analytics_enabled = true;
+        // Saving any other setting also writes the fixed desktop defaults,
+        // and a retired key such as `analytics_enabled` is not written back.
         restored.render_math = false;
-        let settings = restored.app_settings();
-        assert!(!settings.analytics_enabled);
-        assert!(settings.render_math);
+        let settings = serde_json::to_value(restored.app_settings()).unwrap();
+        assert_eq!(settings["render_math"], true);
+        assert!(settings.get("analytics_enabled").is_none());
     }
 
     #[test]

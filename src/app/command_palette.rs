@@ -1357,7 +1357,6 @@ impl Raku {
             let project = Project::from_path(summary.cwd.clone());
             let project_id = project.id;
             self.state.projects.push(project);
-            self.analytics.track(crate::analytics::Event::ProjectAdded);
             project_id
         };
         let provider = summary.provider();

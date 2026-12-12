@@ -586,10 +586,6 @@ impl Raku {
         }
         self.right_panel_visible = visible;
         self.right_panel_slide = self.begin_panel_slide(self.right_panel_rendered_width, cx);
-        if visible {
-            self.analytics
-                .track(crate::analytics::Event::RightPanelOpened);
-        }
         self.persist_panel_layout();
         cx.notify();
     }
@@ -1514,11 +1510,7 @@ impl Raku {
                     session.push_message(MessageRole::Assistant, tr!("session.stopped"));
                 }
             }
-            self.finish_active_turn_with_analytics(
-                session_id,
-                TurnStatus::Interrupted,
-                crate::analytics::TurnOutcome::Cancelled,
-            );
+            self.finish_active_turn(session_id, TurnStatus::Interrupted);
         }
         if has_active_turn {
             self.capture_latest_turn_checkpoint_for(session_id);
@@ -1559,43 +1551,14 @@ impl Raku {
         option_id: String,
         cx: &mut Context<Self>,
     ) {
-        let provider = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .map(|session| session.provider.id());
-        let decision = if let Some(runtime) = self.runtimes.get_mut(&session_id) {
-            let decision = runtime
-                .pending_permission
-                .as_ref()
-                .and_then(|permission| {
-                    permission
-                        .options
-                        .iter()
-                        .find(|option| option.id == option_id)
-                })
-                .map_or(
-                    "other",
-                    |option| if option.allow { "allow" } else { "deny" },
-                );
+        let responded = if let Some(runtime) = self.runtimes.get_mut(&session_id) {
             runtime.driver.respond(request_id, option_id);
             runtime.pending_permission = None;
-            Some(decision)
+            true
         } else {
-            None
+            false
         };
-        if let (Some(provider), Some(decision)) = (provider, decision) {
-            self.analytics
-                .track(crate::analytics::Event::PermissionResponded {
-                    provider,
-                    kind: "provider",
-                    decision,
-                });
-        }
-        if decision.is_some()
-            && let Some(session) = self.state.session_mut(session_id)
-        {
+        if responded && let Some(session) = self.state.session_mut(session_id) {
             session.status = SessionStatus::Working;
         }
         cx.notify();
@@ -1851,7 +1814,6 @@ impl Raku {
                     let project = Project::from_path(path);
                     let project_id = project.id;
                     this.state.projects.push(project);
-                    this.analytics.track(crate::analytics::Event::ProjectAdded);
                     this.create_session_for(project_id, cx);
                 });
             }
