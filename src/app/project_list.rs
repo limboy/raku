@@ -5,6 +5,7 @@ use SidebarProjectFilter as Filter;
 
 const PROJECTS_WIDTH: f32 = 180.;
 const ROW_HEIGHT: f32 = 32.;
+const ROW_GAP: f32 = 2.;
 
 #[derive(Default, Clone, Copy)]
 struct Activity {
@@ -20,6 +21,7 @@ pub(super) struct ProjectRow {
 }
 
 pub(super) struct Navigation {
+    pub(super) slide: render::ProjectSlide,
     pub(super) global: Option<Filter>,
     pub(super) show_during_review: bool,
     pub(super) positions: HashMap<Uuid, ListOffset>,
@@ -61,6 +63,7 @@ impl ProjectRow {
         };
         let mut item = div()
             .id(("project-list-row", index))
+            .w_full()
             .h(px(ROW_HEIGHT))
             .px(px(7.))
             .rounded(px(7.))
@@ -76,9 +79,7 @@ impl ProjectRow {
             })
             .when(selected != filter, |el| {
                 el.hover(|style| style.bg(theme.sidebar_item_hover))
-            })
-            .when(cursor == Some(filter), |el| {
-                el.border_1().border_color(theme.accent)
+                    .when(cursor == Some(filter), |el| el.bg(theme.sidebar_item_hover))
             })
             .child(icon(
                 glyph,
@@ -138,6 +139,7 @@ impl ProjectRow {
 impl Navigation {
     pub(super) fn new(cx: &mut App) -> Self {
         Self {
+            slide: render::ProjectSlide::default(),
             global: None,
             show_during_review: false,
             positions: HashMap::new(),
@@ -313,7 +315,7 @@ fn project_target(
 }
 
 impl Raku {
-    pub(super) fn projects_width(&self, window: &Window) -> f32 {
+    pub(super) fn projects_target_width(&self, window: &Window) -> f32 {
         let right = self.right_panel_visible || self.right_panel_slide.is_some();
         project_width(
             f32::from(window.viewport_size().width),
@@ -330,7 +332,7 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let show = self.projects_width(window) == 0.;
+        let show = self.projects_target_width(window) == 0.;
         if !show && self.navigation.projects_group.contains_focused(window, cx) {
             window.focus(&self.navigation.projects_toggle, cx);
         }
@@ -486,7 +488,7 @@ impl Raku {
         let resized = nav.list.item_count() != rows.len();
         if resized {
             nav.list
-                .reset_with_uniform_height(rows.len(), px(ROW_HEIGHT));
+                .reset_with_uniform_height(rows.len(), px(ROW_HEIGHT + ROW_GAP));
         }
         if changed || resized {
             nav.cursor.set(None);
@@ -506,9 +508,9 @@ impl Raku {
             }
         }
         let cursor = nav
-            .focus
-            .is_focused(window)
-            .then(|| nav.cursor.get().unwrap_or(selected));
+            .cursor
+            .get()
+            .filter(|_| nav.focus.is_focused(window) && window.last_input_was_keyboard());
         let weak = cx.entity().downgrade();
         div()
             .track_focus(&nav.projects_group)
@@ -547,9 +549,11 @@ impl Raku {
                                     this.browse_project(filter, cx);
                                 });
                             });
-                            if filter == Filter::NoProject {
-                                div()
-                                    .child(
+                            div()
+                                .w_full()
+                                .pb(px(ROW_GAP))
+                                .when(filter == Filter::NoProject, |row| {
+                                    row.child(
                                         div()
                                             .px(px(7.))
                                             .h(px(34.))
@@ -560,11 +564,9 @@ impl Raku {
                                             .text_color(theme.text_secondary)
                                             .child(tr!("sidebar.projects")),
                                     )
-                                    .child(item)
-                                    .into_any_element()
-                            } else {
-                                item.into_any_element()
-                            }
+                                })
+                                .child(item)
+                                .into_any_element()
                         })
                         .size_full(),
                     )

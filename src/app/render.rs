@@ -48,7 +48,6 @@ impl Raku {
 #[derive(Clone, Copy)]
 struct PanelFrame {
     /// Width each panel lays its content out at, sliding or not.
-    sidebar_content: f32,
     right_panel_content: f32,
     /// Width each panel occupies on screen: the eased slide while one runs.
     sidebar: f32,
@@ -76,25 +75,53 @@ fn slide_width(slide: &mut Option<motion::WidthTween>, target: f32) -> f32 {
     }
 }
 
+/// Projects slides off the left edge. Its list keeps the same layout width
+/// until it is fully hidden. Sessions move with the visible edge.
+#[derive(Default)]
+pub(super) struct ProjectSlide {
+    open: Option<bool>,
+    tween: Option<motion::WidthTween>,
+    content_width: f32,
+    pub(super) width: f32,
+}
+
+impl ProjectSlide {
+    pub(super) fn settle(&mut self, target: f32, animate: bool) {
+        let open = target > 0.;
+        let previous = self.open.replace(open);
+        if !animate {
+            self.tween = None;
+        } else if previous.is_some_and(|was_open| was_open != open) {
+            self.tween = Some(motion::WidthTween::new(self.width));
+        }
+        self.width = slide_width(&mut self.tween, target);
+        if open || self.tween.is_none() {
+            self.content_width = target;
+        }
+    }
+}
+
 impl Raku {
     /// An edge is currently animating. While this holds, the pane islands'
     /// root observer stops fanning root notifies out to every island (see
     /// [`RakuPane::bind`]) and lets the cached-view geometry checks decide
     /// which islands a slide tick actually rebuilds.
     pub(super) fn panels_sliding(&self) -> bool {
-        self.right_panel_slide.is_some()
+        self.right_panel_slide.is_some() || self.navigation.slide.tween.is_some()
     }
 
-    /// Settle the right panel's slide for this frame and publish the widths the
-    /// pane islands — which render later, during layout — have to agree with.
-    fn settle_panel_slides(&mut self, window: &Window) -> PanelFrame {
+    /// Advance both slides once, before the cached panes read their widths.
+    fn settle_panel_slides(&mut self, window: &Window, cx: &App) -> PanelFrame {
         let was_sliding = self.panels_sliding();
-        if self.settings_page.is_some() {
-            // Settle the workspace underneath the settings popup instead of
-            // animating panel edges behind it.
+        let animate = self.settings_page.is_none() && !cx.reduce_motion();
+        if !animate {
             self.right_panel_slide = None;
         }
-        let (mut sidebar_content, right_panel_content) = self.effective_panel_widths(window);
+        let projects = self.projects_target_width(window);
+        self.navigation
+            .slide
+            .settle(projects, animate && self.panel_resize_drag.is_none());
+        let (sidebar, right_panel_content) = self.effective_panel_widths(window);
         let right_panel = slide_width(
             &mut self.right_panel_slide,
             if self.right_panel_visible {
@@ -103,12 +130,6 @@ impl Raku {
                 0.0
             },
         );
-        // The closing tween may just have released the space needed to
-        // restore projects. Match the pane delegate on that very frame.
-        if was_sliding && !self.panels_sliding() && !self.right_panel_visible {
-            sidebar_content = self.effective_panel_widths(window).0;
-        }
-        let sidebar = sidebar_content;
         self.sidebar_rendered_width = sidebar;
         self.right_panel_rendered_width = right_panel;
         let sliding = self.panels_sliding();
@@ -121,7 +142,6 @@ impl Raku {
             window.on_next_frame(move |_, cx| cx.notify(root));
         }
         PanelFrame {
-            sidebar_content,
             right_panel_content,
             sidebar,
             right_panel,
@@ -145,16 +165,28 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (sidebar_width, _) = self.effective_panel_widths(window);
-        let projects = self.projects_width(window);
+        let projects = self.navigation.slide.width;
+        let sessions = self.sidebar_rendered_width - projects;
         let rows = self.sidebar_rows_cached();
         div()
             .size_full()
             .flex()
             .when(projects > 0., |nav| {
-                nav.child(self.render_project_list(projects, window, cx))
+                let list =
+                    self.render_project_list(self.navigation.slide.content_width, window, cx);
+                nav.child(
+                    div()
+                        .h_full()
+                        .flex_none()
+                        .w(px(projects))
+                        .relative()
+                        .when(self.navigation.slide.tween.is_some(), |clip| {
+                            clip.overflow_hidden()
+                        })
+                        .child(list.absolute().top_0().right_0()),
+                )
             })
-            .child(self.render_sidebar(sidebar_width - projects, rows, window, cx))
+            .child(self.render_sidebar(sessions, rows, window, cx))
             .into_any_element()
     }
 
@@ -208,7 +240,7 @@ impl Render for Raku {
         // Panel geometry first: the browser sync right below reads whether a
         // panel is mid-slide, and settling here rather than at the point of
         // use keeps the pane islands and the transcript on one set of widths.
-        let panels = self.settle_panel_slides(window);
+        let panels = self.settle_panel_slides(window, cx);
         if panels.sliding {
             // The manual drive for the width tweens — the same scheduling
             // `with_animation` would do, minus its element-id keying.
@@ -307,7 +339,7 @@ impl Render for Raku {
                     div().h_full().flex_none().w(px(panels.sidebar)).child(
                         self.sidebar_pane.clone().cached(
                             StyleRefinement::default()
-                                .w(px(panels.sidebar_content))
+                                .w(px(panels.sidebar))
                                 .h_full()
                                 .flex_none(),
                         ),
@@ -401,6 +433,32 @@ impl Render for Raku {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_slide_only_on_visibility_changes_and_settle_without_motion() {
+        let mut slide = ProjectSlide::default();
+        slide.settle(180., true);
+        assert!(slide.tween.is_none());
+        assert_eq!(slide.width, 180.);
+        slide.settle(150., true);
+        assert!(slide.tween.is_none());
+        assert_eq!(slide.width, 150.);
+
+        slide.settle(0., true);
+        assert!(slide.tween.is_some());
+        assert_eq!(slide.content_width, 150.);
+        assert!((0.0..=150.).contains(&slide.width));
+
+        slide.settle(0., false);
+        assert!(slide.tween.is_none());
+        assert_eq!((slide.width, slide.content_width), (0., 0.));
+        slide.settle(180., true);
+        assert!(slide.tween.is_some());
+        assert_eq!(slide.content_width, 180.);
+        slide.settle(180., false);
+        assert!(slide.tween.is_none());
+        assert_eq!(slide.width, 180.);
+    }
 
     #[test]
     fn unloaded_history_never_renders_the_new_task_prompt() {

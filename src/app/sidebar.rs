@@ -75,6 +75,11 @@ const TITLEBAR_HEIGHT: f32 = 48.0;
 const TITLEBAR_BUTTON_SIZE: f32 = 26.0;
 const TITLEBAR_NAVIGATION_GAP: f32 = 6.0;
 
+/// Follow the session column until the title reaches the fixed window controls.
+fn session_title_inset(navigation_width: f32, projects_width: f32) -> f32 {
+    (navigation_width + TITLEBAR_NAVIGATION_GAP - projects_width).max(10.0)
+}
+
 /// How many calendar weeks of history get their own heading. Older sessions
 /// share one "Earlier" group; ten years keeps that a practical non-case.
 const SIDEBAR_HISTORY_WEEKS: u64 = 522;
@@ -600,7 +605,7 @@ impl Raku {
                     cx,
                 ),
             )
-            .child(self.render_projects_toggle(self.projects_width(window) > 0., cx))
+            .child(self.render_projects_toggle(self.projects_target_width(window) > 0., cx))
     }
 
     fn install_sidebar_update(&mut self, cx: &mut Context<Self>) {
@@ -774,8 +779,8 @@ impl Raku {
             }))
     }
 
-    fn session_list_background(&self, window: &Window, theme: Theme) -> Hsla {
-        if self.projects_width(window) > 0. {
+    fn session_list_background(&self, theme: Theme) -> Hsla {
+        if self.navigation.slide.width > 0. {
             theme.raised
         } else {
             theme.sidebar
@@ -790,9 +795,8 @@ impl Raku {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
-        let projects = self.projects_width(window);
-        // The window controls stay pinned when Projects is collapsed.
-        let title_in_bar = projects >= self.window_navigation_width(window, cx);
+        let projects = self.navigation.slide.width;
+        let title_inset = session_title_inset(self.window_navigation_width(window, cx), projects);
         let empty = rows.is_empty();
         let shortcuts = sidebar_session_shortcuts(&rows);
         self.sync_sidebar_rows(&rows);
@@ -833,15 +837,17 @@ impl Raku {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(self.session_list_background(window, theme))
+            .bg(self.session_list_background(theme))
             .child(
                 self.window_drag_region(
                     div()
                         .id("sidebar-titlebar-drag-region")
                         .h(px(TITLEBAR_HEIGHT))
-                        .when(title_in_bar, |bar| bar.border_b_1().border_color(divider))
+                        .border_b_1()
+                        .border_color(divider)
                         .flex_none()
-                        .px(px(10.0))
+                        .pl(px(title_inset))
+                        .pr(px(10.0))
                         .flex()
                         .items_center()
                         .justify_end()
@@ -849,27 +855,12 @@ impl Raku {
                         .tab_index(0)
                         .tab_group()
                         .tab_stop(false)
-                        .when(title_in_bar, |bar| {
-                            bar.child(self.render_session_list_title(cx))
-                        })
+                        .child(self.render_session_list_title(cx))
                         .children(self.render_sidebar_update(cx))
                         .child(self.render_sidebar_new_task(cx)),
                     cx,
                 ),
             )
-            .when(!title_in_bar, |sidebar| {
-                sidebar.child(
-                    div()
-                        .flex_none()
-                        .px(px(10.))
-                        .pb(px(5.))
-                        .border_b_1()
-                        .border_color(divider)
-                        .flex()
-                        .items_center()
-                        .child(self.render_session_list_title(cx)),
-                )
-            })
             .when(empty, |sidebar| {
                 sidebar.child(
                     div()
@@ -1593,7 +1584,6 @@ impl Raku {
                     &row_group,
                     selected || menu_open,
                     row_focused,
-                    window,
                     cx,
                 ))
             })
@@ -1680,13 +1670,12 @@ impl Raku {
         row_group: &SharedString,
         highlighted: bool,
         row_focused: bool,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = Theme::current(cx);
         // Row backgrounds are translucent over the sidebar, so flatten them
         // onto it: an opaque cover that matches the row exactly.
-        let base = self.session_list_background(window, theme);
+        let base = self.session_list_background(theme);
         let resting = if highlighted {
             base.blend(theme.sidebar_item_background)
         } else {
@@ -2107,6 +2096,22 @@ fn sidebar_session_menu_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_title_clears_window_controls_throughout_the_slide() {
+        let controls = 112.;
+        assert_eq!(session_title_inset(controls, 180.), 10.);
+        for projects in [180., 120., 80., 40., 0.] {
+            let inset = session_title_inset(controls, projects);
+            assert!(projects + inset >= controls + TITLEBAR_NAVIGATION_GAP);
+            // Even with Update and New Task both present the title can
+            // truncate in its own slot without moving either button.
+            assert!(
+                inset + 10. + 2. * (TITLEBAR_BUTTON_SIZE + TITLEBAR_NAVIGATION_GAP)
+                    < SIDEBAR_MIN_WIDTH
+            );
+        }
+    }
 
     #[gpui::test]
     fn sidebar_option_arrows_override_composer_paragraph_motion(cx: &mut gpui::TestAppContext) {

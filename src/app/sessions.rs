@@ -642,13 +642,10 @@ impl Raku {
         });
     }
 
-    /// The width each panel lays its content out at. A panel mid-slide counts
-    /// as on screen and keeps its full width here: the slide narrows the
-    /// container that clips it, so nothing inside reflows on the way out.
-    /// What the panel actually occupies this frame is
-    /// [`Raku::sidebar_rendered_width`] / [`Raku::right_panel_rendered_width`].
+    /// The combined navigation width follows the visible project edge.
+    /// The right panel keeps its layout width while its container slides.
     pub(super) fn effective_panel_widths(&self, window: &Window) -> (f32, f32) {
-        let projects = self.projects_width(window);
+        let projects = self.navigation.slide.width;
         let (sessions, right) = fitted_panel_widths(
             f32::from(window.viewport_size().width) - projects,
             true,
@@ -666,12 +663,14 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let projects = self.projects_target_width(window);
+        self.navigation.slide.settle(projects, false);
         let (sidebar_width, right_panel_width) = self.effective_panel_widths(window);
         // A drag tracks the pointer directly; whatever slide was still
         // finishing would fight it for the same edge.
         let start_width = match target {
             PanelResizeTarget::Sidebar => {
-                self.sidebar_width = sidebar_width - self.projects_width(window);
+                self.sidebar_width = sidebar_width - self.navigation.slide.width;
                 self.sidebar_width
             }
             PanelResizeTarget::RightPanel => {
@@ -712,7 +711,7 @@ impl Raku {
                 let maximum = SIDEBAR_MAX_WIDTH
                     .min(
                         viewport_width
-                            - self.projects_width(window)
+                            - self.navigation.slide.width
                             - MAIN_PANEL_MIN_WIDTH
                             - right_panel_width,
                     )
