@@ -16,6 +16,15 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.5.1] - 2026-12-13
+
+- Add sticky section headers to the sidebar list
+- Add a project sort menu that remembers your ordering preference
+- Add a project context menu with a remove action
+- Remove the Needs Input and Running sidebar filters
+- Add a toggle to show or hide the right panel file tree, and reset the Files tab to its root on close
+- Stabilize the transcript scrollbar while scrolling long conversations
+
 ## [3.5.0] - 2026-12-13
 
 - Split projects and sessions into a three-column workspace with an animated project sidebar
