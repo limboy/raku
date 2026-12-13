@@ -202,8 +202,6 @@ fn sort_sidebar_sessions(sessions: &mut Vec<&AgentSession>, ordering: SidebarOrd
 pub(super) enum SidebarProjectFilter {
     /// Every task, with and without a project, minus removed projects.
     All,
-    NeedsInput,
-    Running,
     Project(Uuid),
     /// Projectless tasks have separate workspaces but share one history.
     NoProject,
@@ -874,8 +872,6 @@ impl Raku {
     fn session_list_title(&self) -> String {
         match self.sidebar_project_filter() {
             SidebarProjectFilter::All => tr!("sidebar.all_sessions"),
-            SidebarProjectFilter::NeedsInput => tr!("sidebar.needs_input"),
-            SidebarProjectFilter::Running => tr!("sidebar.running"),
             SidebarProjectFilter::NoProject => tr!("project.no_project_name"),
             SidebarProjectFilter::Project(project_id) => self
                 .state
@@ -1109,8 +1105,6 @@ impl Raku {
                 SidebarProjectFilter::All => 0,
                 SidebarProjectFilter::Project(_) => 1,
                 SidebarProjectFilter::NoProject => 2,
-                SidebarProjectFilter::NeedsInput => 3,
-                SidebarProjectFilter::Running => 4,
             },
         );
         if let SidebarProjectFilter::Project(project_id) = filter {

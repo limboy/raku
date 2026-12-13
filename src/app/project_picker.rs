@@ -77,8 +77,6 @@ pub(super) struct ProjectPickerEntry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProjectPickerAction {
     AllProjects,
-    Running,
-    NeedsInput,
     Select(Uuid),
     Remove(Uuid),
     NewProject,
@@ -196,9 +194,6 @@ impl Raku {
             SidebarProjectFilter::Project(id) => (Some(id), false, false),
             SidebarProjectFilter::NoProject => (None, true, false),
             SidebarProjectFilter::All => (None, false, sidebar),
-            SidebarProjectFilter::Running | SidebarProjectFilter::NeedsInput => {
-                (None, false, false)
-            }
         };
         // Projectless workspaces never appear as rows; their finished turns
         // surface on the pinned "No project" action instead. The dot is
@@ -224,28 +219,7 @@ impl Raku {
         };
         let show_all_projects = sidebar && pinned_matches(&all_projects_label);
         let show_no_project = pinned_matches(&no_project_label);
-        let smart = if sidebar && handle.is_open() {
-            [
-                (
-                    ProjectPickerAction::NeedsInput,
-                    SidebarProjectFilter::NeedsInput,
-                    "project-picker-waiting",
-                    tr!("sidebar.needs_input"),
-                ),
-                (
-                    ProjectPickerAction::Running,
-                    SidebarProjectFilter::Running,
-                    "project-picker-running",
-                    tr!("sidebar.running"),
-                ),
-            ]
-            .into_iter()
-            .filter(|(_, _, _, label)| pinned_matches(label))
-            .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let leading = usize::from(show_all_projects) + usize::from(show_no_project) + smart.len();
+        let leading = usize::from(show_all_projects) + usize::from(show_no_project);
         let projectless_status = if handle.is_open() {
             projectless_picker_status(&self.state.projects, &self.state.sessions)
         } else {
@@ -270,7 +244,6 @@ impl Raku {
             show_all_projects
                 .then_some(ProjectPickerAction::AllProjects)
                 .into_iter()
-                .chain(smart.iter().map(|(action, ..)| *action))
                 .chain(show_no_project.then_some(ProjectPickerAction::NoProject))
                 .chain(projects.iter().flat_map(|entry| {
                     [
@@ -609,9 +582,6 @@ impl Raku {
                         None,
                     ))
                 })
-                .children(smart.iter().map(|(action, key, id, label)| {
-                    pinned_row(*action, id, label.clone(), filter == *key, false, None)
-                }))
                 .when(show_no_project, |element| {
                     element
                         .child(pinned_row(
@@ -688,8 +658,6 @@ impl Raku {
         if site == ProjectPickerSite::Sidebar {
             let filter = match action {
                 ProjectPickerAction::AllProjects => Some(SidebarProjectFilter::All),
-                ProjectPickerAction::Running => Some(SidebarProjectFilter::Running),
-                ProjectPickerAction::NeedsInput => Some(SidebarProjectFilter::NeedsInput),
                 ProjectPickerAction::Select(id) => Some(SidebarProjectFilter::Project(id)),
                 ProjectPickerAction::NoProject => Some(SidebarProjectFilter::NoProject),
                 _ => None,
@@ -706,9 +674,7 @@ impl Raku {
             .selected_session()
             .is_some_and(|session| !session.has_started() && !session.is_busy());
         match action {
-            ProjectPickerAction::AllProjects
-            | ProjectPickerAction::Running
-            | ProjectPickerAction::NeedsInput => {}
+            ProjectPickerAction::AllProjects => {}
             ProjectPickerAction::Select(project_id) => {
                 if self.state.selected_project == Some(project_id) {
                     return;

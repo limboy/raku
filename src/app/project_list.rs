@@ -57,8 +57,6 @@ impl ProjectRow {
         let filter = self.filter;
         let glyph = match filter {
             Filter::All => "icons/ant/messages.svg",
-            Filter::NeedsInput => "icons/alert-bold.svg",
-            Filter::Running => "icons/play-bold.svg",
             Filter::NoProject => "icons/folder-dashed.svg",
             Filter::Project(_) => "icons/folder.svg",
         };
@@ -95,58 +93,35 @@ impl ProjectRow {
                 },
             ))
             .child(div().min_w_0().flex_1().truncate().child(self.name.clone()));
-        let smart = matches!(filter, Filter::Running | Filter::NeedsInput);
-        if smart {
-            for (count, label) in [
-                (self.activity.waiting, "sidebar.needs_input"),
-                (self.activity.running, "sidebar.running"),
-            ] {
-                if count == 0 {
-                    continue;
-                }
-                item = item.child(
-                    div()
-                        .id((label, index))
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .text_size(sp(12.))
-                        .text_color(theme.text_secondary)
-                        .tooltip(Tooltip::text(tr!(label)))
-                        .child(count.to_string()),
-                );
-            }
-        } else {
-            if self.activity.waiting > 0 {
-                item = item.child(
-                    div()
-                        .id(("sidebar.needs_input", index))
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .tooltip(Tooltip::text(tr!("sidebar.needs_input")))
-                        .child(icon(
-                            "icons/alert-bold.svg",
-                            12.0,
-                            status_color(&theme, SessionStatus::Waiting),
-                        )),
-                );
-            }
-            if self.activity.running > 0 {
-                item = item.child(
-                    div()
-                        .id(("sidebar.running", index))
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .tooltip(Tooltip::text(tr!("sidebar.running")))
-                        .child(motion::spin_slow(icon(
-                            "icons/loader-circle-bold.svg",
-                            12.0,
-                            status_color(&theme, SessionStatus::Working),
-                        ))),
-                );
-            }
+        if self.activity.waiting > 0 {
+            item = item.child(
+                div()
+                    .id(("sidebar.needs_input", index))
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .tooltip(Tooltip::text(tr!("sidebar.needs_input")))
+                    .child(icon(
+                        "icons/alert-bold.svg",
+                        12.0,
+                        status_color(&theme, SessionStatus::Waiting),
+                    )),
+            );
+        }
+        if self.activity.running > 0 {
+            item = item.child(
+                div()
+                    .id(("sidebar.running", index))
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .tooltip(Tooltip::text(tr!("sidebar.running")))
+                    .child(motion::spin_slow(icon(
+                        "icons/loader-circle-bold.svg",
+                        12.0,
+                        status_color(&theme, SessionStatus::Working),
+                    ))),
+            );
         }
         if self.activity.unread > 0 {
             item = item.child(
@@ -261,7 +236,6 @@ pub(super) fn project_snapshot<'a>(
     let mut counts = HashMap::<Filter, Activity>::new();
     let mut latest_updated = HashMap::<Uuid, u64>::new();
     let mut members = Vec::new();
-    let mut total = Activity::default();
     for task in sessions {
         let Some(key) = by_project.get(&task.project_id) else {
             continue;
@@ -275,21 +249,14 @@ pub(super) fn project_snapshot<'a>(
             .and_modify(|current| *current = (*current).max(timestamp))
             .or_insert(timestamp);
         let activity = counts.entry(*key).or_default();
-        let view = if task.status == SessionStatus::Waiting || signals.waiting.contains(&task.id) {
+        if task.status == SessionStatus::Waiting || signals.waiting.contains(&task.id) {
             activity.waiting += 1;
-            total.waiting += 1;
-            Some(Filter::NeedsInput)
         } else if task.is_busy() || signals.live.contains(&task.id) {
             activity.running += 1;
-            total.running += 1;
-            Some(Filter::Running)
-        } else {
-            if signals.finished.contains(&task.id) {
-                activity.unread += 1;
-            }
-            None
-        };
-        if filter == Filter::All || filter == *key || view == Some(filter) {
+        } else if signals.finished.contains(&task.id) {
+            activity.unread += 1;
+        }
+        if filter == Filter::All || filter == *key {
             members.push(task);
         }
     }
@@ -328,22 +295,6 @@ pub(super) fn project_snapshot<'a>(
             filter: Filter::All,
             name: tr!("sidebar.all_sessions").into(),
             activity: Activity::default(),
-        },
-        ProjectRow {
-            filter: Filter::NeedsInput,
-            name: tr!("sidebar.needs_input").into(),
-            activity: Activity {
-                waiting: total.waiting,
-                ..Activity::default()
-            },
-        },
-        ProjectRow {
-            filter: Filter::Running,
-            name: tr!("sidebar.running").into(),
-            activity: Activity {
-                running: total.running,
-                ..Activity::default()
-            },
         },
         ProjectRow {
             filter: Filter::NoProject,
@@ -537,7 +488,7 @@ impl Raku {
         self.pending_session_activation = None;
         self.navigation.cursor.set(None);
         self.navigation.global = match filter {
-            Filter::All | Filter::Running | Filter::NeedsInput => Some(filter),
+            Filter::All => Some(filter),
             _ => None,
         };
         cx.notify();
@@ -753,10 +704,7 @@ impl Raku {
                                         )
                                     })
                                 }),
-                                Filter::All
-                                | Filter::NeedsInput
-                                | Filter::Running
-                                | Filter::NoProject => None,
+                                Filter::All | Filter::NoProject => None,
                             };
                             let menu_open = project_menu
                                 .as_ref()
@@ -788,12 +736,18 @@ impl Raku {
                             };
                             let sort_menu = sort_menu.clone();
                             let menu_weak = weak.clone();
+                            // "No project" closes the pinned views; the
+                            // "Projects" heading and its sort control follow
+                            // it, so only sortable projects sit beneath the
+                            // heading and it still shows with no projects.
                             div()
                                 .w_full()
                                 .pb(px(ROW_GAP))
+                                .child(item)
                                 .when(filter == Filter::NoProject, move |row| {
                                     row.child(
                                         div()
+                                            .mt(px(6.))
                                             .pl(px(7.))
                                             .pr(px(2.))
                                             .h(px(34.))
@@ -859,7 +813,6 @@ impl Raku {
                                             )),
                                     )
                                 })
-                                .child(item)
                                 .into_any_element()
                         })
                         .size_full(),
@@ -1028,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn smart_views_count_visible_tasks_and_prioritize_input_over_work() {
+    fn project_rows_count_visible_tasks_and_prioritize_input_over_work() {
         let projects = ["first", "second", "removed", "loose/task"]
             .map(|name| Project::from_path(Path::new("/work").join(name)));
         let task = |index: usize, status| {
@@ -1064,14 +1017,16 @@ mod tests {
             );
             (rows, members.iter().map(|task| task.id).collect::<Vec<_>>())
         };
-        let (rows, needs_input) = snapshot(Filter::NeedsInput);
-        assert_eq!(needs_input, [tasks[0].id, tasks[4].id]);
-        assert_eq!(snapshot(Filter::Running).1, [tasks[2].id, tasks[5].id]);
-        assert_eq!(snapshot(Filter::All).1.len(), 5);
-        assert_eq!(rows.len(), 6);
-        assert_eq!(rows[1].activity.waiting, 2);
-        assert_eq!(rows[2].activity.running, 2);
-        assert_eq!(rows[3].activity.waiting, 1);
+        let (rows, all) = snapshot(Filter::All);
+        assert_eq!(all.len(), 5);
+        assert_eq!(
+            snapshot(Filter::Project(projects[1].id)).1,
+            [tasks[2].id, tasks[5].id]
+        );
+        assert_eq!(snapshot(Filter::NoProject).1, [tasks[4].id]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1].filter, Filter::NoProject);
+        assert_eq!(rows[1].activity.waiting, 1);
         let first_row = rows
             .iter()
             .find(|row| row.filter == Filter::Project(projects[0].id))
@@ -1080,6 +1035,7 @@ mod tests {
             .iter()
             .find(|row| row.filter == Filter::Project(projects[1].id))
             .expect("second project row");
+        assert_eq!(first_row.activity.waiting, 1);
         assert_eq!(first_row.activity.unread, 1);
         assert_eq!(second_row.activity.running, 2);
     }
@@ -1131,10 +1087,8 @@ mod tests {
                 direction,
             );
             assert_eq!(rows[0].filter, Filter::All);
-            assert_eq!(rows[1].filter, Filter::NeedsInput);
-            assert_eq!(rows[2].filter, Filter::Running);
-            assert_eq!(rows[3].filter, Filter::NoProject);
-            rows[4..]
+            assert_eq!(rows[1].filter, Filter::NoProject);
+            rows[2..]
                 .iter()
                 .map(|row| match row.filter {
                     Filter::Project(id) => id,
