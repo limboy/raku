@@ -414,8 +414,6 @@ sidebar.all_projects:
   en: All projects
 sidebar.search:
   en: Search
-sidebar.search_tasks:
-  en: Search tasks (%{shortcut})
 sidebar.options:
   en: Sidebar options
 sidebar.grouping:

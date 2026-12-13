@@ -212,7 +212,6 @@ sidebar.new_task: 新規タスク（%{shortcut}）
 sidebar.filter_project: プロジェクトで絞り込む（%{shortcut}）
 sidebar.all_projects: すべてのプロジェクト
 sidebar.search: 検索
-sidebar.search_tasks: タスクを検索（%{shortcut}）
 sidebar.options: サイドバーオプション
 sidebar.grouping: グループ化
 sidebar.grouping_project: プロジェクト

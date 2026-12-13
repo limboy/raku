@@ -590,17 +590,24 @@ impl Raku {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = Theme::current(cx);
-        let (id, glyph, title) = match action {
-            SidebarAction::Search => ("sidebar-search", "icons/search.svg", tr!("sidebar.search")),
+        let (id, glyph, title, shortcut) = match action {
+            SidebarAction::Search => (
+                "sidebar-search",
+                "icons/search.svg",
+                tr!("sidebar.search"),
+                crate::platform::primary_shortcut("⌘K", "Ctrl+K"),
+            ),
             SidebarAction::AddProject => (
                 "project-add",
                 "icons/ant/folder-plus.svg",
                 tr!("project.new_project"),
+                crate::platform::primary_shortcut("⌘O", "Ctrl+O"),
             ),
             SidebarAction::Settings => (
                 "project-settings",
                 "icons/ant/settings.svg",
                 tr!("menu.settings"),
+                crate::platform::primary_shortcut("⌘,", "Ctrl+,"),
             ),
         };
         let run = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| match action {
@@ -612,6 +619,8 @@ impl Raku {
         };
         div()
             .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(title.clone())
             .tab_index(0)
             .h(px(30.))
             .px(px(6.))
@@ -626,21 +635,7 @@ impl Raku {
             .hover(|style| style.bg(theme.sidebar_item_hover))
             .child(icon(glyph, 16., theme.text_secondary))
             .child(div().flex_1().min_w_0().truncate().child(title))
-            .when(matches!(action, SidebarAction::Search), |button| {
-                let shortcut = crate::platform::primary_shortcut("⌘K", "Ctrl+K");
-                button
-                    .tooltip(Tooltip::text(tr!(
-                        "sidebar.search_tasks",
-                        shortcut = shortcut
-                    )))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(sp(11.5))
-                            .text_color(theme.text_secondary)
-                            .child(shortcut),
-                    )
-            })
+            .child(div().flex_none().text_size(sp(11.5)).child(shortcut))
             .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
