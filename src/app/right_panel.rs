@@ -5,9 +5,12 @@ use anyhow::Context as _;
 
 use super::*;
 use crate::md::file_links::strip_file_location;
+use crate::ui::ActivationExt;
 
 const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
 const REVIEW_DIFF_FILE_HEADER_HEIGHT: f32 = 36.0;
+const RIGHT_PANEL_ICON_SIZE: f32 = 20.0;
+const RIGHT_PANEL_FILE_ICON_SIZE: f32 = 13.0;
 const RIGHT_PANEL_TOGGLE_SIZE: f32 = 28.0;
 const RIGHT_TITLEBAR_INSET: f32 = 14.0;
 const RIGHT_TITLEBAR_GAP: f32 = 6.0;
@@ -20,12 +23,10 @@ fn file_menu_items(path: PathBuf) -> Vec<MenuItem> {
     vec![
         MenuItem::new(tr!("files.open_in_default_app"), move |_, cx| {
             crate::platform::open_with_default_app(&open_path, cx);
-        })
-        .icon("icons/external-link.svg"),
+        }),
         MenuItem::new(crate::platform::reveal_label(), move |_, cx| {
             crate::platform::reveal_in_file_manager(&path, cx);
-        })
-        .icon("icons/folder.svg"),
+        }),
     ]
 }
 
@@ -2766,6 +2767,7 @@ mod tests {
         let mut terminal_state = RightPanelSessionState::empty(true);
         terminal_state.surfaces = vec![RightPanelSurface::Terminal(terminal_id)];
         terminal_state.active_surface = Some(0);
+        terminal_state.file_tree_visible = false;
         terminal_state.file_tree_width = 248.0;
         states.insert(session_with_terminal, terminal_state);
 
@@ -2773,6 +2775,7 @@ mod tests {
         assert!(!other_state.visible);
         assert!(other_state.surfaces.is_empty());
         assert_eq!(other_state.active_surface, None);
+        assert!(other_state.file_tree_visible);
         assert_eq!(other_state.file_tree_width, DEFAULT_FILE_TREE_WIDTH);
 
         let restored = RightPanelSessionState::take_or_closed(&mut states, session_with_terminal);
@@ -2782,6 +2785,7 @@ mod tests {
             vec![RightPanelSurface::Terminal(terminal_id)]
         );
         assert_eq!(restored.active_surface, Some(0));
+        assert!(!restored.file_tree_visible);
         assert_eq!(restored.file_tree_width, 248.0);
     }
 
@@ -3865,6 +3869,7 @@ impl Raku {
             pending_tab_reveal: self.right_panel_pending_tab_reveal.take(),
             expanded_paths: std::mem::take(&mut self.right_panel_expanded_paths),
             files_selected_path: self.right_panel_files_selected_path.take(),
+            file_tree_visible: self.right_panel_file_tree_visible,
             file_tree_width: self.right_panel_file_tree_width,
             file_editors: std::mem::take(&mut self.right_panel_file_editors),
             diff_source: self.right_panel_diff_source,
@@ -3887,6 +3892,7 @@ impl Raku {
         self.right_panel_pending_tab_reveal = state.pending_tab_reveal;
         self.right_panel_expanded_paths = state.expanded_paths;
         self.right_panel_files_selected_path = state.files_selected_path;
+        self.right_panel_file_tree_visible = state.file_tree_visible;
         self.right_panel_file_tree_width = state.file_tree_width;
         self.right_panel_file_editors = state.file_editors;
         self.right_panel_diff_generation = self.right_panel_diff_generation.wrapping_add(1);
@@ -4373,7 +4379,7 @@ impl Raku {
             })
             .active(|element| element.bg(theme.overlay_strong))
             .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .child(icon("icons/folder.svg", 20.0, theme.text))
+            .child(icon("icons/folder.svg", RIGHT_PANEL_ICON_SIZE, theme.text))
             .tooltip(Tooltip::text(tr!("right_panel.files")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -4416,7 +4422,12 @@ impl Raku {
                 .render_background_work_surface(&key, cx)
                 .into_any_element(),
             Some(RightPanelSurface::Files) => self
-                .render_right_panel_files(width, window, cx)
+                .render_right_panel_files(
+                    self.right_panel_files_selected_path.clone(),
+                    width,
+                    window,
+                    cx,
+                )
                 .into_any_element(),
             Some(RightPanelSurface::Diff) => self
                 .render_right_panel_diff(width, window, cx)
@@ -4439,7 +4450,7 @@ impl Raku {
                     .into_any_element()
                 }),
             Some(RightPanelSurface::File(path)) => self
-                .render_right_panel_file(path, None, width, window, cx)
+                .render_right_panel_files(Some(path), width, window, cx)
                 .into_any_element(),
             Some(RightPanelSurface::AttachmentFile(attachment)) => self
                 .render_right_panel_file(
@@ -4743,9 +4754,10 @@ impl Raku {
                         element.hover(|element| element.bg(theme.overlay))
                     })
                     .child(if uses_file_icon {
-                        file_icon(icon_path, 13.0).into_any_element()
+                        file_icon(icon_path, RIGHT_PANEL_FILE_ICON_SIZE).into_any_element()
                     } else {
-                        icon(icon_path, 13.0, theme.text_secondary).into_any_element()
+                        icon(icon_path, RIGHT_PANEL_ICON_SIZE, theme.text_secondary)
+                            .into_any_element()
                     })
                     .child(
                         div()
@@ -4781,14 +4793,18 @@ impl Raku {
                     .child(
                         div()
                             .id(SharedString::from(format!("close-right-panel-tab-{index}")))
-                            .w(px(16.0))
-                            .h(px(16.0))
+                            .size(px(24.0))
+                            .flex_none()
                             .rounded(px(4.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .hover(|element| element.bg(theme.overlay_strong))
-                            .child(icon("icons/x.svg", 10.0, theme.text_tertiary))
+                            .child(icon(
+                                "icons/x.svg",
+                                RIGHT_PANEL_ICON_SIZE,
+                                theme.text_tertiary,
+                            ))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 let _ = close_weak.update(cx, |this, cx| {
@@ -4853,16 +4869,21 @@ impl Raku {
 
     fn render_right_panel_files(
         &mut self,
+        selected_path: Option<String>,
         panel_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        if let Some(relative_path) = self.right_panel_files_selected_path.clone() {
-            self.render_right_panel_file(relative_path, None, panel_width, window, cx)
+        let tree_width = self
+            .right_panel_file_tree_visible
+            .then(|| fitted_file_tree_width(panel_width, self.right_panel_file_tree_width));
+        let pane_width = panel_width - tree_width.unwrap_or_default();
+        let tree = tree_width
+            .map(|width| self.render_right_panel_file_tree(selected_path.as_deref(), width, cx));
+        let editor = if let Some(path) = selected_path {
+            self.render_right_panel_file(path, None, pane_width, window, cx)
         } else {
             let theme = Theme::current(cx);
-            let file_tree_width =
-                fitted_file_tree_width(panel_width, self.right_panel_file_tree_width);
             let empty_state = div()
                 .px(px(14.0))
                 .py(px(10.0))
@@ -4913,6 +4934,11 @@ impl Raku {
                 .min_h_0()
                 .min_w_0()
                 .flex()
+                .flex_col()
+                .child(
+                    Self::file_header(None, pane_width, theme)
+                        .child(self.render_file_tree_toggle(cx)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -4927,8 +4953,87 @@ impl Raku {
                         .text_center()
                         .child(empty_state),
                 )
-                .child(self.render_right_panel_file_tree(None, file_tree_width, cx))
-        }
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .child(editor)
+            .children(tree)
+    }
+
+    fn file_header(display_path: Option<String>, pane_width: f32, theme: Theme) -> Div {
+        // Reserve space for four buttons, five gaps, padding and a short title.
+        let compact = pane_width
+            < 4.0 * RIGHT_PANEL_TOGGLE_SIZE + 5.0 * 8.0 + 32.0 + RIGHT_PANEL_ICON_SIZE + 32.0;
+        div()
+            .h(px(42.0))
+            .flex_none()
+            .px(px(if compact { 4.0 } else { 16.0 }))
+            .flex()
+            .items_center()
+            .gap(px(if compact { 0.0 } else { 8.0 }))
+            .border_b_1()
+            .border_color(theme.border)
+            .when(!compact, |header| match &display_path {
+                Some(path) => header.child(file_icon(
+                    file_icon_for_path(path),
+                    RIGHT_PANEL_FILE_ICON_SIZE,
+                )),
+                None => header.child(icon(
+                    "icons/folder.svg",
+                    RIGHT_PANEL_ICON_SIZE,
+                    theme.text_tertiary,
+                )),
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(sp(SMALL_UI_FONT_SIZE))
+                    .text_color(theme.text_secondary)
+                    .child(display_path.unwrap_or_else(|| "/".into())),
+            )
+    }
+
+    fn file_header_button(id: impl Into<gpui::ElementId>, theme: Theme) -> Stateful<Div> {
+        div()
+            .id(id)
+            .size(px(RIGHT_PANEL_TOGGLE_SIZE))
+            .flex_none()
+            .rounded(px(7.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .hover(|style| style.bg(theme.overlay))
+            .active(|style| style.bg(theme.overlay_strong))
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+    }
+
+    fn render_file_tree_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        let focus = self.transcript_control_focus("file-tree-toggle", cx);
+        let label = if self.right_panel_file_tree_visible {
+            tr!("command_palette.hide_sidebar")
+        } else {
+            tr!("command_palette.show_sidebar")
+        };
+        Self::file_header_button("file-tree-toggle", theme)
+            .track_focus(&focus)
+            .tab_index(0)
+            .when(self.right_panel_file_tree_visible, |button| {
+                button.bg(theme.overlay_strong)
+            })
+            .child(icon("icons/list.svg", RIGHT_PANEL_ICON_SIZE, theme.text))
+            .tooltip(Tooltip::text(label))
+            .on_activation(cx, |this, _, cx| {
+                this.right_panel_file_tree_visible = !this.right_panel_file_tree_visible;
+                cx.notify();
+            })
     }
 
     fn render_right_panel_file_tree(
@@ -5310,20 +5415,10 @@ impl Raku {
             ("icons/file.svg", tr!("files.view_plain_text"))
         };
         let focus = self.transcript_control_focus("pasted-text-view-toggle", cx);
-        let toggle = div()
-            .id("pasted-text-view-toggle")
+        let toggle = Self::file_header_button("pasted-text-view-toggle", theme)
             .track_focus(&focus)
             .tab_index(0)
-            .size(px(26.0))
-            .rounded(px(7.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay))
-            .child(icon(icon_path, 12.0, theme.text_tertiary))
+            .child(icon(icon_path, RIGHT_PANEL_ICON_SIZE, theme.text_tertiary))
             .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_pasted_text_plain(id, cx);
@@ -5351,7 +5446,7 @@ impl Raku {
                     .gap(px(8.0))
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(file_icon("icons/file.svg", 13.0))
+                    .child(file_icon("icons/file.svg", RIGHT_PANEL_ICON_SIZE))
                     .child(
                         div()
                             .min_w_0()
@@ -5418,16 +5513,11 @@ impl Raku {
         &mut self,
         relative_path: String,
         attachment: Option<AttachmentFile>,
-        panel_width: f32,
+        pane_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
-        let file_tree_width = if attachment.is_some() {
-            0.0
-        } else {
-            fitted_file_tree_width(panel_width, self.right_panel_file_tree_width)
-        };
         let display_path = attachment
             .as_ref()
             .map(|attachment| attachment.name.to_string())
@@ -5498,7 +5588,7 @@ impl Raku {
             self.render_file_editor_body(
                 &relative_path,
                 &editor_state,
-                panel_width - file_tree_width,
+                pane_width,
                 writable,
                 window,
                 cx,
@@ -5507,25 +5597,24 @@ impl Raku {
         let reload_preview_button = show_reload_preview.then(|| {
             let focus = self.transcript_control_focus("file-preview-reload", cx);
             let reload_icon: AnyElement = if webview_loading {
-                motion::spin(icon("icons/loader-circle.svg", 12.0, theme.text_tertiary))
+                motion::spin(icon(
+                    "icons/loader-circle.svg",
+                    RIGHT_PANEL_ICON_SIZE,
+                    theme.text_tertiary,
+                ))
             } else {
-                icon("icons/rotate-cw.svg", 12.0, theme.text_tertiary).into_any_element()
+                icon(
+                    "icons/rotate-cw.svg",
+                    RIGHT_PANEL_ICON_SIZE,
+                    theme.text_tertiary,
+                )
+                .into_any_element()
             };
             let click_path = relative_path.clone();
             let key_path = relative_path.clone();
-            div()
-                .id("file-preview-reload")
+            Self::file_header_button("file-preview-reload", theme)
                 .track_focus(&focus)
                 .tab_index(0)
-                .size(px(26.0))
-                .rounded(px(7.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_default()
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
-                .hover(|style| style.bg(theme.overlay))
                 .child(reload_icon)
                 .tooltip(Tooltip::text(tr!("files.reload_preview")))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -5577,20 +5666,10 @@ impl Raku {
             };
             let click_path = relative_path.clone();
             let key_path = relative_path.clone();
-            div()
-                .id("file-preview-toggle")
+            Self::file_header_button("file-preview-toggle", theme)
                 .track_focus(&focus)
                 .tab_index(0)
-                .size(px(26.0))
-                .rounded(px(7.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_default()
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
-                .hover(|style| style.bg(theme.overlay))
-                .child(icon(icon_path, 12.0, theme.text_tertiary))
+                .child(icon(icon_path, RIGHT_PANEL_ICON_SIZE, theme.text_tertiary))
                 .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_file_preview(&click_path, cx);
@@ -5616,10 +5695,12 @@ impl Raku {
                     SharedString::from(format!("right-panel-file-actions-{}", path.display()));
                 let menu = self.menu_handle(menu_id.clone(), cx);
                 dropdown_menu(
-                    icon_button(menu_id.clone(), "icons/ellipsis.svg", theme)
-                        .size(px(26.0))
-                        .flex_none()
-                        .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    Self::file_header_button(menu_id.clone(), theme)
+                        .child(icon(
+                            "icons/ellipsis.svg",
+                            RIGHT_PANEL_ICON_SIZE,
+                            theme.text,
+                        ))
                         .tooltip(Tooltip::text(tr!("files.actions"))),
                     menu_id,
                     &menu,
@@ -5644,51 +5725,22 @@ impl Raku {
                 )
             });
 
-        let editor = div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(42.0))
-                    .flex_none()
-                    .px(px(16.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(file_icon(file_icon_for_path(&display_path), 13.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(sp(SMALL_UI_FONT_SIZE))
-                            .text_color(theme.text_secondary)
-                            .child(display_path),
-                    )
-                    .children(reload_preview_button)
-                    .children(preview_toggle)
-                    .children(file_actions),
-            )
-            .child(body);
+        let header = Self::file_header(Some(display_path), pane_width, theme)
+            .children(reload_preview_button)
+            .children(preview_toggle)
+            .children(file_actions)
+            .when(attachment.is_none(), |header| {
+                header.child(self.render_file_tree_toggle(cx))
+            });
 
         div()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .flex()
-            .child(editor)
-            .when(attachment.is_none(), |element| {
-                element.child(self.render_right_panel_file_tree(
-                    Some(&relative_path),
-                    file_tree_width,
-                    cx,
-                ))
-            })
+            .flex_col()
+            .child(header)
+            .child(body)
     }
 
     fn ensure_right_panel_file_editor(
