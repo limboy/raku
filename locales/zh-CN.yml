@@ -190,6 +190,12 @@ common.remove: 移除
 common.rename: 重命名
 session.new_task: 新任务
 sidebar.projects: 项目
+sidebar.sort_projects: 排序项目
+sidebar.sort_last_updated: 最近更新
+sidebar.sort_date_created: 创建时间
+sidebar.sort_name: 名称
+sidebar.sort_descending: 降序
+sidebar.sort_ascending: 升序
 sidebar.all_sessions: 所有会话
 sidebar.needs_input: 等待输入
 sidebar.running: 运行中

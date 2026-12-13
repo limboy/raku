@@ -225,6 +225,8 @@ fn selected_sidebar_sessions<'a>(
         projectless_root,
         filter,
         &Default::default(),
+        ProjectSortBy::default(),
+        ProjectSortDirection::default(),
     );
     sort_sidebar_sessions(&mut sessions, ordering);
     sessions
@@ -1135,6 +1137,21 @@ impl Raku {
                 SidebarOrdering::Oldest => 2,
             },
         );
+        fingerprint = mix(
+            fingerprint,
+            match self.state.project_sort_by {
+                ProjectSortBy::LastUpdated => 1,
+                ProjectSortBy::DateCreated => 2,
+                ProjectSortBy::Name => 3,
+            },
+        );
+        fingerprint = mix(
+            fingerprint,
+            match self.state.project_sort_direction {
+                ProjectSortDirection::Descending => 1,
+                ProjectSortDirection::Ascending => 2,
+            },
+        );
         let dates = self.sidebar_date_boundaries.as_ref();
         fingerprint = mix(fingerprint, u64::from(dates.is_some()));
         if let Some(dates) = dates {
@@ -1174,6 +1191,7 @@ impl Raku {
         }
         for project in &self.state.projects {
             fingerprint = mix_uuid(fingerprint, project.id);
+            fingerprint = mix(fingerprint, project.created_at);
             for byte in project.name.bytes() {
                 fingerprint = mix(fingerprint, byte as u64);
             }

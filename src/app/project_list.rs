@@ -190,6 +190,14 @@ pub(super) struct TaskSignals {
     finished: HashSet<Uuid>,
 }
 
+struct SortableProjectRow {
+    row: ProjectRow,
+    created_at: u64,
+    last_updated: u64,
+    name_lower: String,
+    position: usize,
+}
+
 /// Classify tasks once for both columns. A hidden child's permission request
 /// belongs to the task that can answer it and takes priority over running.
 pub(super) fn project_snapshot<'a>(
@@ -199,23 +207,32 @@ pub(super) fn project_snapshot<'a>(
     root: Option<&Path>,
     filter: Filter,
     signals: &TaskSignals,
+    sort_by: ProjectSortBy,
+    sort_direction: ProjectSortDirection,
 ) -> (Vec<ProjectRow>, Vec<&'a AgentSession>) {
-    let mut rows = vec![];
+    let mut project_entries = vec![];
     let mut by_project = HashMap::new();
-    for project in projects {
+    for (position, project) in projects.iter().enumerate() {
         if sidebar::sidebar_project_is_projectless(project, root) {
             by_project.insert(project.id, Filter::NoProject);
         } else if !removed.contains(&project.id) {
             let key = Filter::Project(project.id);
             by_project.insert(project.id, key);
-            rows.push(ProjectRow {
-                filter: key,
-                name: project.name.clone().into(),
-                activity: Activity::default(),
+            project_entries.push(SortableProjectRow {
+                row: ProjectRow {
+                    filter: key,
+                    name: project.name.clone().into(),
+                    activity: Activity::default(),
+                },
+                created_at: project.created_at,
+                last_updated: project.created_at,
+                name_lower: project.name.to_lowercase(),
+                position,
             });
         }
     }
     let mut counts = HashMap::<Filter, Activity>::new();
+    let mut latest_updated = HashMap::<Uuid, u64>::new();
     let mut members = Vec::new();
     let mut total = Activity::default();
     for task in sessions {
@@ -225,6 +242,11 @@ pub(super) fn project_snapshot<'a>(
         if !task.is_listed_task() {
             continue;
         }
+        let timestamp = sidebar::sidebar_session_timestamp(task);
+        latest_updated
+            .entry(task.project_id)
+            .and_modify(|current| *current = (*current).max(timestamp))
+            .or_insert(timestamp);
         let activity = counts.entry(*key).or_default();
         let view = if task.status == SessionStatus::Waiting || signals.waiting.contains(&task.id) {
             activity.waiting += 1;
@@ -244,9 +266,36 @@ pub(super) fn project_snapshot<'a>(
             members.push(task);
         }
     }
-    for row in &mut rows {
-        row.activity = counts.remove(&row.filter).unwrap_or_default();
+    for entry in &mut project_entries {
+        if let Filter::Project(id) = entry.row.filter {
+            entry.row.activity = counts.remove(&entry.row.filter).unwrap_or_default();
+            entry.last_updated = entry
+                .last_updated
+                .max(latest_updated.get(&id).copied().unwrap_or(0));
+        }
     }
+    project_entries.sort_by(|a, b| {
+        let ordering = match sort_by {
+            ProjectSortBy::LastUpdated => a
+                .last_updated
+                .cmp(&b.last_updated)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.position.cmp(&b.position)),
+            ProjectSortBy::DateCreated => a
+                .created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.position.cmp(&b.position)),
+            ProjectSortBy::Name => a
+                .name_lower
+                .cmp(&b.name_lower)
+                .then_with(|| a.row.name.cmp(&b.row.name))
+                .then_with(|| a.position.cmp(&b.position)),
+        };
+        match sort_direction {
+            ProjectSortDirection::Ascending => ordering,
+            ProjectSortDirection::Descending => ordering.reverse(),
+        }
+    });
     let mut visible = vec![
         ProjectRow {
             filter: Filter::All,
@@ -275,7 +324,7 @@ pub(super) fn project_snapshot<'a>(
             activity: counts.remove(&Filter::NoProject).unwrap_or_default(),
         },
     ];
-    visible.extend(rows);
+    visible.extend(project_entries.into_iter().map(|entry| entry.row));
     (visible, members)
 }
 
@@ -314,7 +363,75 @@ fn project_target(
         .or_else(|| latest.map(|(_, id)| id))
 }
 
+fn project_sort_menu_items(
+    sort_by: ProjectSortBy,
+    direction: ProjectSortDirection,
+    weak: WeakEntity<Raku>,
+) -> Vec<MenuItem> {
+    let by_updated = weak.clone();
+    let by_created = weak.clone();
+    let by_name = weak.clone();
+    let desc = weak.clone();
+    let asc = weak;
+    vec![
+        MenuItem::new(tr!("sidebar.sort_last_updated"), move |_, cx| {
+            let _ = by_updated.update(cx, |this, cx| {
+                this.set_project_sort_by(ProjectSortBy::LastUpdated, cx);
+            });
+        })
+        .selected(sort_by == ProjectSortBy::LastUpdated),
+        MenuItem::new(tr!("sidebar.sort_date_created"), move |_, cx| {
+            let _ = by_created.update(cx, |this, cx| {
+                this.set_project_sort_by(ProjectSortBy::DateCreated, cx);
+            });
+        })
+        .selected(sort_by == ProjectSortBy::DateCreated),
+        MenuItem::new(tr!("sidebar.sort_name"), move |_, cx| {
+            let _ = by_name.update(cx, |this, cx| {
+                this.set_project_sort_by(ProjectSortBy::Name, cx);
+            });
+        })
+        .selected(sort_by == ProjectSortBy::Name),
+        MenuItem::Separator,
+        MenuItem::new(tr!("sidebar.sort_descending"), move |_, cx| {
+            let _ = desc.update(cx, |this, cx| {
+                this.set_project_sort_direction(ProjectSortDirection::Descending, cx);
+            });
+        })
+        .selected(direction == ProjectSortDirection::Descending),
+        MenuItem::new(tr!("sidebar.sort_ascending"), move |_, cx| {
+            let _ = asc.update(cx, |this, cx| {
+                this.set_project_sort_direction(ProjectSortDirection::Ascending, cx);
+            });
+        })
+        .selected(direction == ProjectSortDirection::Ascending),
+    ]
+}
+
 impl Raku {
+    fn set_project_sort_by(&mut self, sort_by: ProjectSortBy, cx: &mut Context<Self>) {
+        if self.state.project_sort_by == sort_by {
+            return;
+        }
+        self.state.project_sort_by = sort_by;
+        self.navigation.cursor.set(None);
+        self.save();
+        cx.notify();
+    }
+
+    fn set_project_sort_direction(
+        &mut self,
+        direction: ProjectSortDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.project_sort_direction == direction {
+            return;
+        }
+        self.state.project_sort_direction = direction;
+        self.navigation.cursor.set(None);
+        self.save();
+        cx.notify();
+    }
     pub(super) fn projects_target_width(&self, window: &Window) -> f32 {
         let right = self.right_panel_visible || self.right_panel_slide.is_some();
         project_width(
@@ -333,8 +450,14 @@ impl Raku {
         cx: &mut Context<Self>,
     ) {
         let show = self.projects_target_width(window) == 0.;
-        if !show && self.navigation.projects_group.contains_focused(window, cx) {
-            window.focus(&self.navigation.projects_toggle, cx);
+        if !show {
+            if self.navigation.projects_group.contains_focused(window, cx) {
+                window.focus(&self.navigation.projects_toggle, cx);
+            }
+            let sort_menu = self.menus.borrow().get("project-list-sort").cloned();
+            if let Some(menu) = sort_menu {
+                menu.close(window, cx);
+            }
         }
         self.navigation.show_during_review = show && self.right_panel_visible;
         self.state.projects_visible = Some(show);
@@ -421,6 +544,8 @@ impl Raku {
                 live,
                 finished: self.finished_session_ids.clone(),
             },
+            self.state.project_sort_by,
+            self.state.project_sort_direction,
         );
         let mut names = self.navigation.names.borrow_mut();
         names.clear();
@@ -440,6 +565,9 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.navigation.focus.is_focused(window) {
+            return;
+        }
         let rows = self.navigation.rows.borrow().clone();
         if rows.is_empty() {
             return;
@@ -512,6 +640,18 @@ impl Raku {
             .get()
             .filter(|_| nav.focus.is_focused(window) && window.last_input_was_keyboard());
         let weak = cx.entity().downgrade();
+        let menu_weak = weak.clone();
+        // The sidebar is a cached pane, so toggling the sort menu needs a
+        // notify to refresh its trigger state and deferred card.
+        let sort_menu = self.menu_handle_with("project-list-sort", cx, move |_, window, cx| {
+            let menu_weak = menu_weak.clone();
+            window.defer(cx, move |_, cx| {
+                menu_weak.update(cx, |_, cx| cx.notify()).ok();
+            });
+        });
+        let sort_open = sort_menu.is_open();
+        let sort_by = self.state.project_sort_by;
+        let sort_direction = self.state.project_sort_direction;
         div()
             .track_focus(&nav.projects_group)
             .tab_stop(false)
@@ -542,27 +682,84 @@ impl Raku {
                             };
                             let filter = row.filter;
                             let item = row.render(index, selected, cursor, theme);
-                            let weak = weak.clone();
+                            let click_weak = weak.clone();
                             let item = item.on_click(move |_, window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
+                                let _ = click_weak.update(cx, |this, cx| {
                                     window.focus(&this.navigation.focus, cx);
                                     this.browse_project(filter, cx);
                                 });
                             });
+                            let sort_menu = sort_menu.clone();
+                            let menu_weak = weak.clone();
                             div()
                                 .w_full()
                                 .pb(px(ROW_GAP))
-                                .when(filter == Filter::NoProject, |row| {
+                                .when(filter == Filter::NoProject, move |row| {
                                     row.child(
                                         div()
-                                            .px(px(7.))
+                                            .pl(px(7.))
+                                            .pr(px(2.))
                                             .h(px(34.))
                                             .flex()
                                             .items_center()
-                                            .text_size(sp(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_secondary)
-                                            .child(tr!("sidebar.projects")),
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(sp(12.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_secondary)
+                                                    .child(tr!("sidebar.projects")),
+                                            )
+                                            .child(dropdown_menu(
+                                                div()
+                                                    .id("project-list-sort-button")
+                                                    .role(gpui::Role::Button)
+                                                    .aria_label(tr!("sidebar.sort_projects"))
+                                                    .size(px(24.))
+                                                    .flex_none()
+                                                    .rounded(px(6.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_default()
+                                                    .focus_visible(|style| {
+                                                        style.border_1().border_color(theme.accent)
+                                                    })
+                                                    .when(sort_open, |el| {
+                                                        el.bg(theme.sidebar_item_hover)
+                                                    })
+                                                    .hover(|style| {
+                                                        style.bg(theme.sidebar_item_hover)
+                                                    })
+                                                    .active(|style| {
+                                                        style.bg(theme.sidebar_item_background)
+                                                    })
+                                                    .tooltip(Tooltip::text(tr!(
+                                                        "sidebar.sort_projects"
+                                                    )))
+                                                    .child(icon(
+                                                        "icons/ant/arrows-up-down.svg",
+                                                        14.,
+                                                        if sort_open {
+                                                            theme.text
+                                                        } else {
+                                                            theme.text_secondary
+                                                        },
+                                                    )),
+                                                "project-list-sort-menu",
+                                                &sort_menu,
+                                                MenuAlign::BelowLeft,
+                                                move |_| {
+                                                    project_sort_menu_items(
+                                                        sort_by,
+                                                        sort_direction,
+                                                        menu_weak.clone(),
+                                                    )
+                                                },
+                                            )),
                                     )
                                 })
                                 .child(item)
@@ -765,6 +962,8 @@ mod tests {
                 Some(Path::new("/work/loose")),
                 filter,
                 &signals,
+                ProjectSortBy::default(),
+                ProjectSortDirection::default(),
             );
             (rows, members.iter().map(|task| task.id).collect::<Vec<_>>())
         };
@@ -776,8 +975,140 @@ mod tests {
         assert_eq!(rows[1].activity.waiting, 2);
         assert_eq!(rows[2].activity.running, 2);
         assert_eq!(rows[3].activity.waiting, 1);
-        assert_eq!(rows[4].filter, Filter::Project(projects[0].id));
-        assert_eq!(rows[4].activity.unread, 1);
-        assert_eq!(rows[5].activity.running, 2);
+        let first_row = rows
+            .iter()
+            .find(|row| row.filter == Filter::Project(projects[0].id))
+            .expect("first project row");
+        let second_row = rows
+            .iter()
+            .find(|row| row.filter == Filter::Project(projects[1].id))
+            .expect("second project row");
+        assert_eq!(first_row.activity.unread, 1);
+        assert_eq!(second_row.activity.running, 2);
+    }
+
+    #[test]
+    fn projects_sort_by_last_updated_created_and_name_in_both_directions() {
+        let mut projects = [
+            ("beta", 300),
+            ("Alpha", 100),
+            ("gamma", 200),
+            ("TieB", 400),
+            ("TieA", 400),
+        ]
+        .map(|(name, created_at)| Project {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            path: PathBuf::from(format!("/work/{name}")),
+            created_at,
+        });
+        // Give TieA and TieB identical created_at and no newer sessions so
+        // position tie-breaking is exercised cleanly; also test LastUpdated
+        // using listed sessions vs unstarted drafts vs project.created_at fallback.
+        projects[0].created_at = 300; // beta: no listed tasks -> last_updated = 300
+        projects[1].created_at = 100; // Alpha: listed task at 500 -> last_updated = 500
+        projects[2].created_at = 200; // gamma: draft at 900 (ignored), listed task at 250 -> 250
+
+        let mut alpha_task = AgentSession::new(projects[1].id, ProviderKind::Codex);
+        alpha_task.push_message(MessageRole::User, "hi");
+        alpha_task.created_at = 150;
+        alpha_task.last_reply_at = Some(500);
+
+        let mut gamma_listed = AgentSession::new(projects[2].id, ProviderKind::Codex);
+        gamma_listed.push_message(MessageRole::User, "listed");
+        gamma_listed.created_at = 250;
+
+        let mut gamma_draft = AgentSession::new(projects[2].id, ProviderKind::Codex);
+        gamma_draft.created_at = 900;
+
+        let sessions = [alpha_task, gamma_listed, gamma_draft];
+        let project_ids = |sort_by, direction| {
+            let (rows, _) = project_snapshot(
+                &sessions,
+                &projects,
+                &HashSet::new(),
+                None,
+                Filter::All,
+                &TaskSignals::default(),
+                sort_by,
+                direction,
+            );
+            assert_eq!(rows[0].filter, Filter::All);
+            assert_eq!(rows[1].filter, Filter::NeedsInput);
+            assert_eq!(rows[2].filter, Filter::Running);
+            assert_eq!(rows[3].filter, Filter::NoProject);
+            rows[4..]
+                .iter()
+                .map(|row| match row.filter {
+                    Filter::Project(id) => id,
+                    other => panic!("unexpected row filter {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let [beta, alpha, gamma, tie_b, tie_a] = projects.each_ref().map(|p| p.id);
+
+        assert_eq!(
+            project_ids(ProjectSortBy::LastUpdated, ProjectSortDirection::Descending),
+            vec![alpha, tie_a, tie_b, beta, gamma]
+        );
+        assert_eq!(
+            project_ids(ProjectSortBy::LastUpdated, ProjectSortDirection::Ascending),
+            vec![gamma, beta, tie_b, tie_a, alpha]
+        );
+        assert_eq!(
+            project_ids(ProjectSortBy::DateCreated, ProjectSortDirection::Descending),
+            vec![tie_a, tie_b, beta, gamma, alpha]
+        );
+        assert_eq!(
+            project_ids(ProjectSortBy::DateCreated, ProjectSortDirection::Ascending),
+            vec![alpha, gamma, beta, tie_b, tie_a]
+        );
+        assert_eq!(
+            project_ids(ProjectSortBy::Name, ProjectSortDirection::Ascending),
+            vec![alpha, beta, gamma, tie_a, tie_b]
+        );
+        assert_eq!(
+            project_ids(ProjectSortBy::Name, ProjectSortDirection::Descending),
+            vec![tie_b, tie_a, gamma, beta, alpha]
+        );
+    }
+
+    #[test]
+    fn project_sort_menu_items_mark_active_field_and_direction() {
+        let items = project_sort_menu_items(
+            ProjectSortBy::Name,
+            ProjectSortDirection::Ascending,
+            WeakEntity::new_invalid(),
+        );
+        assert_eq!(items.len(), 6);
+
+        fn entry(item: &MenuItem) -> (&str, bool) {
+            match item {
+                MenuItem::Entry {
+                    label, selected, ..
+                } => (label.as_str(), *selected),
+                _ => panic!("expected menu entry"),
+            }
+        }
+
+        assert_eq!(
+            entry(&items[0]),
+            (tr!("sidebar.sort_last_updated").as_str(), false)
+        );
+        assert_eq!(
+            entry(&items[1]),
+            (tr!("sidebar.sort_date_created").as_str(), false)
+        );
+        assert_eq!(entry(&items[2]), (tr!("sidebar.sort_name").as_str(), true));
+        assert!(matches!(items[3], MenuItem::Separator));
+        assert_eq!(
+            entry(&items[4]),
+            (tr!("sidebar.sort_descending").as_str(), false)
+        );
+        assert_eq!(
+            entry(&items[5]),
+            (tr!("sidebar.sort_ascending").as_str(), true)
+        );
     }
 }

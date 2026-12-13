@@ -201,6 +201,12 @@ common.rename: 名前を変更
 session.new_task: 新規タスク
 
 sidebar.projects: プロジェクト
+sidebar.sort_projects: プロジェクトを並び替え
+sidebar.sort_last_updated: 更新日
+sidebar.sort_date_created: 作成日
+sidebar.sort_name: 名前
+sidebar.sort_descending: 降順
+sidebar.sort_ascending: 昇順
 sidebar.all_sessions: すべてのセッション
 sidebar.needs_input: 入力待ち
 sidebar.running: 実行中

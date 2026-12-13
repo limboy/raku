@@ -53,6 +53,25 @@ pub enum SidebarOrdering {
     Oldest,
 }
 
+/// Field used to sort projects in the project navigation list.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSortBy {
+    #[default]
+    LastUpdated,
+    DateCreated,
+    Name,
+}
+
+/// Direction used to sort projects in the project navigation list.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSortDirection {
+    #[default]
+    Descending,
+    Ascending,
+}
+
 fn default_sidebar_visibility() -> bool {
     true
 }
@@ -471,6 +490,10 @@ pub(crate) struct AppState {
     sidebar_grouping: SidebarGrouping,
     #[serde(default)]
     sidebar_ordering: SidebarOrdering,
+    #[serde(default)]
+    project_sort_by: ProjectSortBy,
+    #[serde(default)]
+    project_sort_direction: ProjectSortDirection,
     #[serde(default = "default_right_panel_width")]
     right_panel_width: f32,
     /// Whether markdown files in the right panel open as a rendered preview
@@ -562,6 +585,10 @@ pub struct PersistedState {
     pub sidebar_grouping: SidebarGrouping,
     #[serde(default)]
     pub sidebar_ordering: SidebarOrdering,
+    #[serde(default)]
+    pub project_sort_by: ProjectSortBy,
+    #[serde(default)]
+    pub project_sort_direction: ProjectSortDirection,
     #[serde(default = "default_right_panel_width")]
     pub right_panel_width: f32,
     /// Whether markdown files in the right panel open as a rendered preview
@@ -641,6 +668,8 @@ impl PersistedState {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_grouping: SidebarGrouping::Updated,
             sidebar_ordering: SidebarOrdering::Newest,
+            project_sort_by: ProjectSortBy::LastUpdated,
+            project_sort_direction: ProjectSortDirection::Descending,
             right_panel_width: DEFAULT_RIGHT_PANEL_WIDTH,
             markdown_preview: false,
             window_state: None,
@@ -929,6 +958,8 @@ impl PersistedState {
             sidebar_width: self.sidebar_width,
             sidebar_grouping: self.sidebar_grouping,
             sidebar_ordering: self.sidebar_ordering,
+            project_sort_by: self.project_sort_by,
+            project_sort_direction: self.project_sort_direction,
             right_panel_width: self.right_panel_width,
             markdown_preview: self.markdown_preview,
             window_state: self.window_state,
@@ -988,6 +1019,8 @@ impl PersistedState {
         self.sidebar_width = app_state.sidebar_width;
         self.sidebar_grouping = app_state.sidebar_grouping;
         self.sidebar_ordering = app_state.sidebar_ordering;
+        self.project_sort_by = app_state.project_sort_by;
+        self.project_sort_direction = app_state.project_sort_direction;
         self.right_panel_width = app_state.right_panel_width;
         self.markdown_preview = app_state.markdown_preview;
         self.window_state = app_state.window_state;
@@ -2221,11 +2254,39 @@ mod tests {
 
         assert_eq!(state.sidebar_grouping, SidebarGrouping::Updated);
         assert_eq!(state.sidebar_ordering, SidebarOrdering::Newest);
+        assert_eq!(state.project_sort_by, ProjectSortBy::LastUpdated);
+        assert_eq!(
+            state.project_sort_direction,
+            ProjectSortDirection::Descending
+        );
         assert!(state.sidebar_visible);
         assert_eq!(state.projects_visible, None);
         assert_eq!(state.last_runtime_mode, RuntimeMode::FullAccess);
         assert!(state.removed_project_ids.is_empty());
         assert!(state.pinned_session_ids.is_empty());
+    }
+
+    #[test]
+    fn project_sort_preferences_round_trip_in_app_state() {
+        for sort_by in [
+            ProjectSortBy::LastUpdated,
+            ProjectSortBy::DateCreated,
+            ProjectSortBy::Name,
+        ] {
+            for direction in [
+                ProjectSortDirection::Descending,
+                ProjectSortDirection::Ascending,
+            ] {
+                let mut state = PersistedState::empty();
+                state.project_sort_by = sort_by;
+                state.project_sort_direction = direction;
+                let encoded = serde_json::to_vec(&state.app_state()).unwrap();
+                let mut restored = PersistedState::empty();
+                restored.apply_app_state(serde_json::from_slice(&encoded).unwrap());
+                assert_eq!(restored.project_sort_by, sort_by);
+                assert_eq!(restored.project_sort_direction, direction);
+            }
+        }
     }
 
     #[test]

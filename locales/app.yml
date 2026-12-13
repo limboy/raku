@@ -392,6 +392,18 @@ session.new_task:
 
 sidebar.projects:
   en: Projects
+sidebar.sort_projects:
+  en: Sort projects
+sidebar.sort_last_updated:
+  en: Last updated
+sidebar.sort_date_created:
+  en: Date created
+sidebar.sort_name:
+  en: Name
+sidebar.sort_descending:
+  en: Descending
+sidebar.sort_ascending:
+  en: Ascending
 sidebar.all_sessions:
   en: All Sessions
 sidebar.needs_input:
