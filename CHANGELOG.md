@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.5.0] - 2026-12-13
+
+- Split projects and sessions into a three-column workspace with an animated project sidebar
+- Give project rows full-width hover and selection backgrounds, with shortcuts shown for every sidebar footer action
+- Keep the session header on a single line
+- Show a running indicator on idle sessions that still have a background process
+
 ## [3.4.0] - 2026-12-12
 
 - Remove anonymous usage analytics and the Share anonymous usage data setting, so Raku no longer sends any telemetry
