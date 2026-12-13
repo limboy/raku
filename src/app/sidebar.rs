@@ -1,5 +1,5 @@
 use chrono::{Datelike, NaiveDate, TimeZone};
-use gpui::{KeyBinding, actions};
+use gpui::{AvailableSpace, ContentMask, KeyBinding, actions, size};
 
 use super::*;
 
@@ -264,6 +264,20 @@ pub(super) enum SidebarRow {
     Session(Uuid),
 }
 
+impl SidebarRow {
+    fn is_section_header(self) -> bool {
+        matches!(self, Self::PinnedHeader | Self::DateHeader(_))
+    }
+
+    fn section_label(self) -> Option<String> {
+        match self {
+            Self::PinnedHeader => Some(tr!("sidebar.pinned")),
+            Self::DateHeader(group) => Some(group.label()),
+            Self::Session(_) => None,
+        }
+    }
+}
+
 /// Headers do not consume shortcuts; pinned sessions keep their displayed
 /// positions. Resolve this bounded table once for all visible row builders.
 fn sidebar_session_shortcuts(rows: &[SidebarRow]) -> [Option<Uuid>; SESSION_SHORTCUT_COUNT] {
@@ -365,16 +379,109 @@ fn sidebar_remapped_scroll_offset(
 /// heading reads as the start of a new group rather than a trailing row.
 const SIDEBAR_GROUP_GAP: f32 = 8.0;
 
-/// Fixed per position, so nearest-edge selection reveal stays exact. The list
-/// hints every unmeasured row at session height; a gapped heading corrects
-/// the scrollbar by `SIDEBAR_GROUP_GAP` once it is first laid out.
-fn sidebar_row_height(rows: &[SidebarRow], index: usize) -> Pixels {
-    px(match rows[index] {
-        SidebarRow::DateHeader(_) if index > 0 => SIDEBAR_SESSION_ROW_HEIGHT + SIDEBAR_GROUP_GAP,
+fn sidebar_row_top_gap(rows: &[SidebarRow], index: usize) -> Pixels {
+    match rows[index] {
+        SidebarRow::DateHeader(_) if index > 0 => px(SIDEBAR_GROUP_GAP),
         SidebarRow::PinnedHeader | SidebarRow::DateHeader(_) | SidebarRow::Session(_) => {
-            SIDEBAR_SESSION_ROW_HEIGHT
+            Pixels::ZERO
         }
+    }
+}
+
+/// Fixed per position, so nearest-edge selection reveal and per-row size hints
+/// stay exact even for unmeasured gapped date headings.
+fn sidebar_row_height(rows: &[SidebarRow], index: usize) -> Pixels {
+    px(SIDEBAR_SESSION_ROW_HEIGHT) + sidebar_row_top_gap(rows, index)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SidebarStickyHeader {
+    row: SidebarRow,
+    top_offset: Pixels,
+}
+
+fn sidebar_sticky_header(
+    rows: &[SidebarRow],
+    scroll_top: ListOffset,
+) -> Option<SidebarStickyHeader> {
+    if scroll_top.item_ix >= rows.len() {
+        return None;
+    }
+    let sticky_height = px(SIDEBAR_SESSION_ROW_HEIGHT);
+    let active_index = if rows[scroll_top.item_ix].is_section_header()
+        && scroll_top.offset_in_item > sidebar_row_top_gap(rows, scroll_top.item_ix)
+    {
+        scroll_top.item_ix
+    } else {
+        rows[..scroll_top.item_ix]
+            .iter()
+            .rposition(|row| row.is_section_header())?
+    };
+
+    let mut y = -scroll_top.offset_in_item;
+    let mut top_offset = Pixels::ZERO;
+    for index in scroll_top.item_ix..rows.len() {
+        if index > active_index {
+            if y >= sticky_height {
+                break;
+            }
+            if rows[index].is_section_header() {
+                let body_top = y + sidebar_row_top_gap(rows, index);
+                if body_top <= Pixels::ZERO {
+                    return None;
+                }
+                if body_top < sticky_height {
+                    top_offset = body_top - sticky_height;
+                }
+                break;
+            }
+        }
+        y += sidebar_row_height(rows, index);
+    }
+
+    Some(SidebarStickyHeader {
+        row: rows[active_index],
+        top_offset,
     })
+}
+
+fn sidebar_sticky_reveal_inset(
+    rows: &[SidebarRow],
+    index: usize,
+    viewport_height: Pixels,
+) -> Pixels {
+    let end = index.min(rows.len());
+    if !rows[..end].iter().any(|row| row.is_section_header()) {
+        return Pixels::ZERO;
+    }
+    px(SIDEBAR_SESSION_ROW_HEIGHT)
+        .min((viewport_height - sidebar_row_height(rows, index)).max(Pixels::ZERO))
+}
+
+fn sidebar_top_aligned_offset(rows: &[SidebarRow], target: usize, top_inset: Pixels) -> ListOffset {
+    let mut remaining = top_inset.max(Pixels::ZERO);
+    if remaining == Pixels::ZERO {
+        return ListOffset {
+            item_ix: target,
+            offset_in_item: Pixels::ZERO,
+        };
+    }
+    let mut item_ix = target;
+    while item_ix > 0 {
+        item_ix -= 1;
+        let height = sidebar_row_height(rows, item_ix);
+        if height >= remaining {
+            return ListOffset {
+                item_ix,
+                offset_in_item: height - remaining,
+            };
+        }
+        remaining -= height;
+    }
+    ListOffset {
+        item_ix: 0,
+        offset_in_item: Pixels::ZERO,
+    }
 }
 
 fn sidebar_bottom_aligned_offset(
@@ -399,16 +506,18 @@ fn reveal_sidebar_list_row(list: &ListState, rows: &[SidebarRow], index: usize) 
     if viewport.size.height <= Pixels::ZERO {
         return;
     }
+    let top_inset = sidebar_sticky_reveal_inset(rows, index, viewport.size.height);
     if let Some(item) = list.bounds_for_item(index) {
-        if item.top() >= viewport.top() && item.bottom() <= viewport.bottom() {
+        if item.top() >= viewport.top() + top_inset && item.bottom() <= viewport.bottom() {
             return;
         }
-        list.scroll_to_reveal_item(index);
+        if item.top() < viewport.top() + top_inset {
+            list.scroll_to(sidebar_top_aligned_offset(rows, index, top_inset));
+        } else {
+            list.scroll_to_reveal_item(index);
+        }
     } else if index <= list.logical_scroll_top().item_ix {
-        list.scroll_to(ListOffset {
-            item_ix: index,
-            offset_in_item: Pixels::ZERO,
-        });
+        list.scroll_to(sidebar_top_aligned_offset(rows, index, top_inset));
     } else {
         // Off-screen rows have not necessarily been measured yet. Their
         // sidebar heights are fixed, so align a lower target to the viewport
@@ -419,6 +528,78 @@ fn reveal_sidebar_list_row(list: &ListState, rows: &[SidebarRow], index: usize) 
             viewport.size.height,
         ));
     }
+}
+
+fn render_sidebar_section_header(label: String, height: Pixels, text_color: Hsla) -> Div {
+    div()
+        .w_full()
+        .h(height)
+        .px(px(8.0))
+        // Any group gap goes above the label.
+        .pt(px(6.0) + height - px(SIDEBAR_SESSION_ROW_HEIGHT))
+        .flex()
+        .items_center()
+        .text_size(sp(11.5))
+        .line_height(sp(16.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(text_color)
+        .child(div().min_w_0().truncate().child(label))
+}
+
+fn render_sidebar_sticky_header(
+    list_state: ListState,
+    rows: Rc<Vec<SidebarRow>>,
+    background: Hsla,
+    text_color: Hsla,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            if bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+                return None;
+            }
+            let sticky = sidebar_sticky_header(&rows, list_state.logical_scroll_top())?;
+            let label = sticky.row.section_label()?;
+            let sticky_height = px(SIDEBAR_SESSION_ROW_HEIGHT);
+            let mut element = div()
+                .w_full()
+                .h(sticky_height)
+                .px(px(10.0))
+                .bg(background)
+                .block_mouse_except_scroll()
+                .debug_selector(|| "sidebar-sticky-header".into())
+                .child(render_sidebar_section_header(
+                    label,
+                    sticky_height,
+                    text_color,
+                ))
+                .into_any_element();
+            element.layout_as_root(
+                size(
+                    AvailableSpace::Definite(bounds.size.width),
+                    AvailableSpace::Definite(sticky_height),
+                ),
+                window,
+                cx,
+            );
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                element.prepaint_at(
+                    point(bounds.origin.x, bounds.origin.y + sticky.top_offset),
+                    window,
+                    cx,
+                );
+            });
+            Some(element)
+        },
+        move |bounds, mut element, window, cx| {
+            if let Some(element) = element.as_mut() {
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    element.paint(window, cx);
+                });
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 impl Raku {
@@ -829,6 +1010,8 @@ impl Raku {
         } else {
             gpui::transparent_black()
         };
+        let background = self.session_list_background(theme);
+        let sticky_rows = rows.clone();
         let entity = cx.entity().downgrade();
 
         div()
@@ -837,7 +1020,7 @@ impl Raku {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(self.session_list_background(theme))
+            .bg(background)
             .child(
                 self.window_drag_region(
                     div()
@@ -877,6 +1060,7 @@ impl Raku {
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    .overflow_hidden()
                     .child(
                         div().px(px(10.0)).size_full().child(
                             list(self.sidebar_list_state.clone(), move |index, window, cx| {
@@ -893,6 +1077,12 @@ impl Raku {
                             .pb(px(10.0)),
                         ),
                     )
+                    .child(render_sidebar_sticky_header(
+                        self.sidebar_list_state.clone(),
+                        sticky_rows,
+                        background,
+                        theme.text_tertiary,
+                    ))
                     .child(scrollbar::vertical(
                         &self.sidebar_list_state,
                         &self.sidebar_scrollbar,
@@ -1047,16 +1237,21 @@ impl Raku {
         let old_count = cached.len();
         *cached = rows.to_vec();
         if old_count == 0 {
-            self.sidebar_list_state
-                .reset_with_uniform_height(rows.len(), px(SIDEBAR_SESSION_ROW_HEIGHT));
+            self.sidebar_list_state.reset(rows.len());
+            self.sidebar_list_state.set_size_hints(
+                0..rows.len(),
+                (0..rows.len()).map(|index| Some(sidebar_row_height(rows, index))),
+            );
         } else {
             self.sidebar_list_state
                 .splice(prefix..old_count, rows.len() - prefix);
-            // Newly inserted rows have no measured height yet; give them the
-            // uniform hint so the scrollbar keeps a correct total height.
-            self.sidebar_list_state
-                .clone()
-                .with_uniform_item_height(px(SIDEBAR_SESSION_ROW_HEIGHT));
+            // Newly inserted rows have no measured height yet; give them exact
+            // row-height hints so the scrollbar keeps a correct total height
+            // even across unmeasured gapped date headings.
+            self.sidebar_list_state.set_size_hints(
+                prefix..rows.len(),
+                (prefix..rows.len()).map(|index| Some(sidebar_row_height(rows, index))),
+            );
         }
         if let Some(offset) = anchored_offset {
             self.sidebar_list_state.scroll_to(offset);
@@ -1073,27 +1268,10 @@ impl Raku {
     ) -> AnyElement {
         match rows.get(index) {
             Some(row @ (SidebarRow::PinnedHeader | SidebarRow::DateHeader(_))) => {
-                let label = match row {
-                    SidebarRow::PinnedHeader => tr!("sidebar.pinned"),
-                    SidebarRow::DateHeader(group) => group.label(),
-                    SidebarRow::Session(_) => unreachable!(),
-                };
+                let label = row.section_label().unwrap_or_default();
                 let theme = Theme::current(cx);
                 let height = sidebar_row_height(rows, index);
-                div()
-                    .w_full()
-                    .h(height)
-                    .px(px(8.0))
-                    // Any group gap goes above the label.
-                    .pt(px(6.0) + height - px(SIDEBAR_SESSION_ROW_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .text_size(sp(11.5))
-                    .line_height(sp(16.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_tertiary)
-                    .child(label)
-                    .into_any_element()
+                render_sidebar_section_header(label, height, theme.text_tertiary).into_any_element()
             }
             Some(SidebarRow::Session(session_id)) => {
                 let shortcut = if self.sidebar_session_shortcuts_visible {
@@ -2964,5 +3142,475 @@ mod tests {
             MenuItem::Entry { label, .. } => assert_eq!(label, tr!("session.unpin").as_str()),
             _ => panic!("expected unpin entry"),
         }
+    }
+
+    #[test]
+    fn sidebar_sticky_header_sticks_and_pushes_across_group_gap() {
+        use SidebarDateGroup::*;
+
+        assert_eq!(sidebar_sticky_header(&[], ListOffset::default()), None);
+
+        let headerless = [
+            SidebarRow::Session(Uuid::from_u128(1)),
+            SidebarRow::Session(Uuid::from_u128(2)),
+        ];
+        assert_eq!(
+            sidebar_sticky_header(
+                &headerless,
+                ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(10.0),
+                },
+            ),
+            None
+        );
+
+        let rows = [
+            SidebarRow::PinnedHeader,
+            SidebarRow::Session(Uuid::from_u128(1)),
+            SidebarRow::DateHeader(ThisWeek),
+            SidebarRow::Session(Uuid::from_u128(2)),
+            SidebarRow::Session(Uuid::from_u128(3)),
+            SidebarRow::DateHeader(LastWeek),
+            SidebarRow::Session(Uuid::from_u128(4)),
+        ];
+
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.0),
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(1.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::PinnedHeader,
+                top_offset: px(0.0),
+            })
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(0.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::PinnedHeader,
+                top_offset: px(0.0),
+            })
+        );
+        // Row 2 has an 8px top gap, so its body starts at 25 + 8 = 33px when row 1 is offset by 8px.
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(8.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::PinnedHeader,
+                top_offset: px(0.0),
+            })
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(9.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::PinnedHeader,
+                top_offset: px(-1.0),
+            })
+        );
+        // While scrolling through row 2's 8px top gap, PinnedHeader keeps sliding out.
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 2,
+                    offset_in_item: px(0.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::PinnedHeader,
+                top_offset: px(-25.0),
+            })
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 2,
+                    offset_in_item: px(7.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::PinnedHeader,
+                top_offset: px(-32.0),
+            })
+        );
+        // At offset_in_item == 8, row 2's body sits flush at y = 0 and PinnedHeader has cleared.
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 2,
+                    offset_in_item: px(8.0),
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 2,
+                    offset_in_item: px(9.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::DateHeader(ThisWeek),
+                top_offset: px(0.0),
+            })
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 4,
+                    offset_in_item: px(0.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::DateHeader(ThisWeek),
+                top_offset: px(0.0),
+            })
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 4,
+                    offset_in_item: px(15.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::DateHeader(ThisWeek),
+                top_offset: px(-7.0),
+            })
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 5,
+                    offset_in_item: px(0.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::DateHeader(ThisWeek),
+                top_offset: px(-25.0),
+            })
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 5,
+                    offset_in_item: px(8.0),
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: 6,
+                    offset_in_item: px(12.0),
+                },
+            ),
+            Some(SidebarStickyHeader {
+                row: SidebarRow::DateHeader(LastWeek),
+                top_offset: px(0.0),
+            })
+        );
+        assert_eq!(
+            sidebar_sticky_header(
+                &rows,
+                ListOffset {
+                    item_ix: rows.len(),
+                    offset_in_item: px(0.0),
+                },
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn sidebar_reveal_offset_clears_sticky_header() {
+        let rows = [
+            SidebarRow::DateHeader(SidebarDateGroup::ThisWeek),
+            SidebarRow::Session(Uuid::from_u128(1)),
+            SidebarRow::Session(Uuid::from_u128(2)),
+            SidebarRow::DateHeader(SidebarDateGroup::LastWeek),
+            SidebarRow::Session(Uuid::from_u128(3)),
+            SidebarRow::Session(Uuid::from_u128(4)),
+        ];
+
+        let inset = sidebar_sticky_reveal_inset(&rows, 1, px(200.0));
+        assert_eq!(inset, px(SIDEBAR_SESSION_ROW_HEIGHT));
+        let first_after_top_header = sidebar_top_aligned_offset(&rows, 1, inset);
+        assert_eq!(first_after_top_header.item_ix, 0);
+        assert_eq!(first_after_top_header.offset_in_item, px(0.0));
+
+        let first_after_gapped_header = sidebar_top_aligned_offset(&rows, 4, inset);
+        assert_eq!(first_after_gapped_header.item_ix, 3);
+        assert_eq!(
+            first_after_gapped_header.offset_in_item,
+            px(SIDEBAR_GROUP_GAP)
+        );
+
+        let mid_group = sidebar_top_aligned_offset(&rows, 5, inset);
+        assert_eq!(mid_group.item_ix, 4);
+        assert_eq!(mid_group.offset_in_item, px(0.0));
+
+        let headerless = [
+            SidebarRow::Session(Uuid::from_u128(10)),
+            SidebarRow::Session(Uuid::from_u128(11)),
+            SidebarRow::Session(Uuid::from_u128(12)),
+        ];
+        assert_eq!(
+            sidebar_sticky_reveal_inset(&headerless, 2, px(200.0)),
+            Pixels::ZERO
+        );
+        let headerless_offset = sidebar_top_aligned_offset(&headerless, 2, Pixels::ZERO);
+        assert_eq!(headerless_offset.item_ix, 2);
+        assert_eq!(headerless_offset.offset_in_item, px(0.0));
+
+        // Tiny viewport clamps inset to remaining height above the revealed row.
+        let clamped_inset = sidebar_sticky_reveal_inset(&rows, 5, px(48.0));
+        assert_eq!(clamped_inset, px(15.0));
+        let clamped_offset = sidebar_top_aligned_offset(&rows, 5, clamped_inset);
+        assert_eq!(clamped_offset.item_ix, 4);
+        assert_eq!(clamped_offset.offset_in_item, px(18.0));
+        assert_eq!(
+            sidebar_sticky_reveal_inset(&rows, 5, px(20.0)),
+            Pixels::ZERO
+        );
+    }
+
+    #[gpui::test]
+    fn sidebar_sticky_header_blocks_clicks_passes_scroll_and_reveals_below_header(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct StickyHeaderHarness {
+            list_state: ListState,
+            rows: Rc<Vec<SidebarRow>>,
+            clicked: Rc<RefCell<Vec<Uuid>>>,
+        }
+
+        impl Render for StickyHeaderHarness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::current(cx);
+                let rows = self.rows.clone();
+                let sticky_rows = self.rows.clone();
+                let clicked = self.clicked.clone();
+                div()
+                    .w(px(240.0))
+                    .h(px(200.0))
+                    .relative()
+                    .overflow_hidden()
+                    .bg(theme.sidebar)
+                    .child(
+                        div().px(px(10.0)).size_full().child(
+                            list(self.list_state.clone(), move |index, _, _| {
+                                match rows.get(index) {
+                                    Some(
+                                        row
+                                        @ (SidebarRow::PinnedHeader | SidebarRow::DateHeader(_)),
+                                    ) => render_sidebar_section_header(
+                                        row.section_label().unwrap_or_default(),
+                                        sidebar_row_height(&rows, index),
+                                        theme.text_tertiary,
+                                    )
+                                    .into_any_element(),
+                                    Some(SidebarRow::Session(session_id)) => {
+                                        let session_id = *session_id;
+                                        let clicked = clicked.clone();
+                                        div()
+                                            .w_full()
+                                            .pb(px(SIDEBAR_SESSION_ROW_GAP))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "sticky-test-row-{session_id}"
+                                                    )))
+                                                    .w_full()
+                                                    .h(px(SIDEBAR_SESSION_CARD_HEIGHT))
+                                                    .on_click(move |_, _, _| {
+                                                        clicked.borrow_mut().push(session_id);
+                                                    }),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    None => div().into_any_element(),
+                                }
+                            })
+                            .size_full()
+                            .pb(px(10.0)),
+                        ),
+                    )
+                    .child(render_sidebar_sticky_header(
+                        self.list_state.clone(),
+                        sticky_rows,
+                        theme.sidebar,
+                        theme.text_tertiary,
+                    ))
+            }
+        }
+
+        let mut initial_rows = vec![SidebarRow::DateHeader(SidebarDateGroup::ThisWeek)];
+        initial_rows.extend((1..=10).map(|id| SidebarRow::Session(Uuid::from_u128(id))));
+        initial_rows.push(SidebarRow::DateHeader(SidebarDateGroup::LastWeek));
+        initial_rows.extend((11..=20).map(|id| SidebarRow::Session(Uuid::from_u128(id))));
+
+        let list_state = ListState::new(0, ListAlignment::Top, px(256.0));
+        list_state.reset(initial_rows.len());
+        list_state.set_size_hints(
+            0..initial_rows.len(),
+            (0..initial_rows.len()).map(|index| Some(sidebar_row_height(&initial_rows, index))),
+        );
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+
+        let (harness, cx) = cx.add_window_view(|_, _| StickyHeaderHarness {
+            list_state: list_state.clone(),
+            rows: Rc::new(initial_rows),
+            clicked: clicked.clone(),
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sidebar-sticky-header").is_none());
+
+        // Scroll past row 0 so the sticky header overlays the underlying rows.
+        harness.update(cx, |view, cx| {
+            view.list_state.scroll_to(ListOffset {
+                item_ix: 2,
+                offset_in_item: px(10.0),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let sticky_bounds = cx
+            .debug_bounds("sidebar-sticky-header")
+            .expect("sticky header should render while scrolled");
+        assert_eq!(sticky_bounds.size.height, px(SIDEBAR_SESSION_ROW_HEIGHT));
+
+        // Clicking the sticky header must not hit the session row behind it.
+        cx.simulate_click(sticky_bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(clicked.borrow().is_empty());
+
+        // Clicking a row below the sticky header still selects it.
+        let visible_row_bounds = list_state
+            .bounds_for_item(4)
+            .expect("row 4 should be visible below sticky header");
+        assert!(visible_row_bounds.top() >= sticky_bounds.bottom());
+        cx.simulate_click(visible_row_bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(clicked.borrow().as_slice(), &[Uuid::from_u128(4)]);
+        clicked.borrow_mut().clear();
+
+        // Scrolling over the sticky header must still scroll the list underneath.
+        let before_wheel = list_state.scroll_px_offset_for_scrollbar().y;
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: sticky_bounds.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-66.0))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(list_state.scroll_px_offset_for_scrollbar().y < before_wheel);
+
+        // Revealing a row partially tucked behind the sticky header places it below the header.
+        harness.update(cx, |view, cx| {
+            view.list_state.scroll_to(ListOffset {
+                item_ix: 3,
+                offset_in_item: px(12.0),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let tucked_bounds = list_state
+            .bounds_for_item(4)
+            .expect("row 4 should be partially behind sticky header");
+        assert!(
+            tucked_bounds.top()
+                < list_state.viewport_bounds().top() + px(SIDEBAR_SESSION_ROW_HEIGHT)
+        );
+
+        harness.update(cx, |view, cx| {
+            reveal_sidebar_list_row(&view.list_state, &view.rows, 4);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let revealed_bounds = list_state
+            .bounds_for_item(4)
+            .expect("row 4 should remain visible after reveal");
+        assert!(
+            revealed_bounds.top()
+                >= list_state.viewport_bounds().top() + px(SIDEBAR_SESSION_ROW_HEIGHT)
+        );
+
+        let stable_top = list_state.logical_scroll_top();
+        harness.update(cx, |view, cx| {
+            reveal_sidebar_list_row(&view.list_state, &view.rows, 4);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(list_state.logical_scroll_top().item_ix, stable_top.item_ix);
+        assert_eq!(
+            list_state.logical_scroll_top().offset_in_item,
+            stable_top.offset_in_item
+        );
+
+        // Shrinking the list so it fits without scrolling clamps inside List::prepaint;
+        // the sticky header reads the clamped offset on the very same frame and disappears.
+        harness.update(cx, |view, cx| {
+            view.list_state.scroll_to(ListOffset {
+                item_ix: 2,
+                offset_in_item: px(10.0),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sidebar-sticky-header").is_some());
+
+        harness.update(cx, |view, cx| {
+            let short_rows = view.rows[..5].to_vec();
+            let old_len = view.rows.len();
+            view.rows = Rc::new(short_rows);
+            view.list_state.splice(5..old_len, 0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(list_state.logical_scroll_top().item_ix, 0);
+        assert_eq!(list_state.logical_scroll_top().offset_in_item, px(0.0));
+        assert!(cx.debug_bounds("sidebar-sticky-header").is_none());
     }
 }
