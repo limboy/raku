@@ -635,7 +635,14 @@ impl Raku {
             .hover(|style| style.bg(theme.sidebar_item_hover))
             .child(icon(glyph, 16., theme.text_secondary))
             .child(div().flex_1().min_w_0().truncate().child(title))
-            .child(div().flex_none().text_size(sp(11.5)).child(shortcut))
+            .child(
+                div()
+                    .flex_none()
+                    .w(sp(if cfg!(target_os = "macos") { 22. } else { 40. }))
+                    .text_left()
+                    .text_size(sp(11.5))
+                    .child(shortcut),
+            )
             .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
