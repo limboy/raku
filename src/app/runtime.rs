@@ -2331,6 +2331,7 @@ impl Raku {
         }
         if selected {
             self.sync_transcript_rows();
+            self.harvest_transcript_row_heights();
         }
         let previous_kinds = if selected {
             self.transcript_row_kinds.borrow().clone()
@@ -3293,6 +3294,7 @@ impl Raku {
         // Preparation failure unwinds the turn and restores the prompt.
         if selected {
             self.sync_transcript_rows();
+            self.harvest_transcript_row_heights();
         }
         let previous_kinds = if selected {
             self.transcript_row_kinds.borrow().clone()
@@ -3355,6 +3357,10 @@ impl Raku {
             self.transcript_anchor_end_space.set(provisional);
             self.transcript_anchor_following.set(true);
             self.splice_transcript_rows_after_visibility_change(&previous_kinds);
+            self.seed_transcript_row_hints(
+                &self.anchored_transcript_rows,
+                0..self.anchored_transcript_rows.item_count(),
+            );
             self.scroll_transcript_to_anchor();
         }
         cx.notify();

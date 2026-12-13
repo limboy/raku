@@ -459,6 +459,7 @@ impl Raku {
     }
 
     pub(super) fn remember_transcript_position(&mut self) {
+        self.harvest_transcript_row_heights();
         if let Some(id) = self.state.selected_session {
             let rows = self.active_transcript_rows();
             let top = rows.logical_scroll_top();

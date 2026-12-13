@@ -4,7 +4,7 @@ use chrono::{Datelike, Days};
 use gpui::RenderOnce;
 use std::path::Path;
 
-const USER_MESSAGE_MAX_HEIGHT: f32 = 400.0;
+pub(super) const USER_MESSAGE_MAX_HEIGHT: f32 = 400.0;
 const USER_MESSAGE_VIEWPORT_MAX_HEIGHT: f32 = USER_MESSAGE_MAX_HEIGHT - 16.0;
 
 pub(super) fn pulse_dot(size: f32, color: Hsla) -> AnyElement {

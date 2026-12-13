@@ -907,6 +907,7 @@ impl Raku {
     /// misplace scroll anchors until the row happened to remeasure. The
     /// sidebar list keeps its uniform row height and needs no reset.
     fn remeasure_font_sized_surfaces(&self) {
+        self.transcript_row_heights.borrow_mut().clear();
         self.reset_transcript_rows(self.transcript_row_count());
         let line_count = self
             .right_panel_diff_snapshot

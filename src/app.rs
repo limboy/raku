@@ -1682,6 +1682,13 @@ pub struct Raku {
     /// Active turns use top alignment so row remeasurement cannot invoke the
     /// bottom-aligned list's implicit pin and displace the sent-message anchor.
     anchored_transcript_rows: ListState,
+    /// Cached measured heights for settled transcript rows, preserved across
+    /// session switches so returning to a long transcript restores exact
+    /// scrollbar geometry without re-rendering off-screen rows.
+    transcript_row_heights: RefCell<transcript::TranscriptRowHeightCache>,
+    /// Which session `transcript_rows` / `anchored_transcript_rows` currently
+    /// hold, so height harvesting cannot attribute rows after a switch.
+    transcript_rows_session_id: Cell<Option<Uuid>>,
     /// Virtualized list backing the sidebar session history, so only visible
     /// rows are built and laid out regardless of how many sessions exist.
     sidebar_list_state: ListState,
@@ -3226,6 +3233,8 @@ impl Raku {
                 message_edit: None,
                 transcript_rows,
                 anchored_transcript_rows,
+                transcript_row_heights: RefCell::new(transcript::TranscriptRowHeightCache::default()),
+                transcript_rows_session_id: Cell::new(None),
                 sidebar_list_state,
                 sidebar_scrollbar: ScrollbarState::new(),
                 sidebar_row_cache: RefCell::new(Vec::new()),

@@ -6,10 +6,12 @@ use super::runtime::{merge_remote_session_catalog, session_has_active_provider_t
 use super::settings::visible_settings_pages;
 use super::{
     ESCAPE_STOP_CONFIRMATION_TIMEOUT, EscapeStopConfirmation, EscapeStopPress, EscapeStopTarget,
-    NAVIGATION_RAIL_TICK_HEIGHT, NAVIGATION_RAIL_TURN_HEIGHT, PendingUserInput, SessionNavigation,
-    StreamDeltaKind, TranscriptRowKind::*, active_navigation_turn_index,
-    append_text_delta_to_session, assistant_response_footer, assistant_response_footer_index,
-    assistant_response_footer_time, compact_driver_error, disclosure_leading_space,
+    MarkdownMetrics, NAVIGATION_RAIL_TICK_HEIGHT, NAVIGATION_RAIL_TURN_HEIGHT, PendingUserInput,
+    SessionNavigation, StreamDeltaKind, TranscriptLayoutSignature, TranscriptRowEstimateInputs,
+    TranscriptRowHeightCache, TranscriptRowHeightKey, TranscriptRowKind::*,
+    active_navigation_turn_index, append_text_delta_to_session, assistant_response_footer,
+    assistant_response_footer_index, assistant_response_footer_time, compact_driver_error,
+    disclosure_leading_space, estimate_markdown_height, estimate_row_height_with,
     failed_latest_turn_opening, fitted_file_tree_width, fitted_panel_widths,
     folded_transcript_row_kinds, folded_transcript_rows, format_worked_duration,
     format_working_elapsed, maintain_transcript_anchor, message_opens_turn,
@@ -2917,4 +2919,242 @@ fn request_resolved_clears_matching_prompt_and_restores_session_status() {
     assert!(!cleared_input);
     assert!(!status_changed);
     assert!(async_input.is_some());
+}
+
+#[test]
+fn estimate_markdown_height_covers_prose_wrapping_cjk_code_headings_and_tables() {
+    let metrics = MarkdownMetrics::BODY;
+    assert_eq!(estimate_markdown_height("   \n\t ", 720.0, metrics), 0.0);
+
+    let single = estimate_markdown_height("Hello world", 720.0, metrics);
+    assert_eq!(single, metrics.line_height);
+
+    let two_paragraphs = estimate_markdown_height("First paragraph\n\nSecond paragraph", 720.0, metrics);
+    assert_eq!(
+        two_paragraphs,
+        metrics.line_height * 2.0 + metrics.block_gap
+    );
+
+    let long_prose = "word ".repeat(80);
+    let wide = estimate_markdown_height(&long_prose, 720.0, metrics);
+    let narrow = estimate_markdown_height(&long_prose, 280.0, metrics);
+    assert!(wide > metrics.line_height);
+    assert!(narrow > wide);
+
+    let cjk = "你好世界".repeat(30);
+    let cjk_height = estimate_markdown_height(&cjk, 400.0, metrics);
+    assert!(
+        cjk_height >= metrics.line_height * 4.0,
+        "expected wide CJK glyphs to wrap across multiple lines, got {cjk_height}"
+    );
+
+    let code = "```rust\nfn a() {}\nfn b() {}\nfn c() {}\n```";
+    let code_height = estimate_markdown_height(code, 720.0, metrics);
+    assert_eq!(code_height, 47.0 + 3.0 * metrics.code_line_height);
+
+    let heading = estimate_markdown_height("# Heading", 720.0, metrics);
+    let heading_size = (metrics.text_size * 1.45).round();
+    let heading_line_height = (heading_size * 1.42).round();
+    assert_eq!(heading, 4.0 + heading_line_height);
+
+    let table = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |";
+    let table_height = estimate_markdown_height(table, 720.0, metrics);
+    assert_eq!(table_height, 8.0 + 3.0 * 30.0);
+}
+
+#[test]
+fn transcript_row_height_cache_hits_and_invalidates_on_layout_changes() {
+    let mut cache = TranscriptRowHeightCache::default();
+    let session_a = Uuid::new_v4();
+    let session_b = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
+    let sig = TranscriptLayoutSignature {
+        width_px: 720,
+        transcript_font_bits: 14.0f32.to_bits(),
+        code_font_bits: 13.0f32.to_bits(),
+        render_math: true,
+    };
+    let key = TranscriptRowHeightKey::TurnFold {
+        turn_id,
+        is_first: false,
+        is_last: false,
+    };
+
+    cache.insert(sig, session_a, key, px(42.0));
+    assert_eq!(cache.get(sig, session_a, &key), Some(px(42.0)));
+    assert_eq!(cache.get(sig, session_b, &key), None);
+
+    let narrower = TranscriptLayoutSignature { width_px: 500, ..sig };
+    assert_eq!(cache.get(narrower, session_a, &key), None);
+
+    let larger_font = TranscriptLayoutSignature {
+        transcript_font_bits: 16.0f32.to_bits(),
+        ..sig
+    };
+    assert_eq!(cache.get(larger_font, session_a, &key), None);
+
+    let no_math = TranscriptLayoutSignature {
+        render_math: false,
+        ..sig
+    };
+    assert_eq!(cache.get(no_math, session_a, &key), None);
+
+    cache.clear();
+    assert_eq!(cache.get(sig, session_a, &key), None);
+}
+
+#[test]
+fn estimate_transcript_row_height_matches_row_kinds_and_caps_user_messages() {
+    let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+    let turn_id = Uuid::new_v4();
+    let user_long = "Line of user prompt\n".repeat(60);
+    session.messages.push(Message {
+        id: Uuid::new_v4(),
+        turn_id: Some(turn_id),
+        role: MessageRole::User,
+        content: user_long,
+        display_content: None,
+        created_at: 1,
+        streaming: false,
+        error: None,
+        attachments: Vec::new(),
+        tokens: Vec::new(),
+        speaker: None,
+        reply_to: None,
+    });
+    session.messages.push(Message {
+        id: Uuid::new_v4(),
+        turn_id: Some(turn_id),
+        role: MessageRole::Assistant,
+        content: "   \n  ".into(),
+        display_content: None,
+        created_at: 2,
+        streaming: false,
+        error: None,
+        attachments: Vec::new(),
+        tokens: Vec::new(),
+        speaker: None,
+        reply_to: None,
+    });
+    session.messages.push(Message {
+        id: Uuid::new_v4(),
+        turn_id: Some(turn_id),
+        role: MessageRole::Assistant,
+        content: "First answer line.\n\nSecond answer line.".into(),
+        display_content: None,
+        created_at: 3,
+        streaming: false,
+        error: None,
+        attachments: Vec::new(),
+        tokens: Vec::new(),
+        speaker: None,
+        reply_to: None,
+    });
+
+    let kinds = vec![
+        Message(0),
+        TurnFold(turn_id),
+        Message(1),
+        Message(2),
+        ResponseFooter(turn_id, 2),
+    ];
+    let empty_set = HashSet::new();
+    let empty_map = std::collections::HashMap::new();
+    let empty_bools = std::collections::HashMap::new();
+    let estimate = |index: usize| {
+        estimate_row_height_with(TranscriptRowEstimateInputs {
+            session: &session,
+            kinds: &kinds,
+            index,
+            content_width: 720.0,
+            body_metrics: MarkdownMetrics::BODY,
+            user_metrics: MarkdownMetrics::USER_MESSAGE,
+            compact_metrics: MarkdownMetrics::COMPACT,
+            expanded_error_details: &empty_set,
+            activities_expanded: &empty_bools,
+            expanded_activity_items: &empty_map,
+            expanded_changed_files: &empty_set,
+            has_pending_follow_up: false,
+        })
+    };
+
+    // Long user message is capped at USER_MESSAGE_MAX_HEIGHT + wrapper padding + footer.
+    let user_height = estimate(0);
+    assert_eq!(
+        user_height,
+        px(22.0 + super::components::USER_MESSAGE_MAX_HEIGHT + 30.0 + 8.0)
+    );
+
+    // TurnFold uses compact fixed line height + padding.
+    assert_eq!(
+        estimate(1),
+        px(8.0 + MarkdownMetrics::BODY.line_height.max(24.0) + 8.0)
+    );
+
+    // Blank assistant row collapses to 0px.
+    assert_eq!(estimate(2), Pixels::ZERO);
+
+    // Assistant message reflects its markdown body + wrapper padding.
+    assert_eq!(
+        estimate(3),
+        px(8.0 + 8.0 + MarkdownMetrics::BODY.line_height * 2.0 + MarkdownMetrics::BODY.block_gap + 8.0)
+    );
+
+    // Terminal ResponseFooter has pt(0), 27px footer, pb(22).
+    assert_eq!(estimate(4), px(27.0 + 22.0));
+}
+
+#[gpui::test]
+fn bottom_aligned_list_with_size_hints_preserves_extent_and_reaches_top(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{IntoElement as _, ParentElement as _, Styled as _};
+
+    struct HintedListHarness {
+        list_state: ListState,
+    }
+
+    impl gpui::Render for HintedListHarness {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+                .w(px(320.0))
+                .h(px(240.0))
+                .child(
+                    gpui::list(self.list_state.clone(), |_, _, _| {
+                        gpui::div().w_full().h(px(80.0)).into_any_element()
+                    })
+                    .size_full(),
+                )
+        }
+    }
+
+    let list_state = ListState::new(0, ListAlignment::Bottom, px(120.0));
+    list_state.reset(40);
+    list_state.set_size_hints(0..40, (0..40).map(|_| Some(px(80.0))));
+
+    let (harness, cx) = cx.add_window_view(|_, _| HintedListHarness {
+        list_state: list_state.clone(),
+    });
+    cx.run_until_parked();
+
+    // Total content is 40 * 80 = 3200px in a 240px viewport => max_offset = 2960px immediately,
+    // even though only the bottom rows and overdraw were measured.
+    let max_offset = list_state.max_offset_for_scrollbar().y;
+    assert_eq!(max_offset, px(2960.0));
+    assert_eq!(list_state.scroll_px_offset_for_scrollbar().y, -px(2960.0));
+
+    // Scrolling all the way to the top via scrollbar offset must reach item 0.
+    harness.update(cx, |view, cx| {
+        view.list_state
+            .set_offset_from_scrollbar(gpui::point(Pixels::ZERO, Pixels::ZERO));
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert_eq!(list_state.logical_scroll_top().item_ix, 0);
+    assert_eq!(list_state.scroll_px_offset_for_scrollbar().y, Pixels::ZERO);
 }

@@ -1,5 +1,104 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TranscriptLayoutSignature {
+    pub(super) width_px: u32,
+    pub(super) transcript_font_bits: u32,
+    pub(super) code_font_bits: u32,
+    pub(super) render_math: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum TranscriptRowHeightKey {
+    Message {
+        message_id: Uuid,
+        content_len: usize,
+        attachments_len: usize,
+        has_reply: bool,
+        has_speaker: bool,
+        error_expanded: bool,
+        inline_footer: bool,
+        is_first: bool,
+        is_last: bool,
+        starts_followup: bool,
+    },
+    TurnBlock {
+        block_id: Option<Uuid>,
+        activities_len: usize,
+        block_expanded: bool,
+        expanded_items_hash: u64,
+        is_first: bool,
+        is_last: bool,
+    },
+    TurnFold {
+        turn_id: Uuid,
+        is_first: bool,
+        is_last: bool,
+    },
+    ResponseFooter {
+        turn_id: Uuid,
+        message_index: usize,
+        has_follow_up_card: bool,
+        changed_files_key: usize,
+        is_last: bool,
+    },
+    ChangedFiles {
+        turn_id: Uuid,
+        visible_files_key: usize,
+        is_first: bool,
+        is_last: bool,
+    },
+}
+
+const TRANSCRIPT_ROW_HEIGHT_CACHE_LIMIT: usize = 4096;
+
+#[derive(Debug, Default)]
+pub(super) struct TranscriptRowHeightCache {
+    signature: Option<TranscriptLayoutSignature>,
+    heights: HashMap<(Uuid, TranscriptRowHeightKey), Pixels>,
+}
+
+impl TranscriptRowHeightCache {
+    pub(super) fn clear(&mut self) {
+        self.heights.clear();
+        self.signature = None;
+    }
+
+    pub(super) fn get(
+        &self,
+        signature: TranscriptLayoutSignature,
+        session_id: Uuid,
+        key: &TranscriptRowHeightKey,
+    ) -> Option<Pixels> {
+        (self.signature == Some(signature))
+            .then(|| self.heights.get(&(session_id, *key)).copied())
+            .flatten()
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        signature: TranscriptLayoutSignature,
+        session_id: Uuid,
+        key: TranscriptRowHeightKey,
+        height: Pixels,
+    ) {
+        if self.signature != Some(signature) {
+            self.heights.clear();
+            self.signature = Some(signature);
+        }
+        let full_key = (session_id, key);
+        if !self.heights.contains_key(&full_key)
+            && self.heights.len() >= TRANSCRIPT_ROW_HEIGHT_CACHE_LIMIT
+        {
+            self.heights.retain(|(id, _), _| *id == session_id);
+            if self.heights.len() >= TRANSCRIPT_ROW_HEIGHT_CACHE_LIMIT {
+                self.heights.clear();
+            }
+        }
+        self.heights.insert(full_key, height);
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct AssistantResponseFooter {
     pub copy_content: Option<SharedString>,
@@ -173,9 +272,14 @@ impl Raku {
 
     /// Bulk-reset the transcript. Used for session/document replacement.
     pub(super) fn reset_transcript_rows(&self, count: usize) {
+        self.transcript_rows_session_id
+            .set(self.state.selected_session);
         self.transcript_is_scrolled.set(false);
+        self.transcript_scrollbar.reset();
         self.transcript_rows.reset(count);
         self.anchored_transcript_rows.reset(count);
+        self.seed_transcript_row_hints(&self.transcript_rows, 0..count);
+        self.seed_transcript_row_hints(&self.anchored_transcript_rows, 0..count);
     }
 
     /// Apply a local disclosure change without replacing unchanged transcript
@@ -225,7 +329,9 @@ impl Raku {
             transcript_row_splice(previous_kinds, &next_kinds)
         };
         if let Some((range, new_count)) = splice {
-            self.active_transcript_rows().splice(range, new_count);
+            let active = self.active_transcript_rows();
+            active.splice(range.clone(), new_count);
+            self.seed_transcript_row_hints(active, range.start..range.start + new_count);
         }
     }
 
@@ -329,9 +435,12 @@ impl Raku {
         let Some((range, new_count)) = splice else {
             return;
         };
+        let new_end = range.start + new_count;
         self.transcript_rows.splice(range.clone(), new_count);
+        self.seed_transcript_row_hints(&self.transcript_rows, range.start..new_end);
         if self.transcript_anchor.get().is_some() {
-            self.anchored_transcript_rows.splice(range, new_count);
+            self.anchored_transcript_rows.splice(range.clone(), new_count);
+            self.seed_transcript_row_hints(&self.anchored_transcript_rows, range.start..new_end);
         }
     }
 
@@ -351,6 +460,9 @@ impl Raku {
         // this is a re-measure, not a splice.
         let count = self.active_transcript_rows().item_count();
         self.remeasure_transcript_rows(0..count);
+        if previous <= Pixels::ZERO {
+            self.seed_transcript_row_hints(self.active_transcript_rows(), 0..count);
+        }
         true
     }
 
@@ -407,9 +519,231 @@ impl Raku {
         let current = transcript_rows.item_count();
         if count > current {
             transcript_rows.splice(current..current, count - current);
+            self.seed_transcript_row_hints(transcript_rows, current..count);
         } else if count < current {
             self.reset_transcript_rows(count);
         }
+    }
+
+    fn transcript_estimate_width(&self) -> f32 {
+        let width = self.transcript_layout_width.get();
+        if width > Pixels::ZERO {
+            f32::from(width)
+        } else {
+            CONTENT_MAX_WIDTH
+        }
+    }
+
+    pub(super) fn transcript_layout_signature(&self) -> TranscriptLayoutSignature {
+        TranscriptLayoutSignature {
+            width_px: self.transcript_estimate_width().round().max(1.0) as u32,
+            transcript_font_bits: self.state.transcript_font_size.px().to_bits(),
+            code_font_bits: self.state.code_font_size.to_bits(),
+            render_math: self.state.render_math,
+        }
+    }
+
+    fn changed_files_visible_counts(
+        &self,
+        session: &AgentSession,
+        turn_id: Uuid,
+    ) -> Option<(usize, bool)> {
+        changed_files_visible_counts_with(session, turn_id, &self.expanded_changed_files)
+    }
+
+    pub(super) fn transcript_row_height_key(
+        &self,
+        session: &AgentSession,
+        kinds: &[TranscriptRowKind],
+        index: usize,
+    ) -> Option<TranscriptRowHeightKey> {
+        let kind = *kinds.get(index)?;
+        let is_first = index == 0;
+        let is_last = index + 1 == kinds.len();
+        match kind {
+            TranscriptRowKind::Message(message_index) => {
+                let message = session.messages.get(message_index)?;
+                if message.streaming
+                    || self.message_edit.as_ref().is_some_and(|edit| {
+                        edit.session_id == session.id && edit.message_id == message.id
+                    })
+                {
+                    return None;
+                }
+                let inline_footer = message.role == MessageRole::Assistant
+                    && message.turn_id.is_none()
+                    && assistant_response_footer_index(session, message_index)
+                        == Some(message_index);
+                Some(TranscriptRowHeightKey::Message {
+                    message_id: message.id,
+                    content_len: message.content.len(),
+                    attachments_len: message.attachments.len(),
+                    has_reply: message.reply_to.is_some(),
+                    has_speaker: message.speaker.is_some(),
+                    error_expanded: self.expanded_error_details.contains(&message.id),
+                    inline_footer,
+                    is_first,
+                    is_last,
+                    starts_followup: message_starts_followup_turn(&session.messages, message_index),
+                })
+            }
+            TranscriptRowKind::TurnBlock(block_index) => {
+                if live_activity_block(session) == Some(block_index) {
+                    return None;
+                }
+                let block = session.transcript_blocks.get(block_index)?;
+                if block.activities.iter().any(|activity| !activity.complete) {
+                    return None;
+                }
+                let block_expanded = self
+                    .activities_expanded
+                    .get(&block_index)
+                    .copied()
+                    .unwrap_or(false);
+                let expanded_items_hash = if block_expanded || block.activities.len() == 1 {
+                    block
+                        .activities
+                        .iter()
+                        .filter(|activity| {
+                            self.expanded_activity_items
+                                .get(&activity.id)
+                                .copied()
+                                .unwrap_or(false)
+                        })
+                        .fold(0u64, |acc, activity| {
+                            acc.wrapping_add(mix_uuid(EMPTY_TRANSCRIPT_FINGERPRINT, activity.id))
+                        })
+                } else {
+                    0
+                };
+                Some(TranscriptRowHeightKey::TurnBlock {
+                    block_id: block.activities.first().map(|activity| activity.id),
+                    activities_len: block.activities.len(),
+                    block_expanded,
+                    expanded_items_hash,
+                    is_first,
+                    is_last,
+                })
+            }
+            TranscriptRowKind::TurnFold(turn_id) => Some(TranscriptRowHeightKey::TurnFold {
+                turn_id,
+                is_first,
+                is_last,
+            }),
+            TranscriptRowKind::ResponseFooter(turn_id, message_index) => {
+                let changed_files_key = self
+                    .changed_files_visible_counts(session, turn_id)
+                    .map_or(0, |(count, can_expand)| {
+                        1 + count * 2 + usize::from(can_expand)
+                    });
+                Some(TranscriptRowHeightKey::ResponseFooter {
+                    turn_id,
+                    message_index,
+                    has_follow_up_card: self.pending_follow_up(message_index).is_some(),
+                    changed_files_key,
+                    is_last,
+                })
+            }
+            TranscriptRowKind::ChangedFiles(turn_id) => {
+                let visible_files_key = self
+                    .changed_files_visible_counts(session, turn_id)
+                    .map_or(0, |(count, can_expand)| {
+                        1 + count * 2 + usize::from(can_expand)
+                    });
+                (visible_files_key > 0).then_some(TranscriptRowHeightKey::ChangedFiles {
+                    turn_id,
+                    visible_files_key,
+                    is_first,
+                    is_last,
+                })
+            }
+            TranscriptRowKind::WorkingIndicator => None,
+        }
+    }
+
+    pub(super) fn estimate_transcript_row_height(
+        &self,
+        session: &AgentSession,
+        kinds: &[TranscriptRowKind],
+        index: usize,
+        content_width: f32,
+    ) -> Pixels {
+        let has_pending_follow_up = matches!(
+            kinds.get(index),
+            Some(TranscriptRowKind::ResponseFooter(_, message_index))
+                if self.pending_follow_up(*message_index).is_some()
+        );
+        estimate_row_height_with(TranscriptRowEstimateInputs {
+            session,
+            kinds,
+            index,
+            content_width,
+            body_metrics: self.transcript_markdown_metrics(MarkdownMetrics::BODY),
+            user_metrics: self.transcript_markdown_metrics(MarkdownMetrics::USER_MESSAGE),
+            compact_metrics: self.transcript_markdown_metrics(MarkdownMetrics::COMPACT),
+            expanded_error_details: &self.expanded_error_details,
+            activities_expanded: &self.activities_expanded,
+            expanded_activity_items: &self.expanded_activity_items,
+            expanded_changed_files: &self.expanded_changed_files,
+            has_pending_follow_up,
+        })
+    }
+
+    pub(super) fn harvest_transcript_row_heights(&self) {
+        let Some(session_id) = self.state.selected_session else {
+            return;
+        };
+        if self.transcript_rows_session_id.get() != Some(session_id) {
+            return;
+        }
+        let Some(session) = self.selected_session() else {
+            return;
+        };
+        let list = self.active_transcript_rows();
+        let kinds = self.transcript_row_kinds.borrow();
+        if list.item_count() != kinds.len() || kinds.is_empty() {
+            return;
+        }
+        let heights = list.measured_heights(0..kinds.len());
+        let signature = self.transcript_layout_signature();
+        let mut cache = self.transcript_row_heights.borrow_mut();
+        for (index, height) in heights.into_iter().enumerate() {
+            let Some(height) = height else {
+                continue;
+            };
+            let Some(key) = self.transcript_row_height_key(session, &kinds, index) else {
+                continue;
+            };
+            cache.insert(signature, session_id, key, height);
+        }
+    }
+
+    pub(super) fn seed_transcript_row_hints(&self, list: &ListState, range: Range<usize>) {
+        let count = list.item_count();
+        let range = range.start.min(count)..range.end.min(count);
+        if range.is_empty() {
+            return;
+        }
+        let kinds = self.transcript_row_kinds.borrow();
+        if kinds.len() != count {
+            return;
+        }
+        let Some(session) = self.selected_session() else {
+            return;
+        };
+        let session_id = session.id;
+        let signature = self.transcript_layout_signature();
+        let content_width = self.transcript_estimate_width();
+        let cache = self.transcript_row_heights.borrow();
+        let hints = range.clone().map(|index| {
+            let cached = self
+                .transcript_row_height_key(session, &kinds, index)
+                .and_then(|key| cache.get(signature, session_id, &key));
+            Some(cached.unwrap_or_else(|| {
+                self.estimate_transcript_row_height(session, &kinds, index, content_width)
+            }))
+        });
+        list.set_size_hints(range, hints);
     }
 
     pub(super) fn remeasure_transcript_tail(&self) {
@@ -1488,4 +1822,583 @@ pub(super) fn message_starts_followup_turn(messages: &[Message], message_index: 
         && messages[..message_index]
             .iter()
             .any(|message| message.role == MessageRole::User)
+}
+
+fn wrapped_line_count(text: &str, max_width: f32, text_size: f32) -> usize {
+    wrapped_line_count_with_advance(text, max_width, text_size * 0.52, text_size.max(1.0))
+}
+
+fn wrapped_line_count_with_advance(
+    text: &str,
+    max_width: f32,
+    ascii_advance: f32,
+    wide_advance: f32,
+) -> usize {
+    if text.is_empty() {
+        return 1;
+    }
+    let available = max_width.max(wide_advance.max(1.0));
+    let total_advance: f32 = text
+        .chars()
+        .map(|ch| {
+            if (ch as u32) >= 0x1100 {
+                wide_advance
+            } else {
+                ascii_advance
+            }
+        })
+        .sum();
+    (total_advance / available).ceil().max(1.0) as usize
+}
+
+fn parse_fence_opener(trimmed_start: &str) -> Option<(char, usize)> {
+    let marker = trimmed_start.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = trimmed_start.bytes().take_while(|&b| b as char == marker).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &trimmed_start[len..];
+    (marker != '`' || !info.contains('`')).then_some((marker, len))
+}
+
+fn is_fence_closer(trimmed_start: &str, marker: char, open_len: usize) -> bool {
+    let len = trimmed_start.bytes().take_while(|&b| b as char == marker).count();
+    len >= open_len && trimmed_start[len..].trim().is_empty()
+}
+
+fn parse_heading_line(trimmed: &str) -> Option<(u8, &str)> {
+    let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let rest = &trimmed[level..];
+    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+        Some((level as u8, rest.trim()))
+    } else {
+        None
+    }
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let Some(marker) = trimmed.chars().find(|ch| !ch.is_whitespace()) else {
+        return false;
+    };
+    if !matches!(marker, '-' | '*' | '_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == marker {
+            count += 1;
+        } else if !ch.is_whitespace() {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_table_separator_row(trimmed: &str) -> bool {
+    let mut has_dash = false;
+    trimmed.bytes().all(|b| {
+        if b == b'-' {
+            has_dash = true;
+        }
+        matches!(b, b'|' | b'-' | b':' | b' ' | b'\t')
+    }) && has_dash
+}
+
+fn strip_list_prefix(trimmed_start: &str) -> Option<&str> {
+    if let Some(rest) = trimmed_start
+        .strip_prefix("- ")
+        .or_else(|| trimmed_start.strip_prefix("* "))
+        .or_else(|| trimmed_start.strip_prefix("+ "))
+    {
+        return Some(rest);
+    }
+    let digits = trimmed_start
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    trimmed_start[digits..]
+        .strip_prefix(". ")
+        .or_else(|| trimmed_start[digits..].strip_prefix(") "))
+}
+
+/// Fast single-pass height estimate for unmeasured Markdown rows so long
+/// virtualized lists have accurate scrollbar geometry before scrolling.
+pub(super) fn estimate_markdown_height(
+    text: &str,
+    width: f32,
+    metrics: MarkdownMetrics,
+) -> f32 {
+    if text.trim().is_empty() {
+        return 0.0;
+    }
+
+    enum ScanState {
+        Normal,
+        Code { marker: char, len: usize, lines: usize },
+        Math,
+    }
+
+    let width = width.max(80.0);
+    let code_width = (width - 22.0).max(80.0);
+    let mut state = ScanState::Normal;
+    let mut total = 0.0f32;
+    let mut has_block = false;
+    let mut in_paragraph = false;
+    let mut in_list = false;
+    let mut in_table = false;
+
+    for line in text.lines() {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let trimmed_start = &line[indent..];
+        let trimmed = trimmed_start.trim();
+
+        match &mut state {
+            ScanState::Code { marker, len, lines } => {
+                if indent <= 3 && is_fence_closer(trimmed_start, *marker, *len) {
+                    total += 47.0 + (*lines).max(1) as f32 * metrics.code_line_height;
+                    state = ScanState::Normal;
+                } else {
+                    *lines += wrapped_line_count_with_advance(
+                        line,
+                        code_width,
+                        metrics.code_text_size * 0.60,
+                        metrics.code_text_size * 1.15,
+                    );
+                }
+                continue;
+            }
+            ScanState::Math => {
+                if trimmed == "$$" {
+                    total += 48.0;
+                    state = ScanState::Normal;
+                }
+                continue;
+            }
+            ScanState::Normal => {}
+        }
+
+        if trimmed.is_empty() {
+            in_paragraph = false;
+            in_list = false;
+            in_table = false;
+            continue;
+        }
+
+        if indent <= 3
+            && let Some((marker, len)) = parse_fence_opener(trimmed_start)
+        {
+            if has_block {
+                total += metrics.block_gap;
+            }
+            has_block = true;
+            in_paragraph = false;
+            in_list = false;
+            in_table = false;
+            state = ScanState::Code {
+                marker,
+                len,
+                lines: 0,
+            };
+            continue;
+        }
+
+        if trimmed == "$$" || (trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() > 4)
+        {
+            if has_block {
+                total += metrics.block_gap;
+            }
+            has_block = true;
+            in_paragraph = false;
+            in_list = false;
+            in_table = false;
+            if trimmed == "$$" {
+                state = ScanState::Math;
+            } else {
+                total += 48.0;
+            }
+            continue;
+        }
+
+        if trimmed.starts_with('|') {
+            if !in_table {
+                if has_block {
+                    total += metrics.block_gap;
+                }
+                has_block = true;
+                in_paragraph = false;
+                in_list = false;
+                in_table = true;
+                total += 8.0;
+            }
+            if !is_table_separator_row(trimmed) {
+                total += 30.0;
+            }
+            continue;
+        }
+        in_table = false;
+
+        if indent <= 3
+            && let Some((level, heading)) = parse_heading_line(trimmed)
+        {
+            if has_block {
+                total += metrics.block_gap;
+            }
+            has_block = true;
+            in_paragraph = false;
+            in_list = false;
+            let scale = match level {
+                1 => 1.45,
+                2 => 1.28,
+                3 => 1.14,
+                4 => 1.05,
+                _ => 1.0,
+            };
+            let size = (metrics.text_size * scale).round();
+            let line_height = (size * 1.42).round();
+            let top_pad = if level <= 2 { 4.0 } else { 0.0 };
+            total += top_pad + wrapped_line_count(heading, width, size) as f32 * line_height;
+            continue;
+        }
+
+        if indent <= 3 && is_thematic_break(trimmed) {
+            if has_block {
+                total += metrics.block_gap;
+            }
+            has_block = true;
+            in_paragraph = false;
+            in_list = false;
+            total += 9.0;
+            continue;
+        }
+
+        if let Some(item_body) = strip_list_prefix(trimmed_start) {
+            if in_list {
+                total += metrics.block_gap * 0.5;
+            } else if has_block {
+                total += metrics.block_gap;
+            }
+            has_block = true;
+            in_paragraph = false;
+            in_list = true;
+            let list_indent = (24.0 + (indent / 2) as f32 * 16.0).min(width * 0.5);
+            let lines = wrapped_line_count(
+                item_body.trim(),
+                (width - list_indent).max(80.0),
+                metrics.text_size,
+            );
+            total += lines as f32 * metrics.line_height;
+            continue;
+        }
+
+        if trimmed_start.starts_with('>') {
+            if !in_paragraph {
+                if has_block {
+                    total += metrics.block_gap;
+                }
+                has_block = true;
+                in_paragraph = true;
+            }
+            in_list = false;
+            let quote_body = trimmed_start.trim_start_matches(['>', ' ']);
+            let lines =
+                wrapped_line_count(quote_body, (width - 24.0).max(80.0), metrics.text_size);
+            total += lines as f32 * metrics.line_height;
+            continue;
+        }
+
+        if !in_paragraph {
+            if has_block {
+                total += metrics.block_gap;
+            }
+            has_block = true;
+            in_paragraph = true;
+        }
+        in_list = false;
+        total += wrapped_line_count(trimmed_start, width, metrics.text_size) as f32
+            * metrics.line_height;
+    }
+
+    match state {
+        ScanState::Code { lines, .. } => {
+            total += 47.0 + lines.max(1) as f32 * metrics.code_line_height;
+        }
+        ScanState::Math => {
+            total += 48.0;
+        }
+        ScanState::Normal => {}
+    }
+
+    total
+}
+
+fn changed_files_visible_counts_with(
+    session: &AgentSession,
+    turn_id: Uuid,
+    expanded_changed_files: &HashSet<Uuid>,
+) -> Option<(usize, bool)> {
+    let checkpoint = session
+        .turns
+        .iter()
+        .find(|turn| turn.id == turn_id)
+        .and_then(|turn| turn.checkpoint.as_ref())
+        .filter(|checkpoint| checkpoint.status == CheckpointStatus::Ready)
+        .filter(|checkpoint| !checkpoint.files.is_empty())?;
+    let expanded = expanded_changed_files.contains(&turn_id);
+    let limit = if expanded {
+        super::transcript_view::CHANGED_FILES_EXPANDED_LIMIT
+    } else {
+        super::transcript_view::CHANGED_FILES_PREVIEW_LIMIT
+    };
+    let visible_count = checkpoint.files.len().min(limit);
+    let can_expand = checkpoint.files.len() > super::transcript_view::CHANGED_FILES_PREVIEW_LIMIT;
+    Some((visible_count, can_expand))
+}
+
+fn estimate_changed_files_height_with(
+    session: &AgentSession,
+    turn_id: Uuid,
+    expanded_changed_files: &HashSet<Uuid>,
+) -> f32 {
+    let Some((visible_count, can_expand)) =
+        changed_files_visible_counts_with(session, turn_id, expanded_changed_files)
+    else {
+        return 0.0;
+    };
+    60.0 + (visible_count + usize::from(can_expand)) as f32 * 31.0
+}
+
+pub(super) struct TranscriptRowEstimateInputs<'a> {
+    pub(super) session: &'a AgentSession,
+    pub(super) kinds: &'a [TranscriptRowKind],
+    pub(super) index: usize,
+    pub(super) content_width: f32,
+    pub(super) body_metrics: MarkdownMetrics,
+    pub(super) user_metrics: MarkdownMetrics,
+    pub(super) compact_metrics: MarkdownMetrics,
+    pub(super) expanded_error_details: &'a HashSet<Uuid>,
+    pub(super) activities_expanded: &'a HashMap<usize, bool>,
+    pub(super) expanded_activity_items: &'a HashMap<Uuid, bool>,
+    pub(super) expanded_changed_files: &'a HashSet<Uuid>,
+    pub(super) has_pending_follow_up: bool,
+}
+
+pub(super) fn estimate_row_height_with(inputs: TranscriptRowEstimateInputs<'_>) -> Pixels {
+    let TranscriptRowEstimateInputs {
+        session,
+        kinds,
+        index,
+        content_width,
+        body_metrics,
+        user_metrics,
+        compact_metrics,
+        expanded_error_details,
+        activities_expanded,
+        expanded_activity_items,
+        expanded_changed_files,
+        has_pending_follow_up,
+    } = inputs;
+
+    let Some(&kind) = kinds.get(index) else {
+        return px(40.0);
+    };
+    if let TranscriptRowKind::TurnBlock(block_index) = kind
+        && live_activity_block(session) == Some(block_index)
+    {
+        return Pixels::ZERO;
+    }
+    if let TranscriptRowKind::Message(message_index) = kind
+        && session.messages.get(message_index).is_some_and(|message| {
+            message.role == MessageRole::Assistant
+                && message.visible_content().trim().is_empty()
+                && message.attachments.is_empty()
+        })
+    {
+        return Pixels::ZERO;
+    }
+
+    let is_first = index == 0;
+    let is_last = index + 1 == kinds.len();
+    let starts_followup = matches!(
+        kind,
+        TranscriptRowKind::Message(message_index)
+            if message_starts_followup_turn(&session.messages, message_index)
+    );
+    let pt = if matches!(kind, TranscriptRowKind::ResponseFooter(_, _)) {
+        0.0
+    } else if starts_followup {
+        FOLLOWUP_TURN_TOP_GAP
+    } else if is_first {
+        22.0
+    } else {
+        8.0
+    };
+    let pb = if is_last { 22.0 } else { 8.0 };
+
+    let inner = match kind {
+        TranscriptRowKind::Message(message_index) => {
+            let Some(message) = session.messages.get(message_index) else {
+                return px(pt + pb);
+            };
+            if message.role == MessageRole::User
+                && message.content.starts_with("<subagent")
+                && crate::model::parse_subagent_result(&message.content).is_some()
+            {
+                40.0
+            } else {
+                match message.role {
+                    MessageRole::System => {
+                        let lines = wrapped_line_count(
+                            message.visible_content(),
+                            (content_width - 20.0).max(80.0),
+                            12.0,
+                        );
+                        24.0 + lines as f32 * 16.0
+                    }
+                    MessageRole::User => {
+                        let visible = message.visible_content();
+                        let content_non_empty = !visible.trim().is_empty();
+                        let bubble_h = if content_non_empty {
+                            let bubble_width = (content_width.min(540.0) - 24.0).max(80.0);
+                            (estimate_markdown_height(visible, bubble_width, user_metrics) + 16.0)
+                                .min(super::components::USER_MESSAGE_MAX_HEIGHT)
+                        } else {
+                            0.0
+                        };
+                        let reply_h = if message.reply_to.is_some() { 31.0 } else { 0.0 };
+                        let attachments_h = if message.attachments.is_empty() {
+                            0.0
+                        } else if message.attachments.iter().any(|a| a.is_image) {
+                            67.0
+                        } else {
+                            35.0
+                        };
+                        let footer_h = 27.0 + if content_non_empty { 3.0 } else { 0.0 };
+                        bubble_h + reply_h + attachments_h + footer_h
+                    }
+                    MessageRole::Assistant => {
+                        let speaker_h = if message.speaker.is_some() {
+                            body_metrics.line_height + 4.0
+                        } else {
+                            0.0
+                        };
+                        let body_h = if message.error.is_some() {
+                            56.0 + if expanded_error_details.contains(&message.id) {
+                                96.0
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            let (text, _) =
+                                super::follow_up::split_follow_up(message.visible_content());
+                            estimate_markdown_height(text, content_width, body_metrics)
+                        };
+                        let inline_footer_h = if message.turn_id.is_none()
+                            && assistant_response_footer_index(session, message_index)
+                                == Some(message_index)
+                        {
+                            30.0
+                        } else {
+                            0.0
+                        };
+                        8.0 + speaker_h + body_h + inline_footer_h
+                    }
+                }
+            }
+        }
+        TranscriptRowKind::TurnBlock(block_index) => {
+            let Some(block) = session.transcript_blocks.get(block_index) else {
+                return px(pt + pb + 28.0);
+            };
+            match block.activities.as_slice() {
+                [activity]
+                    if activity.kind == ActivityKind::ImageGeneration
+                        && (!activity.image_urls.is_empty()
+                            || activity.tool_name.as_deref() == Some("image_generation")) =>
+                {
+                    ACTIVITY_IMAGE_HEIGHT + 24.0
+                }
+                [activity] if let Some(item) = activity.compaction.as_ref() => {
+                    let expanded = expanded_activity_items
+                        .get(&activity.id)
+                        .copied()
+                        .unwrap_or(false);
+                    let detail_h = if expanded {
+                        let summary = item.summary_for_display();
+                        let text = item
+                            .error
+                            .as_deref()
+                            .or(item.notice.as_deref())
+                            .or(summary.as_deref())
+                            .unwrap_or_default();
+                        estimate_markdown_height(
+                            text,
+                            (content_width - 16.0).max(80.0),
+                            compact_metrics,
+                        ) + 18.0
+                    } else {
+                        0.0
+                    };
+                    34.0 + detail_h
+                }
+                [activity] if activity.kind == ActivityKind::Notice => 32.0,
+                activities => {
+                    let expanded = activities_expanded
+                        .get(&block_index)
+                        .copied()
+                        .unwrap_or(false);
+                    if !expanded {
+                        28.0
+                    } else {
+                        let items_h: f32 = activities
+                            .iter()
+                            .map(|activity| {
+                                let item_expanded = expanded_activity_items
+                                    .get(&activity.id)
+                                    .copied()
+                                    .unwrap_or(false);
+                                if !item_expanded {
+                                    return 32.0;
+                                }
+                                let detail_h = if let Some(reasoning) = &activity.reasoning {
+                                    (estimate_markdown_height(
+                                        &reasoning.content,
+                                        (content_width - 52.0).max(80.0),
+                                        compact_metrics,
+                                    ) + 28.0)
+                                        .min(416.0)
+                                } else {
+                                    160.0
+                                };
+                                32.0 + detail_h
+                            })
+                            .sum();
+                        32.0 + items_h
+                    }
+                }
+            }
+        }
+        TranscriptRowKind::TurnFold(_) => body_metrics.line_height.max(24.0),
+        TranscriptRowKind::ChangedFiles(turn_id) => {
+            estimate_changed_files_height_with(session, turn_id, expanded_changed_files)
+        }
+        TranscriptRowKind::ResponseFooter(turn_id, _) => {
+            let card_h =
+                estimate_changed_files_height_with(session, turn_id, expanded_changed_files);
+            let files_h = if card_h > 0.0 { 6.0 + card_h } else { 0.0 };
+            let follow_up_h = if has_pending_follow_up { 87.0 } else { 0.0 };
+            27.0 + files_h + follow_up_h
+        }
+        TranscriptRowKind::WorkingIndicator => body_metrics.line_height.max(28.0) + 4.0,
+    };
+
+    px(pt + inner + pb)
 }

@@ -10,6 +10,7 @@
 //! whenever the pointer is over its track.
 
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -33,16 +34,60 @@ const TRACK_INSET: f32 = 2.0;
 const HOLD: Duration = Duration::from_millis(900);
 const FADE: Duration = Duration::from_millis(350);
 
+/// Logical item position of a virtualized list, used to keep scrollbar thumb
+/// size and progression steady while off-screen items change height as they
+/// are measured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollAnchor {
+    pub item_ix: usize,
+    pub offset_in_item: Pixels,
+    pub item_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DragState {
+    /// Pointer's offset inside the thumb at grab time, in pixels.
+    grab_offset: f32,
+    /// Locked thumb height for the duration of the drag.
+    thumb_height: Pixels,
+    /// Current thumb top relative to `track.top()`.
+    thumb_top_offset: Pixels,
+    /// Thumb top relative to `track.top()` where this drag started.
+    anchor_thumb_top: Pixels,
+    /// Scroll offset corresponding to `anchor_thumb_top`.
+    anchor_scroll_offset: Pixels,
+    /// Maximum scroll offset captured for this drag.
+    drag_max_offset: Pixels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StabilizedScroll {
+    track_height: Pixels,
+    viewport_height: Pixels,
+    item_count: usize,
+    anchor_item_ix: usize,
+    anchor_offset_in_item: Pixels,
+    last_offset: Pixels,
+    last_max_offset: Pixels,
+    thumb_height: Pixels,
+    progress: f32,
+    post_drag: bool,
+}
+
 /// Cross-frame scrollbar state. The owner holds one per scrollable surface.
 #[derive(Debug, Default)]
 pub struct ScrollbarState {
-    /// While dragging: the pointer's offset inside the thumb, in pixels.
-    grab_offset: Cell<Option<f32>>,
+    drag: Cell<Option<DragState>>,
     hovered: Cell<bool>,
     /// When the content last moved, which starts the hold-then-fade timer.
     last_scroll: Cell<Option<Instant>>,
     /// Offset at the previous paint, to notice movement.
     last_offset: Cell<Option<Pixels>>,
+    /// Logical scroll anchor at the previous paint, to notice movement when
+    /// off-screen expansion cancels the pixel delta.
+    last_anchor: Cell<Option<ScrollAnchor>>,
+    /// Stabilized thumb geometry across the current visible scroll gesture.
+    stabilized: Cell<Option<StabilizedScroll>>,
     /// A hold-expiry wake is in flight; see `arm_fade_wake`.
     fade_wake_armed: Cell<bool>,
 }
@@ -52,11 +97,22 @@ impl ScrollbarState {
         Rc::new(Self::default())
     }
 
+    /// Clear scroll tracking state when the underlying surface is replaced
+    /// (for example switching sessions), without disturbing hover tracking or
+    /// any in-flight fade-wake task.
+    pub fn reset(&self) {
+        self.drag.set(None);
+        self.last_scroll.set(None);
+        self.last_offset.set(None);
+        self.last_anchor.set(None);
+        self.stabilized.set(None);
+    }
+
     /// True while the thumb is held. The bar writes offsets straight into the
     /// surface without going through its scroll handler, so a surface that
     /// tracks its own scroll intent has no other way to hear about a drag.
     pub fn is_grabbed(&self) -> bool {
-        self.grab_offset.get().is_some()
+        self.drag.get().is_some()
     }
 
     /// True while the pointer is over the track or a drag is in progress.
@@ -70,12 +126,22 @@ impl ScrollbarState {
     /// Note the current scroll offset, starting the reveal timer when it moved.
     /// The first observation only seeds the baseline, so a transcript that opens
     /// already scrolled to its tail does not flash its scrollbar.
-    fn observe(&self, offset: Pixels, now: Instant) {
-        match self.last_offset.replace(Some(offset)) {
-            Some(previous) if (offset - previous).abs() > px(0.5) => {
-                self.last_scroll.set(Some(now));
+    fn observe(&self, offset: Pixels, anchor: Option<ScrollAnchor>, now: Instant) {
+        let prev_offset = self.last_offset.replace(Some(offset));
+        let prev_anchor = self.last_anchor.replace(anchor);
+        let Some(previous) = prev_offset else {
+            return;
+        };
+        let offset_moved = (offset - previous).abs() > px(0.5);
+        let anchor_moved = match (prev_anchor, anchor) {
+            (Some(prev), Some(curr)) if prev.item_count == curr.item_count => {
+                curr.item_ix != prev.item_ix
+                    || (curr.offset_in_item - prev.offset_in_item).abs() > px(0.5)
             }
-            _ => {}
+            _ => false,
+        };
+        if offset_moved || anchor_moved {
+            self.last_scroll.set(Some(now));
         }
     }
 }
@@ -107,6 +173,31 @@ struct Geometry {
     max_offset: Pixels,
 }
 
+/// Build a thumb rect and travel range from resolved thumb height and progress.
+fn build_geometry(
+    track: Bounds<Pixels>,
+    thumb_width: Pixels,
+    thumb_height: Pixels,
+    progress: f32,
+    max_offset: Pixels,
+) -> Geometry {
+    let track_height = track.size.height;
+    let thumb_height = thumb_height.clamp(px(THUMB_MIN_HEIGHT).min(track_height), track_height);
+    let travel = (track_height - thumb_height).max(Pixels::ZERO);
+    let progress = progress.clamp(0.0, 1.0);
+    Geometry {
+        thumb: Bounds::new(
+            point(
+                track.right() - thumb_width - px(TRACK_INSET),
+                track.top() + travel * progress,
+            ),
+            size(thumb_width, thumb_height),
+        ),
+        travel,
+        max_offset,
+    }
+}
+
 /// Compute the thumb rect for a track. Pure, so the mapping between scroll
 /// offset and thumb position is unit-testable.
 fn geometry(
@@ -122,22 +213,142 @@ fn geometry(
     }
     let content_height = viewport_height + max_offset;
     let track_height = track.size.height;
-    let thumb_height = (track_height * (viewport_height / content_height))
+    let thumb_height = track_height * (viewport_height / content_height);
+    let progress = (offset / max_offset).clamp(0.0, 1.0);
+    Some(build_geometry(
+        track,
+        thumb_width,
+        thumb_height,
+        progress,
+        max_offset,
+    ))
+}
+
+fn compare_scroll_anchor(
+    curr: ScrollAnchor,
+    prev_item_ix: usize,
+    prev_offset_in_item: Pixels,
+) -> Ordering {
+    curr.item_ix.cmp(&prev_item_ix).then_with(|| {
+        let delta = curr.offset_in_item - prev_offset_in_item;
+        if delta < px(-0.01) {
+            Ordering::Less
+        } else if delta > px(0.01) {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    })
+}
+
+/// Keep thumb length steady and thumb progression monotonic across a visible
+/// scroll gesture on a virtualized list whose unmeasured items may change height
+/// as they scroll into overdraw.
+#[allow(clippy::too_many_arguments)]
+fn stabilize_list_geometry(
+    prev: Option<StabilizedScroll>,
+    track: Bounds<Pixels>,
+    viewport_height: Pixels,
+    max_offset: Pixels,
+    raw_offset: Pixels,
+    anchor: ScrollAnchor,
+    thumb_width: Pixels,
+    visible: bool,
+) -> Option<(Geometry, StabilizedScroll)> {
+    if viewport_height <= Pixels::ZERO || max_offset <= px(0.5) || track.size.height <= Pixels::ZERO
+    {
+        return None;
+    }
+    let offset = raw_offset.clamp(Pixels::ZERO, max_offset);
+    let r_curr = (max_offset - offset).max(Pixels::ZERO);
+    let content_height = viewport_height + max_offset;
+    let track_height = track.size.height;
+    let raw_thumb_height = (track_height * (viewport_height / content_height))
         .max(px(THUMB_MIN_HEIGHT))
         .min(track_height);
-    let travel = (track_height - thumb_height).max(Pixels::ZERO);
-    let progress = (offset / max_offset).clamp(0.0, 1.0);
-    Some(Geometry {
-        thumb: Bounds::new(
-            point(
-                track.right() - thumb_width - px(TRACK_INSET),
-                track.top() + travel * progress,
-            ),
-            size(thumb_width, thumb_height),
-        ),
-        travel,
-        max_offset,
-    })
+    let raw_progress = (offset / max_offset).clamp(0.0, 1.0);
+
+    let (thumb_height, progress, post_drag) = match prev {
+        Some(prev)
+            if visible
+                && prev.item_count == anchor.item_count
+                && (prev.track_height - track_height).abs() <= px(0.5)
+                && (prev.viewport_height - viewport_height).abs() <= px(0.5) =>
+        {
+            let r_prev = (prev.last_max_offset - prev.last_offset).max(Pixels::ZERO);
+            if r_prev <= px(0.5) && r_curr <= px(0.5) {
+                (raw_thumb_height, 1.0, false)
+            } else {
+                match compare_scroll_anchor(anchor, prev.anchor_item_ix, prev.anchor_offset_in_item)
+                {
+                    Ordering::Less => {
+                        let progress = if offset <= px(0.5) {
+                            0.0
+                        } else {
+                            let step_r = r_curr - r_prev;
+                            let step = if step_r > Pixels::ZERO {
+                                step_r
+                            } else {
+                                (prev.last_offset - offset).max(Pixels::ZERO)
+                            };
+                            if step > Pixels::ZERO {
+                                prev.progress
+                                    * (f32::from(offset) / (f32::from(offset) + f32::from(step)))
+                            } else {
+                                prev.progress.min(raw_progress)
+                            }
+                        };
+                        (prev.thumb_height, progress, false)
+                    }
+                    Ordering::Greater => {
+                        let progress = if r_curr <= px(0.5) {
+                            1.0
+                        } else {
+                            let step_y = offset - prev.last_offset;
+                            let step = if step_y > Pixels::ZERO {
+                                step_y
+                            } else {
+                                (r_prev - r_curr).max(Pixels::ZERO)
+                            };
+                            if step > Pixels::ZERO {
+                                1.0 - (1.0 - prev.progress)
+                                    * (f32::from(r_curr) / (f32::from(r_curr) + f32::from(step)))
+                            } else {
+                                prev.progress.max(raw_progress)
+                            }
+                        };
+                        (prev.thumb_height, progress, false)
+                    }
+                    Ordering::Equal => {
+                        if prev.post_drag {
+                            (prev.thumb_height, prev.progress, false)
+                        } else if (max_offset - prev.last_max_offset).abs() > px(0.5) {
+                            (raw_thumb_height, raw_progress, false)
+                        } else {
+                            (prev.thumb_height, prev.progress, false)
+                        }
+                    }
+                }
+            }
+        }
+        _ => (raw_thumb_height, raw_progress, false),
+    };
+
+    let progress = progress.clamp(0.0, 1.0);
+    let geometry = build_geometry(track, thumb_width, thumb_height, progress, max_offset);
+    let next = StabilizedScroll {
+        track_height,
+        viewport_height,
+        item_count: anchor.item_count,
+        anchor_item_ix: anchor.item_ix,
+        anchor_offset_in_item: anchor.offset_in_item,
+        last_offset: offset,
+        last_max_offset: max_offset,
+        thumb_height: geometry.thumb.size.height,
+        progress,
+        post_drag,
+    };
+    Some((geometry, next))
 }
 
 /// How far down the content a thumb top of `thumb_top` corresponds to.
@@ -147,6 +358,28 @@ fn offset_for_thumb_top(track_top: Pixels, thumb_top: Pixels, geometry: &Geometr
     }
     let progress = ((thumb_top - track_top) / geometry.travel).clamp(0.0, 1.0);
     geometry.max_offset * progress
+}
+
+/// Piecewise-linear thumb-to-scroll mapping anchored at the grab point so
+/// dragging a stabilized thumb begins with zero jump and reaches exact ends.
+fn drag_offset_for_thumb_top(thumb_top_offset: Pixels, travel: Pixels, drag: &DragState) -> Pixels {
+    let clamped_top = thumb_top_offset.clamp(Pixels::ZERO, travel.max(Pixels::ZERO));
+    if clamped_top <= drag.anchor_thumb_top {
+        if drag.anchor_thumb_top <= Pixels::ZERO {
+            Pixels::ZERO
+        } else {
+            let ratio = (clamped_top / drag.anchor_thumb_top).clamp(0.0, 1.0);
+            drag.anchor_scroll_offset * ratio
+        }
+    } else {
+        let lower_travel = travel - drag.anchor_thumb_top;
+        if lower_travel <= Pixels::ZERO {
+            drag.drag_max_offset
+        } else {
+            let ratio = ((clamped_top - drag.anchor_thumb_top) / lower_travel).clamp(0.0, 1.0);
+            drag.anchor_scroll_offset + (drag.drag_max_offset - drag.anchor_scroll_offset) * ratio
+        }
+    }
 }
 
 /// The two things a scrollable surface has to expose. GPUI stores both kinds of
@@ -160,6 +393,11 @@ pub trait Scrollable {
     /// How far the content is currently scrolled down.
     fn scrolled(&self) -> Pixels;
     fn scroll_to(&self, offset: Pixels);
+    fn drag_started(&self) {}
+    fn drag_ended(&self) {}
+    fn scroll_anchor(&self) -> Option<ScrollAnchor> {
+        None
+    }
 }
 
 impl Scrollable for ListState {
@@ -177,6 +415,23 @@ impl Scrollable for ListState {
 
     fn scroll_to(&self, offset: Pixels) {
         self.set_offset_from_scrollbar(point(Pixels::ZERO, -offset));
+    }
+
+    fn drag_started(&self) {
+        self.scrollbar_drag_started();
+    }
+
+    fn drag_ended(&self) {
+        self.scrollbar_drag_ended();
+    }
+
+    fn scroll_anchor(&self) -> Option<ScrollAnchor> {
+        let top = self.logical_scroll_top();
+        Some(ScrollAnchor {
+            item_ix: top.item_ix,
+            offset_in_item: top.offset_in_item,
+            item_count: self.item_count(),
+        })
     }
 }
 
@@ -290,9 +545,24 @@ where
             let theme = Theme::current(cx);
             let viewport_height = list.viewport_height();
             let max_offset = Scrollable::max_offset(&list);
-            let offset = list.scrolled();
+            if viewport_height <= Pixels::ZERO
+                || max_offset <= px(0.5)
+                || track.size.height <= Pixels::ZERO
+            {
+                // Not scrollable: release any active drag so GPUI never retains a
+                // stale drag height, and paint nothing.
+                if state.drag.take().is_some() {
+                    list.drag_ended();
+                }
+                state.stabilized.set(None);
+                state.hovered.set(false);
+                return;
+            }
+
+            let offset = list.scrolled().clamp(Pixels::ZERO, max_offset);
+            let anchor = list.scroll_anchor();
             let now = Instant::now();
-            state.observe(offset, now);
+            state.observe(offset, anchor, now);
 
             let hovered = state.hovered.get();
             let grabbed = state.is_grabbed();
@@ -303,20 +573,55 @@ where
                 THUMB_WIDTH
             });
 
-            let Some(geometry) = geometry(track, viewport_height, max_offset, offset, thumb_width)
-            else {
-                // Not scrollable: drop any stale drag so a later resize cannot
-                // resume one, and paint nothing.
-                state.grab_offset.set(None);
-                state.hovered.set(false);
-                return;
-            };
-
             let since_scroll = state
                 .last_scroll
                 .get()
                 .map(|last| now.saturating_duration_since(last));
             let opacity = opacity(since_scroll, hovered, grabbed);
+
+            let resolved = if let Some(drag) = state.drag.get() {
+                let thumb_height = drag.thumb_height.min(track.size.height);
+                let travel = (track.size.height - thumb_height).max(Pixels::ZERO);
+                let progress = if travel > Pixels::ZERO {
+                    (drag.thumb_top_offset / travel).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Some(build_geometry(
+                    track,
+                    thumb_width,
+                    thumb_height,
+                    progress,
+                    drag.drag_max_offset,
+                ))
+            } else if let Some(anchor) = anchor {
+                stabilize_list_geometry(
+                    state.stabilized.get(),
+                    track,
+                    viewport_height,
+                    max_offset,
+                    offset,
+                    anchor,
+                    thumb_width,
+                    opacity > 0.0,
+                )
+                .map(|(geometry, next)| {
+                    state.stabilized.set(Some(next));
+                    geometry
+                })
+            } else {
+                geometry(track, viewport_height, max_offset, offset, thumb_width)
+            };
+
+            let Some(geometry) = resolved else {
+                if state.drag.take().is_some() {
+                    list.drag_ended();
+                }
+                state.stabilized.set(None);
+                state.hovered.set(false);
+                return;
+            };
+
             if opacity > 0.0 {
                 window.paint_quad(quad(
                     geometry.thumb,
@@ -375,20 +680,37 @@ where
                     {
                         return;
                     }
+                    list.drag_started();
                     if geometry.thumb.contains(&event.position) {
-                        state
-                            .grab_offset
-                            .set(Some(f32::from(event.position.y - geometry.thumb.top())));
+                        let thumb_top_offset = geometry.thumb.top() - track.top();
+                        state.drag.set(Some(DragState {
+                            grab_offset: f32::from(event.position.y - geometry.thumb.top()),
+                            thumb_height: geometry.thumb.size.height,
+                            thumb_top_offset,
+                            anchor_thumb_top: thumb_top_offset,
+                            anchor_scroll_offset: offset,
+                            drag_max_offset: max_offset,
+                        }));
                     } else {
                         // A click on bare track centres the thumb there and
                         // begins dragging from its middle.
                         let half = geometry.thumb.size.height / 2.0;
-                        state.grab_offset.set(Some(f32::from(half)));
-                        scroll_to(
-                            &list,
-                            offset_for_thumb_top(track.top(), event.position.y - half, &geometry),
-                            geometry.max_offset,
+                        let target_thumb_top = (event.position.y - half - track.top())
+                            .clamp(Pixels::ZERO, geometry.travel);
+                        let target_offset = offset_for_thumb_top(
+                            track.top(),
+                            track.top() + target_thumb_top,
+                            &geometry,
                         );
+                        scroll_to(&list, target_offset, max_offset);
+                        state.drag.set(Some(DragState {
+                            grab_offset: f32::from(half),
+                            thumb_height: geometry.thumb.size.height,
+                            thumb_top_offset: target_thumb_top,
+                            anchor_thumb_top: target_thumb_top,
+                            anchor_scroll_offset: target_offset,
+                            drag_max_offset: max_offset,
+                        }));
                     }
                     window.refresh();
                 }
@@ -401,25 +723,56 @@ where
                     if phase != gpui::DispatchPhase::Bubble {
                         return;
                     }
-                    let Some(grab) = state.grab_offset.get() else {
+                    let Some(mut drag) = state.drag.get() else {
                         return;
                     };
-                    scroll_to(
-                        &list,
-                        offset_for_thumb_top(track.top(), event.position.y - px(grab), &geometry),
-                        geometry.max_offset,
-                    );
+                    let thumb_height = drag.thumb_height.min(track.size.height);
+                    let travel = (track.size.height - thumb_height).max(Pixels::ZERO);
+                    let next_thumb_top = (event.position.y - px(drag.grab_offset) - track.top())
+                        .clamp(Pixels::ZERO, travel);
+                    let target_offset = drag_offset_for_thumb_top(next_thumb_top, travel, &drag);
+                    drag.thumb_top_offset = next_thumb_top;
+                    state.drag.set(Some(drag));
+                    scroll_to(&list, target_offset, drag.drag_max_offset);
                     window.refresh();
                 }
             });
 
             window.on_mouse_event({
+                let list = list.clone();
                 let state = state.clone();
                 move |_: &MouseUpEvent, phase, window, _| {
-                    if phase != gpui::DispatchPhase::Bubble || state.grab_offset.get().is_none() {
+                    if phase != gpui::DispatchPhase::Bubble {
                         return;
                     }
-                    state.grab_offset.set(None);
+                    let Some(drag) = state.drag.take() else {
+                        return;
+                    };
+                    list.drag_ended();
+                    state.last_scroll.set(Some(Instant::now()));
+                    if let Some(post_anchor) = list.scroll_anchor() {
+                        let post_max = Scrollable::max_offset(&list);
+                        let post_offset = list.scrolled().clamp(Pixels::ZERO, post_max);
+                        let thumb_height = drag.thumb_height.min(track.size.height);
+                        let travel = (track.size.height - thumb_height).max(Pixels::ZERO);
+                        let progress = if travel > Pixels::ZERO {
+                            (drag.thumb_top_offset / travel).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        state.stabilized.set(Some(StabilizedScroll {
+                            track_height: track.size.height,
+                            viewport_height,
+                            item_count: post_anchor.item_count,
+                            anchor_item_ix: post_anchor.item_ix,
+                            anchor_offset_in_item: post_anchor.offset_in_item,
+                            last_offset: post_offset,
+                            last_max_offset: post_max,
+                            thumb_height,
+                            progress,
+                            post_drag: true,
+                        }));
+                    }
                     window.refresh();
                 }
             });
@@ -478,16 +831,16 @@ mod tests {
         let start = Instant::now();
 
         // Opening a transcript already scrolled to its tail must not flash.
-        state.observe(px(4_000.0), start);
+        state.observe(px(4_000.0), None, start);
         assert_eq!(state.last_scroll.get(), None);
 
         // A real movement starts the timer.
-        state.observe(px(3_900.0), start);
+        state.observe(px(3_900.0), None, start);
         assert!(state.last_scroll.get().is_some());
 
         // Sub-pixel jitter from remeasurement does not count as movement.
         state.last_scroll.set(None);
-        state.observe(px(3_900.2), start);
+        state.observe(px(3_900.2), None, start);
         assert_eq!(state.last_scroll.get(), None);
     }
 
@@ -550,5 +903,596 @@ mod tests {
         // A momentum overscroll can report more than max for a frame.
         let geometry = geometry(track, px(400.0), px(1200.0), px(5000.0), px(5.0)).unwrap();
         assert!(geometry.thumb.bottom() <= track.bottom() + px(0.001));
+    }
+
+    #[test]
+    fn upward_scroll_stays_consistent_and_monotonic_as_above_rows_expand() {
+        let track = track();
+        let viewport = px(400.0);
+        let thumb_width = px(5.0);
+        let mut max_offset = px(1000.0);
+        let mut offset = max_offset;
+        let mut anchor = ScrollAnchor {
+            item_ix: 50,
+            offset_in_item: Pixels::ZERO,
+            item_count: 50,
+        };
+
+        let (initial_geo, mut state) = stabilize_list_geometry(
+            None,
+            track,
+            viewport,
+            max_offset,
+            offset,
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        let initial_height = initial_geo.thumb.size.height;
+        let mut prev_top = initial_geo.thumb.top();
+
+        // Scroll up while newly measured rows above expand by more than the scroll delta.
+        for _ in 0..5 {
+            let delta = px(120.0);
+            let above_growth = px(300.0);
+            max_offset += above_growth;
+            offset = offset - delta + above_growth;
+            anchor.item_ix -= 3;
+
+            let (geo, next) = stabilize_list_geometry(
+                Some(state),
+                track,
+                viewport,
+                max_offset,
+                offset,
+                anchor,
+                thumb_width,
+                true,
+            )
+            .unwrap();
+            assert_eq!(geo.thumb.size.height, initial_height);
+            assert!(
+                geo.thumb.top() < prev_top,
+                "expected upward thumb movement: {} < {}",
+                f32::from(geo.thumb.top()),
+                f32::from(prev_top)
+            );
+            prev_top = geo.thumb.top();
+            state = next;
+        }
+
+        // Reaching offset zero lands cleanly at the top of the track.
+        anchor.item_ix = 0;
+        let (top_geo, _) = stabilize_list_geometry(
+            Some(state),
+            track,
+            viewport,
+            max_offset,
+            Pixels::ZERO,
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(top_geo.thumb.size.height, initial_height);
+        assert_eq!(top_geo.thumb.top(), track.top());
+    }
+
+    #[test]
+    fn upward_scroll_smooths_overestimated_rows_that_shrink() {
+        let track = track();
+        let viewport = px(400.0);
+        let thumb_width = px(5.0);
+        let mut max_offset = px(4000.0);
+        let mut offset = max_offset;
+        let mut anchor = ScrollAnchor {
+            item_ix: 50,
+            offset_in_item: Pixels::ZERO,
+            item_count: 50,
+        };
+
+        let (initial_geo, mut state) = stabilize_list_geometry(
+            None,
+            track,
+            viewport,
+            max_offset,
+            offset,
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        let initial_height = initial_geo.thumb.size.height;
+        let mut prev_top = initial_geo.thumb.top();
+
+        for _ in 0..5 {
+            let delta = px(100.0);
+            let shrink = px(250.0);
+            max_offset -= shrink;
+            offset = (offset - delta - shrink).max(Pixels::ZERO);
+            anchor.item_ix -= 4;
+
+            let (geo, next) = stabilize_list_geometry(
+                Some(state),
+                track,
+                viewport,
+                max_offset,
+                offset,
+                anchor,
+                thumb_width,
+                true,
+            )
+            .unwrap();
+            assert_eq!(geo.thumb.size.height, initial_height);
+            assert!(geo.thumb.top() < prev_top);
+            prev_top = geo.thumb.top();
+            state = next;
+        }
+
+        anchor.item_ix = 0;
+        let (top_geo, _) = stabilize_list_geometry(
+            Some(state),
+            track,
+            viewport,
+            max_offset,
+            Pixels::ZERO,
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(top_geo.thumb.size.height, initial_height);
+        assert_eq!(top_geo.thumb.top(), track.top());
+    }
+
+    #[test]
+    fn downward_scroll_stays_consistent_and_lands_at_bottom() {
+        let track = track();
+        let viewport = px(400.0);
+        let thumb_width = px(5.0);
+        let mut max_offset = px(1000.0);
+        let mut offset = Pixels::ZERO;
+        let mut anchor = ScrollAnchor {
+            item_ix: 0,
+            offset_in_item: Pixels::ZERO,
+            item_count: 50,
+        };
+
+        let (initial_geo, mut state) = stabilize_list_geometry(
+            None,
+            track,
+            viewport,
+            max_offset,
+            offset,
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        let initial_height = initial_geo.thumb.size.height;
+        let mut prev_top = initial_geo.thumb.top();
+
+        for _ in 0..5 {
+            let delta = px(150.0);
+            let below_growth = px(400.0);
+            max_offset += below_growth;
+            offset += delta;
+            anchor.item_ix += 3;
+
+            let (geo, next) = stabilize_list_geometry(
+                Some(state),
+                track,
+                viewport,
+                max_offset,
+                offset,
+                anchor,
+                thumb_width,
+                true,
+            )
+            .unwrap();
+            assert_eq!(geo.thumb.size.height, initial_height);
+            assert!(geo.thumb.top() > prev_top);
+            prev_top = geo.thumb.top();
+            state = next;
+        }
+
+        anchor.item_ix = 50;
+        let (bottom_geo, _) = stabilize_list_geometry(
+            Some(state),
+            track,
+            viewport,
+            max_offset,
+            max_offset,
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(bottom_geo.thumb.size.height, initial_height);
+        assert!((bottom_geo.thumb.bottom() - track.bottom()).abs() <= px(0.001));
+    }
+
+    #[test]
+    fn reversing_scroll_direction_has_no_jump_and_hits_both_ends() {
+        let track = track();
+        let viewport = px(400.0);
+        let thumb_width = px(5.0);
+        let mut max_offset = px(2000.0);
+        let mut offset = max_offset;
+        let mut anchor = ScrollAnchor {
+            item_ix: 40,
+            offset_in_item: Pixels::ZERO,
+            item_count: 40,
+        };
+
+        let (initial_geo, mut state) = stabilize_list_geometry(
+            None,
+            track,
+            viewport,
+            max_offset,
+            offset,
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        let initial_height = initial_geo.thumb.size.height;
+        let mut prev_top = initial_geo.thumb.top();
+
+        // Scroll up 3 steps with expansion above.
+        for _ in 0..3 {
+            let delta = px(200.0);
+            let growth = px(350.0);
+            max_offset += growth;
+            offset = offset - delta + growth;
+            anchor.item_ix -= 4;
+
+            let (geo, next) = stabilize_list_geometry(
+                Some(state),
+                track,
+                viewport,
+                max_offset,
+                offset,
+                anchor,
+                thumb_width,
+                true,
+            )
+            .unwrap();
+            assert_eq!(geo.thumb.size.height, initial_height);
+            assert!(geo.thumb.top() < prev_top);
+            prev_top = geo.thumb.top();
+            state = next;
+        }
+
+        // Reverse direction: scroll back down to the bottom.
+        for _ in 0..2 {
+            let delta = px(200.0);
+            offset += delta;
+            anchor.item_ix += 4;
+
+            let (geo, next) = stabilize_list_geometry(
+                Some(state),
+                track,
+                viewport,
+                max_offset,
+                offset,
+                anchor,
+                thumb_width,
+                true,
+            )
+            .unwrap();
+            assert_eq!(geo.thumb.size.height, initial_height);
+            assert!(geo.thumb.top() > prev_top);
+            prev_top = geo.thumb.top();
+            state = next;
+        }
+
+        anchor.item_ix = 40;
+        let (bottom_geo, next) = stabilize_list_geometry(
+            Some(state),
+            track,
+            viewport,
+            max_offset,
+            max_offset,
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(bottom_geo.thumb.size.height, initial_height);
+        assert!((bottom_geo.thumb.bottom() - track.bottom()).abs() <= px(0.001));
+        state = next;
+
+        // Now scroll all the way back to the top.
+        anchor.item_ix = 20;
+        let (mid_geo, next) = stabilize_list_geometry(
+            Some(state),
+            track,
+            viewport,
+            max_offset,
+            max_offset * 0.5,
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(mid_geo.thumb.size.height, initial_height);
+        assert!(mid_geo.thumb.top() < bottom_geo.thumb.top());
+
+        anchor.item_ix = 0;
+        let (top_geo, _) = stabilize_list_geometry(
+            Some(next),
+            track,
+            viewport,
+            max_offset,
+            Pixels::ZERO,
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(top_geo.thumb.size.height, initial_height);
+        assert_eq!(top_geo.thumb.top(), track.top());
+    }
+
+    #[test]
+    fn stabilizer_resyncs_when_hidden_resized_spliced_or_streaming_at_tail() {
+        let track = track();
+        let viewport = px(400.0);
+        let thumb_width = px(5.0);
+        let anchor = ScrollAnchor {
+            item_ix: 20,
+            offset_in_item: Pixels::ZERO,
+            item_count: 40,
+        };
+
+        let (initial_geo, state) = stabilize_list_geometry(
+            None,
+            track,
+            viewport,
+            px(1200.0),
+            px(600.0),
+            anchor,
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(initial_geo.thumb.size.height, px(100.0));
+
+        // Scroll up while visible holds initial thumb height.
+        let (up_geo, state) = stabilize_list_geometry(
+            Some(state),
+            track,
+            viewport,
+            px(3600.0),
+            px(2800.0),
+            ScrollAnchor {
+                item_ix: 15,
+                ..anchor
+            },
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(up_geo.thumb.size.height, px(100.0));
+
+        // Fading out (visible = false) resyncs to fresh geometry.
+        let (hidden_geo, _) = stabilize_list_geometry(
+            Some(state),
+            track,
+            viewport,
+            px(3600.0),
+            px(2800.0),
+            ScrollAnchor {
+                item_ix: 15,
+                ..anchor
+            },
+            thumb_width,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hidden_geo.thumb.size.height, px(40.0));
+
+        // Item count splice resyncs even while visible.
+        let (spliced_geo, _) = stabilize_list_geometry(
+            Some(state),
+            track,
+            viewport,
+            px(3600.0),
+            px(2800.0),
+            ScrollAnchor {
+                item_ix: 15,
+                item_count: 42,
+                ..anchor
+            },
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(spliced_geo.thumb.size.height, px(40.0));
+
+        // Viewport / track resize resyncs even while visible.
+        let resized_track = Bounds::new(point(px(500.0), px(100.0)), size(px(11.0), px(300.0)));
+        let (resized_geo, _) = stabilize_list_geometry(
+            Some(state),
+            resized_track,
+            px(300.0),
+            px(2700.0),
+            px(2000.0),
+            ScrollAnchor {
+                item_ix: 15,
+                ..anchor
+            },
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(resized_geo.thumb.size.height, px(30.0));
+
+        // Pinned at tail while streaming grows max_offset resyncs thumb height and keeps progress = 1.0.
+        let (_, tail_state) = stabilize_list_geometry(
+            None,
+            track,
+            viewport,
+            px(1200.0),
+            px(1200.0),
+            ScrollAnchor {
+                item_ix: 40,
+                offset_in_item: Pixels::ZERO,
+                item_count: 40,
+            },
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        let (stream_geo, _) = stabilize_list_geometry(
+            Some(tail_state),
+            track,
+            viewport,
+            px(3600.0),
+            px(3600.0),
+            ScrollAnchor {
+                item_ix: 40,
+                offset_in_item: Pixels::ZERO,
+                item_count: 40,
+            },
+            thumb_width,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stream_geo.thumb.size.height, px(40.0));
+        assert!((stream_geo.thumb.bottom() - track.bottom()).abs() <= px(0.001));
+    }
+
+    #[test]
+    fn drag_mapping_is_continuous_at_anchor_and_exact_at_ends() {
+        let drag = DragState {
+            grab_offset: 20.0,
+            thumb_height: px(100.0),
+            thumb_top_offset: px(180.0),
+            anchor_thumb_top: px(180.0),
+            anchor_scroll_offset: px(2400.0),
+            drag_max_offset: px(3000.0),
+        };
+        let travel = px(300.0);
+
+        assert_eq!(
+            drag_offset_for_thumb_top(px(180.0), travel, &drag),
+            px(2400.0)
+        );
+        assert_eq!(
+            drag_offset_for_thumb_top(Pixels::ZERO, travel, &drag),
+            Pixels::ZERO
+        );
+        assert_eq!(
+            drag_offset_for_thumb_top(travel, travel, &drag),
+            px(3000.0)
+        );
+        assert_eq!(
+            drag_offset_for_thumb_top(px(90.0), travel, &drag),
+            px(1200.0)
+        );
+        assert_eq!(
+            drag_offset_for_thumb_top(px(240.0), travel, &drag),
+            px(2700.0)
+        );
+
+        // Post-drag settling absorbs one frame of un-frozen max_offset change without jumping.
+        let track = track();
+        let anchor = ScrollAnchor {
+            item_ix: 25,
+            offset_in_item: px(12.0),
+            item_count: 40,
+        };
+        let post_drag_state = StabilizedScroll {
+            track_height: track.size.height,
+            viewport_height: px(400.0),
+            item_count: 40,
+            anchor_item_ix: 25,
+            anchor_offset_in_item: px(12.0),
+            last_offset: px(2400.0),
+            last_max_offset: px(3000.0),
+            thumb_height: px(100.0),
+            progress: 0.6,
+            post_drag: true,
+        };
+        let (settled_geo, next) = stabilize_list_geometry(
+            Some(post_drag_state),
+            track,
+            px(400.0),
+            px(3600.0),
+            px(2800.0),
+            anchor,
+            px(5.0),
+            true,
+        )
+        .unwrap();
+        assert_eq!(settled_geo.thumb.size.height, px(100.0));
+        assert_eq!(settled_geo.thumb.top(), track.top() + px(300.0 * 0.6));
+        assert!(!next.post_drag);
+    }
+
+    #[test]
+    fn reset_clears_baseline_so_surface_replacement_does_not_flash() {
+        let state = ScrollbarState::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t1 + Duration::from_secs(1);
+
+        state.hovered.set(true);
+        state.fade_wake_armed.set(true);
+
+        state.observe(
+            px(4_000.0),
+            Some(ScrollAnchor {
+                item_ix: 40,
+                offset_in_item: Pixels::ZERO,
+                item_count: 40,
+            }),
+            t0,
+        );
+        state.observe(
+            px(3_900.0),
+            Some(ScrollAnchor {
+                item_ix: 38,
+                offset_in_item: Pixels::ZERO,
+                item_count: 40,
+            }),
+            t0,
+        );
+        assert!(state.last_scroll.get().is_some());
+
+        state.reset();
+        assert_eq!(state.last_scroll.get(), None);
+        assert_eq!(state.last_offset.get(), None);
+        assert_eq!(state.last_anchor.get(), None);
+        assert!(state.stabilized.get().is_none());
+        assert!(state.hovered.get());
+        assert!(state.fade_wake_armed.get());
+
+        // First observation on the replacement surface seeds without flashing.
+        state.observe(
+            px(1_200.0),
+            Some(ScrollAnchor {
+                item_ix: 10,
+                offset_in_item: Pixels::ZERO,
+                item_count: 20,
+            }),
+            t1,
+        );
+        assert_eq!(state.last_scroll.get(), None);
+
+        // Anchor movement reveals the bar even when above-viewport expansion keeps pixel offset equal.
+        state.observe(
+            px(1_200.0),
+            Some(ScrollAnchor {
+                item_ix: 8,
+                offset_in_item: px(5.0),
+                item_count: 20,
+            }),
+            t2,
+        );
+        assert_eq!(state.last_scroll.get(), Some(t2));
     }
 }

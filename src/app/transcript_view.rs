@@ -2,11 +2,11 @@ use super::group_chat::MemberRoundStatus;
 use super::right_panel::{DiffRowStyle, render_diff_code_row};
 use super::*;
 
-const CHANGED_FILES_PREVIEW_LIMIT: usize = 3;
+pub(super) const CHANGED_FILES_PREVIEW_LIMIT: usize = 3;
 /// Keep one virtualized transcript row bounded even when a generator touches
 /// hundreds of files. The full immutable list remains one click away in the
 /// right panel.
-const CHANGED_FILES_EXPANDED_LIMIT: usize = 12;
+pub(super) const CHANGED_FILES_EXPANDED_LIMIT: usize = 12;
 /// An expanded edit stays one transcript row tall; past this the diff scrolls
 /// in place, the same as long command output.
 const ACTIVITY_DIFF_MAX_HEIGHT: f32 = 400.0;

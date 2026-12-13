@@ -137,7 +137,7 @@ fn parse_body(body: &str) -> Option<FollowUp> {
 impl Raku {
     /// The decision a session's latest reply left open, when `message_index`
     /// is that reply, nothing else is underway, and it was not dismissed.
-    fn pending_follow_up(&self, message_index: usize) -> Option<(Uuid, FollowUp)> {
+    pub(super) fn pending_follow_up(&self, message_index: usize) -> Option<(Uuid, FollowUp)> {
         let session = self.selected_session()?;
         if message_index + 1 != session.messages.len()
             || session.is_busy()

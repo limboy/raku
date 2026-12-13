@@ -996,9 +996,83 @@ impl Raku {
         (rows, tail_len)
     }
 
+    fn estimate_side_chat_row_height(
+        &self,
+        session: Option<&AgentSession>,
+        rows: &[SideChatRow],
+        index: usize,
+        content_width: f32,
+    ) -> Pixels {
+        let Some(&row) = rows.get(index) else {
+            return px(32.0);
+        };
+        let compact = matches!(row, SideChatRow::Activity(..));
+        let pt = if index == 0 {
+            12.0
+        } else if compact {
+            2.0
+        } else {
+            6.0
+        };
+        let pb = if compact { 2.0 } else { 6.0 };
+        let inner = match row {
+            SideChatRow::Activity(..) => 18.0,
+            SideChatRow::Working => 20.0,
+            SideChatRow::Message(message_index) => {
+                let Some(message) = session.and_then(|s| s.messages.get(message_index)) else {
+                    return px(pt + pb + 24.0);
+                };
+                match message.role {
+                    MessageRole::User => {
+                        let bubble_width = (content_width * 0.88 - 24.0).max(80.0);
+                        let metrics = self.transcript_markdown_metrics(MarkdownMetrics::USER_MESSAGE);
+                        let body =
+                            estimate_markdown_height(message.visible_content(), bubble_width, metrics)
+                                + 16.0;
+                        let has_quote = session.is_some_and(|session| {
+                            let first_user = session
+                                .messages
+                                .iter()
+                                .position(|candidate| candidate.role == MessageRole::User);
+                            session
+                                .side_chat
+                                .as_ref()
+                                .and_then(|origin| origin.anchor.as_ref())
+                                .is_some()
+                                && first_user == Some(message_index)
+                        });
+                        body + if has_quote { 34.0 } else { 0.0 }
+                    }
+                    MessageRole::Assistant => {
+                        let metrics = self.transcript_markdown_metrics(MarkdownMetrics::BODY);
+                        let body =
+                            estimate_markdown_height(message.visible_content(), content_width, metrics);
+                        let has_footer = session.is_some_and(|session| {
+                            let ends_turn = session
+                                .messages
+                                .get(message_index + 1)
+                                .is_none_or(|next| next.role == MessageRole::User);
+                            let settled = !message.streaming
+                                && !(session.is_busy()
+                                    && message_index + 1 == session.messages.len());
+                            ends_turn && settled
+                        });
+                        body + if has_footer { 30.0 } else { 0.0 }
+                    }
+                    MessageRole::System => {
+                        let metrics = self.transcript_markdown_metrics(MarkdownMetrics::COMPACT);
+                        estimate_markdown_height(message.visible_content(), content_width, metrics)
+                    }
+                }
+            }
+        };
+        px(pt + inner + pb)
+    }
+
     /// Bring a side chat's list state in line with its rows. Rows only ever
     /// append or change at the tail, so the splice touches the tail alone.
     fn sync_side_chat_list(&self, id: Uuid, rows: Vec<SideChatRow>, tail_len: usize) -> ListState {
+        let session = self.side_chat_session(id);
         let mut lists = self.side_chat.lists.borrow_mut();
         let list = lists.entry(id).or_insert_with(|| {
             let state = ListState::new(0, ListAlignment::Top, px(400.0));
@@ -1021,6 +1095,20 @@ impl Raku {
                 // becoming a reply), so it is always re-laid out.
                 .min(old.saturating_sub(1));
             list.state.splice(prefix..old, rows.len() - prefix);
+            let viewport_width = f32::from(list.state.viewport_bounds().size.width);
+            let content_width = (if viewport_width > 0.0 {
+                viewport_width
+            } else {
+                360.0
+            } - 28.0)
+                .max(120.0);
+            let new_count = rows.len();
+            list.state.set_size_hints(
+                prefix..new_count,
+                (prefix..new_count).map(|index| {
+                    Some(self.estimate_side_chat_row_height(session, &rows, index, content_width))
+                }),
+            );
             list.rows = Rc::from(rows);
         } else if list.tail_len != tail_len && !list.rows.is_empty() {
             let last = list.rows.len() - 1;
