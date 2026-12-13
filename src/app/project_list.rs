@@ -34,7 +34,7 @@ pub(super) struct Navigation {
     focus: FocusHandle,
     projects_group: FocusHandle,
     pub(super) projects_toggle: FocusHandle,
-    cursor: Cell<Option<Filter>>,
+    pub(super) cursor: Cell<Option<Filter>>,
     last_selection: Cell<Option<Filter>>,
 }
 
@@ -51,6 +51,7 @@ impl ProjectRow {
         index: usize,
         selected: Filter,
         cursor: Option<Filter>,
+        menu_open: bool,
         theme: Theme,
     ) -> Stateful<Div> {
         let filter = self.filter;
@@ -77,7 +78,10 @@ impl ProjectRow {
                 el.bg(theme.sidebar_item_background)
                     .font_weight(FontWeight::SEMIBOLD)
             })
-            .when(selected != filter, |el| {
+            .when(selected != filter && menu_open, |el| {
+                el.bg(theme.sidebar_item_background)
+            })
+            .when(selected != filter && !menu_open, |el| {
                 el.hover(|style| style.bg(theme.sidebar_item_hover))
                     .when(cursor == Some(filter), |el| el.bg(theme.sidebar_item_hover))
             })
@@ -91,45 +95,68 @@ impl ProjectRow {
                 },
             ))
             .child(div().min_w_0().flex_1().truncate().child(self.name.clone()));
-        for (count, symbol, label) in [
-            (
-                self.activity.waiting,
-                "icons/alert-bold.svg",
-                "sidebar.needs_input",
-            ),
-            (
-                self.activity.running,
-                "icons/play-bold.svg",
-                "sidebar.running",
-            ),
-        ] {
-            if count == 0 {
-                continue;
+        let smart = matches!(filter, Filter::Running | Filter::NeedsInput);
+        if smart {
+            for (count, label) in [
+                (self.activity.waiting, "sidebar.needs_input"),
+                (self.activity.running, "sidebar.running"),
+            ] {
+                if count == 0 {
+                    continue;
+                }
+                item = item.child(
+                    div()
+                        .id((label, index))
+                        .flex()
+                        .items_center()
+                        .flex_none()
+                        .text_size(sp(12.))
+                        .text_color(theme.text_secondary)
+                        .tooltip(Tooltip::text(tr!(label)))
+                        .child(count.to_string()),
+                );
             }
-            let smart = matches!(filter, Filter::Running | Filter::NeedsInput);
-            item = item.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .flex_none()
-                    .text_size(sp(12.))
-                    .text_color(theme.text_secondary)
-                    .when(!smart, |el| {
-                        el.child(icon(symbol, 11., theme.text_secondary))
-                    })
-                    .child(count.to_string())
-                    .id((label, index))
-                    .tooltip(Tooltip::text(tr!(label))),
-            );
+        } else {
+            if self.activity.waiting > 0 {
+                item = item.child(
+                    div()
+                        .id(("sidebar.needs_input", index))
+                        .flex()
+                        .items_center()
+                        .flex_none()
+                        .tooltip(Tooltip::text(tr!("sidebar.needs_input")))
+                        .child(icon(
+                            "icons/alert-bold.svg",
+                            12.0,
+                            status_color(&theme, SessionStatus::Waiting),
+                        )),
+                );
+            }
+            if self.activity.running > 0 {
+                item = item.child(
+                    div()
+                        .id(("sidebar.running", index))
+                        .flex()
+                        .items_center()
+                        .flex_none()
+                        .tooltip(Tooltip::text(tr!("sidebar.running")))
+                        .child(motion::spin_slow(icon(
+                            "icons/loader-circle-bold.svg",
+                            12.0,
+                            status_color(&theme, SessionStatus::Working),
+                        ))),
+                );
+            }
         }
         if self.activity.unread > 0 {
             item = item.child(
                 div()
+                    .size(px(12.0))
                     .flex_none()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(theme.accent),
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(6.)).rounded_full().bg(theme.accent)),
             );
         }
         item
@@ -363,6 +390,15 @@ fn project_target(
         .or_else(|| latest.map(|(_, id)| id))
 }
 
+fn project_context_menu_items(project_id: Uuid, raku: WeakEntity<Raku>) -> Vec<MenuItem> {
+    vec![
+        MenuItem::new(tr!("common.remove"), move |_, cx| {
+            let _ = raku.update(cx, |raku, cx| raku.remove_project(project_id, cx));
+        })
+        .destructive(),
+    ]
+}
+
 fn project_sort_menu_items(
     sort_by: ProjectSortBy,
     direction: ProjectSortDirection,
@@ -454,8 +490,14 @@ impl Raku {
             if self.navigation.projects_group.contains_focused(window, cx) {
                 window.focus(&self.navigation.projects_toggle, cx);
             }
-            let sort_menu = self.menus.borrow().get("project-list-sort").cloned();
-            if let Some(menu) = sort_menu {
+            let open_project_menus: Vec<_> = self
+                .menus
+                .borrow()
+                .iter()
+                .filter(|(id, menu)| id.starts_with("project-") && menu.is_open())
+                .map(|(_, menu)| menu.clone())
+                .collect();
+            for menu in open_project_menus {
                 menu.close(window, cx);
             }
         }
@@ -590,6 +632,20 @@ impl Raku {
                 self.browse_project(rows[index].filter, cx);
                 index
             }
+            "f10" if event.keystroke.modifiers.shift => {
+                if let Filter::Project(project_id) = rows[index].filter {
+                    let menu = self
+                        .menus
+                        .borrow()
+                        .get(format!("project-{project_id}").as_str())
+                        .cloned();
+                    if let Some(menu) = menu {
+                        menu.open_context_menu(window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+                return;
+            }
             "escape" => {
                 window.focus(&self.composer_focus(cx), cx);
                 index
@@ -676,12 +732,36 @@ impl Raku {
                     .focus_visible(|style| style.border_1().border_color(theme.accent))
                     .on_key_down(cx.listener(Self::project_list_key))
                     .child(
-                        list(nav.list.clone(), move |index, _, _| {
+                        list(nav.list.clone(), move |index, _window, cx| {
                             let Some(row) = rows.get(index) else {
                                 return div().into_any_element();
                             };
                             let filter = row.filter;
-                            let item = row.render(index, selected, cursor, theme);
+                            let project_menu = match filter {
+                                Filter::Project(project_id) => weak.upgrade().map(|entity| {
+                                    let toggled = weak.clone();
+                                    entity.update(cx, |this, cx| {
+                                        this.menu_handle_with(
+                                            format!("project-{project_id}"),
+                                            cx,
+                                            move |_, window, cx| {
+                                                let toggled = toggled.clone();
+                                                window.defer(cx, move |_, cx| {
+                                                    toggled.update(cx, |_, cx| cx.notify()).ok();
+                                                });
+                                            },
+                                        )
+                                    })
+                                }),
+                                Filter::All
+                                | Filter::NeedsInput
+                                | Filter::Running
+                                | Filter::NoProject => None,
+                            };
+                            let menu_open = project_menu
+                                .as_ref()
+                                .is_some_and(ContextMenuHandle::is_open);
+                            let item = row.render(index, selected, cursor, menu_open, theme);
                             let click_weak = weak.clone();
                             let item = item.on_click(move |_, window, cx| {
                                 let _ = click_weak.update(cx, |this, cx| {
@@ -689,6 +769,23 @@ impl Raku {
                                     this.browse_project(filter, cx);
                                 });
                             });
+                            let item = match (filter, project_menu) {
+                                (Filter::Project(project_id), Some(menu)) => {
+                                    let menu_weak = weak.clone();
+                                    context_menu(
+                                        div().w_full().child(item),
+                                        SharedString::from(format!("project-menu-{project_id}")),
+                                        &menu,
+                                        move |_| {
+                                            project_context_menu_items(
+                                                project_id,
+                                                menu_weak.clone(),
+                                            )
+                                        },
+                                    )
+                                }
+                                _ => item.into_any_element(),
+                            };
                             let sort_menu = sort_menu.clone();
                             let menu_weak = weak.clone();
                             div()
@@ -1110,5 +1207,20 @@ mod tests {
             entry(&items[5]),
             (tr!("sidebar.sort_ascending").as_str(), true)
         );
+    }
+
+    #[test]
+    fn project_context_menu_items_has_destructive_remove_entry() {
+        let items = project_context_menu_items(Uuid::new_v4(), WeakEntity::new_invalid());
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            MenuItem::Entry {
+                label, destructive, ..
+            } => {
+                assert_eq!(label, tr!("common.remove").as_str());
+                assert!(*destructive);
+            }
+            _ => panic!("expected remove entry"),
+        }
     }
 }

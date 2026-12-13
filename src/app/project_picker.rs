@@ -431,7 +431,7 @@ impl Raku {
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
                                                 let _ = remove_weak.update(cx, |this, cx| {
-                                                    this.remove_project_from_picker(project_id, cx);
+                                                    this.remove_project(project_id, cx);
                                                 });
                                             })
                                             .on_key_down(move |event: &KeyDownEvent, _, cx| {
@@ -444,9 +444,7 @@ impl Raku {
                                                     cx.stop_propagation();
                                                     let _ =
                                                         remove_key_weak.update(cx, |this, cx| {
-                                                            this.remove_project_from_picker(
-                                                                project_id, cx,
-                                                            );
+                                                            this.remove_project(project_id, cx);
                                                         });
                                                 }
                                             }),
@@ -733,7 +731,7 @@ impl Raku {
             }
             ProjectPickerAction::NewProject => self.add_project(cx),
             ProjectPickerAction::Remove(project_id) => {
-                self.remove_project_from_picker(project_id, cx);
+                self.remove_project(project_id, cx);
             }
             ProjectPickerAction::NoProject => {
                 if self.selected_project().is_some_and(Project::is_projectless) {
@@ -748,7 +746,7 @@ impl Raku {
         }
     }
 
-    fn remove_project_from_picker(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn remove_project(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
         if !self
             .state
             .projects
@@ -765,6 +763,22 @@ impl Raku {
                 .iter()
                 .any(|session| session.id == *id && session.project_id != project_id)
         });
+        self.navigation
+            .history_offsets
+            .borrow_mut()
+            .remove(&SidebarProjectFilter::Project(project_id));
+        if self.navigation.cursor.get() == Some(SidebarProjectFilter::Project(project_id)) {
+            self.navigation.cursor.set(None);
+        }
+        let pending_in_removed = self.pending_session_activation.is_some_and(|pending| {
+            self.state
+                .sessions
+                .iter()
+                .any(|session| session.id == pending.session_id && session.project_id == project_id)
+        });
+        if pending_in_removed {
+            self.pending_session_activation = None;
+        }
         // Keep the row cache in step with this deletion so the next render
         // does not reset the whole list and discard its scroll position.
         remove_project_picker_row(
@@ -776,7 +790,7 @@ impl Raku {
         self.save();
         // Removing the active project leaves the sidebar on "No project", so
         // the workspace moves there too.
-        if self.state.selected_project == Some(project_id) {
+        if self.state.selected_project == Some(project_id) || pending_in_removed {
             self.create_projectless_session(cx);
         }
         cx.notify();
