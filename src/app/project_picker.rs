@@ -152,17 +152,8 @@ impl Raku {
                     this.project_picker_row_cache.borrow_mut().clear();
                     search.update(cx, |input, cx| input.clear(cx));
                 } else {
-                    let focus = match site {
-                        ProjectPickerSite::Sidebar => this
-                            .menus
-                            .borrow()
-                            .get(site.menu_id())
-                            .map(|handle| handle.trigger_focus_handle().clone()),
-                        ProjectPickerSite::Composer => Some(this.composer_focus(cx)),
-                    };
-                    if let Some(focus) = focus {
-                        window.focus(&focus, cx);
-                    }
+                    let focus = this.composer_focus(cx);
+                    window.focus(&focus, cx);
                 }
                 cx.notify();
             });
@@ -298,143 +289,137 @@ impl Raku {
         let list_state = self.project_picker_list_state.clone();
         let scrollbar_state = self.project_picker_scrollbar.clone();
 
-        popover(
-            trigger,
-            handle,
-            site.align(),
-            move |popover, _window, _cx| {
-                let rows = if projects.is_empty() {
-                    div()
-                        .h(px(64.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(sp(13.0))
-                        .text_color(theme.text_ghost)
-                        .child(tr!("project.none_found"))
-                        .into_any_element()
-                } else {
-                    let list_projects = projects.clone();
-                    let list_weak = weak.clone();
-                    let list_popover = popover.clone();
-                    let height = (projects.len() as f32).min(PROJECT_PICKER_VISIBLE_ROWS)
-                        * PROJECT_PICKER_ROW_HEIGHT;
-                    div()
-                        .id("project-picker-list")
-                        .relative()
-                        .w_full()
-                        .h(px(height))
-                        .flex_none()
-                        .px(px(4.0))
-                        .child(
-                            list(list_state.clone(), move |index, _window, _cx| {
-                                let Some(entry) = list_projects.get(index) else {
-                                    return div().into_any_element();
-                                };
-                                let project_id = entry.id;
-                                let select_index = leading + index * 2;
-                                let remove_index = select_index + 1;
-                                let name = entry.name.clone();
-                                let status = entry.status;
-                                let finished = entry.finished;
-                                let select_weak = list_weak.clone();
-                                let remove_weak = list_weak.clone();
-                                let remove_key_weak = list_weak.clone();
-                                let select_popover = list_popover.clone();
-                                project_picker_row(
-                                    ("project-row", index),
-                                    highlight == Some(select_index),
-                                    &theme,
-                                )
-                                .group("project-picker-row")
-                                .w_full()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_color(theme.text)
-                                                .child(name),
-                                        )
-                                        .when_some(
-                                            status.and_then(|s| {
-                                                project_picker_status_icon(s, &theme)
-                                            }),
-                                            |element, icon| {
-                                                element.child(div().flex_none().child(icon))
-                                            },
-                                        )
-                                        .when(
-                                            finished && selected_project != Some(project_id),
-                                            |element| {
-                                                element.child(project_picker_finished_dot(&theme))
-                                            },
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .relative()
-                                        .size(px(22.0))
-                                        .flex_none()
-                                        .when(
-                                            selected_project == Some(project_id)
-                                                && highlight != Some(remove_index),
-                                            |element| {
-                                                element.child(
-                                                    div()
-                                                        .absolute()
-                                                        .inset_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .group_hover(
-                                                            "project-picker-row",
-                                                            |style| style.invisible(),
-                                                        )
-                                                        .child(icon(
-                                                            "icons/check-bold-stroke.svg",
-                                                            11.0,
-                                                            theme.text_secondary,
-                                                        )),
-                                                )
-                                            },
-                                        )
-                                        .child(
-                                            icon_button(
-                                                ("project-remove", index),
-                                                "icons/x-bold.svg",
-                                                theme,
+        let content = move |popover: &ContextMenuHandle, _window: &mut Window, _cx: &mut App| {
+            let rows = if projects.is_empty() {
+                div()
+                    .h(px(64.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(sp(13.0))
+                    .text_color(theme.text_ghost)
+                    .child(tr!("project.none_found"))
+                    .into_any_element()
+            } else {
+                let list_projects = projects.clone();
+                let list_weak = weak.clone();
+                let list_popover = popover.clone();
+                let height = (projects.len() as f32).min(PROJECT_PICKER_VISIBLE_ROWS)
+                    * PROJECT_PICKER_ROW_HEIGHT;
+                div()
+                    .id("project-picker-list")
+                    .relative()
+                    .w_full()
+                    .h(px(height))
+                    .flex_none()
+                    .px(px(4.0))
+                    .child(
+                        list(list_state.clone(), move |index, _window, _cx| {
+                            let Some(entry) = list_projects.get(index) else {
+                                return div().into_any_element();
+                            };
+                            let project_id = entry.id;
+                            let select_index = leading + index * 2;
+                            let remove_index = select_index + 1;
+                            let name = entry.name.clone();
+                            let status = entry.status;
+                            let finished = entry.finished;
+                            let select_weak = list_weak.clone();
+                            let remove_weak = list_weak.clone();
+                            let remove_key_weak = list_weak.clone();
+                            let select_popover = list_popover.clone();
+                            project_picker_row(
+                                ("project-row", index),
+                                highlight == Some(select_index),
+                                &theme,
+                            )
+                            .group("project-picker-row")
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(theme.text)
+                                            .child(name),
+                                    )
+                                    .when_some(
+                                        status.and_then(|s| project_picker_status_icon(s, &theme)),
+                                        |element, icon| {
+                                            element.child(div().flex_none().child(icon))
+                                        },
+                                    )
+                                    .when(
+                                        finished && selected_project != Some(project_id),
+                                        |element| {
+                                            element.child(project_picker_finished_dot(&theme))
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .size(px(22.0))
+                                    .flex_none()
+                                    .when(
+                                        selected_project == Some(project_id)
+                                            && highlight != Some(remove_index),
+                                        |element| {
+                                            element.child(
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .group_hover("project-picker-row", |style| {
+                                                        style.invisible()
+                                                    })
+                                                    .child(icon(
+                                                        "icons/check-bold-stroke.svg",
+                                                        11.0,
+                                                        theme.text_secondary,
+                                                    )),
                                             )
-                                            .tab_index(index as isize)
-                                            .opacity(0.0)
-                                            .group_hover("project-picker-row", |style| {
-                                                style.opacity(1.0)
-                                            })
-                                            .focus_visible(|style| {
-                                                style
-                                                    .opacity(1.0)
-                                                    .bg(theme.raised)
-                                                    .border_1()
-                                                    .border_color(theme.accent)
-                                            })
-                                            .when(highlight == Some(remove_index), |element| {
-                                                element.opacity(1.0).bg(theme.overlay_strong)
-                                            })
-                                            .tooltip(Tooltip::text(tr!("project.remove")))
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                let _ = remove_weak.update(cx, |this, cx| {
-                                                    this.remove_project(project_id, cx);
-                                                });
-                                            })
-                                            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                                        },
+                                    )
+                                    .child(
+                                        icon_button(
+                                            ("project-remove", index),
+                                            "icons/x-bold.svg",
+                                            theme,
+                                        )
+                                        .tab_index(index as isize)
+                                        .opacity(0.0)
+                                        .group_hover("project-picker-row", |style| {
+                                            style.opacity(1.0)
+                                        })
+                                        .focus_visible(|style| {
+                                            style
+                                                .opacity(1.0)
+                                                .bg(theme.raised)
+                                                .border_1()
+                                                .border_color(theme.accent)
+                                        })
+                                        .when(highlight == Some(remove_index), |element| {
+                                            element.opacity(1.0).bg(theme.overlay_strong)
+                                        })
+                                        .tooltip(Tooltip::text(tr!("project.remove")))
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = remove_weak.update(cx, |this, cx| {
+                                                this.remove_project(project_id, cx);
+                                            });
+                                        })
+                                        .on_key_down(
+                                            move |event: &KeyDownEvent, _, cx| {
                                                 if !event.keystroke.modifiers.modified()
                                                     && matches!(
                                                         event.keystroke.key.as_str(),
@@ -447,211 +432,216 @@ impl Raku {
                                                             this.remove_project(project_id, cx);
                                                         });
                                                 }
-                                            }),
+                                            },
                                         ),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    select_popover.close(window, cx);
-                                    window.refresh();
-                                    let _ = select_weak.update(cx, |this, cx| {
-                                        this.apply_project_picker_action(
-                                            ProjectPickerAction::Select(project_id),
-                                            site,
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .into_any_element()
+                                    ),
+                            )
+                            .on_click(move |_, window, cx| {
+                                select_popover.close(window, cx);
+                                window.refresh();
+                                let _ = select_weak.update(cx, |this, cx| {
+                                    this.apply_project_picker_action(
+                                        ProjectPickerAction::Select(project_id),
+                                        site,
+                                        cx,
+                                    );
+                                });
                             })
-                            .size_full(),
-                        )
-                        .child(scrollbar::edge_fade(
-                            list_state.clone(),
-                            scrollbar::FadeEdge::Top,
-                            theme.raised,
-                        ))
-                        .child(scrollbar::edge_fade(
-                            list_state.clone(),
-                            scrollbar::FadeEdge::Bottom,
-                            theme.raised,
-                        ))
-                        .child(scrollbar::vertical(&list_state, &scrollbar_state))
-                        .into_any_element()
-                };
-
-                let pinned_row = |action: ProjectPickerAction,
-                                  id: &'static str,
-                                  label: String,
-                                  selected: bool,
-                                  finished: bool,
-                                  status: Option<SessionStatus>| {
-                    let weak = weak.clone();
-                    let popover = popover.clone();
-                    let index = actions.iter().position(|candidate| *candidate == action);
-                    project_picker_row(id, highlight.is_some() && highlight == index, &theme)
-                        .mx(px(4.0))
-                        .child(
-                            // Same grouping as project rows: the status icon
-                            // and finished dot trail the label.
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(theme.text)
-                                        .child(label),
-                                )
-                                .when_some(
-                                    status.and_then(|s| project_picker_status_icon(s, &theme)),
-                                    |element, icon| element.child(div().flex_none().child(icon)),
-                                )
-                                .when(finished && !selected, |element| {
-                                    element.child(project_picker_finished_dot(&theme))
-                                }),
-                        )
-                        .when(selected, |element| {
-                            element.child(icon(
-                                "icons/check-bold-stroke.svg",
-                                11.0,
-                                theme.text_secondary,
-                            ))
+                            .into_any_element()
                         })
-                        .on_click(move |_, window, cx| {
-                            popover.close(window, cx);
-                            window.refresh();
-                            let _ = weak.update(cx, |this, cx| {
-                                this.apply_project_picker_action(action, site, cx);
-                            });
-                        })
-                };
+                        .size_full(),
+                    )
+                    .child(scrollbar::edge_fade(
+                        list_state.clone(),
+                        scrollbar::FadeEdge::Top,
+                        theme.raised,
+                    ))
+                    .child(scrollbar::edge_fade(
+                        list_state.clone(),
+                        scrollbar::FadeEdge::Bottom,
+                        theme.raised,
+                    ))
+                    .child(scrollbar::vertical(&list_state, &scrollbar_state))
+                    .into_any_element()
+            };
 
-                let navigate = |key: &'static str| {
-                    let weak = weak.clone();
-                    let row_count = projects.len();
-                    move |cx: &mut App| {
+            let pinned_row = |action: ProjectPickerAction,
+                              id: &'static str,
+                              label: String,
+                              selected: bool,
+                              finished: bool,
+                              status: Option<SessionStatus>| {
+                let weak = weak.clone();
+                let popover = popover.clone();
+                let index = actions.iter().position(|candidate| *candidate == action);
+                project_picker_row(id, highlight.is_some() && highlight == index, &theme)
+                    .mx(px(4.0))
+                    .child(
+                        // Same grouping as project rows: the status icon
+                        // and finished dot trail the label.
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.text)
+                                    .child(label),
+                            )
+                            .when_some(
+                                status.and_then(|s| project_picker_status_icon(s, &theme)),
+                                |element, icon| element.child(div().flex_none().child(icon)),
+                            )
+                            .when(finished && !selected, |element| {
+                                element.child(project_picker_finished_dot(&theme))
+                            }),
+                    )
+                    .when(selected, |element| {
+                        element.child(icon(
+                            "icons/check-bold-stroke.svg",
+                            11.0,
+                            theme.text_secondary,
+                        ))
+                    })
+                    .on_click(move |_, window, cx| {
+                        popover.close(window, cx);
+                        window.refresh();
                         let _ = weak.update(cx, |this, cx| {
-                            this.move_project_picker_highlight(key, leading, row_count, cx);
-                        });
-                    }
-                };
-                let next = navigate("down");
-                let previous = navigate("up");
-                let next_tab = navigate("tab");
-                let previous_tab = navigate("shift-tab");
-                let confirm_weak = weak.clone();
-                let confirm_actions = actions.clone();
-                let confirm_popover = popover.clone();
-
-                div()
-                    .tab_group()
-                    .tab_stop(false)
-                    .w(site.panel_width(popover))
-                    // A deferred panel inherits its trigger's text style.
-                    // Pin the rows' metrics for the filter field.
-                    .text_size(sp(13.0))
-                    .line_height(sp(16.0))
-                    .font_weight(DEFAULT_FONT_WEIGHT)
-                    .rounded(px(13.0))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .bg(theme.raised)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .on_action(move |_: &SelectNextEntry, _, cx| next(cx))
-                    .on_action(move |_: &SelectPreviousEntry, _, cx| previous(cx))
-                    // Arrows select rows; Tab also visits each remove button.
-                    .on_action(move |_: &SelectNextTab, _, cx| next_tab(cx))
-                    .on_action(move |_: &SelectPreviousTab, _, cx| previous_tab(cx))
-                    .on_action(move |_: &ConfirmEntry, window, cx| {
-                        // Read the live cursor: a keystroke can arrive before
-                        // the frame that redraws the last move.
-                        let action = confirm_weak
-                            .update(cx, |this, _| {
-                                confirm_actions
-                                    .get(this.project_picker_highlight.unwrap_or(0))
-                                    .copied()
-                            })
-                            .ok()
-                            .flatten();
-                        let Some(action) = action else {
-                            return;
-                        };
-                        // Close before applying: the toggle observer updates
-                        // `Raku`, so it cannot run inside the update below.
-                        if !matches!(action, ProjectPickerAction::Remove(_)) {
-                            confirm_popover.close(window, cx);
-                            window.refresh();
-                        }
-                        let _ = confirm_weak.update(cx, |this, cx| {
                             this.apply_project_picker_action(action, site, cx);
                         });
                     })
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .pt(px(10.0))
-                            .pb(px(8.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(28.0))
-                                    .px(px(10.0))
-                                    .rounded(px(9.0))
-                                    .bg(theme.composer)
-                                    .flex()
-                                    .items_center()
-                                    .child(div().flex_1().min_w_0().child(search.clone())),
-                            ),
-                    )
-                    .when(show_all_projects, |element| {
-                        element.child(pinned_row(
-                            ProjectPickerAction::AllProjects,
-                            "project-picker-all",
-                            all_projects_label.clone(),
-                            all_selected,
-                            false,
-                            None,
-                        ))
-                    })
-                    .children(smart.iter().map(|(action, key, id, label)| {
-                        pinned_row(*action, id, label.clone(), filter == *key, false, None)
-                    }))
-                    .when(show_no_project, |element| {
-                        element
-                            .child(pinned_row(
-                                ProjectPickerAction::NoProject,
-                                "project-picker-none",
-                                no_project_label.clone(),
-                                projectless_selected,
-                                projectless_finished,
-                                projectless_status,
-                            ))
-                            .child(div().mx(px(6.0)).my(px(4.0)).h(px(1.0)).bg(theme.border))
-                    })
-                    .child(rows)
-                    .child(div().mx(px(6.0)).my(px(4.0)).h(px(1.0)).bg(theme.border))
-                    .child(pinned_row(
-                        ProjectPickerAction::NewProject,
-                        "project-picker-new",
-                        tr!("project.new_project"),
-                        false,
+            };
+
+            let navigate = |key: &'static str| {
+                let weak = weak.clone();
+                let row_count = projects.len();
+                move |cx: &mut App| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.move_project_picker_highlight(key, leading, row_count, cx);
+                    });
+                }
+            };
+            let next = navigate("down");
+            let previous = navigate("up");
+            let next_tab = navigate("tab");
+            let previous_tab = navigate("shift-tab");
+            let confirm_weak = weak.clone();
+            let confirm_actions = actions.clone();
+            let confirm_popover = popover.clone();
+
+            div()
+                .tab_group()
+                .tab_stop(false)
+                .w(site.panel_width(popover))
+                // A deferred panel inherits its trigger's text style.
+                // Pin the rows' metrics for the filter field.
+                .text_size(sp(13.0))
+                .line_height(sp(16.0))
+                .font_weight(DEFAULT_FONT_WEIGHT)
+                .rounded(px(13.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.border_strong)
+                .bg(theme.raised)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .on_action(move |_: &SelectNextEntry, _, cx| next(cx))
+                .on_action(move |_: &SelectPreviousEntry, _, cx| previous(cx))
+                // Arrows select rows; Tab also visits each remove button.
+                .on_action(move |_: &SelectNextTab, _, cx| next_tab(cx))
+                .on_action(move |_: &SelectPreviousTab, _, cx| previous_tab(cx))
+                .on_action(move |_: &ConfirmEntry, window, cx| {
+                    // Read the live cursor: a keystroke can arrive before
+                    // the frame that redraws the last move.
+                    let action = confirm_weak
+                        .update(cx, |this, _| {
+                            confirm_actions
+                                .get(this.project_picker_highlight.unwrap_or(0))
+                                .copied()
+                        })
+                        .ok()
+                        .flatten();
+                    let Some(action) = action else {
+                        return;
+                    };
+                    // Close before applying: the toggle observer updates
+                    // `Raku`, so it cannot run inside the update below.
+                    if !matches!(action, ProjectPickerAction::Remove(_)) {
+                        confirm_popover.close(window, cx);
+                        window.refresh();
+                    }
+                    let _ = confirm_weak.update(cx, |this, cx| {
+                        this.apply_project_picker_action(action, site, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .pt(px(10.0))
+                        .pb(px(8.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(9.0))
+                                .bg(theme.composer)
+                                .flex()
+                                .items_center()
+                                .child(div().flex_1().min_w_0().child(search.clone())),
+                        ),
+                )
+                .when(show_all_projects, |element| {
+                    element.child(pinned_row(
+                        ProjectPickerAction::AllProjects,
+                        "project-picker-all",
+                        all_projects_label.clone(),
+                        all_selected,
                         false,
                         None,
                     ))
-                    .child(div().h(px(4.0)))
-                    .into_any_element()
-            },
-        )
+                })
+                .children(smart.iter().map(|(action, key, id, label)| {
+                    pinned_row(*action, id, label.clone(), filter == *key, false, None)
+                }))
+                .when(show_no_project, |element| {
+                    element
+                        .child(pinned_row(
+                            ProjectPickerAction::NoProject,
+                            "project-picker-none",
+                            no_project_label.clone(),
+                            projectless_selected,
+                            projectless_finished,
+                            projectless_status,
+                        ))
+                        .child(div().mx(px(6.0)).my(px(4.0)).h(px(1.0)).bg(theme.border))
+                })
+                .child(rows)
+                .child(div().mx(px(6.0)).my(px(4.0)).h(px(1.0)).bg(theme.border))
+                .child(pinned_row(
+                    ProjectPickerAction::NewProject,
+                    "project-picker-new",
+                    tr!("project.new_project"),
+                    false,
+                    false,
+                    None,
+                ))
+                .child(div().h(px(4.0)))
+                .into_any_element()
+        };
+        if sidebar {
+            crate::ui::menu::popover_anchor(trigger, handle, site.align(), content)
+        } else {
+            popover(trigger, handle, site.align(), content)
+        }
     }
 
     /// Keep the virtualized list's item count in step with the filtered rows.

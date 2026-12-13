@@ -263,6 +263,8 @@ pub struct ContextMenuHandle {
     /// A left press landed on the dropdown trigger and has not been released
     /// yet; the toggle fires on the matching release, like a native button.
     trigger_pressed: Rc<Cell<bool>>,
+    /// Whether the anchored element itself acts as a clickable trigger.
+    trigger_interactive: Rc<Cell<bool>>,
     /// Notified with the new open state whenever the menu toggles, in order.
     /// The composer's caret preservation is one of these; a site can add its
     /// own on top.
@@ -279,6 +281,7 @@ impl ContextMenuHandle {
             trigger_bounds: Rc::new(Cell::new(None)),
             submenu_bounds: Rc::new(Cell::new(None)),
             trigger_pressed: Rc::new(Cell::new(false)),
+            trigger_interactive: Rc::new(Cell::new(true)),
             on_toggle: Rc::new(Vec::new()),
         }
     }
@@ -1128,6 +1131,29 @@ where
     )
 }
 
+/// Attach a [`PopoverCard`] to a passive element whose bounds only serve as
+/// the anchor for programmatic [`toggle_popover`] calls.
+pub fn popover_anchor<E>(
+    anchor: E,
+    handle: &ContextMenuHandle,
+    align: MenuAlign,
+    content: impl Fn(&ContextMenuHandle, &mut Window, &mut App) -> AnyElement + 'static,
+) -> AnyElement
+where
+    E: ParentElement + Styled + InteractiveElement + IntoElement + 'static,
+{
+    handle.trigger_interactive.set(false);
+    let anchor = anchor.relative().child(trigger_bounds_probe(handle));
+    let content = Rc::new(content);
+    attach_anchored_card(anchor, handle, align, 1, move |handle| {
+        PopoverCard {
+            handle: handle.clone(),
+            content: content.clone(),
+        }
+        .into_any_element()
+    })
+}
+
 /// Toggle a [`popover`] as if its trigger were clicked, for keyboard shortcuts.
 ///
 /// Anchors to the trigger's last recorded bounds, so it no-ops until the
@@ -1151,7 +1177,46 @@ pub fn toggle_popover(
     else {
         return;
     };
-    open_menu(handle, anchor, SurfaceFocus::Content, true, window, cx);
+    open_menu(
+        handle,
+        anchor,
+        SurfaceFocus::Content,
+        handle.trigger_interactive.get(),
+        window,
+        cx,
+    );
+}
+
+fn attach_anchored_card<E>(
+    trigger: E,
+    handle: &ContextMenuHandle,
+    align: MenuAlign,
+    priority: usize,
+    card: impl Fn(&ContextMenuHandle) -> AnyElement + 'static,
+) -> AnyElement
+where
+    E: ParentElement + IntoElement + 'static,
+{
+    let Some(position) = handle.state.borrow().open else {
+        return trigger.into_any_element();
+    };
+    let trigger_bounds = handle
+        .trigger_bounds
+        .get()
+        .unwrap_or_else(|| Bounds::new(position, Size::default()));
+
+    trigger
+        .child(
+            deferred(FloatingSurface::new(
+                card(handle),
+                trigger_bounds,
+                align,
+                px(TRIGGER_GAP),
+                px(8.0),
+            ))
+            .with_priority(priority),
+        )
+        .into_any_element()
 }
 
 /// The shared half of both dropdown surfaces: a trigger that records its bounds
@@ -1180,7 +1245,7 @@ fn anchored_surface_with_priority<E>(
 where
     E: ParentElement + Styled + InteractiveElement + IntoElement + 'static,
 {
-    let open_at = handle.state.borrow().open;
+    handle.trigger_interactive.set(true);
     let press_handle = handle.clone();
     let toggle_handle = handle.clone();
     let cancel_handle = handle.clone();
@@ -1216,26 +1281,7 @@ where
             }
         });
 
-    let Some(position) = open_at else {
-        return trigger.into_any_element();
-    };
-    let trigger_bounds = handle
-        .trigger_bounds
-        .get()
-        .unwrap_or_else(|| Bounds::new(position, Size::default()));
-
-    trigger
-        .child(
-            deferred(FloatingSurface::new(
-                card(handle),
-                trigger_bounds,
-                align,
-                px(TRIGGER_GAP),
-                px(8.0),
-            ))
-            .with_priority(priority),
-        )
-        .into_any_element()
+    attach_anchored_card(trigger, handle, align, priority, card)
 }
 
 fn toggle_anchored_surface(
@@ -2368,6 +2414,56 @@ mod tests {
             window.update(|window, _| handle.trigger_focus_handle().is_focused(window)),
             "closing the image menu restores keyboard focus to the preview"
         );
+    }
+
+    #[gpui::test]
+    fn popover_anchor_ignores_clicks_and_opens_via_toggle_popover(cx: &mut TestAppContext) {
+        struct AnchorHarness {
+            handle: ContextMenuHandle,
+            parent_mouse_downs: Rc<Cell<usize>>,
+        }
+
+        impl Render for AnchorHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let downs = self.parent_mouse_downs.clone();
+                div()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        downs.set(downs.get() + 1);
+                    })
+                    .child(popover_anchor(
+                        div().w(px(120.0)).h(px(32.0)),
+                        &self.handle,
+                        MenuAlign::BelowLeft,
+                        |_, _, _| div().w(px(200.0)).h(px(100.0)).into_any_element(),
+                    ))
+            }
+        }
+
+        let handle = cx.update(ContextMenuHandle::new);
+        let parent_mouse_downs = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view(|_, _| AnchorHarness {
+            handle: handle.clone(),
+            parent_mouse_downs: parent_mouse_downs.clone(),
+        });
+        cx.run_until_parked();
+
+        cx.simulate_click(point(px(20.0), px(16.0)), Modifiers::none());
+        cx.run_until_parked();
+        assert!(!handle.is_open());
+        assert_eq!(parent_mouse_downs.get(), 1);
+
+        cx.update(|window, cx| toggle_popover(&handle, MenuAlign::BelowLeft, window, cx));
+        cx.run_until_parked();
+        assert!(handle.is_open());
+
+        cx.simulate_click(point(px(20.0), px(16.0)), Modifiers::none());
+        cx.run_until_parked();
+        assert!(!handle.is_open());
     }
 
     #[gpui::test]

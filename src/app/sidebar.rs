@@ -731,15 +731,7 @@ impl Raku {
             .hover(|style| style.bg(theme.overlay))
             .active(|style| style.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(format!("{label} ({shortcut})")))
-            .child(icon(
-                "icons/ant/panel-left.svg",
-                20.,
-                if visible {
-                    theme.text
-                } else {
-                    theme.text_tertiary
-                },
-            ))
+            .child(icon("icons/ant/panel-left.svg", 20., theme.text))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_projects_action(&ToggleProjects, window, cx)
             }))
@@ -898,7 +890,7 @@ impl Raku {
     fn render_session_list_title(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
         let handle = self.project_picker_handle(ProjectPickerSite::Sidebar, cx);
-        // Keep the title as the anchor for ⌘P, including in compact layouts.
+        // Keep the title as a passive anchor for ⌘P without making it clickable.
         let title = div()
             .id("sidebar-project")
             .flex_1()
@@ -907,12 +899,6 @@ impl Raku {
             .flex()
             .items_center()
             .px(px(4.))
-            .rounded(px(5.))
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .tooltip(Tooltip::text(tr!(
-                "sidebar.filter_project",
-                shortcut = crate::platform::primary_shortcut("⌘P", "Ctrl+P")
-            )))
             .child(
                 div()
                     .min_w_0()
