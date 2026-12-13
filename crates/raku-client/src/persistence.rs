@@ -461,6 +461,8 @@ pub(crate) struct AppState {
     remembered_model_traits: Vec<RememberedModelTraits>,
     #[serde(default = "default_sidebar_visibility")]
     sidebar_visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projects_visible: Option<bool>,
     #[serde(default = "default_right_panel_visibility")]
     right_panel_visible: bool,
     #[serde(default = "default_sidebar_width")]
@@ -549,6 +551,9 @@ pub struct PersistedState {
     pub subagents: Vec<SubagentDefinition>,
     #[serde(default = "default_sidebar_visibility")]
     pub sidebar_visible: bool,
+    /// None follows the window width until the user toggles the project list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_visible: Option<bool>,
     #[serde(default = "default_right_panel_visibility")]
     pub right_panel_visible: bool,
     #[serde(default = "default_sidebar_width")]
@@ -631,6 +636,7 @@ impl PersistedState {
             text_generation_reasoning_effort: None,
             subagents: SubagentDefinition::builtins(),
             sidebar_visible: true,
+            projects_visible: None,
             right_panel_visible: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_grouping: SidebarGrouping::Updated,
@@ -918,6 +924,7 @@ impl PersistedState {
             project_model_selections: self.project_model_selections.clone(),
             remembered_model_traits: self.remembered_model_traits.clone(),
             sidebar_visible: self.sidebar_visible,
+            projects_visible: self.projects_visible,
             right_panel_visible: self.right_panel_visible,
             sidebar_width: self.sidebar_width,
             sidebar_grouping: self.sidebar_grouping,
@@ -974,7 +981,9 @@ impl PersistedState {
         self.last_context_window = app_state.last_context_window;
         self.project_model_selections = app_state.project_model_selections;
         self.remembered_model_traits = app_state.remembered_model_traits;
-        self.sidebar_visible = app_state.sidebar_visible;
+        // Older layouts could hide the session list. It is now permanent.
+        self.sidebar_visible = true;
+        self.projects_visible = app_state.projects_visible;
         self.right_panel_visible = app_state.right_panel_visible;
         self.sidebar_width = app_state.sidebar_width;
         self.sidebar_grouping = app_state.sidebar_grouping;
@@ -2212,9 +2221,27 @@ mod tests {
 
         assert_eq!(state.sidebar_grouping, SidebarGrouping::Updated);
         assert_eq!(state.sidebar_ordering, SidebarOrdering::Newest);
+        assert!(state.sidebar_visible);
+        assert_eq!(state.projects_visible, None);
         assert_eq!(state.last_runtime_mode, RuntimeMode::FullAccess);
         assert!(state.removed_project_ids.is_empty());
         assert!(state.pinned_session_ids.is_empty());
+    }
+
+    #[test]
+    fn sidebar_restores_only_project_visibility_and_keeps_sessions_open() {
+        for projects in [None, Some(false), Some(true)] {
+            for sessions in [false, true] {
+                let mut state = PersistedState::empty();
+                state.projects_visible = projects;
+                state.sidebar_visible = sessions;
+                let encoded = serde_json::to_vec(&state.app_state()).unwrap();
+                let mut restored = PersistedState::empty();
+                restored.apply_app_state(serde_json::from_slice(&encoded).unwrap());
+                assert_eq!(restored.projects_visible, projects);
+                assert!(restored.sidebar_visible);
+            }
+        }
     }
 
     #[test]

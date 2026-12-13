@@ -3879,6 +3879,7 @@ impl Raku {
             self.right_panel_files_filter_generation.wrapping_add(1);
         self.right_panel_filtered_working_tree = None;
         self.right_panel_files_filter_collapsed_paths.clear();
+        self.navigation.show_during_review = false;
         self.right_panel_visible = state.visible;
         self.right_panel_surfaces = state.surfaces;
         self.right_panel_active_surface = state.active_surface;

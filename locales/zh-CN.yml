@@ -41,6 +41,7 @@ menu.select_all: 全选
 menu.view: 显示
 menu.command_palette: 命令面板…
 menu.search_sessions: 搜索会话…
+menu.toggle_projects: 显示或隐藏项目列表
 menu.toggle_right_panel: 显示或隐藏右侧面板
 menu.focus_composer: 将焦点移到输入框
 menu.toggle_project_picker: 打开或关闭项目选择器
@@ -188,10 +189,18 @@ common.export: 导出
 common.remove: 移除
 common.rename: 重命名
 session.new_task: 新任务
+sidebar.projects: 项目
+sidebar.all_sessions: 所有会话
+sidebar.needs_input: 等待输入
+sidebar.running: 运行中
+sidebar.empty_sessions: 暂无会话
+sidebar.show_projects: 显示项目列表
+sidebar.hide_projects: 隐藏项目列表
 sidebar.pinned: 已置顶
 sidebar.new_task: 新建任务（%{shortcut}）
 sidebar.filter_project: 按项目筛选（%{shortcut}）
 sidebar.all_projects: 所有项目
+sidebar.search: 搜索
 sidebar.search_tasks: 搜索任务（%{shortcut}）
 sidebar.options: 侧边栏选项
 sidebar.grouping: 分组

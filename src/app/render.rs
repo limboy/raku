@@ -94,8 +94,7 @@ impl Raku {
             // animating panel edges behind it.
             self.right_panel_slide = None;
         }
-        let (sidebar_content, right_panel_content) = self.effective_panel_widths(window);
-        let sidebar = sidebar_content;
+        let (mut sidebar_content, right_panel_content) = self.effective_panel_widths(window);
         let right_panel = slide_width(
             &mut self.right_panel_slide,
             if self.right_panel_visible {
@@ -104,6 +103,12 @@ impl Raku {
                 0.0
             },
         );
+        // The closing tween may just have released the space needed to
+        // restore projects. Match the pane delegate on that very frame.
+        if was_sliding && !self.panels_sliding() && !self.right_panel_visible {
+            sidebar_content = self.effective_panel_widths(window).0;
+        }
+        let sidebar = sidebar_content;
         self.sidebar_rendered_width = sidebar;
         self.right_panel_rendered_width = right_panel;
         let sliding = self.panels_sliding();
@@ -141,7 +146,15 @@ impl Raku {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (sidebar_width, _) = self.effective_panel_widths(window);
-        self.render_sidebar(sidebar_width, window, cx)
+        let projects = self.projects_width(window);
+        let rows = self.sidebar_rows_cached();
+        div()
+            .size_full()
+            .flex()
+            .when(projects > 0., |nav| {
+                nav.child(self.render_project_list(projects, window, cx))
+            })
+            .child(self.render_sidebar(sidebar_width - projects, rows, window, cx))
             .into_any_element()
     }
 
@@ -233,6 +246,7 @@ impl Render for Raku {
             .on_action(cx.listener(Self::copy_conversation_action))
             .on_action(cx.listener(Self::copy_all_action))
             .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::toggle_projects_action))
             .on_action(cx.listener(Self::toggle_right_panel_action))
             .on_action(cx.listener(Self::toggle_side_chat_action))
             .on_action(cx.listener(Self::toggle_command_palette_action))
@@ -284,7 +298,7 @@ impl Render for Raku {
             .flex()
             .text_color(theme.text)
             .font(self.fonts.interface_font())
-            // The sidebar is always shown. The right panel slides through a
+            // The right panel slides through a
             // container that narrows while its content keeps its full width
             // and is clipped, so its surfaces never reflow on the way in or
             // out and their bounds stay put; only the clip moves.

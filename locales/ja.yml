@@ -41,6 +41,7 @@ menu.select_all: すべてを選択
 menu.view: 表示
 menu.command_palette: コマンドパレット…
 menu.search_sessions: セッションを検索…
+menu.toggle_projects: プロジェクト一覧を切り替える
 menu.toggle_right_panel: 右パネルの表示を切り替える
 menu.focus_composer: 入力欄にフォーカスを移動
 menu.toggle_project_picker: プロジェクト選択の表示を切り替える
@@ -199,10 +200,18 @@ common.rename: 名前を変更
 
 session.new_task: 新規タスク
 
+sidebar.projects: プロジェクト
+sidebar.all_sessions: すべてのセッション
+sidebar.needs_input: 入力待ち
+sidebar.running: 実行中
+sidebar.empty_sessions: セッションなし
+sidebar.show_projects: プロジェクト一覧を表示
+sidebar.hide_projects: プロジェクト一覧を隠す
 sidebar.pinned: ピン留め
 sidebar.new_task: 新規タスク（%{shortcut}）
 sidebar.filter_project: プロジェクトで絞り込む（%{shortcut}）
 sidebar.all_projects: すべてのプロジェクト
+sidebar.search: 検索
 sidebar.search_tasks: タスクを検索（%{shortcut}）
 sidebar.options: サイドバーオプション
 sidebar.grouping: グループ化

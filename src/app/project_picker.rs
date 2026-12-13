@@ -56,7 +56,7 @@ impl ProjectPickerSite {
         match self {
             Self::Sidebar => handle
                 .trigger_bounds()
-                .map(|bounds| bounds.size.width)
+                .map(|bounds| bounds.size.width.max(px(220.)))
                 .unwrap_or(px(PROJECT_PICKER_WIDTH)),
             Self::Composer => px(COMPOSER_PROJECT_PICKER_WIDTH),
         }
@@ -77,6 +77,8 @@ pub(super) struct ProjectPickerEntry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProjectPickerAction {
     AllProjects,
+    Running,
+    NeedsInput,
     Select(Uuid),
     Remove(Uuid),
     NewProject,
@@ -203,19 +205,23 @@ impl Raku {
             SidebarProjectFilter::Project(id) => (Some(id), false, false),
             SidebarProjectFilter::NoProject => (None, true, false),
             SidebarProjectFilter::All => (None, false, sidebar),
+            SidebarProjectFilter::Running | SidebarProjectFilter::NeedsInput => {
+                (None, false, false)
+            }
         };
         // Projectless workspaces never appear as rows; their finished turns
         // surface on the pinned "No project" action instead. The dot is
         // independent of the ongoing-status icon: another task still running
         // must not hide that this one finished, or a banner arrives with no
         // trace left in the picker.
-        let projectless_finished = self.state.projects.iter().any(|project| {
-            project.is_projectless() && self.finished_project_ids.contains(&project.id)
-        });
-        // "All projects" (the sidebar only) and "No project" stay pinned
+        let projectless_finished = handle.is_open()
+            && self.state.projects.iter().any(|project| {
+                project.is_projectless() && self.finished_project_ids.contains(&project.id)
+            });
+        // Global views (the sidebar only) and "No project" stay pinned
         // above the list, but a query filters them by their labels like any
         // project name.
-        let all_projects_label = tr!("sidebar.all_projects");
+        let all_projects_label = tr!("sidebar.all_sessions");
         let no_project_label = tr!("project.no_project_name");
         let pinned_matches = |label: &str| {
             !handle.is_open()
@@ -227,7 +233,28 @@ impl Raku {
         };
         let show_all_projects = sidebar && pinned_matches(&all_projects_label);
         let show_no_project = pinned_matches(&no_project_label);
-        let leading = usize::from(show_all_projects) + usize::from(show_no_project);
+        let smart = if sidebar && handle.is_open() {
+            [
+                (
+                    ProjectPickerAction::NeedsInput,
+                    SidebarProjectFilter::NeedsInput,
+                    "project-picker-waiting",
+                    tr!("sidebar.needs_input"),
+                ),
+                (
+                    ProjectPickerAction::Running,
+                    SidebarProjectFilter::Running,
+                    "project-picker-running",
+                    tr!("sidebar.running"),
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, _, _, label)| pinned_matches(label))
+            .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let leading = usize::from(show_all_projects) + usize::from(show_no_project) + smart.len();
         let projectless_status = if handle.is_open() {
             projectless_picker_status(&self.state.projects, &self.state.sessions)
         } else {
@@ -252,6 +279,7 @@ impl Raku {
             show_all_projects
                 .then_some(ProjectPickerAction::AllProjects)
                 .into_iter()
+                .chain(smart.iter().map(|(action, ..)| *action))
                 .chain(show_no_project.then_some(ProjectPickerAction::NoProject))
                 .chain(projects.iter().flat_map(|entry| {
                     [
@@ -597,6 +625,9 @@ impl Raku {
                             None,
                         ))
                     })
+                    .children(smart.iter().map(|(action, key, id, label)| {
+                        pinned_row(*action, id, label.clone(), filter == *key, false, None)
+                    }))
                     .when(show_no_project, |element| {
                         element
                             .child(pinned_row(
@@ -666,20 +697,18 @@ impl Raku {
         site: ProjectPickerSite,
         cx: &mut Context<Self>,
     ) {
-        // "All projects" only widens the sidebar history. Choosing a project
-        // (or none) there narrows the history back to following the active
-        // project; the composer's choice leaves the history's mode alone.
         if site == ProjectPickerSite::Sidebar {
-            let all_projects = match action {
-                ProjectPickerAction::AllProjects => Some(true),
-                ProjectPickerAction::Select(_) | ProjectPickerAction::NoProject => Some(false),
-                ProjectPickerAction::NewProject | ProjectPickerAction::Remove(_) => None,
+            let filter = match action {
+                ProjectPickerAction::AllProjects => Some(SidebarProjectFilter::All),
+                ProjectPickerAction::Running => Some(SidebarProjectFilter::Running),
+                ProjectPickerAction::NeedsInput => Some(SidebarProjectFilter::NeedsInput),
+                ProjectPickerAction::Select(id) => Some(SidebarProjectFilter::Project(id)),
+                ProjectPickerAction::NoProject => Some(SidebarProjectFilter::NoProject),
+                _ => None,
             };
-            if let Some(all_projects) = all_projects
-                && self.sidebar_all_projects != all_projects
-            {
-                self.sidebar_all_projects = all_projects;
-                cx.notify();
+            if let Some(filter) = filter {
+                self.browse_project(filter, cx);
+                return;
             }
         }
         // A choice configures an unsent task, carrying its draft to the new
@@ -689,7 +718,9 @@ impl Raku {
             .selected_session()
             .is_some_and(|session| !session.has_started() && !session.is_busy());
         match action {
-            ProjectPickerAction::AllProjects => {}
+            ProjectPickerAction::AllProjects
+            | ProjectPickerAction::Running
+            | ProjectPickerAction::NeedsInput => {}
             ProjectPickerAction::Select(project_id) => {
                 if self.state.selected_project == Some(project_id) {
                     return;

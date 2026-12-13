@@ -59,7 +59,7 @@ impl Raku {
             .is_some_and(|runtime| runtime.pending_permission.is_some())
     }
 
-    fn approval_owner_of(&self, session_id: Uuid) -> Option<Uuid> {
+    pub(super) fn approval_owner_of(&self, session_id: Uuid) -> Option<Uuid> {
         self.state
             .sessions
             .iter()

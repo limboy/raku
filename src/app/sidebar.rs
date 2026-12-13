@@ -71,6 +71,7 @@ const SIDEBAR_SESSION_SHORTCUT_GAP: f32 = 6.0;
 const SIDEBAR_SESSION_REMOVE_SIZE: f32 = 24.0;
 const SIDEBAR_SESSION_ROW_GAP: f32 = 1.0;
 const SIDEBAR_SESSION_ROW_HEIGHT: f32 = SIDEBAR_SESSION_CARD_HEIGHT + SIDEBAR_SESSION_ROW_GAP;
+const TITLEBAR_HEIGHT: f32 = 48.0;
 const TITLEBAR_BUTTON_SIZE: f32 = 26.0;
 const TITLEBAR_NAVIGATION_GAP: f32 = 6.0;
 
@@ -179,7 +180,7 @@ impl SidebarDateBoundaries {
 /// Recency for sidebar ordering. Creation promotes a new fork even when its
 /// copied turns are older. Submitting a turn promotes the task immediately;
 /// metadata edits such as a rename do not.
-fn sidebar_session_timestamp(session: &AgentSession) -> u64 {
+pub(super) fn sidebar_session_timestamp(session: &AgentSession) -> u64 {
     session.last_reply_at.unwrap_or(0).max(session.created_at)
 }
 
@@ -191,18 +192,19 @@ fn sort_sidebar_sessions(sessions: &mut Vec<&AgentSession>, ordering: SidebarOrd
     }
 }
 
-/// What the sidebar history shows: every task, one project's tasks, or the
-/// shared projectless history.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// A project history or a cross-project view.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum SidebarProjectFilter {
     /// Every task, with and without a project, minus removed projects.
     All,
+    NeedsInput,
+    Running,
     Project(Uuid),
     /// Projectless tasks have separate workspaces but share one history.
     NoProject,
 }
 
-/// Resolve the filtered session set once per snapshot.
+#[cfg(test)]
 fn selected_sidebar_sessions<'a>(
     sessions: &'a [AgentSession],
     projects: &[Project],
@@ -211,22 +213,14 @@ fn selected_sidebar_sessions<'a>(
     projectless_root: Option<&Path>,
     ordering: SidebarOrdering,
 ) -> Vec<&'a AgentSession> {
-    let project_ids = projects
-        .iter()
-        .filter(|project| {
-            let projectless = sidebar_project_is_projectless(project, projectless_root);
-            match filter {
-                SidebarProjectFilter::All => projectless || !removed_project_ids.contains(&project.id),
-                SidebarProjectFilter::Project(id) => project.id == id && !projectless,
-                SidebarProjectFilter::NoProject => projectless,
-            }
-        })
-        .map(|project| project.id)
-        .collect::<HashSet<_>>();
-    let mut sessions = sessions
-        .iter()
-        .filter(|session| session.is_listed_task() && project_ids.contains(&session.project_id))
-        .collect::<Vec<_>>();
+    let (_, mut sessions) = project_list::project_snapshot(
+        sessions,
+        projects,
+        removed_project_ids,
+        projectless_root,
+        filter,
+        &Default::default(),
+    );
     sort_sidebar_sessions(&mut sessions, ordering);
     sessions
 }
@@ -234,7 +228,10 @@ fn selected_sidebar_sessions<'a>(
 /// Same classification as `Project::is_projectless`, against a root resolved
 /// once per pass. Pre-rename `~/.waku/projects` workspaces count too, so a
 /// task in one is never hidden as a removed ordinary project.
-fn sidebar_project_is_projectless(project: &Project, projectless_root: Option<&Path>) -> bool {
+pub(super) fn sidebar_project_is_projectless(
+    project: &Project,
+    projectless_root: Option<&Path>,
+) -> bool {
     projectless_root
         .is_some_and(|root| raku_protocol::projectless::is_projectless_path_in(&project.path, root))
 }
@@ -523,38 +520,44 @@ impl Raku {
             )
     }
 
-    fn render_titlebar_search(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_projects_toggle(&self, visible: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
-        let open = self.command_palette.is_open();
+        let label = if visible {
+            tr!("sidebar.hide_projects")
+        } else {
+            tr!("sidebar.show_projects")
+        };
+        let shortcut = crate::platform::primary_shortcut("⌘B", "Ctrl+B");
         div()
-            .id("titlebar-search")
+            .id("toggle-projects")
+            .track_focus(&self.navigation.projects_toggle)
             .tab_index(0)
             .size(px(TITLEBAR_BUTTON_SIZE))
             .flex_none()
-            .rounded(px(6.0))
+            .rounded(px(6.))
             .flex()
             .items_center()
             .justify_center()
             .cursor_default()
             .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .when(open, |element| element.bg(theme.overlay))
-            .hover(|element| element.bg(theme.overlay))
-            .active(|element| element.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!(
-                "sidebar.search_tasks",
-                shortcut = crate::platform::primary_shortcut("⌘K", "Ctrl+K")
-            )))
-            .child(icon("icons/search.svg", 20.0, theme.text))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.toggle_command_palette_action(&ToggleCommandPalette, window, cx);
+            .hover(|style| style.bg(theme.overlay))
+            .active(|style| style.bg(theme.overlay_strong))
+            .tooltip(Tooltip::text(format!("{label} ({shortcut})")))
+            .child(icon(
+                "icons/ant/panel-left.svg",
+                20.,
+                if visible {
+                    theme.text
+                } else {
+                    theme.text_tertiary
+                },
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_projects_action(&ToggleProjects, window, cx)
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.toggle_command_palette_action(&ToggleCommandPalette, window, cx);
+                    this.toggle_projects_action(&ToggleProjects, window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -579,7 +582,7 @@ impl Raku {
             .top_0()
             .left_0()
             .w(px(self.window_navigation_width(window, cx)))
-            .h(px(48.0))
+            .h(px(TITLEBAR_HEIGHT))
             .flex()
             .items_center()
             .children(self.render_client_window_controls(
@@ -597,7 +600,7 @@ impl Raku {
                     cx,
                 ),
             )
-            .child(self.render_titlebar_search(cx))
+            .child(self.render_projects_toggle(self.projects_width(window) > 0., cx))
     }
 
     fn install_sidebar_update(&mut self, cx: &mut Context<Self>) {
@@ -669,81 +672,69 @@ impl Raku {
         )
     }
 
-    /// What the history shows: every task when "All projects" is chosen,
-    /// otherwise the active project, or the shared "No project" history for a
-    /// projectless task or no selection at all.
+    /// Global views stay selected across tasks. Project histories follow
+    /// the active workspace, including the shared projectless history.
     pub(super) fn sidebar_project_filter(&self) -> SidebarProjectFilter {
-        if self.sidebar_all_projects {
-            return SidebarProjectFilter::All;
+        if let Some(filter) = self.navigation.global {
+            return filter;
         }
         match self.selected_project() {
-            Some(project) if !project.is_projectless() => SidebarProjectFilter::Project(project.id),
+            Some(project)
+                if !sidebar_project_is_projectless(
+                    project,
+                    self.navigation.projectless_root.as_deref(),
+                ) =>
+            {
+                SidebarProjectFilter::Project(project.id)
+            }
             _ => SidebarProjectFilter::NoProject,
         }
     }
 
-    /// The history's heading: every task, one project's, or the shared
-    /// "No project" history.
-    fn sidebar_filter_title(&self) -> String {
+    fn session_list_title(&self) -> String {
         match self.sidebar_project_filter() {
-            SidebarProjectFilter::All => tr!("sidebar.all_projects"),
+            SidebarProjectFilter::All => tr!("sidebar.all_sessions"),
+            SidebarProjectFilter::NeedsInput => tr!("sidebar.needs_input"),
+            SidebarProjectFilter::Running => tr!("sidebar.running"),
             SidebarProjectFilter::NoProject => tr!("project.no_project_name"),
             SidebarProjectFilter::Project(project_id) => self
                 .state
                 .projects
                 .iter()
                 .find(|project| project.id == project_id)
-                .map(Project::display_name)
+                .map(|project| project.name.clone())
                 .unwrap_or_else(|| tr!("sidebar.unknown_project")),
         }
     }
 
-    fn render_sidebar_project_filter(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_session_list_title(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
         let handle = self.project_picker_handle(ProjectPickerSite::Sidebar, cx);
-        let open = handle.is_open();
-        // The history's heading doubles as its project select: an outlined
-        // field with the current filter's name and a trailing caret, spanning
-        // the row so the panel below matches its width.
-        let trigger = div()
+        // Keep the title as the anchor for ⌘P, including in compact layouts.
+        let title = div()
             .id("sidebar-project")
-            .h(px(30.0))
             .flex_1()
             .min_w_0()
-            .px(px(10.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.raised)
+            .h(px(30.))
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .cursor_default()
-            .focus_visible(|style| style.border_color(theme.accent))
-            .when(open, |element| element.border_color(theme.accent))
-            .when(!open, |element| {
-                element.tooltip(Tooltip::text(tr!(
-                    "sidebar.filter_project",
-                    shortcut = crate::platform::primary_shortcut("⌘P", "Ctrl+P")
-                )))
-            })
-            .hover(|element| element.bg(theme.overlay))
+            .px(px(4.))
+            .rounded(px(5.))
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .tooltip(Tooltip::text(tr!(
+                "sidebar.filter_project",
+                shortcut = crate::platform::primary_shortcut("⌘P", "Ctrl+P")
+            )))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(sp(13.0))
-                    .line_height(sp(16.0))
+                    .text_size(sp(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(self.sidebar_filter_title()),
-            )
-            .child(div().flex_none().child(icon(
-                "icons/chevron-down.svg",
-                10.5,
-                theme.text_secondary,
-            )));
-        self.render_project_picker(trigger, &handle, ProjectPickerSite::Sidebar, cx)
+                    .child(self.session_list_title()),
+            );
+        self.render_project_picker(title, &handle, ProjectPickerSite::Sidebar, cx)
     }
 
     fn render_sidebar_new_task(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -783,23 +774,26 @@ impl Raku {
             }))
     }
 
+    fn session_list_background(&self, window: &Window, theme: Theme) -> Hsla {
+        if self.projects_width(window) > 0. {
+            theme.raised
+        } else {
+            theme.sidebar
+        }
+    }
+
     pub(super) fn render_sidebar(
         &self,
         width: f32,
+        rows: Rc<Vec<SidebarRow>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
-        // The New task button always fits beside the fixed window navigation
-        // at the minimum width. A narrow sidebar leaves no room for the update
-        // button too, so it moves beside the project filter instead.
-        let update_in_titlebar = width
-            >= self.window_navigation_width(window, cx)
-                + TITLEBAR_BUTTON_SIZE * 2.0
-                + TITLEBAR_NAVIGATION_GAP
-                + 20.0;
-
-        let rows = self.sidebar_rows_cached();
+        let projects = self.projects_width(window);
+        // The window controls stay pinned when Projects is collapsed.
+        let title_in_bar = projects >= self.window_navigation_width(window, cx);
+        let empty = rows.is_empty();
         let shortcuts = sidebar_session_shortcuts(&rows);
         self.sync_sidebar_rows(&rows);
         // Restored selection exists before ListState knows the viewport size.
@@ -824,8 +818,13 @@ impl Raku {
                 });
             });
         }
-        let history_scrolled =
-            self.sidebar_list_state.scroll_px_offset_for_scrollbar().y < px(-0.5);
+        // Reserve the divider inside the header, just like the conversation
+        // header. Scrolling only changes its color, never the row geometry.
+        let divider = if self.sidebar_list_state.scroll_px_offset_for_scrollbar().y < px(-0.5) {
+            theme.border
+        } else {
+            gpui::transparent_black()
+        };
         let entity = cx.entity().downgrade();
 
         div()
@@ -834,12 +833,13 @@ impl Raku {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(theme.sidebar)
+            .bg(self.session_list_background(window, theme))
             .child(
                 self.window_drag_region(
                     div()
                         .id("sidebar-titlebar-drag-region")
-                        .h(px(48.0))
+                        .h(px(TITLEBAR_HEIGHT))
+                        .when(title_in_bar, |bar| bar.border_b_1().border_color(divider))
                         .flex_none()
                         .px(px(10.0))
                         .flex()
@@ -849,29 +849,37 @@ impl Raku {
                         .tab_index(0)
                         .tab_group()
                         .tab_stop(false)
-                        .when(update_in_titlebar, |titlebar| {
-                            titlebar.children(self.render_sidebar_update(cx))
+                        .when(title_in_bar, |bar| {
+                            bar.child(self.render_session_list_title(cx))
                         })
+                        .children(self.render_sidebar_update(cx))
                         .child(self.render_sidebar_new_task(cx)),
                     cx,
                 ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(10.0))
-                    .pb(px(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .tab_index(0)
-                    .tab_group()
-                    .tab_stop(false)
-                    .child(self.render_sidebar_project_filter(cx))
-                    .when(!update_in_titlebar, |row| {
-                        row.children(self.render_sidebar_update(cx))
-                    }),
-            )
+            .when(!title_in_bar, |sidebar| {
+                sidebar.child(
+                    div()
+                        .flex_none()
+                        .px(px(10.))
+                        .pb(px(5.))
+                        .border_b_1()
+                        .border_color(divider)
+                        .flex()
+                        .items_center()
+                        .child(self.render_session_list_title(cx)),
+                )
+            })
+            .when(empty, |sidebar| {
+                sidebar.child(
+                    div()
+                        .mt(px(22.))
+                        .text_center()
+                        .text_size(sp(13.))
+                        .text_color(theme.text_secondary)
+                        .child(tr!("sidebar.empty_sessions")),
+                )
+            })
             .child(
                 div()
                     .id("sidebar-scroll")
@@ -897,19 +905,18 @@ impl Raku {
                     .child(scrollbar::vertical(
                         &self.sidebar_list_state,
                         &self.sidebar_scrollbar,
-                    ))
-                    .when(history_scrolled, |scroll| {
-                        scroll.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .w_full()
-                                .h(px(1.0))
-                                .bg(theme.border),
-                        )
-                    }),
+                    )),
             )
+            .when(projects == 0., |sidebar| {
+                sidebar.child(
+                    div()
+                        .flex_none()
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .child(self.sidebar_footer_button(project_list::SidebarAction::Search, cx)),
+                )
+            })
     }
 
     /// Keep a newly selected task visible without disturbing the sidebar when
@@ -925,7 +932,7 @@ impl Raku {
     /// Cache the selected project's grouped history between session, selection,
     /// or local calendar changes. A streaming frame only scans the
     /// allocation-free fingerprint.
-    fn sidebar_rows_cached(&self) -> Rc<Vec<SidebarRow>> {
+    pub(super) fn sidebar_rows_cached(&self) -> Rc<Vec<SidebarRow>> {
         let filter = self.sidebar_project_filter();
         let mut fingerprint = mix(
             0x51de_ba5e_5eed_c0de,
@@ -933,6 +940,8 @@ impl Raku {
                 SidebarProjectFilter::All => 0,
                 SidebarProjectFilter::Project(_) => 1,
                 SidebarProjectFilter::NoProject => 2,
+                SidebarProjectFilter::NeedsInput => 3,
+                SidebarProjectFilter::Running => 4,
             },
         );
         if let SidebarProjectFilter::Project(project_id) = filter {
@@ -959,12 +968,34 @@ impl Raku {
             fingerprint = mix_uuid(fingerprint, session.id);
             fingerprint = mix_uuid(fingerprint, session.project_id);
             fingerprint = mix(fingerprint, sidebar_session_timestamp(session));
+            fingerprint = mix(
+                fingerprint,
+                session.status as u64 * 2 + u64::from(session.active_compaction.is_some()),
+            );
         }
+        fingerprint = mix(fingerprint, self.state.language as u64);
+        fingerprint = mix(fingerprint, self.finished_session_ids.len() as u64);
+        for id in &self.finished_session_ids {
+            fingerprint = mix_uuid(fingerprint, *id);
+        }
+        for (id, runtime) in &self.runtimes {
+            if runtime.pending_permission.is_some() {
+                fingerprint = mix_uuid(fingerprint, *id);
+            }
+        }
+        fingerprint = mix(fingerprint, self.live_subagent_parents().count() as u64);
+        for id in self.live_subagent_parents() {
+            fingerprint = mix_uuid(fingerprint, id);
+        }
+        fingerprint = mix(fingerprint, self.state.pinned_session_ids.len() as u64);
         for session_id in &self.state.pinned_session_ids {
             fingerprint = mix_uuid(fingerprint, *session_id);
         }
         for project in &self.state.projects {
             fingerprint = mix_uuid(fingerprint, project.id);
+            for byte in project.name.bytes() {
+                fingerprint = mix(fingerprint, byte as u64);
+            }
             fingerprint = mix(
                 fingerprint,
                 u64::from(self.state.removed_project_ids.contains(&project.id)),
@@ -978,15 +1009,9 @@ impl Raku {
     }
 
     fn sidebar_rows(&self) -> Vec<SidebarRow> {
-        let projectless_root = crate::projectless::workspace_root();
-        let sessions = selected_sidebar_sessions(
-            &self.state.sessions,
-            &self.state.projects,
-            &self.state.removed_project_ids,
-            self.sidebar_project_filter(),
-            projectless_root.as_deref(),
-            self.state.sidebar_ordering,
-        );
+        let filter = self.sidebar_project_filter();
+        let mut sessions = self.refresh_project_rows(filter);
+        sort_sidebar_sessions(&mut sessions, self.state.sidebar_ordering);
         grouped_sidebar_rows(
             &sessions,
             self.sidebar_date_boundaries.as_ref(),
@@ -1000,25 +1025,28 @@ impl Raku {
     /// (e.g. the active session's `updated_at` bumping on every stream tick).
     fn sync_sidebar_rows(&self, rows: &[SidebarRow]) {
         let filter = Some(self.sidebar_project_filter());
-        let project_changed = self.sidebar_row_project.replace(filter) != filter;
+        let previous = self.sidebar_row_project.replace(filter);
+        let project_changed = previous != filter;
         let mut cached = self.sidebar_row_cache.borrow_mut();
-        if cached.as_slice() == rows {
+        if cached.as_slice() == rows && !project_changed {
             return;
         }
-        if project_changed {
-            self.sidebar_list_state.scroll_to(ListOffset {
-                item_ix: 0,
-                offset_in_item: Pixels::ZERO,
-            });
-        }
+        let top = self.sidebar_list_state.logical_scroll_top();
         let anchored_offset = if project_changed {
-            None
-        } else {
-            sidebar_remapped_scroll_offset(
-                &cached,
-                rows,
-                self.sidebar_list_state.logical_scroll_top(),
+            let mut offsets = self.navigation.history_offsets.borrow_mut();
+            if let Some(previous) = previous {
+                offsets.insert(previous, top);
+            }
+            Some(
+                filter
+                    .and_then(|key| offsets.remove(&key))
+                    .unwrap_or(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: Pixels::ZERO,
+                    }),
             )
+        } else {
+            sidebar_remapped_scroll_offset(&cached, rows, top)
         };
         let prefix = cached
             .iter()
@@ -1444,6 +1472,26 @@ impl Raku {
                         )
                     })
                     .child(title)
+                    .when(
+                        self.navigation.global.is_some() && !renaming && shortcut.is_none(),
+                        |row| {
+                            let name = self
+                                .navigation
+                                .names
+                                .borrow()
+                                .get(&session.project_id)
+                                .cloned()
+                                .unwrap_or_else(|| tr!("project.no_project_name").into());
+                            row.child(
+                                div()
+                                    .max_w(px(72.))
+                                    .truncate()
+                                    .text_size(sp(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(name),
+                            )
+                        },
+                    )
                     .when(pinned, |element| {
                         element.child(icon("icons/pin.svg", 12.0, theme.text_tertiary))
                     })
@@ -1545,6 +1593,7 @@ impl Raku {
                     &row_group,
                     selected || menu_open,
                     row_focused,
+                    window,
                     cx,
                 ))
             })
@@ -1631,20 +1680,22 @@ impl Raku {
         row_group: &SharedString,
         highlighted: bool,
         row_focused: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = Theme::current(cx);
         // Row backgrounds are translucent over the sidebar, so flatten them
         // onto it: an opaque cover that matches the row exactly.
+        let base = self.session_list_background(window, theme);
         let resting = if highlighted {
-            theme.sidebar.blend(theme.sidebar_item_background)
+            base.blend(theme.sidebar_item_background)
         } else {
-            theme.sidebar
+            base
         };
         let hovered = if highlighted {
             resting
         } else {
-            theme.sidebar.blend(theme.sidebar_item_hover)
+            base.blend(theme.sidebar_item_hover)
         };
         let size = SIDEBAR_SESSION_REMOVE_SIZE;
         div()
@@ -1732,7 +1783,7 @@ impl Raku {
             .unwrap_or_else(|| tr!("session.new_task"));
         div()
             .id("window-header")
-            .h(px(48.0))
+            .h(px(TITLEBAR_HEIGHT))
             .flex_none()
             .border_b_1()
             .border_color(theme.border)

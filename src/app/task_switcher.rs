@@ -58,6 +58,10 @@ impl TaskSwitcherUi {
         self.open
     }
 
+    pub(super) fn visit_order(&self) -> &[Uuid] {
+        &self.recent_session_ids
+    }
+
     pub(super) fn record_access(&mut self, session_id: Uuid) {
         self.recent_session_ids
             .retain(|recent| *recent != session_id);

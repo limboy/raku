@@ -38,7 +38,8 @@ structured protocol and session continuity.
 
 ### Projects and sessions
 
-- Keep projects and independent agent sessions in one native sidebar, with pinned sessions, unread completion indicators, and project or date grouping.
+- Browse projects, sessions, and conversations side by side. Show or hide projects with `⌘B` or the title bar button. The session list stays visible.
+- Use All Sessions, Needs Input, and Running to track work across projects. Switch projects with `⌘P` to return to the last session you visited in each project.
 - Search all tasks by title and message content (`⌘K`), and jump to sidebar sessions with `⌘1`–`⌘9`.
 - Start tasks in a project or as projectless tasks, and recall earlier prompts with the up and down arrows in an empty composer.
 

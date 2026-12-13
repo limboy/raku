@@ -228,6 +228,10 @@ impl Raku {
             .clone()
     }
 
+    pub(super) fn live_subagent_parents(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.subagents.pending.values().map(|call| call.parent)
+    }
+
     /// Subagents `parent` delegated to, oldest first.
     pub(super) fn subagent_ids_for(&self, parent: Uuid) -> Vec<Uuid> {
         self.subagent_index()

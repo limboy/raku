@@ -182,6 +182,7 @@ impl Raku {
         self.finished_session_ids.remove(&session_id);
         let session_changed = self.state.selected_session != Some(session_id);
         if session_changed {
+            self.remember_transcript_position();
             self.capture_and_save_current_composer_draft(cx);
             self.store_selected_right_panel_state();
         }
@@ -222,6 +223,7 @@ impl Raku {
         }
         self.refresh_composer_sources(cx);
         self.reset_transcript_rows(self.transcript_row_count());
+        self.restore_transcript_position(session_id);
         self.save();
         self.maybe_refresh_plan_usage(cx);
         if self
@@ -341,6 +343,7 @@ impl Raku {
         self.task_lists.remove(&session_id);
         self.remove_right_panel_session_state(session_id);
         self.remove_composer_draft(composer_draft_key, cx);
+        self.navigation.positions.remove(&session_id);
         self.state.sessions.remove(index);
         self.state.pinned_session_ids.remove(&session_id);
         if let Err(error) = self.store.remove_session(session_id) {
@@ -584,6 +587,7 @@ impl Raku {
         if self.right_panel_visible == visible {
             return;
         }
+        self.navigation.show_during_review = false;
         self.right_panel_visible = visible;
         self.right_panel_slide = self.begin_panel_slide(self.right_panel_rendered_width, cx);
         self.persist_panel_layout();
@@ -591,7 +595,6 @@ impl Raku {
     }
 
     pub(super) fn persist_panel_layout(&mut self) {
-        self.state.sidebar_visible = true;
         self.state.right_panel_visible = self.right_panel_visible;
         self.state.sidebar_width = self.sidebar_width;
         self.state.right_panel_width = self.right_panel_width;
@@ -645,13 +648,15 @@ impl Raku {
     /// What the panel actually occupies this frame is
     /// [`Raku::sidebar_rendered_width`] / [`Raku::right_panel_rendered_width`].
     pub(super) fn effective_panel_widths(&self, window: &Window) -> (f32, f32) {
-        fitted_panel_widths(
-            f32::from(window.viewport_size().width),
+        let projects = self.projects_width(window);
+        let (sessions, right) = fitted_panel_widths(
+            f32::from(window.viewport_size().width) - projects,
             true,
             self.right_panel_visible || self.right_panel_slide.is_some(),
             self.sidebar_width,
             self.right_panel_width,
-        )
+        );
+        (projects + sessions, right)
     }
 
     pub(super) fn begin_panel_resize(
@@ -666,8 +671,8 @@ impl Raku {
         // finishing would fight it for the same edge.
         let start_width = match target {
             PanelResizeTarget::Sidebar => {
-                self.sidebar_width = sidebar_width;
-                sidebar_width
+                self.sidebar_width = sidebar_width - self.projects_width(window);
+                self.sidebar_width
             }
             PanelResizeTarget::RightPanel => {
                 self.right_panel_slide = None;
@@ -705,7 +710,12 @@ impl Raku {
         match drag.target {
             PanelResizeTarget::Sidebar => {
                 let maximum = SIDEBAR_MAX_WIDTH
-                    .min(viewport_width - MAIN_PANEL_MIN_WIDTH - right_panel_width)
+                    .min(
+                        viewport_width
+                            - self.projects_width(window)
+                            - MAIN_PANEL_MIN_WIDTH
+                            - right_panel_width,
+                    )
                     .max(SIDEBAR_MIN_WIDTH);
                 let width = (drag.start_width + delta).clamp(SIDEBAR_MIN_WIDTH, maximum);
                 if (self.sidebar_width - width).abs() < 0.5 {
@@ -1808,13 +1818,13 @@ impl Raku {
                         .map(|project| project.id)
                     {
                         this.state.removed_project_ids.remove(&project_id);
-                        this.select_project(project_id, cx);
+                        this.browse_project(SidebarProjectFilter::Project(project_id), cx);
                         return;
                     }
                     let project = Project::from_path(path);
                     let project_id = project.id;
                     this.state.projects.push(project);
-                    this.create_session_for(project_id, cx);
+                    this.browse_project(SidebarProjectFilter::Project(project_id), cx);
                 });
             }
         })

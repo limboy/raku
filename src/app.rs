@@ -74,8 +74,8 @@ use crate::{
     NewSession, OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings, ReplaceAllMatches,
     SaveFile, SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward,
     ToggleCommandPalette, ToggleFindCaseSensitive, ToggleFindRegex, ToggleFindWholeWord,
-    ToggleFpsCounter, ToggleModelPicker, TogglePlanMode, ToggleProjectPicker, ToggleRightPanel,
-    ToggleUsagePanel,
+    ToggleFpsCounter, ToggleModelPicker, TogglePlanMode, ToggleProjectPicker, ToggleProjects,
+    ToggleRightPanel, ToggleUsagePanel,
 };
 
 #[cfg(target_os = "macos")]
@@ -1536,8 +1536,7 @@ pub struct Raku {
     right_panel_width: f32,
     /// The right panel's show/hide slide, if one is running. Driven by hand
     /// from `render` (see [`motion::WidthTween`]) because the width it
-    /// produces is what the transcript column is laid out against. The
-    /// sidebar is always shown, so it never slides.
+    /// produces is what the transcript column is laid out against.
     right_panel_slide: Option<motion::WidthTween>,
     /// Width each panel actually occupied in the last frame — where a toggle
     /// starts its slide from, and what the transcript measures itself against
@@ -1690,9 +1689,7 @@ pub struct Raku {
     sidebar_row_cache: RefCell<Vec<SidebarRow>>,
     /// Filter whose rows and scroll position are currently displayed.
     sidebar_row_project: Cell<Option<SidebarProjectFilter>>,
-    /// "All projects" is chosen in the sidebar's project select, so the
-    /// history lists every task instead of following the active project.
-    sidebar_all_projects: bool,
+    navigation: project_list::Navigation,
     /// Fingerprint + snapshot pair backing `sidebar_rows_cached`.
     sidebar_rows_fingerprint: Cell<Option<u64>>,
     sidebar_rows_snapshot: RefCell<Rc<Vec<SidebarRow>>>,
@@ -1872,6 +1869,7 @@ mod follow_up;
 mod goal_dialog;
 mod group_chat;
 mod image_preview;
+mod project_list;
 mod project_picker;
 mod provider_prompts;
 mod quit;
@@ -2244,8 +2242,6 @@ impl Raku {
                 projectless_save_error
                     .map(|error| tr!("errors.save_projectless_migration", error = error))
             });
-        // The sidebar is always shown.
-        state.sidebar_visible = true;
         // Right-panel tabs live only in memory, so a fresh launch has none to show.
         state.right_panel_visible = false;
         let sidebar_width = sanitize_panel_width(
@@ -3233,7 +3229,7 @@ impl Raku {
                 sidebar_scrollbar: ScrollbarState::new(),
                 sidebar_row_cache: RefCell::new(Vec::new()),
                 sidebar_row_project: Cell::new(None),
-                sidebar_all_projects: false,
+                navigation: project_list::Navigation::new(cx),
                 sidebar_rows_fingerprint: Cell::new(None),
                 sidebar_rows_snapshot: RefCell::new(Rc::new(Vec::new())),
                 sidebar_session_shortcuts_visible: window.is_window_active()
