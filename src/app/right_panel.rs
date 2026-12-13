@@ -10,6 +10,7 @@ use crate::ui::ActivationExt;
 const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
 const REVIEW_DIFF_FILE_HEADER_HEIGHT: f32 = 36.0;
 const RIGHT_PANEL_ICON_SIZE: f32 = 20.0;
+const RIGHT_PANEL_FOLDER_ICON_SIZE: f32 = 16.0;
 const RIGHT_PANEL_FILE_ICON_SIZE: f32 = 13.0;
 const RIGHT_PANEL_TOGGLE_SIZE: f32 = 28.0;
 const RIGHT_TITLEBAR_INSET: f32 = 14.0;
@@ -1347,6 +1348,15 @@ impl RightPanelSurface {
         }
     }
 
+    fn take_editor_path_on_close(self, files_selected_path: &mut Option<String>) -> Option<String> {
+        match self {
+            Self::Files => files_selected_path.take(),
+            Self::File(path) => Some(path),
+            Self::AttachmentFile(attachment) => Some(attachment.editor_path()),
+            _ => None,
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             Self::Browser(_) => tr!("right_panel.browser"),
@@ -2653,6 +2663,25 @@ mod tests {
         assert_eq!(
             right_panel_tab_icon(&file, None),
             "icons/file-types/rust.svg"
+        );
+    }
+
+    #[test]
+    fn closing_files_returns_the_next_files_tab_to_root() {
+        let mut selection = Some("src/main.rs".to_owned());
+        let other = RightPanelSurface::File("README.md".into());
+        assert_eq!(
+            other.take_editor_path_on_close(&mut selection).as_deref(),
+            Some("README.md")
+        );
+        assert_eq!(selection.as_deref(), Some("src/main.rs"));
+
+        let closed = RightPanelSurface::Files.take_editor_path_on_close(&mut selection);
+        assert_eq!(closed.as_deref(), Some("src/main.rs"));
+        assert!(selection.is_none());
+        assert_eq!(
+            right_panel_tab_label(&RightPanelSurface::Files, selection.as_deref()),
+            "Files"
         );
     }
 
@@ -4256,25 +4285,20 @@ impl Raku {
         if index >= self.right_panel_surfaces.len() {
             return;
         }
-        let closing_editor_path = match &self.right_panel_surfaces[index] {
-            RightPanelSurface::Files => self.right_panel_files_selected_path.clone(),
-            RightPanelSurface::File(path) => Some(path.clone()),
-            RightPanelSurface::AttachmentFile(attachment) => Some(attachment.editor_path()),
-            _ => None,
-        };
-        if let Some(terminal_id) = self.right_panel_surfaces[index].terminal_id() {
+        let closed = self.right_panel_surfaces.remove(index);
+        if let Some(terminal_id) = closed.terminal_id() {
             self.right_panel_terminals.remove(&terminal_id);
         }
-        if let Some(browser_id) = self.right_panel_surfaces[index].browser_id() {
+        if let Some(browser_id) = closed.browser_id() {
             self.right_panel_browsers.remove(&browser_id);
         }
-        if let RightPanelSurface::PastedText { id, .. } = &self.right_panel_surfaces[index] {
-            let id = *id;
-            self.pasted_text_views.remove(&id);
-            self.pasted_text_plain.remove(&id);
+        if let RightPanelSurface::PastedText { id, .. } = &closed {
+            self.pasted_text_views.remove(id);
+            self.pasted_text_plain.remove(id);
         }
-        self.right_panel_surfaces.remove(index);
-        if let Some(editor_path) = closing_editor_path {
+        if let Some(editor_path) =
+            closed.take_editor_path_on_close(&mut self.right_panel_files_selected_path)
+        {
             self.release_unreferenced_file_webview(&editor_path);
         }
         self.right_panel_active_surface = if self.right_panel_surfaces.is_empty() {
@@ -4756,8 +4780,12 @@ impl Raku {
                     .child(if uses_file_icon {
                         file_icon(icon_path, RIGHT_PANEL_FILE_ICON_SIZE).into_any_element()
                     } else {
-                        icon(icon_path, RIGHT_PANEL_ICON_SIZE, theme.text_secondary)
-                            .into_any_element()
+                        let size = if matches!(surface, RightPanelSurface::Files) {
+                            RIGHT_PANEL_FOLDER_ICON_SIZE
+                        } else {
+                            RIGHT_PANEL_ICON_SIZE
+                        };
+                        icon(icon_path, size, theme.text_secondary).into_any_element()
                     })
                     .child(
                         div()
@@ -4793,18 +4821,14 @@ impl Raku {
                     .child(
                         div()
                             .id(SharedString::from(format!("close-right-panel-tab-{index}")))
-                            .size(px(24.0))
+                            .size(px(16.0))
                             .flex_none()
                             .rounded(px(4.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .hover(|element| element.bg(theme.overlay_strong))
-                            .child(icon(
-                                "icons/x.svg",
-                                RIGHT_PANEL_ICON_SIZE,
-                                theme.text_tertiary,
-                            ))
+                            .child(icon("icons/x.svg", 10.0, theme.text_tertiary))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 let _ = close_weak.update(cx, |this, cx| {
@@ -4984,7 +5008,7 @@ impl Raku {
                 )),
                 None => header.child(icon(
                     "icons/folder.svg",
-                    RIGHT_PANEL_ICON_SIZE,
+                    RIGHT_PANEL_FOLDER_ICON_SIZE,
                     theme.text_tertiary,
                 )),
             })
