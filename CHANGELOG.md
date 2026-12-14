@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.5.2] - 2026-12-14
+
+- Fix relative Markdown image and file links so they resolve against the workspace
+- Refine toast layout, icons, and typography
+- Use the text color for the right panel refresh icons
+
 ## [3.5.1] - 2026-12-13
 
 - Add sticky section headers to the sidebar list
