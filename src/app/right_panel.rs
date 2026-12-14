@@ -5686,15 +5686,10 @@ impl Raku {
                 motion::spin(icon(
                     "icons/loader-circle.svg",
                     RIGHT_PANEL_ICON_SIZE,
-                    theme.text_tertiary,
+                    theme.text,
                 ))
             } else {
-                icon(
-                    "icons/rotate-cw.svg",
-                    RIGHT_PANEL_ICON_SIZE,
-                    theme.text_tertiary,
-                )
-                .into_any_element()
+                icon("icons/rotate-cw.svg", RIGHT_PANEL_ICON_SIZE, theme.text).into_any_element()
             };
             let click_path = relative_path.clone();
             let key_path = relative_path.clone();
@@ -5755,7 +5750,7 @@ impl Raku {
             Self::file_header_button("file-preview-toggle", theme)
                 .track_focus(&focus)
                 .tab_index(0)
-                .child(icon(icon_path, RIGHT_PANEL_ICON_SIZE, theme.text_tertiary))
+                .child(icon(icon_path, RIGHT_PANEL_ICON_SIZE, theme.text))
                 .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_file_preview(&click_path, cx);
