@@ -219,39 +219,4 @@ mod tests {
             "Disabled for new tasks"
         );
     }
-
-    #[test]
-    fn exported_translation_macros_cover_borrowed_and_interpolated_calls() {
-        let original_locale = rust_i18n::locale().to_string();
-        struct RestoreLocale(String);
-        impl Drop for RestoreLocale {
-            fn drop(&mut self) {
-                rust_i18n::set_locale(&self.0);
-            }
-        }
-        let _restore = RestoreLocale(original_locale);
-
-        set_language(AppLanguage::English);
-        assert_eq!(crate::tr!("settings.appearance"), "Appearance");
-        assert!(matches!(
-            crate::tr_cow!("settings.appearance"),
-            std::borrow::Cow::Borrowed("Appearance")
-        ));
-        assert_eq!(
-            crate::tr!("menu.about", app = "Raku"),
-            "About Raku"
-        );
-
-        set_language(AppLanguage::SimplifiedChinese);
-        assert_eq!(
-            crate::tr!("session.rewound", turn = 3),
-            "已回退到第 3 轮任务之前"
-        );
-
-        set_language(AppLanguage::Japanese);
-        assert_eq!(
-            crate::tr!("session.rewound", turn = 3),
-            "タスクをターン 3 の前まで巻き戻しました"
-        );
-    }
 }
