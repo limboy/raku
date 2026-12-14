@@ -499,15 +499,16 @@ impl Raku {
     ) -> impl IntoElement {
         let theme = Theme::current(cx);
         let status = match tone {
-            ToastTone::Alert => Some(("icons/alert.svg", theme.danger)),
-            ToastTone::Success => Some(("icons/check.svg", theme.success)),
+            ToastTone::Alert => Some(("icons/ant/alert-circle.svg", theme.danger)),
+            ToastTone::Success => Some(("icons/ant/check-circle.svg", theme.success)),
             ToastTone::Info => None,
         };
         let palette = MarkdownPalette::from_theme(&theme);
+        let metrics = self.chrome_markdown_metrics(MarkdownMetrics::BODY);
         let text_ctx = MarkdownCtx::new(
             format!("toast-{generation}"),
             &palette,
-            self.chrome_markdown_metrics(MarkdownMetrics::COMPACT),
+            metrics,
             self.toast_selection.clone(),
         )
         .with_font_family(self.fonts.interface.clone())
@@ -515,16 +516,17 @@ impl Raku {
         let message = md::render::plain_text(
             message,
             md::render::SANS_FAMILY,
-            DEFAULT_FONT_WEIGHT,
+            FontWeight::MEDIUM,
             theme.text,
             &text_ctx,
         );
         let dismiss = div()
             .id(SharedString::from(format!("dismiss-toast-{generation}")))
             .tab_index(0)
-            .size(px(26.0))
+            .ml(px(8.0))
+            .size(px(28.0))
             .flex_none()
-            .rounded(px(6.0))
+            .rounded(px(8.0))
             .flex()
             .items_center()
             .justify_center()
@@ -533,7 +535,7 @@ impl Raku {
             .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(tr!("common.dismiss_notification")))
-            .child(icon("icons/x.svg", 12.0, theme.text_tertiary))
+            .child(icon("icons/x.svg", 15.0, theme.text_secondary))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.hide_toast();
                 cx.notify();
@@ -562,20 +564,22 @@ impl Raku {
                     .occlude()
                     .max_w(px(560.0))
                     .min_w_0()
-                    .pr(px(10.0))
-                    // Text alone sits a little further in than an icon would.
-                    .pl(px(if status.is_some() { 10.0 } else { 14.0 }))
-                    .py(px(7.0))
-                    .rounded(px(10.0))
+                    .pl(px(15.0))
+                    .pr(px(13.0))
+                    .py(px(12.0))
+                    .rounded(px(14.0))
                     .border_1()
-                    .border_color(theme.border_strong)
-                    .bg(theme.raised)
-                    .shadow_lg()
+                    .border_color(theme.border_strong.opacity(0.8))
+                    .bg(theme.menu)
+                    .shadow(vec![
+                        gpui::BoxShadow::new(px(0.0), px(6.0), gpui::black().opacity(0.1))
+                            .blur_radius(px(16.0)),
+                    ])
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                    .line_height(sp(16.0))
+                    .text_size(sp(metrics.text_size))
+                    .line_height(sp(metrics.line_height))
                     .text_color(theme.text)
                     .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                         this.set_toast_hovered(*hovering, cx);
@@ -583,9 +587,15 @@ impl Raku {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(md::render::frame_reset(self.toast_selection.clone()))
                     .when_some(status, |toast, (status_icon, status_color)| {
-                        toast.child(icon(status_icon, 14.0, status_color))
+                        toast.child(icon(status_icon, 18.0, status_color))
                     })
-                    .child(div().flex_1().min_w_0().whitespace_normal().child(message))
+                    .child(
+                        div()
+                            .flex_auto()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(message),
+                    )
                     .child(dismiss)
                     .child(self.toast_selection_input()),
             )
