@@ -219,6 +219,26 @@ fn percent_decode_file_path(path: &str) -> String {
     String::from_utf8(decoded).unwrap_or_else(|_| path.to_owned())
 }
 
+/// Resolve Markdown destinations lexically. A newly generated file need not
+/// be in the mention index yet. Never treat a URI or an anchor as a filename.
+pub(super) fn markdown_workspace_file(target: &str) -> Option<PathBuf> {
+    // Stop at the first path separator before scanning a potentially large data URL.
+    if target.split(['/', '\\']).next()?.contains(':') {
+        return None;
+    }
+    let decoded = percent_decode_file_path(target.split(['?', '#']).next()?);
+    let mut relative = PathBuf::new();
+    for component in Path::new(&decoded).components() {
+        match component {
+            std::path::Component::Normal(name) => relative.push(name),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if relative.pop() => {}
+            _ => return None,
+        }
+    }
+    (!relative.as_os_str().is_empty()).then_some(relative)
+}
+
 fn markdown_file_link_path(target: &str) -> Option<PathBuf> {
     let target = strip_file_location(target.trim());
     if target
@@ -263,6 +283,11 @@ fn workspace_relative_file_path(workspace: &Path, target: &Path) -> Option<Strin
 }
 
 fn transcript_link_route(target: &str, workspace: Option<&Path>) -> TranscriptLinkRoute {
+    if workspace.is_some()
+        && let Some(path) = markdown_workspace_file(strip_file_location(target.trim()))
+    {
+        return TranscriptLinkRoute::ProjectFile(path.to_string_lossy().into_owned());
+    }
     let Some(path) = markdown_file_link_path(target) else {
         return TranscriptLinkRoute::External;
     };
@@ -1101,6 +1126,23 @@ fn workspace_file_was_deleted(project_path: &Path, relative_path: &str) -> bool 
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Shared by the file preview and transcript. Run only on a background worker.
+pub(super) fn read_workspace_image(
+    workspace: &raku_client::WorkspaceClient,
+    project_path: &Path,
+    relative_path: &str,
+) -> anyhow::Result<FileImageSource> {
+    let raku_client::WorkspaceResult::FileBytes { bytes } =
+        workspace.request(raku_client::WorkspaceOperation::ReadFileBytes {
+            root: project_path.to_path_buf(),
+            relative_path: PathBuf::from(relative_path),
+        })?
+    else {
+        anyhow::bail!("the daemon returned an invalid image response");
+    };
+    file_image_source(bytes, relative_path)
+}
+
 /// Reads text, image, PDF, or CSV bytes from the daemon. Only called on a
 /// worker by [`Raku::read_right_panel_file_into_editor`], never from a frame.
 fn read_right_panel_file(
@@ -1132,17 +1174,7 @@ fn read_right_panel_file(
         return LoadedRightPanelFile::pdf(pdf.map_err(|error| error.to_string()), None);
     }
     if is_image_file(relative_path) && !is_svg_file(relative_path) {
-        let image = (|| -> anyhow::Result<FileImageSource> {
-            let raku_client::WorkspaceResult::FileBytes { bytes } =
-                workspace.request(raku_client::WorkspaceOperation::ReadFileBytes {
-                    root: project_path.to_path_buf(),
-                    relative_path: PathBuf::from(relative_path),
-                })?
-            else {
-                anyhow::bail!("the daemon returned an invalid image response");
-            };
-            file_image_source(bytes, relative_path)
-        })();
+        let image = read_workspace_image(workspace, project_path, relative_path);
         return LoadedRightPanelFile {
             content: String::new(),
             writable: false,
@@ -2075,6 +2107,36 @@ mod tests {
             file_icon_for_path("report.md")
         );
         assert_ne!(attachment.editor_path(), "report.md");
+    }
+
+    #[test]
+    fn relative_markdown_files_use_the_workspace_without_an_index() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (target, expected) in [
+            ("./Zhaomu.html", "Zhaomu.html"),
+            ("Zhaomu.html#morning", "Zhaomu.html"),
+            ("./docs/../My%20File.rs:12:4", "My File.rs"),
+        ] {
+            assert_eq!(
+                transcript_link_route(target, Some(workspace)),
+                TranscriptLinkRoute::ProjectFile(expected.into())
+            );
+        }
+        for target in [
+            "#section",
+            "mailto:foo@example.com",
+            "raku://session/foo",
+            "../outside.md",
+        ] {
+            assert_eq!(
+                transcript_link_route(target, Some(workspace)),
+                TranscriptLinkRoute::External
+            );
+        }
+        assert_eq!(
+            transcript_link_route("./Zhaomu.html", None),
+            TranscriptLinkRoute::External
+        );
     }
 
     #[test]

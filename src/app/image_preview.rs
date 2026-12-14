@@ -58,20 +58,11 @@ impl gpui::RenderOnce for TranscriptImage {
 
 pub(super) fn markdown_image_renderer(raku: gpui::WeakEntity<Raku>) -> md::render::ImageRenderer {
     Rc::new(move |id, reference, alt| {
-        let source_path = image_path_for_reference(reference);
+        let source_path = markdown_image_path(reference);
         let max_size = gpui::size(
             px(TRANSCRIPT_IMAGE_MAX_WIDTH),
             px(TRANSCRIPT_IMAGE_MAX_HEIGHT),
         );
-        if source_path.is_none()
-            && !raku_protocol::blob::is_reference(reference)
-            && !reference.starts_with(raku_protocol::attachments::ATTACHMENT_SCHEME)
-            && !reference.starts_with("data:image/")
-            && !reference.starts_with("https://")
-            && !reference.starts_with("http://")
-        {
-            return fitted_image(reference.to_owned(), max_size, px(6.0)).into_any_element();
-        }
         let name = if alt.trim().is_empty() {
             source_path
                 .as_ref()
@@ -92,6 +83,10 @@ pub(super) fn markdown_image_renderer(raku: gpui::WeakEntity<Raku>) -> md::rende
         }
         .into_any_element()
     })
+}
+
+fn markdown_image_path(reference: &str) -> Option<PathBuf> {
+    image_path_for_reference(reference).or_else(|| right_panel::markdown_workspace_file(reference))
 }
 
 pub(super) fn image_path_for_reference(reference: &str) -> Option<PathBuf> {
@@ -189,6 +184,17 @@ impl Raku {
         name: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Option<Arc<gpui::Image>> {
+        self.load_image(reference, daemon_path, name, None, cx)
+    }
+
+    fn load_image(
+        &self,
+        reference: &str,
+        daemon_path: Option<&Path>,
+        name: Option<&str>,
+        workspace_file: Option<(&Path, &Path)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<gpui::Image>> {
         if let Some(state) = self.remote_images.borrow().get(reference) {
             return match state {
                 RemoteImageState::Ready(image) => Some(image.clone()),
@@ -204,6 +210,7 @@ impl Raku {
             && !attachment_reference
             && !inline_image
             && source_path.is_none()
+            && workspace_file.is_none()
             && !web_image
         {
             return None;
@@ -225,6 +232,7 @@ impl Raku {
         let cache_key = reference.to_owned();
         let fetch_reference = cache_key.clone();
         let daemon_path = daemon_path.map(Path::to_path_buf);
+        let workspace_file = workspace_file.map(|(root, path)| (root.to_owned(), path.to_owned()));
         let daemon = self.daemon.clone();
         let http = cx.http_client();
         cx.spawn(async move |raku, cx| {
@@ -236,6 +244,20 @@ impl Raku {
                             return None;
                         }
                         return md::render::decode_data_url(&fetch_reference);
+                    }
+                    if let Some((root, relative_path)) = workspace_file {
+                        let client = raku_client::WorkspaceClient::new(daemon.client());
+                        let image = right_panel::read_workspace_image(
+                            &client,
+                            &root,
+                            relative_path.to_str()?,
+                        )
+                        .ok()?;
+                        // Transcript previews and clipboard actions require encoded bytes.
+                        return match image {
+                            right_panel::FileImageSource::Encoded(image) => Some(image),
+                            right_panel::FileImageSource::Rendered(_) => None,
+                        };
                     }
                     if let Some(path) = source_path {
                         use std::io::Read as _;
@@ -436,7 +458,20 @@ impl Raku {
             max_size,
             framed,
         } = target;
-        let image = self.image_for_reference(&reference, source_path.as_deref(), None, cx);
+        // Workspace files belong to the daemon. Key by their full path so a
+        // late reply cannot replace a same-named image in another worktree.
+        let (reference, source_path, image) = if let Some(relative) =
+            source_path.as_deref().filter(|path| path.is_relative())
+            && let Some(root) = self.selected_workspace_path()
+        {
+            let path = root.join(relative);
+            let key = path.to_string_lossy().into_owned();
+            let image = self.load_image(&key, None, None, Some((root, relative)), cx);
+            (key, Some(path), image)
+        } else {
+            let image = self.image_for_reference(&reference, source_path.as_deref(), None, cx);
+            (reference, source_path, image)
+        };
         let mut tile = div()
             .id(id.clone())
             .max_w(gpui::relative(1.0))
@@ -504,13 +539,15 @@ impl Raku {
                 move |_| image_menu_items(&image, source_path.clone(), &raku),
             );
         } else {
-            let unavailable = matches!(
+            let unavailable = !matches!(
                 self.remote_images.borrow().get(&reference),
-                Some(RemoteImageState::Unavailable)
+                Some(RemoteImageState::Loading)
             );
             tile = tile
-                .w(max_size.width)
-                .h(max_size.height)
+                .when(unavailable, |tile| tile.px(px(10.0)).py(px(6.0)))
+                .when(!unavailable, |tile| {
+                    tile.w(max_size.width).h(max_size.height)
+                })
                 .flex_row()
                 .items_center()
                 .justify_center()
@@ -778,6 +815,36 @@ mod tests {
     }
 
     #[test]
+    fn relative_markdown_images_resolve_without_embedded_assets() {
+        let tree = md::parser::parse(
+            "### Morning\n\n![Morning](./Morning.png)\n\n![Evening](views/Evening%20View.png?v=1)",
+        );
+        let paths = tree
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.block {
+                md::parser::Block::Image { url, .. } => markdown_image_path(url),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                Path::new("Morning.png"),
+                Path::new("views/Evening View.png")
+            ]
+        );
+        for target in [
+            "../outside.png",
+            "%2e%2e/outside.png",
+            "#section",
+            "waku-attachment:abc.png",
+        ] {
+            assert_eq!(markdown_image_path(target), None);
+        }
+    }
+
+    #[test]
     fn image_sources_decode_file_urls_without_treating_provider_references_as_paths() {
         assert_eq!(
             image_path_for_reference("file:///tmp/flying%20cat.png"),
@@ -788,7 +855,7 @@ mod tests {
             "data:image/png;base64,AAAA",
             "https://example.com/image.png",
         ] {
-            assert!(image_path_for_reference(reference).is_none());
+            assert!(markdown_image_path(reference).is_none());
         }
         let image = sample_image();
         assert_eq!(image.format, gpui::ImageFormat::Png);

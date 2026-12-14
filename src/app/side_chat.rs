@@ -1602,6 +1602,7 @@ impl Raku {
                 .with_font_fallbacks(self.fonts.fallbacks())
                 .with_math_enabled(self.state.render_math)
                 .with_link_handler(self.markdown_link_handler.clone())
+                .with_image_renderer(self.markdown_image_renderer.clone())
                 .with_file_links(self.markdown_file_links.clone())
                 // Settled text only; a dissolve would hold the pulse clock for
                 // a panel the user is mostly reading, not watching.
