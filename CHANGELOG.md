@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.5.4] - 2026-12-15
+
+- Fix the composer caret getting stuck after closing a menu during a session switch
+
 ## [3.5.3] - 2026-12-15
 
 - Add running-process badges to projects in the sidebar
