@@ -16,6 +16,14 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.5.5] - 2026-12-15
+
+- Fix the composer not blurring when clicking outside it
+- Add keyboard-focusable info tooltips to routine dialog fields
+- Show only the selected count in the group chat member label
+- Hide the project sort tooltip while its menu is open
+- Disable Export Conversation when the task is empty
+
 ## [3.5.4] - 2026-12-15
 
 - Fix the composer caret getting stuck after closing a menu during a session switch
