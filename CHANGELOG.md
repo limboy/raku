@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.5.3] - 2026-12-15
+
+- Add running-process badges to projects in the sidebar
+- Remove the sidebar number shortcuts
+- Show live OpenCode model names in the model catalog
+
 ## [3.5.2] - 2026-12-14
 
 - Fix relative Markdown image and file links so they resolve against the workspace
