@@ -114,28 +114,40 @@ pub fn discover_catalog(
     (models, presets)
 }
 
+/// An enabled gateway model can lack a display name. Keep it selectable in Pi.
+type OpenCodeCatalog = HashMap<String, Option<String>>;
+
 fn resolve_catalog_models(
     discovered: Vec<ProviderModel>,
-    enabled_models: &HashMap<String, HashSet<String>>,
+    enabled_models: &HashMap<String, OpenCodeCatalog>,
     fallback: impl FnOnce() -> Vec<ProviderModel>,
 ) -> Vec<ProviderModel> {
     // Only a failed or empty CLI probe falls back. An authoritative empty
     // gateway list must stay empty, and applies to cached catalogs too.
-    let models = if discovered.is_empty() {
+    let mut models = if discovered.is_empty() {
         fallback()
     } else {
         deduplicate(discovered)
     };
+    models.retain_mut(|model| {
+        let Some((provider, id)) = model.id.split_once('/') else {
+            return true;
+        };
+        let Some(catalog) = enabled_models.get(provider) else {
+            return true;
+        };
+        let Some(name) = catalog.get(id) else {
+            return false;
+        };
+        // Go can roll a stable ID to a new release before Pi updates its label.
+        if provider == crate::usage::PI_OPENCODE_GO_PROVIDER
+            && let Some(name) = name
+        {
+            model.name.clone_from(name);
+        }
+        true
+    });
     models
-        .into_iter()
-        .filter(|model| {
-            model.id.split_once('/').is_none_or(|(provider, id)| {
-                enabled_models
-                    .get(provider)
-                    .is_none_or(|enabled| enabled.contains(id))
-            })
-        })
-        .collect()
 }
 
 /// Where a provider's last discovered catalog is cached. Debug builds keep it
@@ -309,20 +321,20 @@ const PI_OPENCODE_PROVIDERS: [(&str, &str); 2] = [
 /// availability from the Console's sparse disabled-model overrides. A failed
 /// request leaves that provider unfiltered; a successful empty list hides all
 /// of its models. Blocking file and network I/O.
-fn opencode_enabled_models() -> HashMap<String, HashSet<String>> {
+fn opencode_enabled_models() -> HashMap<String, OpenCodeCatalog> {
     let mut enabled = HashMap::new();
     for (provider, url) in PI_OPENCODE_PROVIDERS {
         let Some(api_key) = crate::usage::pi_opencode_api_key(provider) else {
             continue;
         };
-        if let Some(models) = fetch_opencode_enabled_model_ids(url, &api_key) {
+        if let Some(models) = fetch_opencode_catalog(url, &api_key) {
             enabled.insert(provider.to_owned(), models);
         }
     }
     enabled
 }
 
-fn fetch_opencode_enabled_model_ids(url: &str, api_key: &str) -> Option<HashSet<String>> {
+fn fetch_opencode_catalog(url: &str, api_key: &str) -> Option<OpenCodeCatalog> {
     let (status, body) = crate::usage::http_get(
         url,
         &[
@@ -335,21 +347,24 @@ fn fetch_opencode_enabled_model_ids(url: &str, api_key: &str) -> Option<HashSet<
     if status != 200 {
         return None;
     }
-    parse_opencode_enabled_model_ids(&serde_json::from_str(&body).ok()?)
+    parse_opencode_catalog(&serde_json::from_str(&body).ok()?)
 }
 
-/// Live shape verified on 2026-11-13 for both Zen and Go:
-/// `{"object":"list","data":[{"id":"gemini-4-argon",...}]}`.
-fn parse_opencode_enabled_model_ids(response: &Value) -> Option<HashSet<String>> {
-    response
-        .get("data")?
-        .as_array()?
-        .iter()
-        .map(|model| {
-            let id = model.get("id")?.as_str()?.trim();
-            (!id.is_empty()).then(|| id.to_owned())
-        })
-        .collect()
+fn parse_opencode_catalog(response: &Value) -> Option<OpenCodeCatalog> {
+    let mut catalog = OpenCodeCatalog::new();
+    for model in response.get("data")?.as_array()? {
+        let id = model.get("id")?.as_str()?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let name = catalog.entry(id.to_owned()).or_default();
+        if let Some(label) = model.get("name").and_then(Value::as_str)
+            && !label.trim().is_empty()
+        {
+            *name = Some(label.trim().to_owned());
+        }
+    }
+    Some(catalog)
 }
 
 const PI_PROBE_ARGS: &[&str] = &[
@@ -1441,24 +1456,28 @@ printf '%s\n' '{"type":"control_response","response":{"request_id":"raku-initial
 
     #[test]
     fn parses_opencode_enabled_catalogs_and_distinguishes_empty_from_invalid() {
-        let enabled = parse_opencode_enabled_model_ids(&json!({
+        let enabled = parse_opencode_catalog(&json!({
             "object": "list",
             "data": [
                 {"id": "gemini-4-argon", "object": "model", "owned_by": "opencode"},
-                {"id": "deepseek-v4.1-flash", "object": "model"},
+                {"id": "deepseek-v4.1-flash", "name": " DeepSeek V4.1 Flash 1214 "},
+                {"id": "deepseek-v4.1-flash", "name": "  "},
                 {"id": "gemini-4-argon", "object": "model"}
             ]
         }));
         assert_eq!(
             enabled,
-            Some(HashSet::from([
-                "gemini-4-argon".to_owned(),
-                "deepseek-v4.1-flash".to_owned(),
+            Some(OpenCodeCatalog::from([
+                ("gemini-4-argon".to_owned(), None),
+                (
+                    "deepseek-v4.1-flash".to_owned(),
+                    Some("DeepSeek V4.1 Flash 1214".to_owned())
+                ),
             ]))
         );
         assert_eq!(
-            parse_opencode_enabled_model_ids(&json!({"data": []})),
-            Some(HashSet::new())
+            parse_opencode_catalog(&json!({"data": []})),
+            Some(OpenCodeCatalog::new())
         );
         for invalid in [
             json!({"error": {"message": "Unauthorized"}}),
@@ -1466,17 +1485,52 @@ printf '%s\n' '{"type":"control_response","response":{"request_id":"raku-initial
             json!({"data": [{"name": "Missing id"}]}),
             json!({"data": [{"id": "  "}]}),
         ] {
-            assert!(parse_opencode_enabled_model_ids(&invalid).is_none());
+            assert!(parse_opencode_catalog(&invalid).is_none());
         }
+    }
+
+    #[test]
+    fn opencode_go_uses_live_names_without_changing_pi_routing_or_other_providers() {
+        let catalog = parse_opencode_catalog(&json!({"data": [
+            {"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash 1214",
+             "canonical_id": "deepseek/deepseek-v4.1-flash-1214"},
+            {"id": "kimi-k3", "name": "  "},
+            {"id": "glm-5.3"}
+        ]}))
+        .unwrap();
+        let enabled = HashMap::from([
+            ("opencode-go".to_owned(), catalog.clone()),
+            ("opencode".to_owned(), catalog),
+        ]);
+        let slug = "opencode-go/deepseek-v4.1-flash";
+        let models = resolve_catalog_models(
+            vec![
+                ProviderModel::new(slug, "DeepSeek V4.1 Flash 1017").default(),
+                ProviderModel::new("opencode-go/kimi-k3", "Kimi K3"),
+                ProviderModel::new("opencode-go/glm-5.3", "GLM 5.3"),
+                ProviderModel::new("opencode/deepseek-v4.1-flash", "Zen Flash"),
+            ],
+            &enabled,
+            || panic!("live catalog is present"),
+        );
+        assert_eq!(models[0].id, slug);
+        assert!(models[0].is_default);
+        assert_eq!(models[0].name, "DeepSeek V4.1 Flash 1214");
+        assert_eq!(models[1].name, "Kimi K3");
+        assert_eq!(models[2].name, "GLM 5.3");
+        assert_eq!(models[3].name, "Zen Flash");
     }
 
     #[test]
     fn opencode_catalogs_leave_only_enabled_models_for_each_provider() {
         let enabled = HashMap::from([
-            ("opencode".to_owned(), HashSet::from(["kimi-k3".to_owned()])),
+            (
+                "opencode".to_owned(),
+                OpenCodeCatalog::from([("kimi-k3".to_owned(), None)]),
+            ),
             (
                 "opencode-go".to_owned(),
-                HashSet::from(["glm-5.3".to_owned(), "glm-5.2".to_owned()]),
+                OpenCodeCatalog::from([("glm-5.3".to_owned(), None), ("glm-5.2".to_owned(), None)]),
             ),
         ]);
         let models = [
@@ -1512,10 +1566,13 @@ printf '%s\n' '{"type":"control_response","response":{"request_id":"raku-initial
     #[test]
     fn opencode_enabled_catalogs_also_filter_cached_fallbacks() {
         let enabled = HashMap::from([
-            ("opencode".to_owned(), HashSet::new()),
+            ("opencode".to_owned(), OpenCodeCatalog::new()),
             (
                 "opencode-go".to_owned(),
-                HashSet::from(["gemini-4-argon".to_owned()]),
+                OpenCodeCatalog::from([(
+                    "gemini-4-argon".to_owned(),
+                    Some("Gemini 4 Argon".to_owned()),
+                )]),
             ),
         ]);
         let models = resolve_catalog_models(Vec::new(), &enabled, || {
@@ -1535,6 +1592,7 @@ printf '%s\n' '{"type":"control_response","response":{"request_id":"raku-initial
                 .collect::<Vec<_>>(),
             ["opencode-go/gemini-4-argon", "anthropic/kimi-k3"]
         );
+        assert_eq!(models[0].name, "Gemini 4 Argon");
 
         let models = resolve_catalog_models(
             vec![ProviderModel::new("opencode/kimi-k3", "Kimi K3")],
