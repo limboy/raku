@@ -56,7 +56,28 @@ updater.update: 安装更新
 updater.updating: 正在更新…
 updater.up_to_date: Raku 已是最新版本
 updater.failed: "更新失败：%{error}"
-session_search.placeholder: 搜索会话…
+session_search.placeholder: "搜索会话和消息…"
+session_search.project: "项目"
+session_search.saved_short: "收藏"
+session_search.any_date: "不限"
+session_search.today: "今天"
+session_search.last_seven: "最近 7 天"
+session_search.older_week: "最近 7 天之外"
+session_search.open: "打开 ↵"
+session_search.run: "执行 ↵"
+session_search.preview: "选择会话以预览内容"
+session_search.loading: "正在加载预览…"
+session_search.preview_failed: "预览加载失败"
+session_search.preview_empty: "暂无可预览的消息"
+session_search.saved: "查看收藏的消息"
+session_search.save: "收藏消息"
+session_search.remove: "取消收藏"
+session_search.saved_hint: "已收藏。在搜索中输入 is:saved 查看。"
+session_search.copy_link: "复制消息链接"
+session_search.message_missing: "这条消息已不在对话中。"
+session_search.next: "下一页收藏 →"
+session_search.previous: "← 上一页收藏"
+session_search.no_saved: "没有匹配的收藏消息"
 session_search.no_results: 未找到匹配的会话
 session_search.no_results_hint: 试试会话标题或对话中的文字
 session_search.no_sessions: 还没有会话

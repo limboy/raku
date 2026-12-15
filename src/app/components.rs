@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::ActivationExt;
 
 use chrono::{Datelike, Days};
 use gpui::RenderOnce;
@@ -278,13 +279,121 @@ impl Raku {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct MessageHistoryActions {
+    buttons: [AnyElement; 2],
+    focused: bool,
+}
+
+fn footer_icon_color(theme: &Theme) -> Hsla {
+    if theme.is_dark {
+        gpui::hsla(126.93 / 360.0, 0.000_000_1, 0.543_95, 1.0)
+    } else {
+        theme.text_secondary
+    }
+}
+
+impl Raku {
+    pub(super) fn message_history_actions(
+        &self,
+        message: &Message,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<MessageHistoryActions> {
+        let session_id = self.selected_session().filter(|s| s.is_listed_task())?.id;
+        if message.streaming || message.role == MessageRole::System {
+            return None;
+        }
+        let message_id = message.id;
+        let saved = self.state.message_bookmarks.contains_key(&message_id);
+        let compact = message.speaker.is_some();
+        let color = if compact {
+            theme.text_tertiary
+        } else {
+            footer_icon_color(theme)
+        };
+        let hover = theme.overlay_strong;
+        let link_id = format!("copy-message-link-{message_id}");
+        let save_id = format!("bookmark-message-{message_id}");
+        let link_focus = self.transcript_control_focus(link_id.clone(), cx);
+        let save_focus = self.transcript_control_focus(save_id.clone(), cx);
+        let button =
+            |id: &str, focus: &FocusHandle, asset: &'static str, label: String, tint: Hsla| {
+                div()
+                    .id(SharedString::from(id.to_owned()))
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .track_focus(focus)
+                    .tab_group()
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .flex_none()
+                    .size(px(if compact { 22. } else { 27. }))
+                    .when(compact, |button| button.my(px(-3.)).mx(px(-2.)))
+                    .rounded(px(if compact { 6. } else { 8. }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_default()
+                    .focus_visible(move |s| s.bg(hover))
+                    .hover(move |s| s.bg(hover))
+                    .child(icon(asset, if compact { 12. } else { 14. }, tint))
+                    .tooltip(Tooltip::text(label))
+            };
+        let copied = self.control_was_copied(&link_id);
+        let link = button(
+            &link_id,
+            &link_focus,
+            if copied {
+                "icons/check.svg"
+            } else {
+                "icons/ant/link.svg"
+            },
+            if copied {
+                tr!("common.copied")
+            } else {
+                tr!("session_search.copy_link")
+            },
+            color,
+        )
+        .on_activation(cx, move |this, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(crate::session_link::message_url(
+                session_id, message_id,
+            )));
+            this.show_control_copied(link_id.clone(), cx);
+        });
+        let save = button(
+            &save_id,
+            &save_focus,
+            if saved {
+                "icons/ant/bookmark-filled.svg"
+            } else {
+                "icons/ant/bookmark.svg"
+            },
+            if saved {
+                tr!("session_search.remove")
+            } else {
+                tr!("session_search.save")
+            },
+            if saved { theme.accent } else { color },
+        )
+        .on_activation(cx, move |this, _, cx| {
+            this.toggle_message_bookmark(session_id, message_id, cx);
+        });
+        Some(MessageHistoryActions {
+            buttons: [link.into_any_element(), save.into_any_element()],
+            focused: link_focus.is_focused(window) || save_focus.is_focused(window),
+        })
+    }
+}
+
 pub(super) struct MessageFooterControls {
     pub copy: FocusHandle,
     pub fork: FocusHandle,
     pub retry: FocusHandle,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_message_footer(
     theme: &Theme,
     message: &Message,
@@ -299,30 +408,35 @@ pub(super) fn render_message_footer(
     user_message_control: Option<UserMessageControl>,
     model_label: Option<SharedString>,
     controls: Option<MessageFooterControls>,
+    history_actions: Option<MessageHistoryActions>,
     raku: gpui::WeakEntity<Raku>,
 ) -> AnyElement {
     let theme = *theme;
     let message_id = message.id;
     let copy_raku = raku.clone();
-    let footer_color = if theme.is_dark {
-        gpui::hsla(126.93 / 360.0, 0.000_000_1, 0.543_95, 1.0)
-    } else {
-        theme.text_secondary
+    let footer_color = footer_icon_color(&theme);
+    let force_visible = force_visible
+        || history_actions
+            .as_ref()
+            .is_some_and(|actions| actions.focused);
+    let timestamp = || {
+        div()
+            .flex_none()
+            .h(px(27.0))
+            .px(px(4.0))
+            .flex()
+            .items_center()
+            .text_size(sp(SMALL_UI_FONT_SIZE))
+            .line_height(sp(14.0))
+            .text_color(footer_color)
+            .child(format_message_time(footer_time))
     };
-    let timestamp = div()
-        .flex_none()
-        .h(px(27.0))
-        .px(px(4.0))
-        .flex()
-        .items_center()
-        .text_size(sp(SMALL_UI_FONT_SIZE))
-        .line_height(sp(14.0))
-        .text_color(footer_color)
-        .child(format_message_time(footer_time));
     // Group rounds pass no copy content: each member reply carries its own
     // copy control, so a copy-everything action would only duplicate them.
-    let leads_with_button =
-        copy_content.is_some() || retry_action.is_some() || assistant_message_action.is_some();
+    let leads_with_button = copy_content.is_some()
+        || history_actions.is_some()
+        || retry_action.is_some()
+        || assistant_message_action.is_some();
     let copy_button = copy_content.map(|copy_content| {
         let key_copy_content = copy_content.clone();
         let key_copy_raku = copy_raku.clone();
@@ -395,9 +509,13 @@ pub(super) fn render_message_footer(
         .when(align_right, |element| element.justify_end());
 
     if align_right {
-        footer = footer.child(timestamp).children(copy_button);
-    } else {
-        footer = footer.children(copy_button);
+        footer = footer.child(timestamp());
+    }
+    footer = footer.children(copy_button);
+    if let Some(actions) = history_actions {
+        footer = footer.children(actions.buttons);
+    }
+    if !align_right {
         if let Some(target) = retry_action {
             let retry_raku = raku.clone();
             let key_retry_raku = raku.clone();
@@ -517,7 +635,7 @@ pub(super) fn render_message_footer(
                         .child(label),
                 )
             })
-            .child(timestamp);
+            .child(timestamp());
     }
 
     if let Some(UserMessageControl { action, focus }) = user_message_control {
@@ -578,6 +696,9 @@ pub(super) struct MessageEditRender {
 pub(super) struct MessageRender<'a> {
     pub(super) theme: &'a Theme,
     pub(super) message: &'a Message,
+    pub(super) history_actions: Option<MessageHistoryActions>,
+    pub(super) bookmarked: bool,
+    pub(super) revealed: bool,
     pub(super) assistant_footer_copy_content: Option<SharedString>,
     pub(super) assistant_footer_time: Option<u64>,
     pub(super) copied: bool,
@@ -628,6 +749,7 @@ const SPEAKER_TEXT_DROP: f32 = 2.0;
 
 /// The copy control at the end of a settled reply's byline.
 pub(super) struct SpeakerCopy {
+    history_actions: Option<MessageHistoryActions>,
     pub(super) message_id: Uuid,
     pub(super) content: SharedString,
     pub(super) copied: bool,
@@ -849,7 +971,8 @@ pub(super) fn speaker_layout(
         .min_w_0()
         .text_size(px(12.0))
         .line_height(px(16.0))
-        .when_some(copy, |byline, copy| {
+        .when_some(copy, |byline, mut copy| {
+            let history = copy.history_actions.take();
             let reply = copy.reply_focus.clone().map(|focus| {
                 speaker_reply_button(
                     theme,
@@ -870,6 +993,7 @@ pub(super) fn speaker_layout(
             });
             byline
                 .child(speaker_copy_button(theme, copy))
+                .when_some(history, |row, actions| row.children(actions.buttons))
                 .children(retry)
                 .children(reply)
         })
@@ -1404,6 +1528,9 @@ pub(super) fn render_message(
     let MessageRender {
         theme,
         message,
+        mut history_actions,
+        bookmarked,
+        revealed,
         assistant_footer_copy_content,
         assistant_footer_time,
         copied,
@@ -1667,10 +1794,6 @@ pub(super) fn render_message(
                                         if event.keystroke.key == "f10"
                                             && event.keystroke.modifiers.shift
                                         {
-                                            // The menu only offers adding the
-                                            // selection, so opening it with
-                                            // nothing selected would show an
-                                            // empty card.
                                             if key_selection
                                                 .selection
                                                 .borrow()
@@ -1739,6 +1862,7 @@ pub(super) fn render_message(
                     user_message_control,
                     None,
                     None,
+                    history_actions,
                     raku.clone(),
                 ));
             }
@@ -1782,6 +1906,7 @@ pub(super) fn render_message(
                             .clone()
                             .filter(|_| !message.streaming)
                             .map(|focus| SpeakerCopy {
+                                history_actions: history_actions.take(),
                                 message_id,
                                 content: SharedString::from(
                                     super::follow_up::split_follow_up(&content).0.to_owned(),
@@ -1804,17 +1929,16 @@ pub(super) fn render_message(
                     }
                     None => body,
                 });
-            // Turn-backed responses render one footer after every ordered row
-            // in the turn. Only legacy/unkeyed assistant messages retain an
-            // inline footer because they have no turn boundary to target.
-            if message.turn_id.is_none()
-                && let Some(copy_content) = assistant_footer_copy_content
+            // Turn-backed replies share a footer. A previously saved intermediate
+            // part still needs its own controls so the bookmark can be removed.
+            if message.turn_id.is_none() && assistant_footer_copy_content.is_some()
+                || history_actions.is_some()
             {
                 column = column.child(render_message_footer(
                     theme,
                     message,
                     assistant_footer_time.unwrap_or(message.created_at),
-                    Some(copy_content),
+                    assistant_footer_copy_content,
                     copied,
                     group_name,
                     false,
@@ -1824,6 +1948,7 @@ pub(super) fn render_message(
                     None,
                     None,
                     None,
+                    history_actions,
                     raku.clone(),
                 ));
             }
@@ -1847,23 +1972,25 @@ pub(super) fn render_message(
         ),
     };
 
-    let menu_raku = raku.clone();
+    let element = element
+        .id(message_id)
+        .when(revealed, |row| row.rounded(px(7.)).bg(theme.overlay))
+        .when(bookmarked, |row| {
+            row.child(div().absolute().top(px(5.)).left(px(-15.)).child(icon(
+                "icons/ant/bookmark-filled.svg",
+                13.,
+                theme.accent,
+            )))
+        });
     context_menu(
-        element.id(message_id),
+        element,
         SharedString::from(format!("message-menu-{message_id}")),
         &menu,
-        move |_cx| message_menu_items(message_id, &selection, &menu_raku),
+        move |_cx| selection_menu_items(message_id, &selection, &raku),
     )
 }
 
-/// The message row's context menu. It offers one action — adding the current
-/// transcript selection to the composer — and stages each selection as its own
-/// pasted-text snippet, so repeated adds accumulate like repeated pastes. An
-/// empty selection yields no menu at all.
-///
-/// "Side chat" asks a read-only side agent about the selection without
-/// touching this task's conversation; the quote then links to that chat.
-fn message_menu_items(
+fn selection_menu_items(
     message_id: Uuid,
     selection: &TranscriptSelection,
     raku: &gpui::WeakEntity<Raku>,

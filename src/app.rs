@@ -1213,14 +1213,15 @@ impl SessionNavigation {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum SessionActivationTransition {
     Visit,
+    Message { message_id: Uuid, query: String },
     Back { from: Uuid },
     Forward { from: Uuid },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct PendingSessionActivation {
     session_id: Uuid,
     transition: SessionActivationTransition,
@@ -1828,6 +1829,7 @@ pub struct Raku {
     /// Find-in-page state for the selected transcript, created lazily on the
     /// first primary-modifier F press.
     transcript_search: Option<transcript_search::TranscriptSearch>,
+    message_reveal: Option<transcript_search::MessageReveal>,
     /// Independent selection for the transient toast message. Keeping it out
     /// of the transcript registry prevents an overlay from joining a drag to
     /// whatever happens to be painted beneath it.
@@ -1867,6 +1869,7 @@ mod background_work;
 mod backup_settings;
 mod branches;
 mod command_palette;
+mod command_palette_filters;
 mod commit_dialog;
 mod compaction;
 mod components;
@@ -2975,6 +2978,13 @@ impl Raku {
                             raku.update(cx, |raku, cx| raku.open_agent_settings(name, window, cx));
                         return;
                     }
+                    if let Some((session, Some(message))) = crate::session_link::destination(target)
+                    {
+                        let _ = raku.update(cx, |raku, cx| {
+                            raku.select_message(session, message, String::new(), cx)
+                        });
+                        return;
+                    }
                     if let Some(side_chat) = side_chat::side_chat_link_target(target) {
                         let _ =
                             raku.update(cx, |raku, cx| raku.open_side_chat(side_chat, window, cx));
@@ -3009,7 +3019,7 @@ impl Raku {
                 composer_drafts,
                 composer_draft_store,
                 composer_draft_save_generation: 0,
-                command_palette: command_palette::CommandPaletteUi::new(command_palette_search),
+                command_palette: command_palette::CommandPaletteUi::new(command_palette_search, cx),
                 task_switcher,
                 model_search,
                 branch_search,
@@ -3289,6 +3299,7 @@ impl Raku {
                 group_chat: group_chat::GroupChatState::default(),
                 transcript_focus: cx.focus_handle(),
                 transcript_search: None,
+                message_reveal: None,
                 toast_selection: TranscriptSelection::default(),
                 transcript_scrollbar: ScrollbarState::new(),
                 menus: RefCell::new(HashMap::new()),

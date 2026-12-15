@@ -957,6 +957,7 @@ impl Raku {
         if self.sidebar_list_state.viewport_bounds().size.height <= Pixels::ZERO
             && let Some(session_id) = self
                 .pending_session_activation
+                .as_ref()
                 .map(|pending| pending.session_id)
                 .or(self.state.selected_session)
         {
@@ -965,6 +966,7 @@ impl Raku {
                 let _ = entity.update(cx, |this, cx| {
                     let selected_session = this
                         .pending_session_activation
+                        .as_ref()
                         .map(|pending| pending.session_id)
                         .or(this.state.selected_session);
                     if selected_session == Some(session_id) {
@@ -1353,6 +1355,7 @@ impl Raku {
         // transcript is still being hydrated in the background.
         let selected = self
             .pending_session_activation
+            .as_ref()
             .map(|pending| pending.session_id)
             .or(self.state.selected_session);
         let Some(session_id) =
@@ -1403,6 +1406,7 @@ impl Raku {
         let selected = sidebar_session_selected(
             self.state.selected_session,
             self.pending_session_activation
+                .as_ref()
                 .map(|pending| pending.session_id),
             session_id,
         );

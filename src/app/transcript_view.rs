@@ -153,6 +153,23 @@ impl ConversationNavigationRail {
     }
 }
 
+/// The shared turn footer owns the last part of a normal reply. Group
+/// members have individual bylines, and old bookmarks can target earlier parts.
+fn inline_history_actions(message: &Message, has_turn_footer: bool, bookmarked: bool) -> bool {
+    if message.streaming {
+        return false;
+    }
+    match message.role {
+        MessageRole::System => false,
+        MessageRole::User => true,
+        MessageRole::Assistant => {
+            message.speaker.is_some()
+                || message.turn_id.is_none()
+                || (bookmarked && !has_turn_footer)
+        }
+    }
+}
+
 impl Raku {
     // ── Transcript ─────────────────────────────────────────────────────────
 
@@ -1521,6 +1538,16 @@ impl Raku {
                 .map(|message| {
                     let copied = self.copied_message_feedback.contains_key(&message.id);
                     let assistant_footer = self.assistant_response_footer_cached(message_index);
+                    let bookmarked = self.state.message_bookmarks.contains_key(&message.id);
+                    let history_actions = if inline_history_actions(
+                        &message,
+                        assistant_footer.copy_content.is_some(),
+                        bookmarked,
+                    ) {
+                        self.message_history_actions(&message, &theme, window, cx)
+                    } else {
+                        None
+                    };
                     let assistant_message_action =
                         self.assistant_message_action_for_message(message_index);
                     let user_message_action = self.user_message_action_for_message(message_index);
@@ -1605,7 +1632,9 @@ impl Raku {
                     if message.role == MessageRole::Assistant && !message.streaming {
                         ctx = ctx.with_code_run(self.shell_runs.hooks(message.id));
                     }
-                    if let Some(highlights) = self.transcript_search_highlights(message_index) {
+                    if let Some(highlights) =
+                        self.transcript_search_highlights(message_index, message.id)
+                    {
                         ctx = ctx.with_search_highlights(highlights);
                     }
                     // Quotes that started a side chat: dashed and clickable,
@@ -1638,6 +1667,12 @@ impl Raku {
                         MessageRender {
                             theme: &theme,
                             message: &message,
+                            history_actions,
+                            bookmarked,
+                            revealed: self
+                                .message_reveal
+                                .as_ref()
+                                .is_some_and(|jump| jump.message_id == message.id),
                             assistant_footer_copy_content: assistant_footer.copy_content,
                             assistant_footer_time: assistant_footer.time,
                             copied,
@@ -1857,6 +1892,12 @@ impl Raku {
                 None,
                 footer.model_label,
                 Some(controls),
+                // Group members already have their own actions next to Copy.
+                if message.speaker.is_none() {
+                    self.message_history_actions(&message, theme, window, cx)
+                } else {
+                    None
+                },
                 cx.entity().downgrade(),
             ))
             .into_any_element()
@@ -4329,6 +4370,33 @@ fn activity_scroll_guard(viewport: ActivityScrollViewport, live: bool) -> impl I
     .absolute()
     .w(px(0.0))
     .h(px(0.0))
+}
+
+#[cfg(test)]
+mod history_action_tests {
+    use super::*;
+
+    #[test]
+    fn actions_follow_the_message_or_its_shared_footer_without_duplication() {
+        let mut part = Message::new(MessageRole::Assistant, "Answer");
+        assert!(inline_history_actions(&part, true, false));
+        part.turn_id = Some(Uuid::new_v4());
+        assert!(!inline_history_actions(&part, true, false));
+        assert!(!inline_history_actions(&part, true, true));
+        assert!(inline_history_actions(&part, false, true));
+        part.streaming = true;
+        assert!(!inline_history_actions(&part, false, true));
+        assert!(inline_history_actions(
+            &Message::new(MessageRole::User, "Prompt"),
+            false,
+            false
+        ));
+        assert!(!inline_history_actions(
+            &Message::new(MessageRole::System, "System"),
+            false,
+            false
+        ));
+    }
 }
 
 #[cfg(test)]

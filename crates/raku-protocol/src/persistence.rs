@@ -260,8 +260,31 @@ impl ComposerDrafts {
     }
 }
 
+/// Restrictions are applied before ranking and limiting the SQL result.
+/// An empty list matches nothing, whereas None leaves the dimension unrestricted.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MessageSearchFilters {
+    pub projects: Option<Vec<Uuid>>,
+    /// Inclusive start and exclusive end, in Unix seconds.
+    #[serde(default)]
+    pub since: Option<i64>,
+    pub before: Option<i64>,
+    pub bookmarks: Option<Vec<Uuid>>,
+    pub offset: usize,
+}
+
+/// A bounded excerpt for browsing without hydrating the full session.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionPreviewMessage {
+    pub id: Uuid,
+    pub role: MessageRole,
+    pub created_at: u64,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionMessageMatch {
+    pub message_id: Uuid,
     pub session_id: Uuid,
     pub source: MessageRole,
     pub snippet: String,

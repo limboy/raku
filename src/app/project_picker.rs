@@ -579,12 +579,14 @@ impl Raku {
         if self.navigation.cursor.get() == Some(SidebarProjectFilter::Project(project_id)) {
             self.navigation.cursor.set(None);
         }
-        let pending_in_removed = self.pending_session_activation.is_some_and(|pending| {
-            self.state
-                .sessions
-                .iter()
-                .any(|session| session.id == pending.session_id && session.project_id == project_id)
-        });
+        let pending_in_removed = self
+            .pending_session_activation
+            .as_ref()
+            .is_some_and(|pending| {
+                self.state.sessions.iter().any(|session| {
+                    session.id == pending.session_id && session.project_id == project_id
+                })
+            });
         if pending_in_removed {
             self.pending_session_activation = None;
         }

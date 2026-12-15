@@ -782,6 +782,12 @@ impl Raku {
             |session_id| runtime_ids.contains(&session_id),
         );
         self.invalidate_side_chat_index();
+        if !removed.is_empty() {
+            let deleted = removed.iter().copied().collect::<HashSet<_>>();
+            self.state
+                .message_bookmarks
+                .retain(|_, owner| !deleted.contains(owner));
+        }
         for session_id in &removed {
             self.state.pinned_session_ids.remove(session_id);
             self.runtime_attach_pending.remove(session_id);
@@ -1078,6 +1084,7 @@ impl Raku {
                 let is_current_session = self.state.selected_session == Some(session_id)
                     || self
                         .pending_session_activation
+                        .as_ref()
                         .map(|pending| pending.session_id)
                         == Some(session_id);
                 if !is_current_session {
@@ -1436,7 +1443,7 @@ impl Raku {
 
     /// Captures the desktop documents now and writes them on the background
     /// executor; the outcome comes back through the event pump.
-    fn write_desktop_documents(&mut self, sequence: u64) {
+    pub(super) fn write_desktop_documents(&mut self, sequence: u64) {
         let documents = match self.store.capture_desktop_documents(&self.state) {
             Ok(documents) => documents,
             Err(error) => {
@@ -2358,6 +2365,17 @@ impl Raku {
             }
             session.truncate_after_turn(retained_turn_count);
             session.status = SessionStatus::Idle;
+            let retained = session
+                .messages
+                .iter()
+                .map(|message| message.id)
+                .collect::<HashSet<_>>();
+            self.state
+                .message_bookmarks
+                .retain(|id, owner| *owner != session_id || retained.contains(id));
+            if selected {
+                self.message_reveal = None;
+            }
         }
 
         if let Some(prepared) = prepared_driver.as_mut() {

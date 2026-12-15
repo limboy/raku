@@ -34,10 +34,15 @@ struct TranscriptSearchMatch {
     text: TextSearchMatch,
 }
 
+#[derive(Clone, Copy)]
+enum RevealOrigin {
+    History(Uuid),
+    Find { generation: u64, current: usize },
+}
+
 #[derive(Clone)]
 struct TranscriptSearchTarget {
-    generation: u64,
-    current: usize,
+    origin: RevealOrigin,
     message_id: Uuid,
     row_index: usize,
     key: TextKey,
@@ -49,8 +54,10 @@ impl TranscriptSearch {
         let current = self.current?;
         let found = self.matches.get(current)?;
         Some(TranscriptSearchTarget {
-            generation: self.generation,
-            current,
+            origin: RevealOrigin::Find {
+                generation: self.generation,
+                current,
+            },
             message_id: found.message_id,
             row_index: found.row_index,
             key: TextKey::new(format!("message-{}", found.message_id), found.text.ordinal),
@@ -59,7 +66,133 @@ impl TranscriptSearch {
     }
 }
 
+/// A one-shot jump, independent of the user's find-in-page query. The token
+/// invalidates both background Markdown work and deferred geometry callbacks.
+pub(super) struct MessageReveal {
+    token: Uuid,
+    pub message_id: Uuid,
+    highlights: Option<SearchHighlights>,
+    pending: Option<TranscriptSearchTarget>,
+}
+
+pub(super) fn history_matches(
+    source: &str,
+    tokens: &[raku_protocol::composer::PromptToken],
+    query: &str,
+) -> Vec<TextSearchMatch> {
+    let mut terms = query.split_whitespace().take(16).collect::<Vec<_>>();
+    if terms.is_empty() || query.len() > 8192 {
+        return Vec::new();
+    }
+    terms.sort_by_key(|term| std::cmp::Reverse(term.len()));
+    let pattern = terms
+        .into_iter()
+        .map(literal_find_pattern)
+        .collect::<Vec<_>>()
+        .join("|");
+    let Ok(regex) = RegexBuilder::new(&pattern).case_insensitive(true).build() else {
+        return Vec::new();
+    };
+    md::render::markdown_prompt_search_matches(
+        source,
+        tokens,
+        &regex,
+        MAX_TRANSCRIPT_SEARCH_MATCHES,
+    )
+    .0
+}
+
 impl Raku {
+    pub(super) fn reveal_history_message(
+        &mut self,
+        message_id: Uuid,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((index, message)) = self.selected_session().and_then(|session| {
+            session
+                .messages
+                .iter()
+                .enumerate()
+                .find(|(_, m)| m.id == message_id)
+        }) else {
+            self.show_toast(tr!("session_search.message_missing"));
+            return;
+        };
+        let turn = message.turn_id;
+        let search = (!query.is_empty()).then(|| {
+            let body = message.visible_content();
+            let source = if message.role == MessageRole::Assistant {
+                super::follow_up::split_follow_up(body).0
+            } else {
+                body
+            };
+            (source.to_owned(), message.tokens.clone())
+        });
+        let kind = TranscriptRowKind::Message(index);
+        if !self.transcript_row_kinds.borrow().contains(&kind)
+            && let Some(turn) = turn
+        {
+            self.toggle_turn_fold(turn, false, cx);
+        }
+        let row = self
+            .transcript_row_kinds
+            .borrow()
+            .iter()
+            .position(|k| *k == kind);
+        let Some(row_index) = row else {
+            self.show_toast(tr!("session_search.message_missing"));
+            return;
+        };
+        self.detach_transcript_search_from_tail();
+        self.active_transcript_rows().scroll_to(ListOffset {
+            item_ix: row_index,
+            offset_in_item: Pixels::ZERO,
+        });
+        let token = Uuid::new_v4();
+        self.message_reveal = Some(MessageReveal {
+            token,
+            message_id,
+            highlights: None,
+            pending: None,
+        });
+        cx.notify();
+        let Some((source, tokens)) = search else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { history_matches(&source, &tokens, &query) })
+                .await;
+            let Some(first) = found.first().cloned() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let Some(jump) = this
+                    .message_reveal
+                    .as_mut()
+                    .filter(|jump| jump.token == token)
+                else {
+                    return;
+                };
+                jump.pending = Some(TranscriptSearchTarget {
+                    origin: RevealOrigin::History(token),
+                    message_id,
+                    row_index,
+                    key: TextKey::new(format!("message-{message_id}"), first.ordinal),
+                    range: first.range.clone(),
+                });
+                jump.highlights = Some(SearchHighlights {
+                    matches: Rc::new(found),
+                    active: Some(first),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn refresh_transcript_search_localized_text(&mut self, cx: &mut Context<Self>) {
         let Some(search) = &self.transcript_search else {
             return;
@@ -117,6 +250,7 @@ impl Raku {
             .borrow()
             .selected_text()
             .filter(|text| !text.is_empty() && !text.contains('\n'));
+        self.message_reveal = None;
         self.ensure_transcript_search(window, cx);
 
         let search = self
@@ -161,6 +295,7 @@ impl Raku {
     }
 
     pub(super) fn reset_transcript_search_for_session(&mut self) {
+        self.message_reveal = None;
         let Some(search) = self.transcript_search.as_mut() else {
             return;
         };
@@ -274,7 +409,15 @@ impl Raku {
     pub(super) fn transcript_search_highlights(
         &self,
         message_index: usize,
+        message_id: Uuid,
     ) -> Option<SearchHighlights> {
+        if let Some(jump) = self
+            .message_reveal
+            .as_ref()
+            .filter(|jump| jump.message_id == message_id)
+        {
+            return jump.highlights.clone();
+        }
         let search = self
             .transcript_search
             .as_ref()
@@ -301,6 +444,17 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(target) = self
+            .message_reveal
+            .as_mut()
+            .and_then(|jump| jump.pending.take())
+        {
+            // Already scrolled to the row. Never pull the reader back if they moved away.
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.reveal_transcript_search_geometry(target, 0, window, cx)
+            });
+            return;
+        }
         let target = self.transcript_search.as_mut().and_then(|search| {
             if !search.open || !search.pending_reveal {
                 return None;
@@ -354,11 +508,18 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let still_current = self.transcript_search.as_ref().is_some_and(|search| {
-            search.open
-                && search.generation == target.generation
-                && search.current == Some(target.current)
-        });
+        let still_current = match target.origin {
+            RevealOrigin::History(token) => self
+                .message_reveal
+                .as_ref()
+                .is_some_and(|jump| jump.token == token),
+            RevealOrigin::Find {
+                generation,
+                current,
+            } => self.transcript_search.as_ref().is_some_and(|search| {
+                search.open && search.generation == generation && search.current == Some(current)
+            }),
+        };
         if !still_current {
             return;
         }
@@ -528,7 +689,7 @@ impl Raku {
 /// A literal, case-insensitive pattern for `query`. Markdown prose is set with
 /// typographic punctuation, so a straight or curly quote in the query matches
 /// either form, and so does a hyphen run or ellipsis.
-fn literal_find_regex(query: &str) -> Regex {
+fn literal_find_pattern(query: &str) -> String {
     let mut pattern = String::with_capacity(query.len() * 2);
     let mut chars = query.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -547,7 +708,11 @@ fn literal_find_regex(query: &str) -> Regex {
             _ => pattern.push_str(&regex::escape(ch.encode_utf8(&mut [0; 4]))),
         }
     }
-    RegexBuilder::new(&pattern)
+    pattern
+}
+
+fn literal_find_regex(query: &str) -> Regex {
+    RegexBuilder::new(&literal_find_pattern(query))
         .case_insensitive(true)
         .build()
         .expect("an escaped literal is always a valid regex")
@@ -574,6 +739,16 @@ mod tests {
         cap: usize,
     ) -> (Vec<md::render::TextSearchMatch>, bool) {
         md::render::markdown_prompt_search_matches(source, &[], regex, cap)
+    }
+
+    #[test]
+    fn global_search_highlights_each_literal_in_rendered_markdown() {
+        let text = "看看 **Raku** 的搜索。\n\n第二段有 [x] 和 raku。";
+        let hits = history_matches(text, &[], "搜索 raku [x]");
+        assert_eq!(hits.len(), 4);
+        assert!(hits[0].ordinal < hits[3].ordinal);
+        assert!(history_matches(text, &[], "").is_empty());
+        assert!(history_matches(text, &[], ".*").is_empty());
     }
 
     #[test]

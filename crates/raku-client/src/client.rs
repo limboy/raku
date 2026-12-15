@@ -877,6 +877,7 @@ mod tests {
             Uuid::nil(),
             Uuid::nil(),
             Command::SearchSessionMessages {
+                filters: Default::default(),
                 query: "x".repeat(MAX_WIRE_MESSAGE_BYTES),
                 limit: 1,
             },

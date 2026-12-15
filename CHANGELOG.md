@@ -16,6 +16,9 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Preview matching messages alongside search results, filter by project, date, or saved status, and jump to highlighted text in the conversation
+- Save individual messages, browse them with `is:saved` in search, and copy links to specific messages
+
 ## [3.5.5] - 2026-12-15
 
 - Fix the composer not blurring when clicking outside it

@@ -43,6 +43,19 @@ structured protocol and session continuity.
 - Search all tasks by title and message content with `⌘K`. Move between sidebar sessions with `⌥↑` and `⌥↓`.
 - Start tasks in a project or as projectless tasks, and recall earlier prompts with the up and down arrows in an empty composer.
 
+### Finding and saving messages
+
+Press `⌘K` to search. Click a session or use `↑` and `↓` to preview matching text and nearby messages. Title-only results show the latest exchange. Double-click, press `Enter`, or choose Open to jump to the match in the conversation. Press `Esc` to clear the highlight.
+
+Use the Project, Date, and Saved controls above the results or type filters directly. `Tab` and `Shift+Tab` move between the search field, controls, and preview.
+
+- `project:raku scrolling` matches part of a project name. `project:"Raku App" scrolling` matches the full name. Both ignore case.
+- `date:today`, `date:7d`, and `date:older` use local calendar days. The last seven days include today and the previous six days. Older results fall before that interval.
+- `before:2026-12-01 scrolling` searches messages sent before local midnight on December 1. Title matches use the task creation date.
+- `is:saved project:raku scrolling` searches individual saved messages. Use `is:saved` alone to browse them, newest messages first.
+
+Use the bookmark and link buttons beside Copy under a prompt or completed reply to save it, remove it from saved messages, or copy its link. Links open the original message in the same local Raku installation. Deleting the task or rewinding past the message removes the target.
+
 ### Composer and agent control
 
 - Switch models, reasoning effort, and access modes from a unified composer.

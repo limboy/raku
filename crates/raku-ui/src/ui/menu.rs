@@ -1456,8 +1456,11 @@ impl RenderOnce for MenuCard {
                 .as_ref()
                 .is_none_or(|list| list.item_count() != items.len())
             {
-                let list = ListState::new(items.len(), ListAlignment::Top, px(ROW_HEIGHT))
-                    .with_uniform_item_height(px(ROW_HEIGHT));
+                let list = ListState::new(items.len(), ListAlignment::Top, px(ROW_HEIGHT));
+                list.set_size_hints(
+                    0..items.len(),
+                    items.iter().map(|item| Some(px(menu_item_height(item)))),
+                );
                 state.highlighted = items
                     .iter()
                     .position(|item| {
@@ -1502,12 +1505,7 @@ impl RenderOnce for MenuCard {
             items
                 .iter()
                 .take(*parent_index)
-                .map(|item| match item {
-                    MenuItem::Separator => SEPARATOR_HEIGHT,
-                    MenuItem::Header(_) => 22.0,
-                    MenuItem::Custom { margin_top, .. } => ROW_HEIGHT + margin_top,
-                    MenuItem::Entry { .. } | MenuItem::Submenu { .. } => ROW_HEIGHT,
-                })
+                .map(menu_item_height)
                 .sum::<f32>()
         });
 
@@ -1517,7 +1515,9 @@ impl RenderOnce for MenuCard {
             .min_w(px(176.0))
             .max_w(px(320.0))
             .when(self.scrollable, |card| {
-                card.w(self.scroll_width)
+                // Respect an explicit trigger width even on compact filter menus.
+                card.min_w(self.scroll_width.min(px(176.0)))
+                    .w(self.scroll_width)
                     .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             })
             .py(px(CARD_PADDING))
@@ -1532,7 +1532,10 @@ impl RenderOnce for MenuCard {
             .debug_selector(|| "MENU_ROOT".into());
 
         if let Some(list_state) = list_state {
-            let height = (items.len() as f32 * ROW_HEIGHT)
+            let height = items
+                .iter()
+                .map(menu_item_height)
+                .sum::<f32>()
                 .min(320.0)
                 .min((f32::from(window.viewport_size().height) - 32.0).max(0.0));
             let handle = self.handle.clone();
@@ -1664,6 +1667,15 @@ const ROW_PADDING: f32 = 10.0;
 const ROW_HEIGHT: f32 = 28.0;
 const ROW_RADIUS: f32 = 7.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
+
+fn menu_item_height(item: &MenuItem) -> f32 {
+    match item {
+        MenuItem::Separator => SEPARATOR_HEIGHT,
+        MenuItem::Header(_) => 22.0,
+        MenuItem::Custom { margin_top, .. } => ROW_HEIGHT + margin_top,
+        MenuItem::Entry { .. } | MenuItem::Submenu { .. } => ROW_HEIGHT,
+    }
+}
 
 fn render_menu_item(
     item: MenuItem,

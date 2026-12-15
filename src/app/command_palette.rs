@@ -6,10 +6,13 @@
 //! SQLite scan. Caret blinks therefore repaint one in-memory snapshot instead
 //! of re-fuzzy-matching history or touching storage every frame.
 
+mod preview;
+
 use gpui::{KeyBinding, StyledText, TextRun, actions};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
 
+use super::command_palette_filters::HistoryQuery;
 use super::*;
 
 actions!(
@@ -17,6 +20,8 @@ actions!(
     [
         SelectNext,
         SelectPrevious,
+        NextControl,
+        PreviousControl,
         SelectFirst,
         SelectLast,
         SelectPageDown,
@@ -52,8 +57,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("up", SelectPrevious, Some(SEARCH_CONTEXT)),
         KeyBinding::new("ctrl-n", SelectNext, Some(SEARCH_CONTEXT)),
         KeyBinding::new("ctrl-p", SelectPrevious, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("tab", SelectNext, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("shift-tab", SelectPrevious, Some(SEARCH_CONTEXT)),
+        KeyBinding::new("tab", NextControl, Some("CommandPalette")),
+        KeyBinding::new("shift-tab", PreviousControl, Some("CommandPalette")),
         KeyBinding::new("home", SelectFirst, Some(SEARCH_CONTEXT)),
         KeyBinding::new("end", SelectLast, Some(SEARCH_CONTEXT)),
         KeyBinding::new("pagedown", SelectPageDown, Some(SEARCH_CONTEXT)),
@@ -96,6 +101,8 @@ enum PaletteAction {
     SelectResumeProvider(ProviderKind),
     ResumeProviderSession(ProviderSessionSummary),
     SelectTask(Uuid),
+    ShowBookmarks,
+    BookmarkPage(usize),
     OpenSettings,
     NewGroupChat,
     OpenRoutinesSettings,
@@ -132,15 +139,27 @@ pub(super) struct CommandPaletteItem {
 fn session_search_candidates(
     sessions: &[AgentSession],
     projects: &[Project],
+    scope: &HistoryQuery,
     message_matches: &HashMap<Uuid, crate::persistence::SessionMessageMatch>,
 ) -> Vec<CommandPaletteItem> {
     let projects = projects
         .iter()
         .map(|project| (project.id, project.display_name()))
+        .filter(|(_, name)| scope.matches_project(name))
         .collect::<HashMap<_, _>>();
     sessions
         .iter()
         .filter(|session| session.is_listed_task())
+        .filter(|session| {
+            (scope.project.is_none() || projects.contains_key(&session.project_id))
+                && ((scope
+                    .since
+                    .is_none_or(|start| session.created_at as i64 >= start)
+                    && scope
+                        .before
+                        .is_none_or(|end| (session.created_at as i64) < end))
+                    || message_matches.contains_key(&session.id))
+        })
         .enumerate()
         .map(|(order, session)| {
             let label = session.display_title().to_owned();
@@ -163,6 +182,70 @@ fn session_search_candidates(
             }
         })
         .collect()
+}
+
+/// The palette renders a bounded page. Keep multiple bookmarks in one task
+/// separate and preserve the daemon's newest-message-first order.
+fn bookmark_page(
+    sessions: &[AgentSession],
+    projects: &[Project],
+    matches: &[crate::persistence::SessionMessageMatch],
+    page: usize,
+) -> Vec<CommandPaletteItem> {
+    let messages = &matches[..matches.len().min(MAX_TASK_RESULTS)];
+    let ids = messages
+        .iter()
+        .map(|m| m.session_id)
+        .collect::<HashSet<_>>();
+    let by_id = sessions
+        .iter()
+        .filter(|s| ids.contains(&s.id))
+        .map(|s| (s.id, s))
+        .collect::<HashMap<_, _>>();
+    let mut items = Vec::new();
+    for hit in messages {
+        let Some(session) = by_id.get(&hit.session_id) else {
+            continue;
+        };
+        items.push(CommandPaletteItem {
+            section: PaletteSection::Tasks,
+            label: session.display_title().to_owned(),
+            detail: projects
+                .iter()
+                .find(|p| p.id == session.project_id)
+                .map(Project::display_name),
+            provider: None,
+            action: PaletteAction::SelectTask(session.id),
+            content_match: Some(hit.clone()),
+            order: items.len(),
+            recency: 0,
+            search_text: String::new(),
+            search_aliases: &[],
+        });
+    }
+    for (label, target) in [
+        (
+            tr!("session_search.next"),
+            (MAX_TASK_RESULTS < matches.len()).then_some(page + 1),
+        ),
+        (tr!("session_search.previous"), page.checked_sub(1)),
+    ] {
+        if let Some(page) = target {
+            items.push(CommandPaletteItem {
+                section: PaletteSection::Tasks,
+                label,
+                detail: None,
+                provider: None,
+                action: PaletteAction::BookmarkPage(page),
+                content_match: None,
+                order: items.len(),
+                recency: 0,
+                search_text: String::new(),
+                search_aliases: &[],
+            });
+        }
+    }
+    items
 }
 
 fn palette_matcher() -> Matcher {
@@ -360,43 +443,30 @@ fn push_highlighted_runs(
     runs: &mut Vec<TextRun>,
     text: &str,
     query: &str,
-    normal_font: gpui::Font,
-    normal_color: gpui::Hsla,
-    emphasized_font: gpui::Font,
-    emphasized_color: gpui::Hsla,
+    normal: (gpui::Font, Hsla),
+    emphasized: (gpui::Font, Hsla),
+    wash: Hsla,
 ) {
-    let mut push = |len: usize, font, color| {
+    let mut push = |len: usize, matched: bool| {
         if len > 0 {
+            let (font, color) = if matched { &emphasized } else { &normal };
             runs.push(TextRun {
                 len,
-                font,
-                color,
-                background_color: None,
+                background_color: matched.then_some(wash),
+                font: font.clone(),
+                color: *color,
                 underline: None,
                 strikethrough: None,
             });
         }
     };
-    let ranges = find_highlight_ranges(text, query);
-    if ranges.is_empty() {
-        push(text.len(), normal_font, normal_color);
-        return;
-    }
     let mut cursor = 0;
-    for range in ranges {
-        push(
-            range.start.saturating_sub(cursor),
-            normal_font.clone(),
-            normal_color,
-        );
-        push(range.len(), emphasized_font.clone(), emphasized_color);
+    for range in find_highlight_ranges(text, query) {
+        push(range.start - cursor, false);
+        push(range.len(), true);
         cursor = range.end;
     }
-    push(
-        text.len().saturating_sub(cursor),
-        normal_font,
-        normal_color,
-    );
+    push(text.len() - cursor, false);
 }
 
 fn palette_title_text(
@@ -424,10 +494,9 @@ fn palette_title_text(
         &mut runs,
         title,
         query,
-        normal_font,
-        normal_color,
-        emphasized_font,
-        theme.text,
+        (normal_font, normal_color),
+        (emphasized_font, theme.text),
+        MarkdownPalette::from_theme(&theme).search_match,
     );
     StyledText::new(title.to_owned()).with_runs(runs)
 }
@@ -466,10 +535,9 @@ fn palette_content_match_text(
         &mut runs,
         &matched.snippet,
         query,
-        normal_font,
-        theme.text_tertiary,
-        emphasized_font,
-        theme.text_secondary,
+        (normal_font, theme.text_tertiary),
+        (emphasized_font, theme.text),
+        MarkdownPalette::from_theme(&theme).search_match,
     );
     StyledText::new(text).with_runs(runs)
 }
@@ -536,17 +604,29 @@ fn command_palette_results_height(results: &[CommandPaletteItem], show_empty_sta
     }
 }
 
+// A relative date token can resolve to a different interval after midnight.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct HistorySearchKey {
+    query: String,
+    page: usize,
+    since: Option<i64>,
+    before: Option<i64>,
+}
+
 pub(super) struct CommandPaletteUi {
+    panel: preview::SearchPanel,
     search: Entity<TextInput>,
     open: bool,
     focus_generation: u64,
     previous_focus: Option<FocusHandle>,
     view: CommandPaletteView,
     results: Vec<CommandPaletteItem>,
-    message_searches: QueryCache<String, Vec<crate::persistence::SessionMessageMatch>>,
-    active_message_query: Option<String>,
-    message_matches_query: Option<String>,
-    message_matches: HashMap<Uuid, crate::persistence::SessionMessageMatch>,
+    message_searches: QueryCache<HistorySearchKey, Vec<crate::persistence::SessionMessageMatch>>,
+    active_message_query: Option<HistorySearchKey>,
+    message_matches: Arc<Vec<crate::persistence::SessionMessageMatch>>,
+    history_query: HistoryQuery,
+    selection_moved: bool,
+    retained_results: bool,
     message_search_pending: bool,
     provider_sessions: Vec<ProviderSessionSummary>,
     resume_provider: ProviderKind,
@@ -560,8 +640,9 @@ pub(super) struct CommandPaletteUi {
 }
 
 impl CommandPaletteUi {
-    pub(super) fn new(search: Entity<TextInput>) -> Self {
+    pub(super) fn new(search: Entity<TextInput>, cx: &mut App) -> Self {
         Self {
+            panel: preview::SearchPanel::new(cx),
             search,
             open: false,
             focus_generation: 0,
@@ -570,8 +651,10 @@ impl CommandPaletteUi {
             results: Vec::new(),
             message_searches: QueryCache::new(MESSAGE_SEARCH_CACHE_CAPACITY),
             active_message_query: None,
-            message_matches_query: None,
-            message_matches: HashMap::new(),
+            message_matches: Arc::default(),
+            history_query: HistoryQuery::default(),
+            selection_moved: false,
+            retained_results: false,
             message_search_pending: false,
             provider_sessions: Vec::new(),
             resume_provider: ProviderKind::default(),
@@ -634,14 +717,18 @@ impl Raku {
             Some(self.composer_focus(cx))
         };
 
+        self.command_palette.panel.prepare(
+            &self.state.projects,
+            self.navigation.projectless_root.as_deref(),
+        );
         self.command_palette.open = true;
         self.command_palette.view = CommandPaletteView::Search;
         self.command_palette.focus_generation =
             self.command_palette.focus_generation.wrapping_add(1);
+        self.command_palette.history_query = HistoryQuery::default();
         self.command_palette.message_searches.clear();
         self.command_palette.active_message_query = None;
-        self.command_palette.message_matches_query = None;
-        self.command_palette.message_matches.clear();
+        self.command_palette.message_matches = Arc::default();
         self.command_palette.message_search_pending = false;
         self.command_palette.provider_sessions.clear();
         self.command_palette.provider_sessions_pending = false;
@@ -692,6 +779,7 @@ impl Raku {
             return;
         }
         self.command_palette.open = false;
+        self.command_palette.panel.close(window, cx);
         self.command_palette.focus_generation =
             self.command_palette.focus_generation.wrapping_add(1);
         self.command_palette.active_message_query = None;
@@ -758,22 +846,30 @@ impl Raku {
             cx.notify();
             return;
         }
-        let query = query.trim().to_owned();
-        self.command_palette.active_message_query = (!query.is_empty()).then(|| query.clone());
-        let fetch = if query.is_empty() {
-            self.command_palette.message_matches_query = None;
-            self.command_palette.message_matches.clear();
+        self.search_history_page(query, 0, cx);
+    }
+
+    fn search_history_page(&mut self, input: &str, page: usize, cx: &mut Context<Self>) {
+        let query = input.trim().to_owned();
+        self.command_palette.selection_moved = false;
+        self.command_palette.history_query = HistoryQuery::parse(&query);
+        let scope = &self.command_palette.history_query;
+        let key = HistorySearchKey {
+            query: query.clone(),
+            page,
+            since: scope.since,
+            before: scope.before,
+        };
+        let needs_search = scope.saved || !scope.text.is_empty();
+        self.command_palette.active_message_query = needs_search.then(|| key.clone());
+        let fetch = if !needs_search {
+            self.command_palette.message_matches = Arc::default();
             self.command_palette.message_search_pending = false;
             None
         } else {
-            match self.command_palette.message_searches.read(&query) {
+            match self.command_palette.message_searches.read(&key) {
                 Query::Ready(matches) => {
-                    self.command_palette.message_matches_query = Some(query.clone());
-                    self.command_palette.message_matches = matches
-                        .iter()
-                        .cloned()
-                        .map(|matched| (matched.session_id, matched))
-                        .collect();
+                    self.command_palette.message_matches = matches;
                     self.command_palette.message_search_pending = false;
                     None
                 }
@@ -793,9 +889,18 @@ impl Raku {
         let Some(token) = fetch else {
             return;
         };
+        let scope = &self.command_palette.history_query;
+        let mut filters = scope.filters(&self.state.projects, &self.state.message_bookmarks);
+        let limit = if scope.saved {
+            filters.offset = page * MAX_TASK_RESULTS;
+            // Fetch one extra hit for the next-page control.
+            MAX_TASK_RESULTS + 1
+        } else {
+            MESSAGE_SEARCH_LIMIT
+        };
         let search = self
             .store
-            .session_message_search(query.clone(), MESSAGE_SEARCH_LIMIT);
+            .session_message_search(filters, scope.text.clone(), limit);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(MESSAGE_SEARCH_DEBOUNCE)
@@ -804,8 +909,7 @@ impl Raku {
                 .update(cx, |this, _| {
                     this.command_palette.open
                         && this.command_palette.view == CommandPaletteView::Search
-                        && this.command_palette.active_message_query.as_deref()
-                            == Some(query.as_str())
+                        && this.command_palette.active_message_query.as_ref() == Some(&key)
                 })
                 .unwrap_or(false);
             if !current {
@@ -829,22 +933,21 @@ impl Raku {
                 }
                 if !this.command_palette.open
                     || this.command_palette.view != CommandPaletteView::Search
-                    || this.command_palette.active_message_query.as_deref() != Some(query.as_str())
+                    || this.command_palette.active_message_query.as_ref() != Some(&key)
                 {
                     return;
                 }
-                let Query::Ready(matches) = this.command_palette.message_searches.read(&query)
-                else {
+                let Query::Ready(matches) = this.command_palette.message_searches.read(&key) else {
                     return;
                 };
-                this.command_palette.message_matches_query = Some(query.clone());
-                this.command_palette.message_matches = matches
-                    .iter()
-                    .cloned()
-                    .map(|matched| (matched.session_id, matched))
-                    .collect();
+                this.command_palette.message_matches = matches;
                 this.command_palette.message_search_pending = false;
-                this.refresh_command_palette_results(&query, false, cx);
+                // Keep an explicit title selection when the slower body matches land.
+                this.refresh_command_palette_results(
+                    &query,
+                    this.command_palette.selection_moved,
+                    cx,
+                );
                 cx.notify();
             });
         })
@@ -1059,8 +1162,14 @@ impl Raku {
         &mut self,
         query: &str,
         preserve_selection: bool,
-        _cx: &App,
+        cx: &mut Context<Self>,
     ) {
+        self.update_command_palette_results(query, preserve_selection);
+        self.refresh_palette_preview(cx);
+    }
+
+    fn update_command_palette_results(&mut self, query: &str, preserve_selection: bool) {
+        self.command_palette.retained_results = false;
         match self.command_palette.view {
             CommandPaletteView::Resume => {
                 self.refresh_command_palette_resume_results(query, preserve_selection);
@@ -1079,12 +1188,90 @@ impl Raku {
                 .get(self.command_palette.selected)
                 .map(|item| item.action.clone())
         });
-        let mut candidates = session_search_candidates(
-            &self.state.sessions,
-            &self.state.projects,
-            &self.command_palette.message_matches,
+        let current = !self.command_palette.message_search_pending
+            && self
+                .command_palette
+                .active_message_query
+                .as_ref()
+                .is_some_and(|key| key.query == query);
+        let scope = &self.command_palette.history_query;
+        if scope.saved {
+            self.command_palette.results = if current {
+                bookmark_page(
+                    &self.state.sessions,
+                    &self.state.projects,
+                    &self.command_palette.message_matches,
+                    self.command_palette
+                        .active_message_query
+                        .as_ref()
+                        .map_or(0, |key| key.page),
+                )
+            } else {
+                Vec::new()
+            };
+            self.command_palette.selected = 0;
+            self.command_palette.scroll.scroll_to_item(0);
+            return;
+        }
+        let query = scope.text.as_str();
+        let matches = if current {
+            self.command_palette
+                .message_matches
+                .iter()
+                .cloned()
+                .map(|m| (m.session_id, m))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut candidates =
+            session_search_candidates(&self.state.sessions, &self.state.projects, scope, &matches);
+        if !scope.filtered() {
+            self.add_palette_commands(&mut candidates);
+        }
+        let next_results = session_search_results(
+            candidates,
+            query,
+            current,
+            &mut self.command_palette.matcher,
         );
+        // This is the palette equivalent of TanStack Query's
+        // `keepPreviousData`: never replace useful rows with a transient blank
+        // frame while the transcript query is still in flight.
+        if !scope.filtered()
+            && should_keep_previous_command_palette_results(
+                next_results.len(),
+                self.command_palette.message_search_pending,
+                self.command_palette.results.len(),
+            )
+        {
+            // Leave the previous snapshot painted, but not actionable under a new query.
+            self.command_palette.retained_results = true;
+            self.command_palette.selected = 0;
+            self.command_palette.scroll.scroll_to_item(0);
+            return;
+        }
+        self.command_palette.results = next_results;
+        self.command_palette.selected = selected_action
+            .flatten()
+            .and_then(|action| {
+                self.command_palette
+                    .results
+                    .iter()
+                    .position(|item| item.action == action)
+            })
+            .unwrap_or(0);
+        let scroll_index = self.command_palette_scroll_index(self.command_palette.selected);
+        self.command_palette.scroll.scroll_to_item(scroll_index);
+    }
+
+    fn add_palette_commands(&self, candidates: &mut Vec<CommandPaletteItem>) {
         for (key, aliases, action) in [
+            (
+                "session_search.saved",
+                &["bookmarks", "saved messages", "favorites", "收藏"][..],
+                PaletteAction::ShowBookmarks,
+            ),
             (
                 "command_palette.settings",
                 &["settings", "preferences", "config", "theme"][..],
@@ -1184,36 +1371,6 @@ impl Raku {
                 recency: 0,
             });
         }
-        let next_results = session_search_results(
-            candidates,
-            query,
-            self.command_palette.message_matches_query.as_deref() == Some(query),
-            &mut self.command_palette.matcher,
-        );
-        // This is the palette equivalent of TanStack Query's
-        // `keepPreviousData`: never replace useful rows with a transient blank
-        // frame while the transcript query is still in flight.
-        if should_keep_previous_command_palette_results(
-            next_results.len(),
-            self.command_palette.message_search_pending,
-            self.command_palette.results.len(),
-        ) {
-            self.command_palette.selected = 0;
-            self.command_palette.scroll.scroll_to_item(0);
-            return;
-        }
-        self.command_palette.results = next_results;
-        self.command_palette.selected = selected_action
-            .flatten()
-            .and_then(|action| {
-                self.command_palette
-                    .results
-                    .iter()
-                    .position(|item| item.action == action)
-            })
-            .unwrap_or(0);
-        let scroll_index = self.command_palette_scroll_index(self.command_palette.selected);
-        self.command_palette.scroll.scroll_to_item(scroll_index);
     }
 
     fn command_palette_scroll_index(&self, selected: usize) -> usize {
@@ -1225,16 +1382,23 @@ impl Raku {
         let Some(next) = next_selection_index(self.command_palette.selected, len, delta) else {
             return;
         };
+        self.command_palette.selection_moved = !self.command_palette.retained_results;
         self.command_palette.selected = next;
         self.command_palette
             .scroll
             .scroll_to_item(self.command_palette_scroll_index(next));
+        self.refresh_palette_preview(cx);
         cx.notify();
     }
 
     fn set_command_palette_selection(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.command_palette.results.len() && self.command_palette.selected != index {
+        if index >= self.command_palette.results.len() || self.command_palette.retained_results {
+            return;
+        }
+        self.command_palette.selection_moved = true;
+        if self.command_palette.selected != index {
             self.command_palette.selected = index;
+            self.refresh_palette_preview(cx);
             cx.notify();
         }
     }
@@ -1485,6 +1649,9 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.command_palette.retained_results {
+            return;
+        }
         let index = index.unwrap_or(self.command_palette.selected);
         let Some(action) = self
             .command_palette
@@ -1495,6 +1662,17 @@ impl Raku {
             return;
         };
 
+        // Some actions replace the entire preview, including its focused button.
+        if self.command_palette.view == CommandPaletteView::Search
+            && matches!(
+                action,
+                PaletteAction::ShowBookmarks
+                    | PaletteAction::BookmarkPage(_)
+                    | PaletteAction::OpenResume
+            )
+        {
+            window.focus(&self.command_palette.search.read(cx).focus(), cx);
+        }
         match action {
             PaletteAction::OpenSettings => {
                 self.close_command_palette(window, cx);
@@ -1535,10 +1713,28 @@ impl Raku {
             PaletteAction::ResumeProviderSession(summary) => {
                 self.load_command_palette_provider_session(summary, window, cx);
             }
+            PaletteAction::ShowBookmarks => {
+                self.command_palette
+                    .search
+                    .update(cx, |input, cx| input.set_content("is:saved ", cx));
+            }
+            PaletteAction::BookmarkPage(page) => {
+                let query = self.command_palette.search.read(cx).content().to_owned();
+                self.search_history_page(&query, page, cx);
+            }
             PaletteAction::SelectTask(session_id) => {
+                let matched = self.command_palette.results[index]
+                    .content_match
+                    .as_ref()
+                    .map(|m| m.message_id);
+                let query = self.command_palette.history_query.text.clone();
                 self.close_command_palette(window, cx);
                 self.settings_page = None;
-                self.select_session(session_id, cx);
+                if let Some(id) = matched {
+                    self.select_message(session_id, id, query, cx);
+                } else {
+                    self.select_session(session_id, cx);
+                }
                 let focus = self.composer_focus(cx);
                 window.focus(&focus, cx);
             }
@@ -1547,24 +1743,27 @@ impl Raku {
 
     pub(super) fn render_command_palette(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.command_palette.open {
             return None;
         }
         let theme = Theme::current(cx);
+        let search_view = self.command_palette.view == CommandPaletteView::Search;
+        let card_width = (f32::from(window.viewport_size().width) - 48.)
+            .clamp(0., if search_view { 1040. } else { 680. });
+        let sidebar_width = (card_width * 0.36).clamp(306., 375.).min(card_width * 0.5);
         let viewport_height = f32::from(window.viewport_size().height);
         let top = (viewport_height * 0.09).clamp(48.0, 72.0);
         let card_max_height = (viewport_height - top - 36.0)
             .max(SEARCH_ROW_HEIGHT)
-            .min(MAX_CARD_HEIGHT);
+            .min(if search_view { 680. } else { MAX_CARD_HEIGHT });
         let selected = self
             .command_palette
             .selected
             .min(self.command_palette.results.len().saturating_sub(1));
-        let search_query = self.command_palette.search.read(cx).content().to_owned();
-        let search_view = self.command_palette.view == CommandPaletteView::Search;
+        let search_query = &self.command_palette.history_query.text;
         let resume_view = self.command_palette.view == CommandPaletteView::Resume;
         let resume_session_count = self
             .command_palette
@@ -1592,10 +1791,20 @@ impl Raku {
                 self.command_palette.results.is_empty()
             };
         let show_placeholder_state = show_empty_state || show_loading_state;
-        let results_height =
-            command_palette_results_height(&self.command_palette.results, show_placeholder_state)
-                .min((card_max_height - SEARCH_ROW_HEIGHT - RESULTS_BOTTOM_PADDING).max(0.0));
-        let card_height = SEARCH_ROW_HEIGHT + results_height + RESULTS_BOTTOM_PADDING;
+        let available = (card_max_height - SEARCH_ROW_HEIGHT - RESULTS_BOTTOM_PADDING).max(0.);
+        let (results_height, card_height) = if search_view {
+            (
+                (available - preview::FILTER_HEIGHT).max(0.),
+                card_max_height,
+            )
+        } else {
+            let height = command_palette_results_height(
+                &self.command_palette.results,
+                show_placeholder_state,
+            )
+            .min(available);
+            (height, SEARCH_ROW_HEIGHT + height + RESULTS_BOTTOM_PADDING)
+        };
 
         let mut results = div()
             .id("command-palette-results")
@@ -1634,8 +1843,16 @@ impl Raku {
                     Some(tr!("command_palette.no_resume_sessions_hint")),
                     false,
                 )
+            } else if search_view && self.command_palette.history_query.saved {
+                (
+                    "icons/ant/bookmark.svg",
+                    tr!("session_search.no_saved"),
+                    None,
+                    false,
+                )
             } else if search_view {
-                let empty_query = search_query.trim().is_empty();
+                let empty_query =
+                    search_query.is_empty() && !self.command_palette.history_query.filtered();
                 (
                     "icons/search.svg",
                     tr!(if empty_query {
@@ -1783,13 +2000,27 @@ impl Raku {
                     item.detail.clone()
                 };
                 let content_match = item.content_match.clone();
+                let previewable =
+                    search_view && matches!(item.action, PaletteAction::SelectTask(_));
+                let subtitle = if previewable && content_match.is_none() {
+                    detail.clone()
+                } else {
+                    None
+                };
                 results = results.child(
                     div()
                         .id(SharedString::from(format!("command-palette-row-{index}")))
+                        .when(self.command_palette.retained_results, |row| {
+                            row.opacity(0.55)
+                        })
                         .when(starts_section && !item.section.shows_header(), |row| {
                             row.mt(px(SECTION_TOP_MARGIN))
                         })
-                        .h(px(command_palette_row_height(item)))
+                        .h(px(if previewable {
+                            CONTENT_RESULT_ROW_HEIGHT
+                        } else {
+                            command_palette_row_height(item)
+                        }))
                         .px(px(11.0))
                         .rounded(px(9.0))
                         .border_1()
@@ -1803,17 +2034,26 @@ impl Raku {
                         .gap(px(10.0))
                         .cursor_default()
                         .when(highlighted, |row| row.bg(theme.overlay_strong))
-                        .hover(|row| row.bg(theme.overlay))
+                        .when(!highlighted, |row| row.hover(|row| row.bg(theme.overlay)))
                         .active(|row| row.opacity(0.82))
-                        .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                            if *hovering {
-                                this.set_command_palette_selection(index, cx);
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.execute_command_palette_selection(Some(index), window, cx);
-                            cx.stop_propagation();
-                        }))
+                        .when(!search_view, |row| {
+                            row.on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                                if *hovering {
+                                    this.set_command_palette_selection(index, cx);
+                                }
+                            }))
+                        })
+                        .on_click(
+                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                if previewable && event.click_count() < 2 {
+                                    this.set_command_palette_selection(index, cx);
+                                    window.focus(&this.command_palette.search.read(cx).focus(), cx);
+                                } else {
+                                    this.execute_command_palette_selection(Some(index), window, cx);
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
                         .when_some(item.provider, |row, provider| {
                             let color = provider_color(&theme, provider);
                             row.child(
@@ -1861,33 +2101,47 @@ impl Raku {
                                                 } else {
                                                     theme.text_secondary
                                                 })
-                                                .child(if search_view && !search_query.is_empty() {
-                                                    palette_title_text(
-                                                        &item.label,
-                                                        &search_query,
-                                                        highlighted,
-                                                        window,
-                                                        theme,
-                                                    )
-                                                    .into_any_element()
-                                                } else {
-                                                    item.label.clone().into_any_element()
-                                                }),
+                                                .child(
+                                                    if search_view && !search_query.is_empty() {
+                                                        palette_title_text(
+                                                            &item.label,
+                                                            search_query,
+                                                            highlighted,
+                                                            window,
+                                                            theme,
+                                                        )
+                                                        .into_any_element()
+                                                    } else {
+                                                        item.label.clone().into_any_element()
+                                                    },
+                                                ),
                                         )
-                                        .when_some(detail, |row, detail| {
-                                            row.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .when(search_view, |detail| {
-                                                        detail.flex_none().max_w(px(160.0))
-                                                    })
-                                                    .truncate()
-                                                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                                                    .text_color(theme.text_tertiary)
-                                                    .child(detail),
-                                            )
-                                        }),
+                                        .when_some(
+                                            detail.filter(|_| !previewable),
+                                            |row, detail| {
+                                                row.child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .when(search_view, |detail| {
+                                                            detail.flex_none().max_w(px(160.0))
+                                                        })
+                                                        .truncate()
+                                                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                                                        .text_color(theme.text_tertiary)
+                                                        .child(detail),
+                                                )
+                                            },
+                                        ),
                                 )
+                                .when_some(subtitle, |column, label| {
+                                    column.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                                            .text_color(theme.text_tertiary)
+                                            .child(label),
+                                    )
+                                })
                                 .when_some(content_match, |column, matched| {
                                     column.child(
                                         div()
@@ -1898,7 +2152,7 @@ impl Raku {
                                             .text_size(sp(SMALL_UI_FONT_SIZE))
                                             .child(palette_content_match_text(
                                                 &matched,
-                                                &search_query,
+                                                search_query,
                                                 window,
                                                 theme,
                                             )),
@@ -1909,10 +2163,44 @@ impl Raku {
             }
         }
 
+        let content = if search_view {
+            div()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(
+                    div()
+                        .w(px(sidebar_width))
+                        .flex_none()
+                        .h_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .bg(theme.sidebar)
+                        .border_r_1()
+                        .border_color(theme.border)
+                        .rounded_bl(px(15.))
+                        .child(self.palette_filters(theme, cx))
+                        .child(results),
+                )
+                .child(self.palette_preview(theme, window, cx))
+                .into_any_element()
+        } else {
+            results.into_any_element()
+        };
+
         let card =
             div()
                 .id("command-palette-card")
                 .key_context("CommandPalette")
+                .tab_group()
+                .on_action(cx.listener(|this, _: &NextControl, window, cx| {
+                    this.cycle_palette_control(false, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &PreviousControl, window, cx| {
+                    this.cycle_palette_control(true, window, cx)
+                }))
                 .on_action(cx.listener(Self::toggle_command_palette_action))
                 .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
                     this.move_command_palette_selection(1, cx)
@@ -1939,7 +2227,7 @@ impl Raku {
                     this.dismiss_command_palette(window, cx)
                 }))
                 .w_full()
-                .max_w(px(680.0))
+                .max_w(px(card_width))
                 .h(px(card_height))
                 .overflow_hidden()
                 .rounded(px(15.0))
@@ -1950,7 +2238,7 @@ impl Raku {
                 .flex_col()
                 // Keep the gutter outside the scroll viewport, including
                 // when the results fill the popup's maximum height.
-                .pb(px(RESULTS_BOTTOM_PADDING))
+                .when(!search_view, |card| card.pb(px(RESULTS_BOTTOM_PADDING)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -1961,6 +2249,13 @@ impl Raku {
                         .items_center()
                         .border_b_1()
                         .border_color(theme.border)
+                        .when(search_view, |row| {
+                            row.gap(px(10.)).child(icon(
+                                "icons/ant/search.svg",
+                                18.,
+                                theme.text_secondary,
+                            ))
+                        })
                         .text_size(sp(15.5))
                         .text_color(theme.text)
                         .child(
@@ -1970,7 +2265,7 @@ impl Raku {
                                 .child(self.command_palette.search.clone()),
                         ),
                 )
-                .child(results);
+                .child(content);
 
         let scrim = if theme.is_dark {
             gpui::hsla(0.0, 0.0, 0.0, 0.26)
@@ -2018,7 +2313,7 @@ mod tests {
         query: &str,
     ) -> Vec<CommandPaletteItem> {
         session_search_results(
-            session_search_candidates(sessions, projects, matches),
+            session_search_candidates(sessions, projects, &HistoryQuery::default(), matches),
             query,
             true,
             &mut palette_matcher(),
@@ -2041,11 +2336,82 @@ mod tests {
     }
 
     #[test]
+    fn bookmarks_page_by_message_even_in_a_single_session() {
+        let session = started_session(Uuid::nil(), "task", 1);
+        let matches = (0..=MAX_TASK_RESULTS)
+            .map(|n| SessionMessageMatch {
+                message_id: Uuid::new_v4(),
+                session_id: session.id,
+                source: MessageRole::Assistant,
+                snippet: n.to_string(),
+            })
+            .collect::<Vec<_>>();
+        let first = bookmark_page(std::slice::from_ref(&session), &[], &matches, 0);
+        assert_eq!(first.len(), MAX_TASK_RESULTS + 1);
+        assert_eq!(first.last().unwrap().action, PaletteAction::BookmarkPage(1));
+        let second = bookmark_page(&[session], &[], &matches[MAX_TASK_RESULTS..], 1);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].content_match.as_ref(), matches.last());
+        assert_eq!(second[1].action, PaletteAction::BookmarkPage(0));
+    }
+
+    #[test]
+    fn filter_only_queries_restrict_titles_by_creation_time_and_project() {
+        let project = Project::from_path("/work/Raku".into());
+        let queries = [
+            started_session(project.id, "first", 10),
+            started_session(project.id, "second", 20),
+            started_session(Uuid::nil(), "other", 1),
+        ];
+        let scope = HistoryQuery {
+            project: Some("raku".into()),
+            before: Some(20),
+            ..Default::default()
+        };
+        let candidates = session_search_candidates(&queries, &[project], &scope, &HashMap::new());
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].label, "first");
+    }
+
+    #[test]
+    fn date_range_applies_to_titles_but_keeps_in_range_replies_in_older_sessions() {
+        let sessions = [
+            started_session(Uuid::nil(), "old with recent reply", 8),
+            started_session(Uuid::nil(), "old", 9),
+            started_session(Uuid::nil(), "today", 10),
+            started_session(Uuid::nil(), "tomorrow", 20),
+        ];
+        let scope = HistoryQuery {
+            since: Some(10),
+            before: Some(20),
+            ..Default::default()
+        };
+        let id = sessions[0].id;
+        let matches = HashMap::from([(
+            id,
+            SessionMessageMatch {
+                message_id: Uuid::new_v4(),
+                session_id: id,
+                source: MessageRole::Assistant,
+                snippet: "变化".into(),
+            },
+        )]);
+        let rows = session_search_candidates(&sessions, &[], &scope, &matches);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>(),
+            ["old with recent reply", "today"]
+        );
+    }
+
+    #[test]
     fn session_search_finds_message_content_when_the_title_does_not_match() {
         let session = started_session(Uuid::nil(), "Native sidebar", 1);
         let matches = HashMap::from([(
             session.id,
             SessionMessageMatch {
+                message_id: Uuid::new_v4(),
                 session_id: session.id,
                 source: MessageRole::Assistant,
                 snippet: "SQLite supports 中文检索.".into(),
@@ -2102,6 +2468,7 @@ mod tests {
         let matches = HashMap::from([(
             older.id,
             SessionMessageMatch {
+                message_id: Uuid::new_v4(),
                 session_id: older.id,
                 source: MessageRole::User,
                 snippet: "An old query".into(),
@@ -2128,13 +2495,14 @@ mod tests {
         let matches = HashMap::from([(
             session.id,
             SessionMessageMatch {
+                message_id: Uuid::new_v4(),
                 session_id: session.id,
                 source: MessageRole::User,
                 snippet: "An obsolete excerpt".into(),
             },
         )]);
         let results = session_search_results(
-            session_search_candidates(&[session], &[], &matches),
+            session_search_candidates(&[session], &[], &HistoryQuery::default(), &matches),
             "SQLite",
             false,
             &mut palette_matcher(),
@@ -2155,6 +2523,7 @@ mod tests {
             (
                 title_hit.id,
                 SessionMessageMatch {
+                    message_id: Uuid::new_v4(),
                     session_id: title_hit.id,
                     source: MessageRole::User,
                     snippet: "你觉得这封道歉信写得怎么样？".into(),
@@ -2163,6 +2532,7 @@ mod tests {
             (
                 content_only_newer.id,
                 SessionMessageMatch {
+                    message_id: Uuid::new_v4(),
                     session_id: content_only_newer.id,
                     source: MessageRole::User,
                     snippet: "…公开 **道歉** 后的股价表现…".into(),
@@ -2171,6 +2541,7 @@ mod tests {
             (
                 content_only_older.id,
                 SessionMessageMatch {
+                    message_id: Uuid::new_v4(),
                     session_id: content_only_older.id,
                     source: MessageRole::User,
                     snippet: "…让他做个大道歉…".into(),
@@ -2179,6 +2550,7 @@ mod tests {
             (
                 assistant_only.id,
                 SessionMessageMatch {
+                    message_id: Uuid::new_v4(),
                     session_id: assistant_only.id,
                     source: MessageRole::Assistant,
                     snippet: "…官方发布了 **道歉** 声明…".into(),
@@ -2286,6 +2658,7 @@ mod tests {
     fn result_height_hugs_flat_session_rows_and_message_excerpts() {
         let mut excerpt = item(PaletteSection::Tasks, 1);
         excerpt.content_match = Some(SessionMessageMatch {
+            message_id: Uuid::new_v4(),
             session_id: Uuid::nil(),
             source: MessageRole::User,
             snippet: "Matched phrase".into(),

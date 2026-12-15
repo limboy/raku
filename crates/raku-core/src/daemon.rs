@@ -493,8 +493,24 @@ impl Backend for RakuBackend {
                 trim_resident_transcripts(&mut state, &pinned);
                 Ok(ResponsePayload::Session { session })
             }
-            Command::SearchSessionMessages { query, limit } => {
-                let matches = self.task_store.session_message_search(query, limit)()?;
+            Command::PreviewSessionMessages {
+                session_id,
+                message_id,
+                query,
+            } => {
+                let messages = self
+                    .task_store
+                    .session_preview(session_id, message_id, &query)?;
+                Ok(ResponsePayload::SessionPreview { messages })
+            }
+            Command::SearchSessionMessages {
+                filters,
+                query,
+                limit,
+            } => {
+                let matches = self
+                    .task_store
+                    .session_message_search(filters, query, limit)()?;
                 Ok(ResponsePayload::SessionMessageMatches { matches })
             }
             Command::ListProviderSessions { provider, limit } => {
@@ -1609,6 +1625,7 @@ fn handle_driver_command(
         | Command::SaveTaskState { .. }
         | Command::RemoveSession
         | Command::HydrateSession { .. }
+        | Command::PreviewSessionMessages { .. }
         | Command::SearchSessionMessages { .. }
         | Command::ListProviderSessions { .. }
         | Command::LoadProviderSession { .. }

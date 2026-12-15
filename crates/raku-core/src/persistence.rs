@@ -36,7 +36,7 @@ use crate::theme::ThemePreference;
 use raku_protocol::persistence::from_persisted_json;
 pub use raku_protocol::persistence::{
     ComposerDraft, ComposerDraftAttachment, ComposerDraftChange, ComposerDraftKey,
-    ComposerDraftTarget, ComposerDrafts, SessionMessageMatch,
+    ComposerDraftTarget, ComposerDrafts, MessageSearchFilters, SessionMessageMatch,
 };
 
 const STATE_VERSION: u32 = 5;
@@ -847,6 +847,12 @@ fn select_session_search_snippet_source(
     let visible_content = display_content.filter(|text| !text.trim().is_empty());
     let pasted_texts = extract_pasted_texts(attachments_json);
 
+    if query.is_empty() {
+        return visible_content
+            .or_else(|| pasted_texts.first().map(String::as_str))
+            .unwrap_or(content)
+            .to_owned();
+    }
     let single_pieces = visible_content
         .into_iter()
         .chain(pasted_texts.iter().map(String::as_str))
@@ -883,13 +889,41 @@ fn select_session_search_snippet_source(
         .join(" ")
 }
 
+/// Keep the first hit close to the top of a preview, even in a long paste.
+/// Indices are byte positions, rounded outwards for multibyte characters.
+fn preview_excerpt(text: &str, query: &str, target: bool) -> String {
+    let hit = if target && !query.is_empty() {
+        find_snippet_match_byte(text, query)
+    } else {
+        0
+    };
+    let start = if hit > 480 {
+        let context = text.floor_char_boundary(hit - 180);
+        text[context..hit]
+            .rfind('\n')
+            .map_or(context, |i| context + i + 1)
+    } else {
+        0
+    };
+    let budget = if target { 8192 } else { 1024 };
+    let end = text.floor_char_boundary((start + budget).min(text.len()));
+    format!(
+        "{}{}{}",
+        if start > 0 { "…" } else { "" },
+        &text[start..end],
+        if end < text.len() { "…" } else { "" }
+    )
+}
+
 fn search_session_messages(
     path: &Path,
+    filters: MessageSearchFilters,
     query: &str,
     limit: usize,
 ) -> io::Result<Vec<SessionMessageMatch>> {
     let terms = session_search_terms(query);
-    if terms.is_empty() || limit == 0 {
+    let saved = filters.bookmarks.is_some();
+    if (terms.is_empty() && !saved) || limit == 0 {
         return Ok(Vec::new());
     }
     let normalized_phrase = terms.join(" ");
@@ -901,9 +935,41 @@ fn search_session_messages(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(to_io_error)?;
-    let mut sql = String::from(
+    let mut values = vec![rusqlite::types::Value::Text(normalized_phrase)];
+    let mut restriction = String::new();
+    if let Some(since) = filters.since {
+        values.push(since.into());
+        restriction.push_str(&format!(" AND messages.created_at >= ?{}", values.len()));
+    }
+    if let Some(before) = filters.before {
+        values.push(before.into());
+        restriction.push_str(&format!(" AND messages.created_at < ?{}", values.len()));
+    }
+    for (column, ids) in [
+        ("sessions.project_id", filters.projects),
+        ("messages.id", filters.bookmarks),
+    ] {
+        if let Some(ids) = ids {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            values.push(serde_json::to_string(&ids).map_err(to_io_error)?.into());
+            restriction.push_str(&format!(
+                " AND {column} IN (SELECT value FROM json_each(?{}))",
+                values.len()
+            ));
+        }
+    }
+    // Bookmarks are individual messages, even when several belong to one task.
+    let partition = if saved { "message_id" } else { "session_id" };
+    let ordering = if saved {
+        "created_at DESC, message_id"
+    } else {
+        "source_rank, phrase_rank, session_updated_at DESC, session_id"
+    };
+    let mut sql = format!(
         "WITH candidates AS (
-             SELECT messages.session_id,
+             SELECT messages.id AS message_id, messages.session_id,
                     messages.role,
                     messages.content,
                     messages.display_content,
@@ -931,10 +997,10 @@ fn search_session_messages(
                 AND sessions.side_chat IS NULL
                 AND sessions.subagent IS NULL
                 AND sessions.group_member IS NULL
-                AND messages.role IN ('user', 'assistant')
+                AND messages.role IN ('user', 'assistant') {restriction}
          ),
          searchable AS (
-             SELECT session_id,
+             SELECT message_id, session_id,
                     role,
                     content,
                     display_content,
@@ -950,16 +1016,17 @@ fn search_session_messages(
                FROM candidates
          ),
          ranked AS (
-             SELECT session_id,
+             SELECT message_id, session_id,
                     role,
                     content,
                     display_content,
                     attachments,
+                    created_at,
                     session_updated_at,
                     CASE role WHEN 'user' THEN 0 ELSE 1 END AS source_rank,
                     CASE WHEN instr(lower(search_text), lower(?1)) > 0 THEN 0 ELSE 1 END AS phrase_rank,
                     ROW_NUMBER() OVER (
-                        PARTITION BY session_id
+                        PARTITION BY {partition}
                         ORDER BY CASE role WHEN 'user' THEN 0 ELSE 1 END,
                                  CASE WHEN instr(lower(search_text), lower(?1)) > 0 THEN 0 ELSE 1 END,
                                  created_at DESC,
@@ -968,8 +1035,6 @@ fn search_session_messages(
                FROM searchable
               WHERE 1 = 1",
     );
-    let mut values = Vec::with_capacity(terms.len() + 2);
-    values.push(rusqlite::types::Value::Text(normalized_phrase));
     if terms.len() == 1 {
         sql.push_str("\n                AND instr(lower(search_text), lower(?1)) > 0");
     } else {
@@ -988,13 +1053,14 @@ fn search_session_messages(
     sql.push_str(&format!(
         "
          )
-         SELECT session_id, role, content, display_content, attachments
+         SELECT message_id, session_id, role, content, display_content, attachments
            FROM ranked
           WHERE session_match_rank = 1
-          ORDER BY source_rank, phrase_rank, session_updated_at DESC, session_id
-          LIMIT ?{limit_param}"
+          ORDER BY {ordering}
+          LIMIT ?{limit_param} OFFSET ?"
     ));
 
+    values.push(i64::try_from(filters.offset).unwrap_or(i64::MAX).into());
     let mut statement = connection.prepare(&sql).map_err(to_io_error)?;
     let rows = statement
         .query_map(rusqlite::params_from_iter(values), |row| {
@@ -1002,15 +1068,20 @@ fn search_session_messages(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })
         .map_err(to_io_error)?;
 
     let mut matches = Vec::new();
     for row in rows {
-        let (session_id, role, content, display_content, attachments) = row.map_err(to_io_error)?;
+        let (message_id, session_id, role, content, display_content, attachments) =
+            row.map_err(to_io_error)?;
+        let Ok(message_id) = Uuid::parse_str(&message_id) else {
+            continue;
+        };
         let Ok(session_id) = Uuid::parse_str(&session_id) else {
             continue;
         };
@@ -1026,6 +1097,7 @@ fn search_session_messages(
             query,
         );
         matches.push(SessionMessageMatch {
+            message_id,
             session_id,
             source,
             snippet: build_session_search_snippet(&snippet_source, query),
@@ -1204,17 +1276,86 @@ impl StateStore {
         }
     }
 
+    /// Fetch the matching row and its neighbors via messages_by_session.
+    /// A title-only result previews the latest exchange. Missing anchors
+    /// never silently redirect to the end of the conversation.
+    pub fn session_preview(
+        &self,
+        session_id: Uuid,
+        message_id: Option<Uuid>,
+        query: &str,
+    ) -> io::Result<Vec<raku_protocol::persistence::SessionPreviewMessage>> {
+        let db = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(to_io_error)?;
+        let mut statement = db
+            .prepare(
+                "WITH anchor AS (
+                SELECT CASE WHEN ?2 IS NULL THEN
+                    (SELECT max(position) FROM messages WHERE session_id = ?1
+                     AND role IN ('user','assistant') AND streaming = 0)
+                ELSE (SELECT position FROM messages WHERE id = ?2 AND session_id = ?1)
+                END AS pos
+            )
+            SELECT id, role, created_at, coalesce(display_content, content), attachments
+            FROM messages
+            WHERE session_id = ?1 AND streaming = 0 AND role IN ('user','assistant')
+              AND position BETWEEN (SELECT pos - 1 FROM anchor) AND (SELECT pos + 1 FROM anchor)
+            ORDER BY position LIMIT 3",
+            )
+            .map_err(to_io_error)?;
+        let mut rows = statement
+            .query(params![
+                session_id.to_string(),
+                message_id.map(|id| id.to_string())
+            ])
+            .map_err(to_io_error)?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().map_err(to_io_error)? {
+            let id = Uuid::parse_str(&row.get::<_, String>(0).map_err(to_io_error)?)
+                .map_err(to_io_error)?;
+            let role = match row.get::<_, String>(1).map_err(to_io_error)?.as_str() {
+                "user" => MessageRole::User,
+                _ => MessageRole::Assistant,
+            };
+            let mut content = row.get::<_, String>(3).map_err(to_io_error)?;
+            for paste in extract_pasted_texts(&row.get::<_, String>(4).map_err(to_io_error)?) {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(&paste);
+            }
+            messages.push(raku_protocol::persistence::SessionPreviewMessage {
+                id,
+                role,
+                created_at: row.get(2).map_err(to_io_error)?,
+                text: preview_excerpt(
+                    content.trim(),
+                    query,
+                    message_id.is_none_or(|target| target == id),
+                ),
+            });
+        }
+        if message_id.is_some_and(|target| !messages.iter().any(|m| m.id == target)) {
+            messages.clear();
+        }
+        Ok(messages)
+    }
+
     /// Builds a transcript-search job for the background executor.
     ///
     /// Constructing the job only clones the database path; opening SQLite and
     /// scanning message text happen when the returned closure runs off-thread.
     pub fn session_message_search(
         &self,
+        filters: MessageSearchFilters,
         query: String,
         limit: usize,
     ) -> impl FnOnce() -> io::Result<Vec<SessionMessageMatch>> + Send + 'static {
         let path = self.path.clone();
-        move || search_session_messages(&path, &query, limit)
+        move || search_session_messages(&path, filters, &query, limit)
     }
 
     pub fn blobs(&self) -> Arc<BlobStore> {
@@ -4345,6 +4486,134 @@ mod tests {
     }
 
     #[test]
+    fn preview_keeps_unicode_hits_visible_and_bounds_long_pastes() {
+        let text = format!("{}变化 Raku{}", "的🦀".repeat(4000), "后".repeat(4000));
+        let excerpt = preview_excerpt(&text, "变化 raku", true);
+        assert!(excerpt.starts_with('…') && excerpt.ends_with('…'));
+        assert!(excerpt.find("变化 Raku").unwrap() < 200);
+        assert!(excerpt.len() <= 8192 + 6);
+        assert!(preview_excerpt(&text, "", false).len() <= 1024 + 3);
+        assert_eq!(preview_excerpt("短消息", "", true), "短消息");
+    }
+
+    #[test]
+    fn preview_loads_only_the_requested_exchange_and_rejects_stale_anchors() {
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let session = &mut state.sessions[0];
+        let id = session.id;
+        session.begin_turn("First");
+        session.push_message(MessageRole::Assistant, "Previous");
+        session.finish_active_turn(crate::model::TurnStatus::Completed);
+        session.begin_turn("变化");
+        session.push_message(MessageRole::Assistant, "Next");
+        session.push_message(MessageRole::System, "Hidden");
+        session.finish_active_turn(crate::model::TurnStatus::Completed);
+        let target = session.messages[2].id;
+        let hidden = session.messages[4].id;
+        store.save(&mut state).unwrap();
+        let rows = store.session_preview(id, Some(target), "变化").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["Previous", "变化", "Next"]
+        );
+        assert_eq!(rows[1].id, target);
+        assert_eq!(rows[1].role, MessageRole::User);
+        let latest = store.session_preview(id, None, "").unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].id, target);
+        assert!(
+            store
+                .session_preview(id, Some(hidden), "")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .session_preview(id, Some(Uuid::new_v4()), "")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .session_preview(Uuid::new_v4(), Some(target), "")
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scoped_search_restricts_before_ranking_and_retains_each_bookmark() {
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let project = state.projects[0].id;
+        let session = &mut state.sessions[0];
+        session.begin_turn("user 搜索 needle");
+        session.push_message(MessageRole::Assistant, "assistant 搜索 needle");
+        session.finish_active_turn(crate::model::TurnStatus::Completed);
+        session.messages[0].created_at = 200;
+        session.messages[1].created_at = 100;
+        let user = session.messages[0].id;
+        let reply = session.messages[1].id;
+
+        let other = Project::from_path("/tmp/other".into());
+        let mut task = AgentSession::new(other.id, ProviderKind::Codex);
+        task.begin_turn("other 搜索 needle");
+        task.messages[0].created_at = 50;
+        task.finish_active_turn(crate::model::TurnStatus::Completed);
+        state.projects.push(other);
+        state.sessions.push(task);
+        store.save(&mut state).unwrap();
+        let mut filter = MessageSearchFilters {
+            projects: Some(vec![project]),
+            since: Some(100),
+            before: Some(200),
+            bookmarks: None,
+            offset: 0,
+        };
+        let hits = store.session_message_search(filter.clone(), "搜索 needle".into(), 1)().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, reply);
+        filter.before = None;
+        filter.since = Some(200);
+        let hits = store.session_message_search(filter.clone(), "搜索 needle".into(), 1)().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, user);
+        filter.bookmarks = Some(vec![user, reply]);
+        assert_eq!(
+            store.session_message_search(filter.clone(), String::new(), 10)()
+                .unwrap()
+                .len(),
+            1
+        );
+        filter.since = None;
+        filter.bookmarks = Some(vec![reply, user, Uuid::new_v4()]);
+        let hits = store.session_message_search(filter.clone(), String::new(), 10)().unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.message_id).collect::<Vec<_>>(),
+            vec![user, reply]
+        );
+        assert!(hits[0].snippet.starts_with("user"));
+        filter.offset = 1;
+        let page = store.session_message_search(filter.clone(), String::new(), 1)().unwrap();
+        assert_eq!(page, hits[1..]);
+        filter.offset = 0;
+        let hits = store.session_message_search(filter.clone(), "assistant".into(), 10)().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, reply);
+        filter.projects = Some(vec![]);
+        assert!(
+            store.session_message_search(filter, "needle".into(), 10)()
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn message_search_reads_skeleton_history_and_prefers_user_matches() {
         let directory = temporary_directory();
         let store = store_in(&directory);
@@ -4381,7 +4650,8 @@ mod tests {
                 .all(|session| session.messages.is_empty())
         );
 
-        let matches = reopened.session_message_search("needle".into(), 50)().unwrap();
+        let matches =
+            reopened.session_message_search(Default::default(), "needle".into(), 50)().unwrap();
         assert_eq!(
             matches
                 .iter()
@@ -4397,7 +4667,7 @@ mod tests {
         assert!(!matches[1].snippet.contains("Streaming"));
         assert!(!matches[1].snippet.contains("System"));
         assert_eq!(
-            reopened.session_message_search("100%_literal".into(), 50)()
+            reopened.session_message_search(Default::default(), "100%_literal".into(), 50)()
                 .unwrap()
                 .iter()
                 .map(|matched| matched.session_id)
@@ -4444,7 +4714,9 @@ mod tests {
         state.sessions.push(subagent);
         store.save(&mut state).unwrap();
 
-        let matches = store_in(&directory).session_message_search("needle".into(), 1)().unwrap();
+        let matches =
+            store_in(&directory).session_message_search(Default::default(), "needle".into(), 1)()
+                .unwrap();
         assert_eq!(
             matches
                 .iter()
@@ -4512,9 +4784,12 @@ mod tests {
         state.sessions.push(partial);
         store.save(&mut state).unwrap();
 
-        let matches = store_in(&directory)
-            .session_message_search("英伟达 道歉".into(), 50)()
-            .unwrap();
+        let matches = store_in(&directory).session_message_search(
+            Default::default(),
+            "英伟达 道歉".into(),
+            50,
+        )()
+        .unwrap();
         assert_eq!(
             matches
                 .iter()
@@ -4589,9 +4864,19 @@ mod tests {
 
         let reopened = store_in(&directory);
 
-        let quote_matches = reopened
-            .session_message_search("\"公开道歉\"".into(), 50)()
+        let preview = reopened
+            .session_preview(paste_only_id, None, "公开道歉")
             .unwrap();
+        assert!(preview[0].text.contains("公开道歉"));
+        assert!(!preview[0].text.contains("/attachments/"));
+        let preview = reopened
+            .session_preview(prompt_and_paste_id, None, "英伟达")
+            .unwrap();
+        assert_eq!(preview[0].text, "帮我分析\n\n财报摘要：英伟达营收超预期");
+
+        let quote_matches =
+            reopened.session_message_search(Default::default(), "\"公开道歉\"".into(), 50)()
+                .unwrap();
         assert_eq!(
             quote_matches
                 .iter()
@@ -4602,9 +4887,9 @@ mod tests {
         assert!(quote_matches[0].snippet.contains("\"公开道歉\""));
         assert!(!quote_matches[0].snippet.contains("pasted-text-1234.txt"));
 
-        let path_matches = reopened
-            .session_message_search("C:\\logs\\app.log".into(), 50)()
-            .unwrap();
+        let path_matches =
+            reopened.session_message_search(Default::default(), "C:\\logs\\app.log".into(), 50)()
+                .unwrap();
         assert_eq!(
             path_matches
                 .iter()
@@ -4613,9 +4898,9 @@ mod tests {
             vec![paste_only_id]
         );
 
-        let cross_field_matches = reopened
-            .session_message_search("分析 英伟达".into(), 50)()
-            .unwrap();
+        let cross_field_matches =
+            reopened.session_message_search(Default::default(), "分析 英伟达".into(), 50)()
+                .unwrap();
         assert_eq!(
             cross_field_matches
                 .iter()
@@ -4633,8 +4918,7 @@ mod tests {
 
         for metadata_only in ["pasted_text", "is_image", "waku-blob"] {
             assert!(
-                reopened
-                    .session_message_search(metadata_only.into(), 50)()
+                reopened.session_message_search(Default::default(), metadata_only.into(), 50)()
                     .unwrap()
                     .is_empty(),
                 "attachment metadata key `{metadata_only}` must not match"
@@ -4682,17 +4966,16 @@ mod tests {
 
         let reopened = store_in(&directory);
 
-        let second_only = reopened
-            .session_message_search("台积电".into(), 50)()
-            .unwrap();
+        let second_only =
+            reopened.session_message_search(Default::default(), "台积电".into(), 50)().unwrap();
         assert_eq!(second_only.len(), 1);
         assert_eq!(second_only[0].session_id, session_id);
         assert!(second_only[0].snippet.contains("台积电"));
         assert!(!second_only[0].snippet.contains("苹果供应链"));
 
-        let cross_attachment = reopened
-            .session_message_search("苹果 台积电".into(), 50)()
-            .unwrap();
+        let cross_attachment =
+            reopened.session_message_search(Default::default(), "苹果 台积电".into(), 50)()
+                .unwrap();
         assert_eq!(cross_attachment.len(), 1);
         assert_eq!(cross_attachment[0].session_id, session_id);
         assert!(cross_attachment[0].snippet.contains("苹果供应链"));

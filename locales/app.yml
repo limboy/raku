@@ -115,7 +115,49 @@ updater.failed:
   en: "Update failed: %{error}"
 
 session_search.placeholder:
-  en: Search sessions…
+  en: "Search sessions and messages…"
+session_search.project:
+  en: "Project"
+session_search.saved_short:
+  en: "Saved"
+session_search.any_date:
+  en: "Any date"
+session_search.today:
+  en: "Today"
+session_search.last_seven:
+  en: "Last 7 days"
+session_search.older_week:
+  en: "Over 7 days ago"
+session_search.open:
+  en: "Open ↵"
+session_search.run:
+  en: "Run ↵"
+session_search.preview:
+  en: "Select a session to preview"
+session_search.loading:
+  en: "Loading preview…"
+session_search.preview_failed:
+  en: "Couldn’t load preview"
+session_search.preview_empty:
+  en: "No messages to preview"
+session_search.saved:
+  en: "Browse saved messages"
+session_search.save:
+  en: "Save message"
+session_search.remove:
+  en: "Remove from saved messages"
+session_search.saved_hint:
+  en: "Saved. Find this message with is:saved in Search."
+session_search.copy_link:
+  en: "Copy message link"
+session_search.message_missing:
+  en: "This message is no longer in the conversation."
+session_search.next:
+  en: "Next saved messages →"
+session_search.previous:
+  en: "← Previous saved messages"
+session_search.no_saved:
+  en: "No matching saved messages"
 session_search.no_results:
   en: No matching sessions
 session_search.no_results_hint:

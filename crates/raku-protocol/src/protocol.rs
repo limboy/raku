@@ -19,9 +19,8 @@ use crate::skills::SkillsCatalog;
 use crate::usage::PlanUsage;
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-// v25 adds provider request-resolved and secret user-input fields.
-// Older clients cannot decode those event kinds.
-pub const PROTOCOL_VERSION: u32 = 25;
+// v26 carries search filters, message identities, and bounded history previews.
+pub const PROTOCOL_VERSION: u32 = 26;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 /// Limit on messages before the daemon has authenticated the client,
 /// including the hello and its replay cursors.
@@ -200,7 +199,13 @@ pub enum Command {
     HydrateSession {
         session_id: Uuid,
     },
+    PreviewSessionMessages {
+        session_id: Uuid,
+        message_id: Option<Uuid>,
+        query: String,
+    },
     SearchSessionMessages {
+        filters: crate::persistence::MessageSearchFilters,
         query: String,
         limit: usize,
     },
@@ -428,6 +433,9 @@ pub enum ResponsePayload {
     },
     Session {
         session: Option<AgentSession>,
+    },
+    SessionPreview {
+        messages: Vec<crate::persistence::SessionPreviewMessage>,
     },
     SessionMessageMatches {
         matches: Vec<SessionMessageMatch>,

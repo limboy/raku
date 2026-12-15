@@ -28,6 +28,30 @@ impl Raku {
         self.request_session_activation(session_id, SessionActivationTransition::Visit, cx);
     }
 
+    pub(crate) fn select_message(
+        &mut self,
+        session_id: Uuid,
+        message_id: Uuid,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .state
+            .sessions
+            .iter()
+            .any(|s| s.id == session_id && s.is_listed_task())
+        {
+            self.show_toast(tr!("errors.export_session_missing"));
+            return;
+        }
+        self.settings_page = None;
+        self.request_session_activation(
+            session_id,
+            SessionActivationTransition::Message { message_id, query },
+            cx,
+        );
+    }
+
     fn request_session_activation(
         &mut self,
         session_id: Uuid,
@@ -73,6 +97,13 @@ impl Raku {
         cx: &mut Context<Self>,
     ) {
         match transition {
+            SessionActivationTransition::Message { message_id, query } => {
+                self.session_navigation
+                    .visit(self.state.selected_session, session_id);
+                self.activate_session(session_id, cx);
+                self.reveal_history_message(message_id, query, cx);
+                return;
+            }
             SessionActivationTransition::Visit => self
                 .session_navigation
                 .visit(self.state.selected_session, session_id),
@@ -145,10 +176,7 @@ impl Raku {
                         };
                         let pending = raku
                             .pending_session_activation
-                            .filter(|pending| pending.session_id == session_id);
-                        if pending.is_some() {
-                            raku.pending_session_activation = None;
-                        }
+                            .take_if(|pending| pending.session_id == session_id);
                         if replaced && let Some(pending) = pending {
                             raku.finish_session_activation(session_id, pending.transition, cx);
                         } else if raku.state.selected_session == Some(session_id) {
@@ -165,6 +193,7 @@ impl Raku {
                         raku.group_member_load_failed(session_id, cx);
                         if raku
                             .pending_session_activation
+                            .as_ref()
                             .is_some_and(|pending| pending.session_id == session_id)
                         {
                             raku.pending_session_activation = None;
@@ -346,11 +375,15 @@ impl Raku {
         self.navigation.positions.remove(&session_id);
         self.state.sessions.remove(index);
         self.state.pinned_session_ids.remove(&session_id);
+        self.state
+            .message_bookmarks
+            .retain(|_, owner| *owner != session_id);
         if let Err(error) = self.store.remove_session(session_id) {
             self.show_toast(tr!("errors.save_local_state", error = error));
         }
         if self
             .pending_session_activation
+            .as_ref()
             .is_some_and(|pending| pending.session_id == session_id)
         {
             self.pending_session_activation = None;
@@ -873,6 +906,11 @@ impl Raku {
         // transient state on screen, so it never arms a stop the user did
         // not mean.
         if self.cancel_selected_group_reply(window, cx) {
+            return;
+        }
+        // Dismiss the history highlight before Escape can arm a turn stop.
+        if self.message_reveal.take().is_some() {
+            cx.notify();
             return;
         }
         let Some(target) = self.selected_escape_stop_target() else {

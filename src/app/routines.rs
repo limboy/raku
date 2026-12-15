@@ -1700,6 +1700,7 @@ impl Raku {
         let selected = self.state.selected_session == Some(session_id);
         let pending_same = self
             .pending_session_activation
+            .as_ref()
             .map(|pending| pending.session_id)
             == Some(session_id);
         if !selected && !pending_same {

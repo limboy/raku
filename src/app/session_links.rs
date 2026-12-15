@@ -2,6 +2,21 @@ use super::*;
 use base64::Engine as _;
 
 impl Raku {
+    pub(super) fn toggle_message_bookmark(
+        &mut self,
+        session: Uuid,
+        message: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.message_bookmarks.remove(&message).is_none() {
+            self.state.message_bookmarks.insert(message, session);
+            self.show_success_toast(tr!("session_search.saved_hint"));
+        }
+        let sequence = self.save_status.next_sequence();
+        self.write_desktop_documents(sequence);
+        cx.notify();
+    }
+
     pub(super) fn open_text_attachment(
         &mut self,
         session_id: Option<Uuid>,

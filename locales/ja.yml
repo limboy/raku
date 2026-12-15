@@ -58,7 +58,28 @@ updater.updating: アップデート中…
 updater.up_to_date: Raku は最新です
 updater.failed: "アップデートに失敗しました：%{error}"
 
-session_search.placeholder: セッションを検索…
+session_search.placeholder: "セッションとメッセージを検索…"
+session_search.project: "プロジェクト"
+session_search.saved_short: "保存済み"
+session_search.any_date: "指定なし"
+session_search.today: "今日"
+session_search.last_seven: "過去7日間"
+session_search.older_week: "過去7日間より前"
+session_search.open: "開く ↵"
+session_search.run: "実行 ↵"
+session_search.preview: "セッションを選択してプレビュー"
+session_search.loading: "プレビューを読み込み中…"
+session_search.preview_failed: "プレビューを読み込めませんでした"
+session_search.preview_empty: "プレビューできるメッセージはありません"
+session_search.saved: "保存したメッセージを表示"
+session_search.save: "メッセージを保存"
+session_search.remove: "保存を解除"
+session_search.saved_hint: "保存しました。検索で is:saved と入力すると表示できます。"
+session_search.copy_link: "メッセージのリンクをコピー"
+session_search.message_missing: "このメッセージは会話にありません。"
+session_search.next: "次の保存済みメッセージ →"
+session_search.previous: "← 前の保存済みメッセージ"
+session_search.no_saved: "条件に合う保存済みメッセージがありません"
 session_search.no_results: 一致するセッションはありません
 session_search.no_results_hint: セッション名や会話中の言葉で検索してください
 session_search.no_sessions: セッションはまだありません

@@ -26,7 +26,7 @@ use raku_protocol::theme::ThemePreference;
 
 pub use raku_protocol::persistence::{
     ComposerDraft, ComposerDraftAttachment, ComposerDraftChange, ComposerDraftKey,
-    ComposerDraftTarget, ComposerDrafts, SessionMessageMatch,
+    ComposerDraftTarget, ComposerDrafts, MessageSearchFilters, SessionMessageMatch,
 };
 
 const STATE_VERSION: u32 = 5;
@@ -461,6 +461,9 @@ pub(crate) struct AppState {
     selected_session: Option<Uuid>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pinned_session_ids: HashSet<Uuid>,
+    /// Message ID to owning task. Never duplicate conversation text in state.json.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    message_bookmarks: HashMap<Uuid, Uuid>,
     #[serde(default = "default_provider")]
     last_provider: ProviderKind,
     #[serde(default)]
@@ -519,6 +522,9 @@ pub struct PersistedState {
     /// pinning a session never needs to hydrate or rewrite its history.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub pinned_session_ids: HashSet<Uuid>,
+    /// Message ID to owning task. Never duplicate conversation text in state.json.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub message_bookmarks: HashMap<Uuid, Uuid>,
     pub last_provider: ProviderKind,
     #[serde(default)]
     pub last_runtime_mode: RuntimeMode,
@@ -636,6 +642,7 @@ impl PersistedState {
             removed_project_ids: HashSet::new(),
             selected_session: None,
             pinned_session_ids: HashSet::new(),
+            message_bookmarks: HashMap::new(),
             last_provider: ProviderKind::Codex,
             last_runtime_mode: RuntimeMode::default(),
             last_model: None,
@@ -944,6 +951,7 @@ impl PersistedState {
             removed_project_ids: self.removed_project_ids.clone(),
             selected_session: self.persistable_selected_session(),
             pinned_session_ids: self.pinned_session_ids.clone(),
+            message_bookmarks: self.message_bookmarks.clone(),
             last_provider: self.last_provider,
             last_runtime_mode: self.last_runtime_mode,
             last_model: self.last_model.clone(),
@@ -1004,6 +1012,7 @@ impl PersistedState {
         self.removed_project_ids = app_state.removed_project_ids;
         self.selected_session = app_state.selected_session;
         self.pinned_session_ids = app_state.pinned_session_ids;
+        self.message_bookmarks = app_state.message_bookmarks;
         self.last_provider = app_state.last_provider;
         self.last_runtime_mode = app_state.last_runtime_mode;
         self.last_model = app_state.last_model;
@@ -1061,6 +1070,8 @@ impl PersistedState {
             .collect::<HashSet<_>>();
         self.pinned_session_ids
             .retain(|id| session_ids.contains(id));
+        self.message_bookmarks
+            .retain(|_, id| session_ids.contains(id));
         for session in &mut self.sessions {
             let checkpoint_totals_current = session.turns.iter().all(|turn| {
                 turn.checkpoint
@@ -1422,8 +1433,36 @@ impl StateStore {
         }
     }
 
+    pub fn session_preview(
+        &self,
+        session_id: Uuid,
+        message_id: Option<Uuid>,
+        query: String,
+    ) -> impl FnOnce() -> io::Result<Vec<raku_protocol::persistence::SessionPreviewMessage>>
+    + Send
+    + 'static {
+        let daemon = self.daemon.clone();
+        move || match daemon
+            .client()
+            .request(
+                Uuid::nil(),
+                Uuid::nil(),
+                Command::PreviewSessionMessages {
+                    session_id,
+                    message_id,
+                    query,
+                },
+            )
+            .map_err(to_io_error)?
+        {
+            ResponsePayload::SessionPreview { messages } => Ok(messages),
+            _ => Err(io::Error::other("Invalid session preview response")),
+        }
+    }
+
     pub fn session_message_search(
         &self,
+        filters: MessageSearchFilters,
         query: String,
         limit: usize,
     ) -> impl FnOnce() -> io::Result<Vec<SessionMessageMatch>> + Send + 'static {
@@ -1433,7 +1472,11 @@ impl StateStore {
             .request(
                 Uuid::nil(),
                 Uuid::nil(),
-                Command::SearchSessionMessages { query, limit },
+                Command::SearchSessionMessages {
+                    filters,
+                    query,
+                    limit,
+                },
             )
             .map_err(to_io_error)?
         {
@@ -2306,12 +2349,15 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_pins_survive_reload_without_hydrating_sessions_and_drop_deleted_ids() {
+    fn pins_and_bookmarks_survive_reload_without_hydrating_sessions_and_drop_deleted_ids() {
         let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
         state.sessions[0].push_message(raku_protocol::model::MessageRole::User, "Started task");
         let session_id = state.sessions[0].id;
         let deleted_id = Uuid::new_v4();
         state.pinned_session_ids = HashSet::from([session_id, deleted_id]);
+        let message_id = state.sessions[0].messages[0].id;
+        state.message_bookmarks =
+            HashMap::from([(message_id, session_id), (Uuid::new_v4(), deleted_id)]);
         let encoded = serde_json::to_vec(&state.app_state()).unwrap();
 
         let mut restored = PersistedState::empty();
@@ -2323,6 +2369,10 @@ mod tests {
         restored.apply_app_state(serde_json::from_slice(&encoded).unwrap());
         restored.migrate_loaded();
         assert_eq!(restored.pinned_session_ids, HashSet::from([session_id]));
+        assert_eq!(
+            restored.message_bookmarks,
+            HashMap::from([(message_id, session_id)])
+        );
         assert!(!restored.sessions[0].detail_loaded);
         assert!(restored.sessions[0].messages.is_empty());
 

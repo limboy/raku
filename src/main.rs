@@ -212,7 +212,7 @@ fn run() {
     let (session_links_tx, session_links_rx) = smol::channel::unbounded();
     for session_id in std::env::args()
         .skip(1)
-        .filter_map(|arg| session_link::session_id(&arg))
+        .filter_map(|arg| session_link::destination(&arg))
     {
         let _ = session_links_tx.try_send(session_id);
     }
@@ -220,7 +220,7 @@ fn run() {
     let font_source = crate::theme::FontSource(platform.text_system());
     let application = gpui::Application::with_platform(platform);
     application.on_open_urls(move |urls| {
-        for session_id in urls.iter().filter_map(|url| session_link::session_id(url)) {
+        for session_id in urls.iter().filter_map(|url| session_link::destination(url)) {
             let _ = session_links_tx.try_send(session_id);
         }
     });
@@ -411,9 +411,13 @@ fn run() {
                 .expect("failed to open Raku window");
 
             cx.spawn(async move |cx| {
-                while let Ok(session_id) = session_links_rx.recv().await {
+                while let Ok((session_id, message_id)) = session_links_rx.recv().await {
                     let _ = window.update(cx, |raku, window, cx| {
-                        raku.open_session_link(session_id, cx);
+                        if let Some(id) = message_id {
+                            raku.select_message(session_id, id, String::new(), cx);
+                        } else {
+                            raku.open_session_link(session_id, cx);
+                        }
                         window.activate_window();
                         cx.activate(true);
                     });
