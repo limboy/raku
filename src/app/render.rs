@@ -365,7 +365,9 @@ impl Render for Raku {
                     .child(self.render_header(window, cx))
                     .children(self.render_save_failure_banner(cx))
                     .child(if empty {
-                        self.render_empty_state(cx).into_any_element()
+                        self.render_empty_state(cx)
+                            .track_focus(&self.transcript_focus)
+                            .into_any_element()
                     } else {
                         self.transcript_pane
                             .clone()

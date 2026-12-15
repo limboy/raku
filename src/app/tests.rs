@@ -3105,6 +3105,73 @@ fn estimate_transcript_row_height_matches_row_kinds_and_caps_user_messages() {
 }
 
 #[gpui::test]
+fn one_click_outside_the_composer_leaves_the_field_unfocused(cx: &mut gpui::TestAppContext) {
+    use super::composer::composer_card;
+    use crate::input::ComposerInput;
+    use gpui::{Context, Entity, FocusHandle, Render, Window, div, prelude::*};
+
+    struct Harness {
+        composer: Entity<ComposerInput>,
+        transcript: FocusHandle,
+        button: FocusHandle,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .items_start()
+                .child(
+                    composer_card(self.composer.read(cx).focus(), &self.transcript)
+                        .w(px(300.))
+                        .p(px(10.))
+                        .child(self.composer.clone()),
+                )
+                .child(div().size(px(40.)).track_focus(&self.transcript))
+                .child(div().size(px(40.)).track_focus(&self.button))
+        }
+    }
+
+    cx.update(crate::input::init);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        // Mirror Raku's fallback when a focused surface disappears.
+        cx.on_focus_lost(window, |this: &mut Harness, window, cx| {
+            window.focus(&this.composer.read(cx).focus(), cx);
+        })
+        .detach();
+        Harness {
+            composer: cx.new(|cx| ComposerInput::new(window, cx)),
+            transcript: cx.focus_handle(),
+            button: cx.focus_handle(),
+        }
+    });
+    let (field, transcript, button) = cx.read_entity(&view, |view, cx| {
+        (
+            view.composer.read(cx).focus(),
+            view.transcript.clone(),
+            view.button.clone(),
+        )
+    });
+    cx.update(|window, cx| window.focus(&field, cx));
+    cx.run_until_parked();
+
+    // Click the blank margin beyond the card, transcript and button.
+    cx.simulate_click(gpui::point(px(400.), px(5.)), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| !field.is_focused(window)));
+    assert!(cx.update(|window, _| transcript.is_focused(window)));
+
+    cx.simulate_click(gpui::point(px(5.), px(5.)), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| field.is_focused(window)));
+
+    cx.simulate_click(gpui::point(px(350.), px(5.)), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| button.is_focused(window)));
+}
+
+#[gpui::test]
 fn bottom_aligned_list_with_size_hints_preserves_extent_and_reaches_top(
     cx: &mut gpui::TestAppContext,
 ) {

@@ -22,6 +22,29 @@ pub(super) fn composer_submit_action(busy: bool, preparing: bool) -> ComposerSub
     }
 }
 
+pub(super) fn composer_card(focus: FocusHandle, transcript: &FocusHandle) -> Div {
+    div()
+        // Give a background click a home before the field blurs. Otherwise
+        // Raku's focus-lost fallback puts the caret straight back. A clicked
+        // control can still take focus in the bubble pass.
+        .on_mouse_down_out({
+            let field = focus.clone();
+            let transcript = transcript.clone();
+            move |event, window, cx| {
+                if event.button == MouseButton::Left && field.is_focused(window) {
+                    window.focus(&transcript, cx);
+                }
+            }
+        })
+        // Padding, attachment chips and toolbar gaps count as part of the field.
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            if !window.default_prevented() {
+                window.focus(&focus, cx);
+                window.prevent_default();
+            }
+        })
+}
+
 impl Raku {
     // ── Permission ─────────────────────────────────────────────────────────
 
@@ -3032,7 +3055,7 @@ impl Raku {
         let drop_wash = theme.composer.blend(theme.overlay_strong);
         let drop_ring = theme.accent.opacity(0.7);
         div().flex_none().px(px(20.0)).child(
-            div()
+            composer_card(self.composer_focus(cx), &self.transcript_focus)
                 .w_full()
                 .max_w(px(CONTENT_MAX_WIDTH))
                 .mx_auto()
@@ -3050,19 +3073,6 @@ impl Raku {
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                     this.stage_dropped_files(paths, window, cx);
                 }))
-                // The card counts as the field: a press on its padding, chips
-                // row, or toolbar gaps keeps (or gives) the input focus rather
-                // than reading as the outside click that blurs it. Focusable
-                // controls on the card still take focus after this runs.
-                .on_mouse_down(MouseButton::Left, {
-                    let focus = self.composer_focus(cx);
-                    move |_, window, cx| {
-                        if !window.default_prevented() {
-                            window.focus(&focus, cx);
-                            window.prevent_default();
-                        }
-                    }
-                })
                 // Anchor for the bounds probe the autocomplete popup aligns to.
                 .relative()
                 .child(super::autocomplete::composer_card_bounds_probe(
