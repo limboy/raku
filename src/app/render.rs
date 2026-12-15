@@ -277,7 +277,11 @@ impl Render for Raku {
             .on_action(cx.listener(Self::new_session_action))
             .on_action(cx.listener(Self::new_group_chat_action))
             .on_action(cx.listener(Self::new_project_action))
-            .on_action(cx.listener(Self::export_conversation_action))
+            // GPUI enables the File menu item when its action has a listener.
+            // A blank New Task already has a session ID.
+            .when(!empty, |root| {
+                root.on_action(cx.listener(Self::export_conversation_action))
+            })
             .on_action(cx.listener(Self::export_all_action))
             .on_action(cx.listener(Self::copy_conversation_action))
             .on_action(cx.listener(Self::copy_all_action))
@@ -474,9 +478,12 @@ mod tests {
 
         assert!(!should_render_empty_state(Some(&stored)));
 
-        let draft = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        let mut draft = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
         assert!(should_render_empty_state(Some(&draft)));
         assert!(should_render_empty_state(None));
+
+        draft.push_message(MessageRole::User, "Hello");
+        assert!(!should_render_empty_state(Some(&draft)));
     }
 }
 

@@ -815,9 +815,11 @@ impl Raku {
                                                     .active(|style| {
                                                         style.bg(theme.sidebar_item_background)
                                                     })
-                                                    .tooltip(Tooltip::text(tr!(
-                                                        "sidebar.sort_projects"
-                                                    )))
+                                                    .when(!sort_open, |el| {
+                                                        el.tooltip(Tooltip::text(tr!(
+                                                            "sidebar.sort_projects"
+                                                        )))
+                                                    })
                                                     .child(icon(
                                                         "icons/ant/arrows-up-down.svg",
                                                         14.,

@@ -859,11 +859,7 @@ impl Raku {
                     .text_size(sp(12.0))
                     .text_color(theme.text_tertiary)
                     .child(tr!("group.members_label"))
-                    .child(tr!(
-                        "group.members_count",
-                        count = dialog.selected_count(),
-                        max = MAX_GROUP_MEMBERS
-                    )),
+                    .child(tr!("group.members_count", count = dialog.selected_count())),
             )
             .child(
                 div()

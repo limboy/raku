@@ -2678,7 +2678,7 @@ group.name_placeholder:
 group.members_label:
   en: "Members"
 group.members_count:
-  en: "%{count} selected · up to %{max}"
+  en: "%{count} selected"
 group.no_agents:
   en: "Enable agents in Settings → Subagents to add them here."
 group.provider_unavailable:
