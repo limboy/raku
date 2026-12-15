@@ -43,6 +43,9 @@ const SEARCH_ROW_HEIGHT: f32 = 60.0;
 const SECTION_HEADER_HEIGHT: f32 = 30.0;
 const SECTION_TOP_MARGIN: f32 = 8.0;
 const RESULT_ROW_HEIGHT: f32 = 44.0;
+/// Space between search-view rows, where hover and selection are independent
+/// and their backgrounds would otherwise touch.
+const SEARCH_ROW_GAP: f32 = 3.0;
 const CONTENT_RESULT_ROW_HEIGHT: f32 = 60.0;
 const EMPTY_RESULTS_HEIGHT: f32 = 180.0;
 const RESULTS_BOTTOM_PADDING: f32 = 8.0;
@@ -1812,7 +1815,16 @@ impl Raku {
             .flex_none()
             .overflow_y_scroll()
             .track_scroll(&self.command_palette.scroll)
-            .px(px(8.0));
+            .px(px(8.0))
+            .when(
+                !show_placeholder_state
+                    && self
+                        .command_palette
+                        .results
+                        .first()
+                        .is_some_and(|item| !item.section.shows_header()),
+                |results| results.pt(px(SECTION_TOP_MARGIN)),
+            );
 
         if show_placeholder_state {
             let error = resume_view
@@ -2013,9 +2025,15 @@ impl Raku {
                         .when(self.command_palette.retained_results, |row| {
                             row.opacity(0.55)
                         })
-                        .when(starts_section && !item.section.shows_header(), |row| {
-                            row.mt(px(SECTION_TOP_MARGIN))
-                        })
+                        .when(search_view && index > 0, |row| row.mt(px(SEARCH_ROW_GAP)))
+                        // The first row's leading space is container padding:
+                        // gpui measures scroll content from the first child's
+                        // edge, so a margin there would leave the last row
+                        // short of the viewport bottom.
+                        .when(
+                            starts_section && !item.section.shows_header() && index > 0,
+                            |row| row.mt(px(SECTION_TOP_MARGIN)),
+                        )
                         .h(px(if previewable {
                             CONTENT_RESULT_ROW_HEIGHT
                         } else {
