@@ -75,8 +75,7 @@ use crate::{
     NewSession, OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings, ReplaceAllMatches,
     SaveFile, SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward,
     ToggleCommandPalette, ToggleFindCaseSensitive, ToggleFindRegex, ToggleFindWholeWord,
-    ToggleFpsCounter, ToggleModelPicker, TogglePlanMode, ToggleProjectPicker, ToggleProjects,
-    ToggleRightPanel, ToggleUsagePanel,
+    ToggleFpsCounter, ToggleModelPicker, ToggleProjects, ToggleRightPanel, ToggleUsagePanel,
 };
 
 #[cfg(target_os = "macos")]
@@ -1366,8 +1365,7 @@ pub struct Raku {
     branch_picker_highlight: Option<usize>,
     branch_picker_list_state: ListState,
     branch_picker_row_cache: RefCell<Vec<crate::git_branch::BranchEntry>>,
-    /// The project pickers' shared filter field. The empty-state headline
-    /// and the composer chip never have their panels open together.
+    /// Filter field for the composer's project picker.
     project_search: Entity<TextInput>,
     /// Keyboard cursor over each project and its remove button, then the
     /// pinned actions. `None` means the keyboard has not moved yet.
@@ -1704,8 +1702,6 @@ pub struct Raku {
     /// Fingerprint + snapshot pair backing `sidebar_rows_cached`.
     sidebar_rows_fingerprint: Cell<Option<u64>>,
     sidebar_rows_snapshot: RefCell<Rc<Vec<SidebarRow>>>,
-    /// Reveal the first nine session shortcuts while the primary modifier is held.
-    sidebar_session_shortcuts_visible: bool,
     /// Reveal each session row's remove button while Shift is held.
     sidebar_session_remove_visible: bool,
     /// Calendar boundaries resolved by one background task; render never
@@ -1923,7 +1919,6 @@ pub use image_preview::init as init_image_preview_keys;
 pub use routine_dialog::init as init_routine_dialog_keys;
 pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;
-use project_picker::ProjectPickerSite;
 use sidebar::{SidebarDateBoundaries, SidebarProjectFilter, SidebarRow};
 pub use skills_page::init as init_skills_keys;
 use streaming::*;
@@ -2534,7 +2529,7 @@ impl Raku {
             .detach();
 
             cx.observe_window_activation(window, |this: &mut Self, window, cx| {
-                this.sync_sidebar_modifier_hints(window.modifiers(), window, cx);
+                this.sync_sidebar_remove_visibility(window.modifiers(), window, cx);
                 if window.is_window_active() {
                     this.reload_clean_right_panel_file_editors(cx);
                     // The working tree and branch may have moved while another
@@ -3246,8 +3241,6 @@ impl Raku {
                 navigation: project_list::Navigation::new(cx),
                 sidebar_rows_fingerprint: Cell::new(None),
                 sidebar_rows_snapshot: RefCell::new(Rc::new(Vec::new())),
-                sidebar_session_shortcuts_visible: window.is_window_active()
-                    && window.modifiers().secondary(),
                 sidebar_session_remove_visible: window.is_window_active()
                     && window.modifiers().shift,
                 sidebar_date_boundaries: None,

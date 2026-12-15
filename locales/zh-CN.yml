@@ -44,7 +44,6 @@ menu.search_sessions: 搜索会话…
 menu.toggle_projects: 显示或隐藏项目列表
 menu.toggle_right_panel: 显示或隐藏右侧面板
 menu.focus_composer: 将焦点移到输入框
-menu.toggle_project_picker: 打开或关闭项目选择器
 menu.toggle_model_picker: 打开或关闭模型选择器
 menu.toggle_usage_panel: 打开或关闭用量面板
 menu.window: 窗口
@@ -444,8 +443,8 @@ mode.auto_description: 由 AI 审核并批准常规操作；高风险操作仍�
 mode.full_access_description: 无需确认即可执行命令和修改文件
 mode.plan: 计划
 mode.planning: 计划中
-mode.plan_off_tooltip: 先调查并提出计划，再进行任何修改（⌘⇧P）
-mode.plan_on_tooltip: 代理会在修改前提出计划并等待批准。点击关闭（⌘⇧P）
+mode.plan_off_tooltip: 先调查并提出计划，再进行任何修改
+mode.plan_on_tooltip: 代理会在修改前提出计划并等待批准。点击关闭
 task_list.title: 任务
 task_list.expand: 显示任务
 task_list.collapse: 隐藏任务

@@ -39,14 +39,14 @@ structured protocol and session continuity.
 ### Projects and sessions
 
 - Browse projects, sessions, and conversations side by side. Show or hide projects with `⌘B` or the title bar button. The session list stays visible.
-- Use All Sessions, Needs Input, and Running to track work across projects. Switch projects with `⌘P` to return to the last session you visited in each project.
-- Search all tasks by title and message content (`⌘K`), and jump to sidebar sessions with `⌘1`–`⌘9`.
+- Use All Sessions, Needs Input, and Running to track work across projects. Select a project in the sidebar to return to its last visited session.
+- Search all tasks by title and message content with `⌘K`. Move between sidebar sessions with `⌥↑` and `⌥↓`.
 - Start tasks in a project or as projectless tasks, and recall earlier prompts with the up and down arrows in an empty composer.
 
 ### Composer and agent control
 
 - Switch models, reasoning effort, and access modes from a unified composer.
-- Use plan mode (`⌘⇧P`): the agent investigates and proposes a plan, then implements it once you approve.
+- Use `/plan` to toggle plan mode. The agent investigates and proposes a plan, then implements it once you approve.
 - Queue or steer follow-up messages while an agent is streaming.
 - Trigger native context compaction across providers.
 - Run commands the agent hands you in an inline terminal, and resume the agent with the exit code and output.

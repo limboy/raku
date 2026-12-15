@@ -5,11 +5,6 @@ use super::*;
 
 actions!(raku_sidebar, [CancelSessionRename]);
 
-/// Select a session by its zero-based position in the sidebar history.
-#[derive(Clone, Debug, PartialEq, gpui::Action)]
-#[action(namespace = raku_sidebar, no_json)]
-pub(super) struct SelectSidebarSession(pub usize);
-
 /// Move through sessions in their displayed sidebar order.
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = raku_sidebar, no_json)]
@@ -17,7 +12,6 @@ pub(super) struct SelectAdjacentSidebarSession {
     forward: bool,
 }
 
-const SESSION_SHORTCUT_COUNT: usize = 9;
 const SESSION_RENAME_PARENT_CONTEXT: &str = "SessionRename";
 const SESSION_RENAME_FIELD_CONTEXT: &str = "SessionRename > TextInput";
 
@@ -52,21 +46,12 @@ pub fn init(cx: &mut App) {
             Some("Raku > TextInput"),
         ),
     ]);
-    cx.bind_keys((0..SESSION_SHORTCUT_COUNT).map(|index| {
-        KeyBinding::new(
-            &format!("secondary-{}", index + 1),
-            SelectSidebarSession(index),
-            Some("Raku"),
-        )
-    }));
 }
 
 /// Height of a session card plus the separation reserved beneath it in the
 /// virtualized sidebar list. Keep the gap inside the list row so measured and
 /// estimated heights stay identical for off-screen sessions.
 const SIDEBAR_SESSION_CARD_HEIGHT: f32 = 32.0;
-const SIDEBAR_SESSION_SHORTCUT_SIZE: f32 = 18.0;
-const SIDEBAR_SESSION_SHORTCUT_GAP: f32 = 6.0;
 /// The remove button's hit area: larger than its 13px glyph.
 const SIDEBAR_SESSION_REMOVE_SIZE: f32 = 24.0;
 const SIDEBAR_SESSION_ROW_GAP: f32 = 1.0;
@@ -276,16 +261,6 @@ impl SidebarRow {
             Self::Session(_) => None,
         }
     }
-}
-
-/// Headers do not consume shortcuts; pinned sessions keep their displayed
-/// positions. Resolve this bounded table once for all visible row builders.
-fn sidebar_session_shortcuts(rows: &[SidebarRow]) -> [Option<Uuid>; SESSION_SHORTCUT_COUNT] {
-    let mut sessions = rows.iter().filter_map(|row| match row {
-        SidebarRow::Session(id) => Some(*id),
-        _ => None,
-    });
-    std::array::from_fn(|_| sessions.next())
 }
 
 fn grouped_sidebar_rows(
@@ -528,6 +503,23 @@ fn reveal_sidebar_list_row(list: &ListState, rows: &[SidebarRow], index: usize) 
             viewport.size.height,
         ));
     }
+}
+
+pub(super) fn process_indicator(
+    id: impl Into<gpui::ElementId>,
+    count: usize,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let tooltip = if count == 1 {
+        tr!("background.sidebar_tooltip_process_one")
+    } else {
+        tr!("background.sidebar_tooltip_process_many", count = count)
+    };
+    div()
+        .id(id)
+        .flex_none()
+        .tooltip(Tooltip::text(tooltip))
+        .child(icon("icons/terminal-square.svg", 12.0, theme.text_tertiary))
 }
 
 fn render_sidebar_section_header(label: String, height: Pixels, text_color: Hsla) -> Div {
@@ -883,12 +875,9 @@ impl Raku {
         }
     }
 
-    fn render_session_list_title(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_session_list_title(&self, cx: &App) -> Div {
         let theme = Theme::current(cx);
-        let handle = self.project_picker_handle(ProjectPickerSite::Sidebar, cx);
-        // Keep the title as a passive anchor for ⌘P without making it clickable.
-        let title = div()
-            .id("sidebar-project")
+        div()
             .flex_1()
             .min_w_0()
             .h(px(30.))
@@ -903,8 +892,7 @@ impl Raku {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
                     .child(self.session_list_title()),
-            );
-        self.render_project_picker(title, &handle, ProjectPickerSite::Sidebar, cx)
+            )
     }
 
     fn render_sidebar_new_task(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -963,7 +951,6 @@ impl Raku {
         let projects = self.navigation.slide.width;
         let title_inset = session_title_inset(self.window_navigation_width(window, cx), projects);
         let empty = rows.is_empty();
-        let shortcuts = sidebar_session_shortcuts(&rows);
         self.sync_sidebar_rows(&rows);
         // Restored selection exists before ListState knows the viewport size.
         // Retry after the first layout so nearest-edge alignment has a height.
@@ -1052,7 +1039,7 @@ impl Raku {
                                     .upgrade()
                                     .map(|entity| {
                                         entity.update(cx, |this, cx| {
-                                            this.sidebar_row(index, &rows, &shortcuts, window, cx)
+                                            this.sidebar_row(index, &rows, window, cx)
                                         })
                                     })
                                     .unwrap_or_else(|| div().into_any_element())
@@ -1260,7 +1247,6 @@ impl Raku {
         &self,
         index: usize,
         rows: &[SidebarRow],
-        shortcuts: &[Option<Uuid>; SESSION_SHORTCUT_COUNT],
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1272,15 +1258,7 @@ impl Raku {
                 render_sidebar_section_header(label, height, theme.text_tertiary).into_any_element()
             }
             Some(SidebarRow::Session(session_id)) => {
-                let shortcut = if self.sidebar_session_shortcuts_visible {
-                    shortcuts
-                        .iter()
-                        .position(|id| *id == Some(*session_id))
-                        .map(|index| index + 1)
-                } else {
-                    None
-                };
-                self.render_sidebar_session_item(*session_id, shortcut, window, cx)
+                self.render_sidebar_session_item(*session_id, window, cx)
             }
             None => div().into_any_element(),
         }
@@ -1365,22 +1343,6 @@ impl Raku {
         cx.notify();
     }
 
-    pub(super) fn select_sidebar_session_action(
-        &mut self,
-        action: &SelectSidebarSession,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let shortcuts = sidebar_session_shortcuts(&self.sidebar_rows_cached());
-        let Some(session_id) = shortcuts.get(action.0).copied().flatten() else {
-            return;
-        };
-        if self.settings_page.is_some() {
-            self.close_settings_popup(window, cx);
-        }
-        self.select_session(session_id, cx);
-    }
-
     pub(super) fn select_adjacent_sidebar_session_action(
         &mut self,
         action: &SelectAdjacentSidebarSession,
@@ -1404,49 +1366,17 @@ impl Raku {
         self.select_session(session_id, cx);
     }
 
-    pub(super) fn sidebar_session_shortcuts_modifiers_changed(
-        &mut self,
-        event: &gpui::ModifiersChangedEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.sync_sidebar_modifier_hints(event.modifiers, window, cx);
-    }
-
-    /// Re-derive the modifier-revealed sidebar hints from any input event
-    /// that carries modifiers. A `flagsChanged` release can be delivered to a
-    /// native subview instead of GPUI — the embedded browser when it holds
-    /// first responder — which would otherwise leave the Cmd badges stuck
-    /// until the next modifier press.
-    pub(super) fn sync_sidebar_modifier_hints(
+    /// A native subview can receive the Shift release. Recheck on other input
+    /// events so the remove button doesn't stay visible after Shift is released.
+    pub(super) fn sync_sidebar_remove_visibility(
         &mut self,
         modifiers: gpui::Modifiers,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let active = window.is_window_active();
-        self.set_sidebar_session_shortcuts_visible(active && modifiers.secondary(), cx);
-        self.set_sidebar_session_remove_visible(active && modifiers.shift, cx);
-    }
-
-    pub(super) fn set_sidebar_session_remove_visible(
-        &mut self,
-        visible: bool,
-        cx: &mut Context<Self>,
-    ) {
+        let visible = modifiers.shift && window.is_window_active();
         if self.sidebar_session_remove_visible != visible {
             self.sidebar_session_remove_visible = visible;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn set_sidebar_session_shortcuts_visible(
-        &mut self,
-        visible: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.sidebar_session_shortcuts_visible != visible {
-            self.sidebar_session_shortcuts_visible = visible;
             cx.notify();
         }
     }
@@ -1454,7 +1384,6 @@ impl Raku {
     fn render_sidebar_session_item(
         &self,
         session_id: Uuid,
-        shortcut: Option<usize>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1509,15 +1438,6 @@ impl Raku {
             0
         };
         let show_process_indicator = running_processes > 0;
-        let has_trailing_indicator = pinned
-            || working
-            || show_process_indicator
-            || matches!(
-                status,
-                SessionStatus::Background | SessionStatus::Waiting | SessionStatus::Failed
-            )
-            || show_routine_indicator
-            || finished_indicator;
         let rename_input =
             (self.session_rename == Some(session_id)).then(|| self.session_rename_input.clone());
         let renaming = rename_input.is_some();
@@ -1580,10 +1500,8 @@ impl Raku {
         // the hover-revealed controls in step with keyboard focus too.
         let row_focused = row_focus.is_focused(window);
         let row_group = SharedString::from(format!("session-row-{session_id}"));
-        // Holding Shift arms the rows for removal: the button appears on the
-        // hovered or focused row and deletes without asking. It takes the
-        // shortcut badge's edge, which only shows while ⌘ is held.
-        let show_remove = self.sidebar_session_remove_visible && !renaming && shortcut.is_none();
+        // Shift reveals immediate removal on the hovered or focused row.
+        let show_remove = self.sidebar_session_remove_visible && !renaming;
         let row = div()
             .id(SharedString::from(format!("session-{}", session.id)))
             .group(row_group.clone())
@@ -1609,15 +1527,6 @@ impl Raku {
                 div()
                     .w_full()
                     .min_w_0()
-                    // The shortcut badge overlays the row's trailing edge
-                    // instead of taking a flex slot, so showing it never moves
-                    // the status indicator. When nothing occupies that edge,
-                    // reserve the badge's width so it does not cover the title.
-                    .when(shortcut.is_some() && !has_trailing_indicator, |element| {
-                        element.pr(px(
-                            SIDEBAR_SESSION_SHORTCUT_SIZE + SIDEBAR_SESSION_SHORTCUT_GAP
-                        ))
-                    })
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -1639,26 +1548,23 @@ impl Raku {
                         )
                     })
                     .child(title)
-                    .when(
-                        self.navigation.global.is_some() && !renaming && shortcut.is_none(),
-                        |row| {
-                            let name = self
-                                .navigation
-                                .names
-                                .borrow()
-                                .get(&session.project_id)
-                                .cloned()
-                                .unwrap_or_else(|| tr!("project.no_project_name").into());
-                            row.child(
-                                div()
-                                    .max_w(px(72.))
-                                    .truncate()
-                                    .text_size(sp(11.5))
-                                    .text_color(theme.text_secondary)
-                                    .child(name),
-                            )
-                        },
-                    )
+                    .when(self.navigation.global.is_some() && !renaming, |row| {
+                        let name = self
+                            .navigation
+                            .names
+                            .borrow()
+                            .get(&session.project_id)
+                            .cloned()
+                            .unwrap_or_else(|| tr!("project.no_project_name").into());
+                        row.child(
+                            div()
+                                .max_w(px(72.))
+                                .truncate()
+                                .text_size(sp(11.5))
+                                .text_color(theme.text_secondary)
+                                .child(name),
+                        )
+                    })
                     .when(pinned, |element| {
                         element.child(icon("icons/pin.svg", 12.0, theme.text_tertiary))
                     })
@@ -1687,27 +1593,11 @@ impl Raku {
                         element.child(icon("icons/x-bold.svg", 12.0, status_color(&theme, status)))
                     })
                     .when(show_process_indicator, |element| {
-                        let tooltip = if running_processes == 1 {
-                            tr!("background.sidebar_tooltip_process_one")
-                        } else {
-                            tr!(
-                                "background.sidebar_tooltip_process_many",
-                                count = running_processes
-                            )
-                        };
-                        element.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "sidebar-background-process-{session_id}"
-                                )))
-                                .flex_none()
-                                .tooltip(Tooltip::text(tooltip))
-                                .child(icon(
-                                    "icons/terminal-square.svg",
-                                    12.0,
-                                    theme.text_tertiary,
-                                )),
-                        )
+                        element.child(process_indicator(
+                            SharedString::from(format!("sidebar-background-process-{session_id}")),
+                            running_processes,
+                            &theme,
+                        ))
                     })
                     .when(show_routine_indicator, |element| {
                         if routine_checking {
@@ -1762,28 +1652,6 @@ impl Raku {
                     row_focused,
                     cx,
                 ))
-            })
-            .when_some(shortcut, |row, number| {
-                row.child(
-                    div()
-                        .absolute()
-                        .top(px((SIDEBAR_SESSION_CARD_HEIGHT
-                            - SIDEBAR_SESSION_SHORTCUT_SIZE)
-                            / 2.0))
-                        .right(px(8.0))
-                        .size(px(SIDEBAR_SESSION_SHORTCUT_SIZE))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .bg(theme.inset)
-                        .text_size(sp(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_secondary)
-                        .child(number.to_string()),
-                )
             })
             .when(!renaming, |element| {
                 element
@@ -2492,34 +2360,6 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_shortcuts_skip_headers_and_stop_at_nine_sessions() {
-        let mut rows = vec![SidebarRow::PinnedHeader];
-        rows.extend((1..=2).map(|id| SidebarRow::Session(Uuid::from_u128(id))));
-        rows.push(SidebarRow::DateHeader(SidebarDateGroup::ThisWeek));
-        rows.extend((3..=11).map(|id| SidebarRow::Session(Uuid::from_u128(id))));
-
-        assert_eq!(
-            sidebar_session_shortcuts(&rows),
-            std::array::from_fn(|index| Some(Uuid::from_u128(index as u128 + 1)))
-        );
-        assert_eq!(
-            sidebar_session_shortcuts(&rows[..3]),
-            [
-                Some(Uuid::from_u128(1)),
-                Some(Uuid::from_u128(2)),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None
-            ]
-        );
-        assert_eq!(sidebar_session_shortcuts(&[]), [None; 9]);
-    }
-
-    #[test]
     fn sidebar_arrow_navigation_follows_display_order_and_skips_headers() {
         let ids = [9, 2, 12, 1].map(Uuid::from_u128);
         let rows = [
@@ -2557,7 +2397,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_arrow_navigation_handles_empty_history_and_reaches_beyond_digit_shortcuts() {
+    fn sidebar_arrow_navigation_handles_empty_single_and_long_histories() {
         let rows: Vec<_> = (1..=12)
             .map(|id| SidebarRow::Session(Uuid::from_u128(id)))
             .collect();
@@ -2602,17 +2442,6 @@ mod tests {
                 None,
                 ordering,
             );
-            let shortcuts =
-                sidebar_session_shortcuts(&grouped_sidebar_rows(&history, Some(&dates), &pins));
-            assert_eq!(
-                &shortcuts[..3],
-                &[
-                    Some(sessions[pinned_order[0]].id),
-                    Some(sessions[pinned_order[1]].id),
-                    Some(sessions[1].id)
-                ]
-            );
-            assert!(shortcuts[3..].iter().all(Option::is_none));
             assert_eq!(
                 grouped_sidebar_rows(&history, Some(&dates), &pins),
                 vec![

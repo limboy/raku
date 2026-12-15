@@ -88,8 +88,6 @@ menu.toggle_right_panel:
   en: Toggle Right Panel
 menu.focus_composer:
   en: Focus Composer
-menu.toggle_project_picker:
-  en: Toggle Project Picker
 menu.toggle_model_picker:
   en: Toggle Model Picker
 menu.toggle_usage_panel:
@@ -908,9 +906,9 @@ mode.plan:
 mode.planning:
   en: Planning
 mode.plan_off_tooltip:
-  en: Plan first — investigate and propose a plan before changing anything (⌘⇧P)
+  en: Plan first — investigate and propose a plan before changing anything
 mode.plan_on_tooltip:
-  en: Planning — the agent proposes a plan for approval before changing anything. Click to turn off (⌘⇧P)
+  en: Planning — the agent proposes a plan for approval before changing anything. Click to turn off
 task_list.title:
   en: Tasks
 task_list.expand:

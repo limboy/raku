@@ -286,7 +286,6 @@ impl Render for Raku {
             .on_action(cx.listener(Self::toggle_fps_counter_action))
             .on_action(cx.listener(Self::navigate_back_action))
             .on_action(cx.listener(Self::navigate_forward_action))
-            .on_action(cx.listener(Self::select_sidebar_session_action))
             .on_action(cx.listener(Self::select_adjacent_sidebar_session_action))
             .on_action(cx.listener(Self::switch_task_forward_action))
             .on_action(cx.listener(Self::switch_task_backward_action))
@@ -296,9 +295,7 @@ impl Render for Raku {
             .on_action(cx.listener(Self::cancel_task_switch_action))
             .on_action(cx.listener(Self::focus_composer_action))
             .on_action(cx.listener(Self::toggle_model_picker_action))
-            .on_action(cx.listener(Self::toggle_project_picker_action))
             .on_action(cx.listener(Self::toggle_usage_panel_action))
-            .on_action(cx.listener(Self::toggle_plan_mode_action))
             .on_action(cx.listener(Self::save_right_panel_file_action))
             .on_action(cx.listener(Self::cancel_turn_action))
             .on_action(cx.listener(Self::copy_selection_action))
@@ -313,14 +310,18 @@ impl Render for Raku {
             .on_action(cx.listener(Self::toggle_find_regex_action))
             .on_action(cx.listener(Self::replace_all_matches_action))
             .on_modifiers_changed(cx.listener(Self::task_switcher_modifiers_changed))
-            .on_modifiers_changed(cx.listener(Self::sidebar_session_shortcuts_modifiers_changed))
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                    this.sync_sidebar_remove_visibility(event.modifiers, window, cx);
+                },
+            ))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                this.sync_sidebar_modifier_hints(event.keystroke.modifiers, window, cx);
+                this.sync_sidebar_remove_visibility(event.keystroke.modifiers, window, cx);
             }))
             .capture_any_mouse_down(cx.listener(Self::navigation_mouse_down))
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
-                    this.sync_sidebar_modifier_hints(event.modifiers, window, cx);
+                    this.sync_sidebar_remove_visibility(event.modifiers, window, cx);
                     this.resize_panel_mouse_move(event, window, cx);
                 }),
             )

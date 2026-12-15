@@ -12,6 +12,7 @@ struct Activity {
     running: usize,
     waiting: usize,
     unread: usize,
+    processes: usize,
 }
 
 pub(super) struct ProjectRow {
@@ -123,6 +124,13 @@ impl ProjectRow {
                     ))),
             );
         }
+        if self.activity.processes > 0 {
+            item = item.child(sidebar::process_indicator(
+                ("project-background-process", index),
+                self.activity.processes,
+                &theme,
+            ));
+        }
         if self.activity.unread > 0 {
             item = item.child(
                 div()
@@ -190,6 +198,7 @@ pub(super) struct TaskSignals {
     waiting: HashSet<Uuid>,
     live: HashSet<Uuid>,
     finished: HashSet<Uuid>,
+    detached_processes: HashMap<Uuid, usize>,
 }
 
 struct SortableProjectRow {
@@ -255,6 +264,15 @@ pub(super) fn project_snapshot<'a>(
             activity.running += 1;
         } else if signals.finished.contains(&task.id) {
             activity.unread += 1;
+        }
+        // Match the session row. An idle task can have both an unread
+        // reply and a long-lived shell process without being a running turn.
+        if task.status == SessionStatus::Idle && !signals.live.contains(&task.id) {
+            activity.processes += signals
+                .detached_processes
+                .get(&task.id)
+                .copied()
+                .unwrap_or(0);
         }
         if filter == Filter::All || filter == *key {
             members.push(task);
@@ -537,6 +555,14 @@ impl Raku {
                 waiting,
                 live,
                 finished: self.finished_session_ids.clone(),
+                detached_processes: self
+                    .background_work
+                    .iter()
+                    .filter_map(|(&id, work)| {
+                        let count = work.live_detached_process_count();
+                        (count > 0).then_some((id, count))
+                    })
+                    .collect(),
             },
             self.state.project_sort_by,
             self.state.project_sort_direction,
@@ -1004,6 +1030,7 @@ mod tests {
             waiting: HashSet::from([tasks[0].id]),
             live: HashSet::from([tasks[0].id, tasks[5].id]),
             finished: HashSet::from([tasks[1].id]),
+            ..TaskSignals::default()
         };
         let snapshot = |filter| {
             let (rows, members) = project_snapshot(
@@ -1039,6 +1066,59 @@ mod tests {
         assert_eq!(first_row.activity.waiting, 1);
         assert_eq!(first_row.activity.unread, 1);
         assert_eq!(second_row.activity.running, 2);
+    }
+
+    #[test]
+    fn project_process_badges_follow_idle_sessions_across_filters_and_stop_on_exit() {
+        let projects = ["first", "second", "loose/task"]
+            .map(|name| Project::from_path(Path::new("/work").join(name)));
+        let task = |index: usize, status| {
+            let mut task = AgentSession::new(projects[index].id, ProviderKind::Codex);
+            task.push_message(MessageRole::User, "test");
+            task.status = status;
+            task
+        };
+        let tasks = [
+            task(0, SessionStatus::Idle),
+            task(0, SessionStatus::Idle),
+            task(1, SessionStatus::Working),
+            task(1, SessionStatus::Idle),
+            task(2, SessionStatus::Idle),
+        ];
+        let mut signals = TaskSignals {
+            live: HashSet::from([tasks[3].id]),
+            finished: HashSet::from([tasks[0].id]),
+            detached_processes: tasks.iter().map(|task| (task.id, 1)).collect(),
+            ..TaskSignals::default()
+        };
+        signals.detached_processes.insert(tasks[0].id, 2);
+        let snapshot = |signals: &TaskSignals| {
+            project_snapshot(
+                &tasks,
+                &projects,
+                &HashSet::new(),
+                Some(Path::new("/work/loose")),
+                Filter::Project(projects[1].id),
+                signals,
+                ProjectSortBy::default(),
+                ProjectSortDirection::default(),
+            )
+            .0
+            .into_iter()
+            .map(|row| (row.filter, row.activity))
+            .collect::<HashMap<_, _>>()
+        };
+        let first = Filter::Project(projects[0].id);
+        let rows = snapshot(&signals);
+        assert_eq!(rows[&first].processes, 3);
+        assert_eq!(rows[&first].unread, 1);
+        assert_eq!(rows[&first].running, 0);
+        assert_eq!(rows[&Filter::Project(projects[1].id)].processes, 0);
+        assert_eq!(rows[&Filter::NoProject].processes, 1);
+        assert_eq!(rows[&Filter::All].processes, 0);
+
+        signals.detached_processes.clear();
+        assert_eq!(snapshot(&signals)[&first].processes, 0);
     }
 
     #[test]

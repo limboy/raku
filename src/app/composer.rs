@@ -3583,7 +3583,7 @@ impl Raku {
             "icons/folder.svg"
         };
         let project_selector = {
-            let project_handle = self.project_picker_handle(ProjectPickerSite::Composer, cx);
+            let project_handle = self.project_picker_handle(cx);
             self.render_project_picker(
                 MenuChip::new("workspace-project")
                     .icon(location_icon, theme.text_tertiary)
@@ -3592,7 +3592,6 @@ impl Raku {
                     .selected(project_handle.is_open())
                     .max_w(px(220.0)),
                 &project_handle,
-                ProjectPickerSite::Composer,
                 cx,
             )
         };

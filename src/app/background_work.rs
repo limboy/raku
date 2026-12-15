@@ -228,10 +228,18 @@ struct EnvironmentSummary {
 }
 
 impl BackgroundWorkRegistry {
-    fn apply(&mut self, event: BackgroundWorkEvent) {
+    /// Report changes to the sidebar's detached process count. Output is
+    /// frequent and can only settle its own process, so avoid scanning the
+    /// registry for every chunk.
+    fn apply(&mut self, event: BackgroundWorkEvent) -> bool {
+        let before = (!matches!(event, BackgroundWorkEvent::OutputDelta { .. }))
+            .then(|| self.live_detached_process_count());
+        let mut detached_exited = false;
         match event {
             BackgroundWorkEvent::Upsert(item) => self.upsert(item),
-            BackgroundWorkEvent::OutputDelta { key, delta } => self.append_output(&key, &delta),
+            BackgroundWorkEvent::OutputDelta { key, delta } => {
+                detached_exited = self.append_output(&key, &delta);
+            }
             BackgroundWorkEvent::ReconcileProcesses { items } => self.reconcile_processes(items),
             BackgroundWorkEvent::ReconcileLive { items } => self.reconcile_live(items),
             BackgroundWorkEvent::StopRequested(key) => {
@@ -258,6 +266,7 @@ impl BackgroundWorkRegistry {
             }
         }
         self.trim_settled();
+        detached_exited || before.is_some_and(|count| count != self.live_detached_process_count())
     }
 
     fn upsert(&mut self, mut incoming: BackgroundWorkItem) {
@@ -332,27 +341,27 @@ impl BackgroundWorkRegistry {
         }
     }
 
-    fn append_output(&mut self, key: &BackgroundWorkKey, delta: &str) {
+    /// Returns true when this chunk reports a detached process exiting.
+    fn append_output(&mut self, key: &BackgroundWorkKey, delta: &str) -> bool {
         if delta.is_empty() {
-            return;
+            return false;
         }
         let Some(item) = self.items.get_mut(key) else {
-            return;
+            return false;
         };
         self.output_viewports.entry(key.clone()).or_default();
         item.output.get_or_insert_with(String::new).push_str(delta);
         item.updated_at_ms = unix_time_millis();
         bound_output(item);
         self.dirty_output.insert(key.clone());
-        if item.settle_from_output()
-            && !item.background
-            && matches!(
-                item.key.kind,
-                BackgroundWorkKind::Process | BackgroundWorkKind::Monitor
-            )
-        {
-            self.remove(key);
+        if !item.settle_from_output() {
+            return false;
         }
+        if item.background {
+            return true;
+        }
+        self.remove(key);
+        false
     }
 
     fn reconcile_processes(&mut self, items: Vec<BackgroundWorkItem>) {
@@ -501,7 +510,7 @@ impl BackgroundWorkRegistry {
 
     /// Detached shell processes and monitors still running. They never park
     /// a turn, so an idle task shows them with their own indicator.
-    fn live_detached_process_count(&self) -> usize {
+    pub(super) fn live_detached_process_count(&self) -> usize {
         self.items
             .values()
             .filter(|item| {
@@ -732,14 +741,18 @@ impl Raku {
         session_id: Uuid,
         event: BackgroundWorkEvent,
     ) {
-        self.background_work
-            .entry(session_id)
-            .or_default()
-            .apply(event);
+        let registry = self.background_work.entry(session_id).or_default();
+        // A watcher can start or exit without changing the session status.
+        if registry.apply(event) {
+            self.sidebar_rows_fingerprint.set(None);
+        }
     }
 
     pub(super) fn mark_background_work_lost(&mut self, session_id: Uuid) {
         if let Some(registry) = self.background_work.get_mut(&session_id) {
+            if registry.live_detached_process_count() > 0 {
+                self.sidebar_rows_fingerprint.set(None);
+            }
             registry.mark_live_lost();
         }
     }
@@ -2240,6 +2253,24 @@ mod tests {
         assert_eq!(registry.items[&key].exit_code, Some(101));
         assert!(!registry.has_live());
         assert_eq!(registry.counts(), (0, 0));
+    }
+
+    #[test]
+    fn sidebar_process_count_changes_on_start_and_exit_but_not_log_output() {
+        let mut registry = BackgroundWorkRegistry::default();
+        let process = item("watcher", BackgroundWorkStatus::Running, true);
+        let key = process.key.clone();
+        assert!(registry.apply(BackgroundWorkEvent::Upsert(process.clone())));
+        assert!(!registry.apply(BackgroundWorkEvent::Upsert(process)));
+        assert!(!registry.apply(BackgroundWorkEvent::OutputDelta {
+            key: key.clone(),
+            delta: "Ready\n".into(),
+        }));
+        assert!(registry.apply(BackgroundWorkEvent::OutputDelta {
+            key,
+            delta: "Command exited with code 0\n".into(),
+        }));
+        assert_eq!(registry.live_detached_process_count(), 0);
     }
 
     #[test]

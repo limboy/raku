@@ -815,7 +815,7 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_sidebar_modifier_hints(event.modifiers, window, cx);
+        self.sync_sidebar_remove_visibility(event.modifiers, window, cx);
         match event.button {
             MouseButton::Navigate(NavigationDirection::Back) => {
                 cx.stop_propagation();
@@ -1217,21 +1217,6 @@ impl Raku {
         };
         self.set_plan_mode(true, cx);
         self.plan_mode_syncs.insert(session_id);
-    }
-
-    pub(super) fn toggle_plan_mode_action(
-        &mut self,
-        _: &TogglePlanMode,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(enabled) = self
-            .selected_session()
-            .filter(|session| !session.is_group())
-            .map(|session| !session.plan_mode)
-        {
-            self.set_plan_mode(enabled, cx);
-        }
     }
 
     /// Drop a plan whose provider request died with its turn or runtime. A
