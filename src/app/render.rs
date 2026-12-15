@@ -240,6 +240,10 @@ impl Render for Raku {
         // Panel geometry first: the browser sync right below reads whether a
         // panel is mid-slide, and settling here rather than at the point of
         // use keeps the pane islands and the transcript on one set of widths.
+        let orphaned_menus = std::mem::take(&mut *self.orphaned_menus.borrow_mut());
+        for menu in orphaned_menus {
+            menu.close(window, cx);
+        }
         let panels = self.settle_panel_slides(window, cx);
         if panels.sliding {
             // The manual drive for the width tweens — the same scheduling

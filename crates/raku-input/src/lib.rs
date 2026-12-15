@@ -1077,9 +1077,8 @@ impl TextInput {
         self
     }
 
-    /// Keep focus when a press lands outside the field — for the composer,
-    /// which is focus's home, and for fields inside a popover or bar whose
-    /// non-focusable controls act on the field's text.
+    /// Keep focus when a press lands outside the field — for fields inside a
+    /// popover or bar whose non-focusable controls act on the field's text.
     pub fn keep_focus_on_outside_click(mut self) -> Self {
         self.keep_focus_on_outside_click = true;
         self
@@ -1475,6 +1474,11 @@ impl TextInput {
         // transaction here too — so edits from separate visits never merge
         // into one undo step.
         self.history.seal();
+        // Real focus supersedes any menu's visual-focus hold. A hold whose
+        // release never arrived would otherwise keep the caret painted solid —
+        // unblinking while focused, still drawn after blur. A menu that does
+        // close later releases into the saturating floor harmlessly.
+        self.external_context_menu_focus_holds = 0;
         self.blink_cursor.update(cx, |cursor, cx| cursor.start(cx));
         cx.emit(InputEvent::Focus);
     }
@@ -3726,7 +3730,6 @@ impl ComposerInput {
                 .submit_on_enter()
                 .auto_height()
                 .media_paste()
-                .keep_focus_on_outside_click()
                 .placeholder(tr!("input.do_anything"))
         });
         input.update(cx, |input, _| input.accepts_atoms = true);

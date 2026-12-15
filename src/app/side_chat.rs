@@ -1431,6 +1431,17 @@ impl Raku {
                     .border_1()
                     .border_color(theme.border_strong)
                     .bg(theme.composer)
+                    // A press on the card's padding or quote row edits rather
+                    // than reading as the outside click that blurs the field.
+                    .on_mouse_down(MouseButton::Left, {
+                        let focus = self.side_chat.composer.read(cx).focus();
+                        move |_, window, cx| {
+                            if !window.default_prevented() {
+                                window.focus(&focus, cx);
+                                window.prevent_default();
+                            }
+                        }
+                    })
                     .pt(px(6.0))
                     .pb(px(6.0))
                     .pr(px(6.0))

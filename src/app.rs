@@ -1836,6 +1836,9 @@ pub struct Raku {
     /// Every menu site in the app, keyed by a stable id. Handles are created on
     /// first use and live as long as the window.
     menus: RefCell<HashMap<SharedString, ContextMenuHandle>>,
+    /// Menus dropped from `menus` while still open, closed on the next frame
+    /// so their toggle observers (the composer's caret hold) still run.
+    orphaned_menus: RefCell<Vec<ContextMenuHandle>>,
     navigation_rail: Entity<ConversationNavigationRail>,
     navigation_rail_reset_generation: Cell<u64>,
     /// Cached islands of the root view; see [`RakuPane`].
@@ -3289,6 +3292,7 @@ impl Raku {
                 toast_selection: TranscriptSelection::default(),
                 transcript_scrollbar: ScrollbarState::new(),
                 menus: RefCell::new(HashMap::new()),
+                orphaned_menus: RefCell::new(Vec::new()),
                 navigation_rail: navigation_rail.clone(),
                 navigation_rail_reset_generation: Cell::new(0),
                 sidebar_pane: sidebar_pane.clone(),

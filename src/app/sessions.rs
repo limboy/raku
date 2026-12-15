@@ -964,7 +964,18 @@ impl Raku {
         drop(activity_markdown);
         self.reasoning_window_starts.borrow_mut().clear();
         self.activity_scroll_viewports.borrow_mut().clear();
-        self.menus.borrow_mut().clear();
+        // A menu still open here would never see its close, and every menu
+        // holds the composer's visual focus while open — dropping it would
+        // pin the caret on, unblinking, until restart. Park the open ones for
+        // the next frame to close properly; this path has no window.
+        let orphaned: Vec<_> = self
+            .menus
+            .borrow_mut()
+            .drain()
+            .map(|(_, handle)| handle)
+            .filter(ContextMenuHandle::is_open)
+            .collect();
+        self.orphaned_menus.borrow_mut().extend(orphaned);
         self.message_edit = None;
         self.hide_toast();
         self.navigation_rail_reset_generation

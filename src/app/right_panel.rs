@@ -3186,8 +3186,9 @@ mod tests {
         let mut markdown_view = MarkdownView::new();
         markdown_view.set_text("Copyable preview paragraph.", false);
         let (harness, cx) = cx.add_window_view(|window, cx| PreviewCopyHarness {
-            // Like the real composer, which keeps focus when a press lands
-            // elsewhere; a plain field would blur on the preview click.
+            // Pinned focused through the preview click, so the test covers the
+            // harder case: copy must reach the preview even while a field
+            // that could claim `cmd-c` still holds focus.
             composer: cx.new(|cx| TextInput::new(window, cx).keep_focus_on_outside_click()),
             markdown: markdown_view,
             selection: selection.clone(),

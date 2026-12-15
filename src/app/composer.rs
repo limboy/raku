@@ -3050,6 +3050,19 @@ impl Raku {
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                     this.stage_dropped_files(paths, window, cx);
                 }))
+                // The card counts as the field: a press on its padding, chips
+                // row, or toolbar gaps keeps (or gives) the input focus rather
+                // than reading as the outside click that blurs it. Focusable
+                // controls on the card still take focus after this runs.
+                .on_mouse_down(MouseButton::Left, {
+                    let focus = self.composer_focus(cx);
+                    move |_, window, cx| {
+                        if !window.default_prevented() {
+                            window.focus(&focus, cx);
+                            window.prevent_default();
+                        }
+                    }
+                })
                 // Anchor for the bounds probe the autocomplete popup aligns to.
                 .relative()
                 .child(super::autocomplete::composer_card_bounds_probe(
