@@ -123,6 +123,8 @@ pub(super) struct RoutineDialogState {
     /// Held by the card itself, so a press on its body leaves a field
     /// without sending focus out of the dialog.
     card_focus: FocusHandle,
+    runner_info_focus: FocusHandle,
+    auto_reply_info_focus: FocusHandle,
     save_focus: FocusHandle,
     check_now_focus: FocusHandle,
     toggle_focus: FocusHandle,
@@ -365,6 +367,8 @@ impl Raku {
             runner_options,
             auto_reply,
             card_focus: cx.focus_handle(),
+            runner_info_focus: cx.focus_handle(),
+            auto_reply_info_focus: cx.focus_handle(),
             save_focus: cx.focus_handle(),
             check_now_focus: cx.focus_handle(),
             toggle_focus: cx.focus_handle(),
@@ -634,7 +638,7 @@ impl Raku {
     /// session's scheduled routine.
     pub(super) fn render_routine_dialog(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let dialog = self.routine_dialog.as_ref()?;
@@ -871,7 +875,48 @@ impl Raku {
             },
         );
 
-        let row = |label: String, hint: Option<(String, gpui::Hsla)>, control: AnyElement| {
+        let info = |id: &'static str, focus: &FocusHandle, description: String| {
+            let description = SharedString::from(description);
+            let icon = icon_button(id, "icons/ant/info-circle.svg", theme)
+                .flex_none()
+                .track_focus(focus)
+                .tab_index(0)
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .tooltip(Tooltip::text(description.clone()));
+            if !focus.is_focused(window) || !window.last_input_was_keyboard() {
+                return icon;
+            }
+            // Keyboard focus anchors the same tooltip just below the icon.
+            icon.relative().child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let view = Tooltip::new(description).build(window, cx);
+                        window.set_tooltip(gpui::AnyTooltip {
+                            view,
+                            mouse_position: bounds.bottom_left(),
+                            check_visible_and_update: Rc::new(|_, window, _| {
+                                window.is_window_active()
+                            }),
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+        };
+        let label = |text: String| {
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .text_size(sp(13.0))
+                .line_height(sp(16.0))
+                .text_color(theme.text_secondary)
+                .child(text)
+        };
+        let row = |label: Div, control: AnyElement| {
             div()
                 .min_h(px(40.0))
                 .px(px(12.0))
@@ -880,53 +925,35 @@ impl Raku {
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .text_size(sp(13.0))
-                        .line_height(sp(16.0))
-                        .text_color(theme.text_secondary)
-                        .child(label)
-                        .when_some(hint, |column, (hint, color)| {
-                            column.child(
-                                div()
-                                    .text_size(sp(11.5))
-                                    .line_height(sp(14.0))
-                                    .text_color(color)
-                                    .child(hint),
-                            )
-                        }),
-                )
+                .child(label)
                 .child(div().flex_none().flex().justify_end().child(control))
                 .into_any_element()
         };
-        let mut rows = vec![row(tr!("routine.schedule_label"), None, frequency_field)];
+        let mut rows = vec![row(label(tr!("routine.schedule_label")), frequency_field)];
         match frequency {
             RoutineFrequency::Interval => rows.push(row(
-                tr!("routine.every_label"),
-                (!interval_valid).then(|| {
-                    (
-                        tr!(
-                            "routine.interval_minimum",
-                            count = ROUTINE_MIN_INTERVAL_MINUTES
-                        ),
-                        theme.danger,
+                label(tr!("routine.every_label")).when(!interval_valid, |label| {
+                    label.flex_col().items_start().child(
+                        div()
+                            .text_size(sp(11.5))
+                            .line_height(sp(14.0))
+                            .text_color(theme.danger)
+                            .child(tr!(
+                                "routine.interval_minimum",
+                                count = ROUTINE_MIN_INTERVAL_MINUTES
+                            )),
                     )
                 }),
                 interval_field,
             )),
             RoutineFrequency::Daily => {
-                rows.push(row(tr!("routine.time_label"), None, time_field));
+                rows.push(row(label(tr!("routine.time_label")), time_field));
             }
             RoutineFrequency::Weekly => {
-                rows.push(row(tr!("routine.day_label"), None, weekday_field));
-                rows.push(row(tr!("routine.time_label"), None, time_field));
+                rows.push(row(label(tr!("routine.day_label")), weekday_field));
+                rows.push(row(label(tr!("routine.time_label")), time_field));
             }
         }
-        // What the chosen runner may do, so picking a read & write agent is
-        // never a silent permission change.
         let runner_access = dialog
             .runner_options
             .iter()
@@ -934,8 +961,9 @@ impl Raku {
             .and_then(|option| option.access)
             .map(RoutineAccess::hint);
         rows.push(row(
-            tr!("routine.runner_label"),
-            runner_access.map(|hint| (hint, theme.text_tertiary)),
+            label(tr!("routine.runner_label")).when_some(runner_access, |label, hint| {
+                label.child(info("routine-runner-info", &dialog.runner_info_focus, hint))
+            }),
             runner_field,
         ));
         if is_group {
@@ -952,8 +980,11 @@ impl Raku {
                 },
             );
             rows.push(row(
-                tr!("routine.auto_reply_label"),
-                Some((tr!("routine.auto_reply_hint"), theme.text_tertiary)),
+                label(tr!("routine.auto_reply_label")).child(info(
+                    "routine-auto-reply-info",
+                    &dialog.auto_reply_info_focus,
+                    tr!("routine.auto_reply_hint"),
+                )),
                 auto_reply_toggle.into_any_element(),
             ));
         }
