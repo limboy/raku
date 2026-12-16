@@ -230,6 +230,7 @@ sidebar.sort_ascending: 昇順
 sidebar.all_sessions: すべてのセッション
 sidebar.needs_input: 入力待ち
 sidebar.running: 実行中
+sidebar.background: バックグラウンド処理を待機中
 sidebar.empty_sessions: セッションなし
 sidebar.show_projects: プロジェクト一覧を表示
 sidebar.hide_projects: プロジェクト一覧を隠す

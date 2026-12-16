@@ -10,6 +10,9 @@ const ROW_GAP: f32 = 2.;
 #[derive(Default, Clone, Copy)]
 struct Activity {
     running: usize,
+    /// Tasks parked on their subagents or background work; their session
+    /// rows show the hourglass rather than the running spinner.
+    background: usize,
     waiting: usize,
     unread: usize,
     processes: usize,
@@ -124,6 +127,22 @@ impl ProjectRow {
                     ))),
             );
         }
+        // Like the project picker, a running task outranks a parked one.
+        if self.activity.running == 0 && self.activity.background > 0 {
+            item = item.child(
+                div()
+                    .id(("sidebar.background", index))
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .tooltip(Tooltip::text(tr!("sidebar.background")))
+                    .child(icon(
+                        "icons/hourglass-bold.svg",
+                        12.0,
+                        status_color(&theme, SessionStatus::Background),
+                    )),
+            );
+        }
         if self.activity.processes > 0 {
             item = item.child(sidebar::process_indicator(
                 ("project-background-process", index),
@@ -197,6 +216,8 @@ fn project_width(
 pub(super) struct TaskSignals {
     waiting: HashSet<Uuid>,
     live: HashSet<Uuid>,
+    /// Busy tasks whose session row shows the hourglass.
+    background: HashSet<Uuid>,
     finished: HashSet<Uuid>,
     detached_processes: HashMap<Uuid, usize>,
 }
@@ -260,6 +281,8 @@ pub(super) fn project_snapshot<'a>(
         let activity = counts.entry(*key).or_default();
         if task.status == SessionStatus::Waiting || signals.waiting.contains(&task.id) {
             activity.waiting += 1;
+        } else if signals.background.contains(&task.id) {
+            activity.background += 1;
         } else if task.is_busy() || signals.live.contains(&task.id) {
             activity.running += 1;
         } else if signals.finished.contains(&task.id) {
@@ -545,6 +568,20 @@ impl Raku {
             .filter_map(|(id, _)| self.approval_owner_of(*id))
             .collect();
         let live: HashSet<_> = self.live_subagent_parents().collect();
+        // Resolve the same indicator the session row draws, so a parked task
+        // shows the hourglass here too. Only busy tasks can be parked.
+        let background = self
+            .state
+            .sessions
+            .iter()
+            .filter(|task| {
+                task.is_listed_task()
+                    && (task.is_busy() || live.contains(&task.id))
+                    && !waiting.contains(&task.id)
+                    && self.session_indicator_status(task) == SessionStatus::Background
+            })
+            .map(|task| task.id)
+            .collect();
         let (rows, members) = project_snapshot(
             &self.state.sessions,
             &self.state.projects,
@@ -554,6 +591,7 @@ impl Raku {
             &TaskSignals {
                 waiting,
                 live,
+                background,
                 finished: self.finished_session_ids.clone(),
                 detached_processes: self
                     .background_work
@@ -1031,6 +1069,7 @@ mod tests {
         let signals = TaskSignals {
             waiting: HashSet::from([tasks[0].id]),
             live: HashSet::from([tasks[0].id, tasks[5].id]),
+            background: HashSet::from([tasks[2].id]),
             finished: HashSet::from([tasks[1].id]),
             ..TaskSignals::default()
         };
@@ -1067,7 +1106,9 @@ mod tests {
             .expect("second project row");
         assert_eq!(first_row.activity.waiting, 1);
         assert_eq!(first_row.activity.unread, 1);
-        assert_eq!(second_row.activity.running, 2);
+        // A parked task counts as background, not running, as its row shows.
+        assert_eq!(second_row.activity.running, 1);
+        assert_eq!(second_row.activity.background, 1);
     }
 
     #[test]

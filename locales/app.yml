@@ -450,6 +450,8 @@ sidebar.needs_input:
   en: Needs Input
 sidebar.running:
   en: Running
+sidebar.background:
+  en: Waiting on background work
 sidebar.empty_sessions:
   en: No sessions
 sidebar.show_projects:

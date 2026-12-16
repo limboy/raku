@@ -219,6 +219,7 @@ sidebar.sort_ascending: 升序
 sidebar.all_sessions: 所有会话
 sidebar.needs_input: 等待输入
 sidebar.running: 运行中
+sidebar.background: 等待后台任务
 sidebar.empty_sessions: 暂无会话
 sidebar.show_projects: 显示项目列表
 sidebar.hide_projects: 隐藏项目列表
