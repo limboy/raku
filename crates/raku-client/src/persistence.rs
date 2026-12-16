@@ -14,12 +14,16 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Command, DaemonSettings, DaemonSupervisor, ResponsePayload};
+use crate::{
+    Command, DaemonSettings, DaemonSupervisor, IndexedMessage, IndexedTranscriptBlock,
+    ResponsePayload, SessionSaveDelta,
+};
 use raku_protocol::i18n::AppLanguage;
 use raku_protocol::identity::DATA_DIRECTORY_NAME;
 use raku_protocol::model::{
     AgentSession, FavoriteModel, Project, ProviderKind, ProviderResumeCursor,
     ProviderSessionHistory, ProviderSessionSummary, RuntimeMode, SubagentDefinition,
+    message_fingerprint, transcript_block_fingerprint,
 };
 use raku_protocol::persistence::{from_persisted_json, migrate_retired_provider_references};
 use raku_protocol::theme::ThemePreference;
@@ -916,6 +920,8 @@ impl PersistedState {
                 .filter(|session| self.dirty_sessions.contains(&session.id))
                 .cloned()
                 .collect(),
+            session_deltas: Vec::new(),
+            full_session_revisions: HashMap::new(),
         }
     }
 
@@ -1352,24 +1358,289 @@ impl DesktopDocumentWriter {
 /// Saves used to be fire-and-forget, with the dirty set cleared on send: a
 /// save the daemon failed to write, or one still queued when the connection
 /// dropped, lost those edits silently. Waiting on this reports the outcome.
+#[derive(Clone, Debug)]
+pub struct SessionSyncBaseline {
+    pub session_id: Uuid,
+    pub revision: Uuid,
+    full_save_id: u64,
+    message_fingerprints: Vec<u64>,
+    block_fingerprints: Vec<u64>,
+}
+
+impl SessionSyncBaseline {
+    pub fn from_session(session: &AgentSession, revision: Uuid) -> Self {
+        Self {
+            session_id: session.id,
+            revision,
+            full_save_id: 0,
+            message_fingerprints: session
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(position, message)| message_fingerprint(message, position))
+                .collect(),
+            block_fingerprints: session
+                .transcript_blocks
+                .iter()
+                .map(transcript_block_fingerprint)
+                .collect(),
+        }
+    }
+}
+
+fn build_session_save_delta(
+    session: &AgentSession,
+    baseline: &SessionSyncBaseline,
+) -> (SessionSaveDelta, SessionSyncBaseline) {
+    let message_fingerprints: Vec<u64> = session
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(position, message)| message_fingerprint(message, position))
+        .collect();
+    let mut message_upserts = Vec::new();
+    for (position, (message, fp)) in session
+        .messages
+        .iter()
+        .zip(message_fingerprints.iter())
+        .enumerate()
+    {
+        if baseline.message_fingerprints.get(position) != Some(fp) {
+            message_upserts.push(IndexedMessage {
+                position,
+                message: message.clone(),
+            });
+        }
+    }
+
+    let block_fingerprints: Vec<u64> = session
+        .transcript_blocks
+        .iter()
+        .map(transcript_block_fingerprint)
+        .collect();
+    let mut block_upserts = Vec::new();
+    for (position, (block, fp)) in session
+        .transcript_blocks
+        .iter()
+        .zip(block_fingerprints.iter())
+        .enumerate()
+    {
+        if baseline.block_fingerprints.get(position) != Some(fp) {
+            block_upserts.push(IndexedTranscriptBlock {
+                position,
+                block: block.clone(),
+            });
+        }
+    }
+
+    let next_revision = Uuid::new_v4();
+    let delta = SessionSaveDelta {
+        base_revision: baseline.revision,
+        next_revision,
+        metadata: session.metadata_snapshot(),
+        message_count: session.messages.len(),
+        message_upserts,
+        block_count: session.transcript_blocks.len(),
+        block_upserts,
+    };
+    let next_baseline = SessionSyncBaseline {
+        session_id: session.id,
+        revision: next_revision,
+        full_save_id: baseline.full_save_id,
+        message_fingerprints,
+        block_fingerprints,
+    };
+    (delta, next_baseline)
+}
+
+#[derive(Default)]
+struct SyncBaselineTracker {
+    baselines: Mutex<HashMap<Uuid, SessionSyncBaseline>>,
+    next_save_id: AtomicU64,
+}
+
+struct PreparedTaskStateSave {
+    save_id: u64,
+    session_ids: Vec<Uuid>,
+    sessions: Vec<AgentSession>,
+    session_deltas: Vec<SessionSaveDelta>,
+    full_session_revisions: HashMap<Uuid, Uuid>,
+    staged_baselines: Vec<(Uuid, SessionSyncBaseline)>,
+}
+
+impl SyncBaselineTracker {
+    fn clear(&self) {
+        self.baselines.lock().clear();
+    }
+
+    fn remove(&self, session_id: Uuid) {
+        self.baselines.lock().remove(&session_id);
+    }
+
+    fn record(&self, mut baseline: SessionSyncBaseline) {
+        let save_id = self.next_save_id.fetch_add(1, Ordering::AcqRel) + 1;
+        baseline.full_save_id = save_id;
+        self.baselines.lock().insert(baseline.session_id, baseline);
+    }
+
+    fn invalidate(&self, session_ids: &[Uuid], failed_save_id: u64) -> Vec<Uuid> {
+        let mut baselines = self.baselines.lock();
+        let mut invalidated = Vec::with_capacity(session_ids.len());
+        for &session_id in session_ids {
+            if baselines
+                .get(&session_id)
+                .is_some_and(|baseline| baseline.full_save_id > failed_save_id)
+            {
+                continue;
+            }
+            baselines.remove(&session_id);
+            invalidated.push(session_id);
+        }
+        invalidated
+    }
+
+    fn prepare_save(
+        &self,
+        sessions: &[AgentSession],
+        dirty_ids: &HashSet<Uuid>,
+        live_ids: &HashSet<Uuid>,
+    ) -> PreparedTaskStateSave {
+        let save_id = self.next_save_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut full_sessions = Vec::new();
+        let mut session_deltas = Vec::new();
+        let mut full_session_revisions = HashMap::new();
+        let mut session_ids = Vec::new();
+        let mut staged_baselines = Vec::new();
+
+        let mut baselines = self.baselines.lock();
+        baselines.retain(|id, _| live_ids.contains(id));
+
+        for session in sessions {
+            if !dirty_ids.contains(&session.id) {
+                continue;
+            }
+            session_ids.push(session.id);
+            if !session.detail_loaded || !session.has_started() {
+                full_sessions.push(session.clone());
+            } else if let Some(baseline) = baselines.get(&session.id) {
+                let (delta, next_baseline) = build_session_save_delta(session, baseline);
+                session_deltas.push(delta);
+                staged_baselines.push((session.id, next_baseline));
+            } else {
+                let revision = Uuid::new_v4();
+                full_sessions.push(session.clone());
+                full_session_revisions.insert(session.id, revision);
+                let mut baseline = SessionSyncBaseline::from_session(session, revision);
+                baseline.full_save_id = save_id;
+                staged_baselines.push((session.id, baseline));
+            }
+        }
+
+        PreparedTaskStateSave {
+            save_id,
+            session_ids,
+            sessions: full_sessions,
+            session_deltas,
+            full_session_revisions,
+            staged_baselines,
+        }
+    }
+
+    fn commit_prepared(&self, staged_baselines: Vec<(Uuid, SessionSyncBaseline)>) {
+        if staged_baselines.is_empty() {
+            return;
+        }
+        let mut baselines = self.baselines.lock();
+        for (id, baseline) in staged_baselines {
+            baselines.insert(id, baseline);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HydratedSession {
+    pub session: AgentSession,
+    pub sync_revision: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TaskStateSaveOutcome {
+    Saved,
+    SyncAdjusted {
+        rejected_session_ids: Vec<Uuid>,
+        stale_session_ids: Vec<Uuid>,
+    },
+}
+
 pub struct PendingTaskStateSave {
+    save_id: u64,
     session_ids: Vec<Uuid>,
     response: crate::PendingResponse,
 }
 
 impl PendingTaskStateSave {
-    /// Sessions this save carried; re-mark them dirty if it fails.
+    /// Identifier of this queued save for comparing against newer full saves.
+    pub fn save_id(&self) -> u64 {
+        self.save_id
+    }
+
+    /// Sessions this save carried; re-mark them dirty if it fails or needs resync.
     pub fn session_ids(&self) -> &[Uuid] {
         &self.session_ids
     }
 
-    /// Blocks until the daemon has stored the save or it has failed.
-    pub fn wait(self) -> io::Result<()> {
+    /// Blocks until the daemon stores the save or reports sync adjustments.
+    pub fn wait_outcome(self) -> io::Result<TaskStateSaveOutcome> {
         match self.response.wait().map_err(to_io_error)? {
-            ResponsePayload::Ack | ResponsePayload::TaskStateSaved { .. } => Ok(()),
+            ResponsePayload::Ack => Ok(TaskStateSaveOutcome::Saved),
+            ResponsePayload::TaskStateSaved {
+                rejected_session_ids,
+                stale_session_ids,
+                ..
+            } => {
+                if rejected_session_ids.is_empty() && stale_session_ids.is_empty() {
+                    Ok(TaskStateSaveOutcome::Saved)
+                } else {
+                    Ok(TaskStateSaveOutcome::SyncAdjusted {
+                        rejected_session_ids,
+                        stale_session_ids,
+                    })
+                }
+            }
+            ResponsePayload::TaskStateDeltaRejected {
+                session_ids,
+                stale_session_ids,
+            } => {
+                if session_ids.is_empty() && stale_session_ids.is_empty() {
+                    Ok(TaskStateSaveOutcome::Saved)
+                } else {
+                    Ok(TaskStateSaveOutcome::SyncAdjusted {
+                        rejected_session_ids: session_ids,
+                        stale_session_ids,
+                    })
+                }
+            }
             _ => Err(io::Error::other(
                 "Raku daemon returned an invalid task-state save response",
             )),
+        }
+    }
+
+    /// Blocks until the daemon has stored the save or it has failed.
+    pub fn wait(self) -> io::Result<()> {
+        match self.wait_outcome()? {
+            TaskStateSaveOutcome::Saved => Ok(()),
+            TaskStateSaveOutcome::SyncAdjusted {
+                rejected_session_ids,
+                ..
+            } if rejected_session_ids.is_empty() => Ok(()),
+            TaskStateSaveOutcome::SyncAdjusted {
+                rejected_session_ids,
+                ..
+            } => Err(io::Error::other(format!(
+                "incremental task-state save rejected for {} session(s)",
+                rejected_session_ids.len()
+            ))),
         }
     }
 }
@@ -1383,6 +1654,7 @@ pub struct StateStore {
     legacy_settings_paths: Vec<PathBuf>,
     daemon: DaemonSupervisor,
     remote_default_cwd: Mutex<Option<PathBuf>>,
+    sync_baselines: SyncBaselineTracker,
     /// A task snapshot may only be written after this client has successfully
     /// loaded the daemon's authoritative state. Falling back to an empty UI
     /// after a transient RPC failure must never turn the next ordinary save
@@ -1391,6 +1663,17 @@ pub struct StateStore {
 }
 
 impl StateStore {
+    pub fn record_session_baseline(&self, baseline: SessionSyncBaseline) {
+        self.sync_baselines.record(baseline);
+    }
+
+    pub fn invalidate_sync_baselines(&self, session_ids: &[Uuid], failed_save_id: u64) -> Vec<Uuid> {
+        self.sync_baselines.invalidate(session_ids, failed_save_id)
+    }
+
+    pub fn clear_session_sync_baseline(&self, session_id: Uuid) {
+        self.sync_baselines.remove(session_id);
+    }
     pub fn backup_task_save(&self, state: &PersistedState) -> io::Result<Command> {
         if !self.task_state_loaded.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -1429,6 +1712,7 @@ impl StateStore {
             path: Self::default_path(),
             daemon,
             remote_default_cwd: Mutex::new(None),
+            sync_baselines: SyncBaselineTracker::default(),
             task_state_loaded: AtomicBool::new(false),
         }
     }
@@ -1588,6 +1872,7 @@ impl StateStore {
             }
         };
         restore_task_state_skeletons(&mut sessions);
+        self.sync_baselines.clear();
         *self.remote_default_cwd.lock() = Some(default_cwd);
         let mut state = PersistedState::empty();
         state.projects = projects;
@@ -1618,8 +1903,16 @@ impl StateStore {
         if session.detail_loaded {
             return Ok(());
         }
-        match hydrate_session(&self.daemon, session.id)? {
-            Some(mut stored) => {
+        match hydrate_session_with_revision(&self.daemon, session.id)? {
+            Some(HydratedSession {
+                session: mut stored,
+                sync_revision,
+            }) => {
+                if let Some(revision) = sync_revision {
+                    self.record_session_baseline(SessionSyncBaseline::from_session(
+                        &stored, revision,
+                    ));
+                }
                 stored.drop_plan_activities();
                 *session = stored;
                 Ok(())
@@ -1631,6 +1924,26 @@ impl StateStore {
         }
     }
 
+    fn invalidate_and_re_dirty(
+        &self,
+        state: &mut PersistedState,
+        session_ids: &[Uuid],
+        save_id: u64,
+    ) -> bool {
+        let mut any = false;
+        for session_id in self.invalidate_sync_baselines(session_ids, save_id) {
+            if state
+                .sessions
+                .iter()
+                .any(|session| session.id == session_id)
+            {
+                state.mark_session_dirty(session_id);
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Synchronous save of everything: desktop documents, then task state.
     /// For one-shot paths only — frames use [`Self::capture_desktop_documents`]
     /// plus a background [`DesktopDocumentWriter::write`], then
@@ -1639,12 +1952,55 @@ impl StateStore {
         self.documents
             .write(self.capture_desktop_documents(state)?)?;
         let pending = self.save_task_state(state)?;
+        let save_id = pending.save_id();
         let session_ids = pending.session_ids().to_vec();
-        pending.wait().inspect_err(|_| {
-            for session_id in session_ids {
-                state.mark_session_dirty(session_id);
+        match pending.wait_outcome() {
+            Ok(TaskStateSaveOutcome::Saved) => Ok(()),
+            Ok(TaskStateSaveOutcome::SyncAdjusted {
+                rejected_session_ids,
+                stale_session_ids,
+            }) => {
+                if !stale_session_ids.is_empty() {
+                    let _ = self.invalidate_sync_baselines(&stale_session_ids, save_id);
+                }
+                if rejected_session_ids.is_empty()
+                    || !self.invalidate_and_re_dirty(state, &rejected_session_ids, save_id)
+                {
+                    return Ok(());
+                }
+                let retry = self.save_task_state(state)?;
+                let retry_id = retry.save_id();
+                let retry_ids = retry.session_ids().to_vec();
+                match retry.wait_outcome() {
+                    Ok(TaskStateSaveOutcome::Saved) => Ok(()),
+                    Ok(TaskStateSaveOutcome::SyncAdjusted {
+                        rejected_session_ids,
+                        stale_session_ids,
+                    }) => {
+                        if !stale_session_ids.is_empty() {
+                            let _ = self.invalidate_sync_baselines(&stale_session_ids, retry_id);
+                        }
+                        if rejected_session_ids.is_empty() {
+                            Ok(())
+                        } else {
+                            self.invalidate_and_re_dirty(state, &retry_ids, retry_id);
+                            Err(io::Error::other(format!(
+                                "incremental task-state save rejected for {} session(s)",
+                                rejected_session_ids.len()
+                            )))
+                        }
+                    }
+                    Err(error) => {
+                        self.invalidate_and_re_dirty(state, &retry_ids, retry_id);
+                        Err(error)
+                    }
+                }
             }
-        })
+            Err(error) => {
+                self.invalidate_and_re_dirty(state, &session_ids, save_id);
+                Err(error)
+            }
+        }
     }
 
     pub fn capture_desktop_documents(
@@ -1673,15 +2029,15 @@ impl StateStore {
                 "task state was not loaded; refusing to overwrite daemon data",
             ));
         }
-        let dirty_ids = state.dirty_sessions.clone();
-        let sessions = state
+        let live_session_ids = state
             .sessions
             .iter()
-            .filter(|session| dirty_ids.contains(&session.id))
-            .cloned()
+            .map(|session| session.id)
             .collect::<Vec<_>>();
-        let session_ids = sessions.iter().map(|session| session.id).collect();
-        let live_session_ids = state.sessions.iter().map(|session| session.id).collect();
+        let live_id_set = live_session_ids.iter().copied().collect::<HashSet<_>>();
+        let prepared =
+            self.sync_baselines
+                .prepare_save(&state.sessions, &state.dirty_sessions, &live_id_set);
         let response = self
             .daemon
             .client()
@@ -1691,18 +2047,23 @@ impl StateStore {
                 Command::SaveTaskState {
                     projects: state.projects.clone(),
                     live_session_ids,
-                    sessions,
+                    sessions: prepared.sessions,
+                    session_deltas: prepared.session_deltas,
+                    full_session_revisions: prepared.full_session_revisions,
                 },
             )
             .map_err(to_io_error)?;
+        self.sync_baselines.commit_prepared(prepared.staged_baselines);
         state.dirty_sessions.clear();
         Ok(PendingTaskStateSave {
-            session_ids,
+            save_id: prepared.save_id,
+            session_ids: prepared.session_ids,
             response,
         })
     }
 
     pub fn remove_session(&self, session_id: Uuid) -> io::Result<()> {
+        self.sync_baselines.remove(session_id);
         self.daemon
             .client()
             .notify(session_id, Uuid::nil(), Command::RemoveSession)
@@ -1746,6 +2107,13 @@ pub fn hydrate_session(
     daemon: &DaemonSupervisor,
     session_id: Uuid,
 ) -> io::Result<Option<AgentSession>> {
+    Ok(hydrate_session_with_revision(daemon, session_id)?.map(|hydrated| hydrated.session))
+}
+
+pub fn hydrate_session_with_revision(
+    daemon: &DaemonSupervisor,
+    session_id: Uuid,
+) -> io::Result<Option<HydratedSession>> {
     match daemon
         .client()
         .request(
@@ -1755,7 +2123,13 @@ pub fn hydrate_session(
         )
         .map_err(to_io_error)?
     {
-        ResponsePayload::Session { session } => Ok(session),
+        ResponsePayload::Session {
+            session,
+            sync_revision,
+        } => Ok(session.map(|session| HydratedSession {
+            session,
+            sync_revision,
+        })),
         _ => Err(io::Error::other(
             "Raku daemon returned an invalid session-hydration response",
         )),
@@ -2673,6 +3047,97 @@ mod tests {
         restore_task_state_skeletons(&mut sessions);
         assert!(!sessions[0].detail_loaded);
         assert!(sessions[0].has_started());
+    }
+
+    #[test]
+    fn incremental_save_emits_only_changed_messages_and_blocks_and_protects_newer_full_saves() {
+        use raku_protocol::model::{ActivityItem, ActivityKind, MessageRole, TranscriptBlock};
+        let tracker = SyncBaselineTracker::default();
+        let project_id = Uuid::new_v4();
+        let mut session = AgentSession::new(project_id, ProviderKind::Codex);
+        session.begin_turn("first prompt");
+        session.push_message(MessageRole::Assistant, "first reply");
+        session.transcript_blocks.push(TranscriptBlock {
+            after_message: 1,
+            turn_id: Some(session.turns[0].id),
+            activities: vec![ActivityItem::new(
+                None,
+                ActivityKind::Tool,
+                "Read",
+                Some("lib.rs".into()),
+                true,
+            )],
+        });
+        let id = session.id;
+        let dirty = HashSet::from([id]);
+        let live = HashSet::from([id]);
+
+        // Save #1 (no baseline yet): sends full session and stages baseline.
+        let p1 = tracker.prepare_save(std::slice::from_ref(&session), &dirty, &live);
+        assert_eq!(p1.save_id, 1);
+        assert_eq!(p1.sessions.len(), 1);
+        assert!(p1.session_deltas.is_empty());
+        let full_rev = p1.full_session_revisions[&id];
+        tracker.commit_prepared(p1.staged_baselines);
+
+        // Append a second message and modify block 0: delta carries only changed indices.
+        session.push_message(MessageRole::User, "follow up");
+        session.transcript_blocks.push(TranscriptBlock {
+            after_message: 2,
+            turn_id: None,
+            activities: vec![ActivityItem::new(
+                None,
+                ActivityKind::Tool,
+                "Write",
+                Some("main.rs".into()),
+                true,
+            )],
+        });
+        let p2 = tracker.prepare_save(std::slice::from_ref(&session), &dirty, &live);
+        assert_eq!(p2.save_id, 2);
+        assert!(p2.sessions.is_empty());
+        assert_eq!(p2.session_deltas.len(), 1);
+        let delta = &p2.session_deltas[0];
+        assert_eq!(delta.base_revision, full_rev);
+        assert!(delta.metadata.messages.is_empty());
+        assert!(delta.metadata.transcript_blocks.is_empty());
+        assert_eq!(delta.message_count, 3);
+        assert_eq!(
+            delta
+                .message_upserts
+                .iter()
+                .map(|m| m.position)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(delta.block_count, 2);
+        assert_eq!(
+            delta
+                .block_upserts
+                .iter()
+                .map(|b| b.position)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        tracker.commit_prepared(p2.staged_baselines);
+
+        // Save #2 failure invalidates baseline and forces a fresh full save on #3.
+        assert_eq!(tracker.invalidate(&[id], p2.save_id), vec![id]);
+        let p3 = tracker.prepare_save(std::slice::from_ref(&session), &dirty, &live);
+        assert_eq!(p3.save_id, 3);
+        assert_eq!(p3.sessions.len(), 1);
+        assert!(p3.session_deltas.is_empty());
+        tracker.commit_prepared(p3.staged_baselines);
+
+        // An older failure (save #2) must NOT invalidate the newer full save (#3).
+        assert!(tracker.invalidate(&[id], p2.save_id).is_empty());
+        let mut edited = session.clone();
+        edited.messages.truncate(2);
+        let p4 = tracker.prepare_save(&[edited], &dirty, &live);
+        assert!(p4.sessions.is_empty());
+        assert_eq!(p4.session_deltas.len(), 1);
+        assert_eq!(p4.session_deltas[0].message_count, 2);
+        assert!(p4.session_deltas[0].message_upserts.is_empty());
     }
 }
 

@@ -1430,6 +1430,7 @@ impl Raku {
             }
             Err(error) => self.report_save_outcome(save_status::SaveOutcome::TaskState {
                 sequence,
+                save_id: 0,
                 session_ids: Vec::new(),
                 result: Err(error.to_string()),
             }),

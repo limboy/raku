@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -9,8 +10,9 @@ use crate::backup::{BackupInfo, DesktopBackup};
 use crate::capabilities::RuntimeCapabilities;
 use crate::model::PlanDecision;
 use crate::model::{
-    AgentSession, GoalOperation, Project, ProviderKind, ProviderProbe, ProviderResumeCursor,
-    ProviderSessionHistory, ProviderSessionSummary, UserInputAnswer,
+    AgentSession, GoalOperation, Message, Project, ProviderKind, ProviderProbe,
+    ProviderResumeCursor, ProviderSessionHistory, ProviderSessionSummary, TranscriptBlock,
+    UserInputAnswer,
 };
 use crate::persistence::{ComposerDraftChange, ComposerDrafts, SessionMessageMatch};
 use crate::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
@@ -19,8 +21,8 @@ use crate::skills::SkillsCatalog;
 use crate::usage::PlanUsage;
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-// v26 carries search filters, message identities, and bounded history previews.
-pub const PROTOCOL_VERSION: u32 = 26;
+// v27 adds incremental SaveTaskState session deltas and optimistic sync revisions.
+pub const PROTOCOL_VERSION: u32 = 27;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 /// Limit on messages before the daemon has authenticated the client,
 /// including the hello and its replay cursors.
@@ -61,6 +63,34 @@ pub struct Request {
     pub session_id: Uuid,
     pub runtime_id: Uuid,
     pub command: Command,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedMessage {
+    pub position: usize,
+    pub message: Message,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedTranscriptBlock {
+    pub position: usize,
+    pub block: TranscriptBlock,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSaveDelta {
+    pub base_revision: Uuid,
+    pub next_revision: Uuid,
+    pub metadata: AgentSession,
+    pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_upserts: Vec<IndexedMessage>,
+    pub block_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_upserts: Vec<IndexedTranscriptBlock>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -191,6 +221,10 @@ pub enum Command {
         projects: Vec<Project>,
         live_session_ids: Vec<Uuid>,
         sessions: Vec<AgentSession>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        session_deltas: Vec<SessionSaveDelta>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        full_session_revisions: HashMap<Uuid, Uuid>,
     },
     /// Explicitly remove one daemon-owned task. Ordinary state saves are
     /// merge-only so a stale client snapshot cannot delete tasks another
@@ -430,9 +464,21 @@ pub enum ResponsePayload {
     },
     TaskStateSaved {
         sessions: Vec<AgentSession>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rejected_session_ids: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stale_session_ids: Vec<Uuid>,
+    },
+    TaskStateDeltaRejected {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        session_ids: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stale_session_ids: Vec<Uuid>,
     },
     Session {
         session: Option<AgentSession>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_revision: Option<Uuid>,
     },
     SessionPreview {
         messages: Vec<crate::persistence::SessionPreviewMessage>,
@@ -652,5 +698,109 @@ mod tests {
             project_id.to_string()
         );
         assert_eq!(json["changes"][0]["draft"]["text"], "unfinished");
+    }
+
+    #[test]
+    fn incremental_save_delta_and_rejection_payloads_round_trip() {
+        let base_revision = Uuid::from_u128(11);
+        let next_revision = Uuid::from_u128(12);
+        let session = AgentSession::new(Uuid::from_u128(1), ProviderKind::Codex);
+        let session_id = session.id;
+        let command = Command::SaveTaskState {
+            projects: Vec::new(),
+            live_session_ids: vec![session_id],
+            sessions: Vec::new(),
+            session_deltas: vec![SessionSaveDelta {
+                base_revision,
+                next_revision,
+                metadata: session.metadata_snapshot(),
+                message_count: 1,
+                message_upserts: vec![IndexedMessage {
+                    position: 0,
+                    message: Message::new(crate::model::MessageRole::User, "hello"),
+                }],
+                block_count: 0,
+                block_upserts: Vec::new(),
+            }],
+            full_session_revisions: HashMap::from([(session_id, next_revision)]),
+        };
+        let encoded = serde_json::to_value(&command).unwrap();
+        assert_eq!(encoded["type"], "saveTaskState");
+        assert_eq!(
+            encoded["sessionDeltas"][0]["baseRevision"],
+            base_revision.to_string()
+        );
+        assert_eq!(
+            encoded["sessionDeltas"][0]["messageUpserts"][0]["position"],
+            0
+        );
+        assert!(encoded["sessionDeltas"][0].get("blockUpserts").is_none());
+        let Command::SaveTaskState {
+            session_deltas,
+            full_session_revisions,
+            ..
+        } = serde_json::from_value(encoded).unwrap()
+        else {
+            panic!("expected SaveTaskState");
+        };
+        assert_eq!(session_deltas.len(), 1);
+        assert_eq!(full_session_revisions.get(&session_id), Some(&next_revision));
+
+        let rejected = serde_json::to_value(ResponsePayload::TaskStateDeltaRejected {
+            session_ids: vec![session_id],
+            stale_session_ids: Vec::new(),
+        })
+        .unwrap();
+        assert!(rejected.get("staleSessionIds").is_none());
+        assert!(matches!(
+            serde_json::from_value(rejected).unwrap(),
+            ResponsePayload::TaskStateDeltaRejected {
+                session_ids,
+                stale_session_ids,
+            } if session_ids == vec![session_id] && stale_session_ids.is_empty()
+        ));
+
+        let stale = serde_json::to_value(ResponsePayload::TaskStateDeltaRejected {
+            session_ids: Vec::new(),
+            stale_session_ids: vec![session_id],
+        })
+        .unwrap();
+        assert!(stale.get("sessionIds").is_none());
+        assert!(matches!(
+            serde_json::from_value(stale).unwrap(),
+            ResponsePayload::TaskStateDeltaRejected {
+                session_ids,
+                stale_session_ids,
+            } if session_ids.is_empty() && stale_session_ids == vec![session_id]
+        ));
+
+        let saved_stale = serde_json::to_value(ResponsePayload::TaskStateSaved {
+            sessions: Vec::new(),
+            rejected_session_ids: Vec::new(),
+            stale_session_ids: vec![session_id],
+        })
+        .unwrap();
+        assert!(saved_stale.get("rejectedSessionIds").is_none());
+        assert!(matches!(
+            serde_json::from_value(saved_stale).unwrap(),
+            ResponsePayload::TaskStateSaved {
+                rejected_session_ids,
+                stale_session_ids,
+                ..
+            } if rejected_session_ids.is_empty() && stale_session_ids == vec![session_id]
+        ));
+
+        let hydrated = serde_json::to_value(ResponsePayload::Session {
+            session: Some(session),
+            sync_revision: Some(next_revision),
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_value(hydrated).unwrap(),
+            ResponsePayload::Session {
+                session: Some(_),
+                sync_revision: Some(rev),
+            } if rev == next_revision
+        ));
     }
 }

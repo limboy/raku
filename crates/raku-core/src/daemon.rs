@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use crate::{
-    Backend, Command, EventSink, Request, ResponsePayload, WireDriverEvent, WorkspaceOperation,
-    WorkspaceResult,
+    Backend, Command, EventSink, IndexedMessage, IndexedTranscriptBlock, Request, ResponsePayload,
+    SessionSaveDelta, WireDriverEvent, WorkspaceOperation, WorkspaceResult,
 };
 use anyhow::{Context as _, anyhow, bail};
 use parking_lot::Mutex;
@@ -19,7 +19,7 @@ use crate::model::{
     AgentSession, Checkpoint, CheckpointStatus, DriverEvent, Project, ProviderKind,
     ProviderResumeCursor, SessionStatus, SessionWorkspace,
 };
-use crate::persistence::{ComposerDraftStore, PersistedState, StateStore};
+use crate::persistence::{ComposerDraftStore, PersistedState, SessionDeltaHint, StateStore};
 use crate::settings::DaemonSettingsStore;
 use raku_protocol::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
 pub use raku_protocol::encode_enum;
@@ -67,6 +67,9 @@ pub struct RakuBackend {
     backup_lock: Mutex<()>,
     task_store: StateStore,
     task_state: Mutex<PersistedState>,
+    /// Optimistic revision token per session for incremental saves.
+    /// Lock ordering: only lock `session_revisions` while holding `task_state`.
+    session_revisions: Mutex<HashMap<Uuid, Uuid>>,
     removed_session_ids: Mutex<HashSet<Uuid>>,
     composer_drafts: ComposerDraftStore,
     attachments: AttachmentStore,
@@ -98,6 +101,7 @@ impl RakuBackend {
             backup_lock: Mutex::new(()),
             task_store,
             task_state: Mutex::new(task_state),
+            session_revisions: Mutex::new(HashMap::new()),
             removed_session_ids: Mutex::new(HashSet::new()),
             composer_drafts,
             attachments,
@@ -389,6 +393,8 @@ impl Backend for RakuBackend {
                 projects,
                 live_session_ids: _,
                 sessions,
+                session_deltas,
+                full_session_revisions,
             } => {
                 let active_runtimes = self
                     .sessions
@@ -398,6 +404,16 @@ impl Backend for RakuBackend {
                     .collect::<HashMap<_, _>>();
                 let mut state = self.task_state.lock();
                 let removed_session_ids = self.removed_session_ids.lock();
+                let sessions = sessions
+                    .into_iter()
+                    .filter(|session| !removed_session_ids.contains(&session.id))
+                    .collect::<Vec<_>>();
+                let session_deltas = session_deltas
+                    .into_iter()
+                    .filter(|delta| !removed_session_ids.contains(&delta.metadata.id))
+                    .collect::<Vec<_>>();
+                drop(removed_session_ids);
+
                 for project in projects {
                     if let Some(existing) = state
                         .projects
@@ -409,39 +425,97 @@ impl Backend for RakuBackend {
                         state.projects.push(project);
                     }
                 }
-                let sessions = sessions
-                    .into_iter()
-                    .filter(|session| !removed_session_ids.contains(&session.id))
-                    .collect::<Vec<_>>();
-                drop(removed_session_ids);
-                let saved_ids = sessions
-                    .iter()
-                    .map(|session| session.id)
-                    .collect::<Vec<_>>();
+
+                let mut saved_ids = Vec::new();
+                let mut rejected_session_ids = Vec::new();
+                let mut stale_session_ids = Vec::new();
+                let mut delta_hints: HashMap<Uuid, SessionDeltaHint> = HashMap::new();
+                let mut pending_revisions: HashMap<Uuid, Uuid> = HashMap::new();
+
                 for mut session in sessions {
+                    let id = session.id;
+                    let revision = full_session_revisions
+                        .get(&id)
+                        .copied()
+                        .unwrap_or_else(Uuid::new_v4);
                     if let Some(existing) = state
                         .sessions
                         .iter_mut()
-                        .find(|existing| existing.id == session.id)
+                        .find(|existing| existing.id == id)
                     {
                         if !session.detail_loaded {
                             merge_skeleton_list_columns(existing, session);
                         } else if session_projection_precedes(
                             existing,
                             &session,
-                            active_runtimes.get(&session.id).copied(),
+                            active_runtimes.get(&id).copied(),
                         ) {
                             merge_stale_session_metadata(existing, session);
+                            pending_revisions.insert(id, Uuid::new_v4());
+                            stale_session_ids.push(id);
                         } else {
                             preserve_daemon_checkpoints(existing, &mut session);
                             *existing = session;
+                            pending_revisions.insert(id, revision);
                         }
+                        saved_ids.push(id);
                     } else if session.detail_loaded {
                         state.sessions.push(session);
+                        pending_revisions.insert(id, revision);
+                        saved_ids.push(id);
                     }
                     // An unknown skeleton is a task this daemon no longer
                     // has; it carries no history to adopt.
                 }
+
+                for delta in session_deltas {
+                    let id = delta.metadata.id;
+                    let expected_revision = pending_revisions
+                        .get(&id)
+                        .copied()
+                        .or_else(|| self.session_revisions.lock().get(&id).copied());
+                    if expected_revision != Some(delta.base_revision) {
+                        rejected_session_ids.push(id);
+                        continue;
+                    }
+                    let Some(existing_index) = state
+                        .sessions
+                        .iter()
+                        .position(|existing| existing.id == id)
+                    else {
+                        rejected_session_ids.push(id);
+                        continue;
+                    };
+                    if !state.sessions[existing_index].detail_loaded
+                        && self
+                            .task_store
+                            .hydrate(&mut state.sessions[existing_index])
+                            .is_err()
+                    {
+                        pending_revisions.remove(&id);
+                        self.session_revisions.lock().remove(&id);
+                        rejected_session_ids.push(id);
+                        continue;
+                    }
+                    if session_projection_precedes(
+                        &state.sessions[existing_index],
+                        &delta.metadata,
+                        active_runtimes.get(&id).copied(),
+                    ) {
+                        rejected_session_ids.push(id);
+                        continue;
+                    }
+                    let next_revision = delta.next_revision;
+                    match apply_session_delta(&mut state.sessions[existing_index], delta) {
+                        Ok(hint) => {
+                            delta_hints.insert(id, hint);
+                            pending_revisions.insert(id, next_revision);
+                            saved_ids.push(id);
+                        }
+                        Err(()) => rejected_session_ids.push(id),
+                    }
+                }
+
                 let used_project_ids = state
                     .sessions
                     .iter()
@@ -453,7 +527,17 @@ impl Backend for RakuBackend {
                 for session_id in &saved_ids {
                     state.mark_session_dirty(*session_id);
                 }
-                self.task_store.save(&mut state)?;
+                if let Err(error) = self.task_store.save_with_hints(&mut state, &delta_hints) {
+                    let mut revisions = self.session_revisions.lock();
+                    for session_id in &saved_ids {
+                        revisions.remove(session_id);
+                    }
+                    return Err(error.into());
+                }
+                {
+                    let mut revisions = self.session_revisions.lock();
+                    revisions.extend(pending_revisions);
+                }
                 let sessions = saved_ids
                     .into_iter()
                     .filter_map(|session_id| {
@@ -469,7 +553,11 @@ impl Backend for RakuBackend {
                 // the echoed catalog summaries above carry only the metadata
                 // needed by `Hub::task_state_saved`.
                 trim_resident_transcripts(&mut state, &active_runtimes.keys().copied().collect());
-                Ok(ResponsePayload::TaskStateSaved { sessions })
+                Ok(ResponsePayload::TaskStateSaved {
+                    sessions,
+                    rejected_session_ids,
+                    stale_session_ids,
+                })
             }
             Command::RemoveSession => {
                 {
@@ -495,6 +583,7 @@ impl Backend for RakuBackend {
                             state.projects.retain(|project| project.id != project_id);
                         }
                     }
+                    self.session_revisions.lock().remove(&session_id);
                     self.task_store.save(&mut state)?;
                 }
                 let removed = self.sessions.lock().remove(&session_id);
@@ -506,18 +595,26 @@ impl Backend for RakuBackend {
                 // the recency window once the response is built.
                 let pinned = self.sessions.lock().keys().copied().collect();
                 let mut state = self.task_state.lock();
-                let session = if let Some(session) = state
+                let (session, sync_revision) = if let Some(session) = state
                     .sessions
                     .iter_mut()
                     .find(|session| session.id == session_id)
                 {
                     self.task_store.hydrate(session)?;
-                    Some(session.clone())
+                    let revision = *self
+                        .session_revisions
+                        .lock()
+                        .entry(session_id)
+                        .or_insert_with(Uuid::new_v4);
+                    (Some(session.clone()), Some(revision))
                 } else {
-                    None
+                    (None, None)
                 };
                 trim_resident_transcripts(&mut state, &pinned);
-                Ok(ResponsePayload::Session { session })
+                Ok(ResponsePayload::Session {
+                    session,
+                    sync_revision,
+                })
             }
             Command::PreviewSessionMessages {
                 session_id,
@@ -903,6 +1000,83 @@ impl Backend for RakuBackend {
     }
 }
 
+fn validate_indexed_positions(
+    positions: impl IntoIterator<Item = usize>,
+    old_len: usize,
+    new_len: usize,
+) -> Result<(), ()> {
+    let shared_len = old_len.min(new_len);
+    let mut expected_tail = shared_len;
+    let mut prev: Option<usize> = None;
+    for position in positions {
+        if prev.is_some_and(|p| position <= p) || position >= new_len {
+            return Err(());
+        }
+        prev = Some(position);
+        if position >= shared_len {
+            if position != expected_tail {
+                return Err(());
+            }
+            expected_tail += 1;
+        }
+    }
+    (expected_tail == new_len).then_some(()).ok_or(())
+}
+
+fn apply_session_delta(
+    existing: &mut AgentSession,
+    mut delta: SessionSaveDelta,
+) -> Result<SessionDeltaHint, ()> {
+    if !existing.detail_loaded || !delta.metadata.detail_loaded || existing.id != delta.metadata.id
+    {
+        return Err(());
+    }
+    validate_indexed_positions(
+        delta.message_upserts.iter().map(|entry| entry.position),
+        existing.messages.len(),
+        delta.message_count,
+    )?;
+    validate_indexed_positions(
+        delta.block_upserts.iter().map(|entry| entry.position),
+        existing.transcript_blocks.len(),
+        delta.block_count,
+    )?;
+
+    let mut messages = std::mem::take(&mut existing.messages);
+    let mut blocks = std::mem::take(&mut existing.transcript_blocks);
+    preserve_daemon_checkpoints(existing, &mut delta.metadata);
+    *existing = delta.metadata;
+
+    messages.truncate(delta.message_count);
+    let mut message_positions = Vec::with_capacity(delta.message_upserts.len());
+    for IndexedMessage { position, message } in delta.message_upserts {
+        message_positions.push(position);
+        if position < messages.len() {
+            messages[position] = message;
+        } else {
+            messages.push(message);
+        }
+    }
+
+    blocks.truncate(delta.block_count);
+    let mut block_positions = Vec::with_capacity(delta.block_upserts.len());
+    for IndexedTranscriptBlock { position, block } in delta.block_upserts {
+        block_positions.push(position);
+        if position < blocks.len() {
+            blocks[position] = block;
+        } else {
+            blocks.push(block);
+        }
+    }
+
+    existing.messages = messages;
+    existing.transcript_blocks = blocks;
+    Ok(SessionDeltaHint {
+        message_positions,
+        block_positions,
+    })
+}
+
 fn session_projection_precedes(
     existing: &AgentSession,
     incoming: &AgentSession,
@@ -1224,6 +1398,7 @@ impl RakuBackend {
             .find(|session| session.id == session_id)
             .ok_or_else(|| anyhow!("the task was removed while it was being rewound"))?;
         *existing = rewound.clone();
+        self.session_revisions.lock().remove(&session_id);
         state.mark_session_dirty(session_id);
         self.task_store
             .save(&mut state)
@@ -2022,6 +2197,8 @@ mod tests {
                     projects: vec![project.clone()],
                     live_session_ids: vec![session_id],
                     sessions: vec![wire(session)],
+                    session_deltas: Vec::new(),
+                    full_session_revisions: HashMap::new(),
                 },
             )
         };
@@ -2049,6 +2226,7 @@ mod tests {
         let backend = open();
         let ResponsePayload::Session {
             session: Some(stored),
+            ..
         } = call(&backend, Command::HydrateSession { session_id })
         else {
             panic!("the renamed task must still exist");
@@ -2467,5 +2645,676 @@ mod tests {
             assert_eq!(wire.kind, daemon_wire.kind);
             assert_eq!(wire.payload, daemon_wire.payload);
         }
+    }
+
+    #[test]
+    fn hydrate_and_pipelined_deltas_preserve_history_and_daemon_checkpoints() {
+        use crate::model::{
+            ActivityItem, ActivityKind, Message, MessageRole, TranscriptBlock, TurnStatus,
+        };
+        let directory = std::env::temp_dir().join(format!("raku-daemon-delta-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let open = || {
+            RakuBackend::new(
+                DaemonSettingsStore::open(directory.join("settings.json")).unwrap(),
+                StateStore::daemon(directory.join("app.db")),
+            )
+            .unwrap()
+        };
+        let call = |backend: &RakuBackend, command: Command| {
+            backend
+                .handle(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id: Uuid::nil(),
+                        runtime_id: Uuid::nil(),
+                        command,
+                    },
+                    backend.hub.event_sink(Uuid::nil(), Uuid::nil()),
+                )
+                .unwrap()
+        };
+
+        let project = Project::from_path(directory.join("repo"));
+        let mut session = AgentSession::new(project.id, ProviderKind::Codex);
+        session.begin_turn("first prompt");
+        let id = session.id;
+
+        let backend = open();
+        call(
+            &backend,
+            Command::SaveTaskState {
+                projects: vec![project.clone()],
+                live_session_ids: vec![id],
+                sessions: vec![session.clone()],
+                session_deltas: Vec::new(),
+                full_session_revisions: HashMap::new(),
+            },
+        );
+        // Set a daemon-owned Ready checkpoint on turn 1.
+        {
+            let mut state = backend.task_state.lock();
+            state.sessions[0].turns[0].status = TurnStatus::Completed;
+            state.sessions[0].turns[0].checkpoint = Some(Checkpoint {
+                turn_count: 1,
+                git_ref: "refs/raku/checkpoints/turn-1".into(),
+                status: CheckpointStatus::Ready,
+                files: Vec::new(),
+                additions: 1,
+                deletions: 0,
+                created_at: 42,
+            });
+            state.mark_session_dirty(id);
+            backend.task_store.save(&mut state).unwrap();
+        }
+
+        let ResponsePayload::Session {
+            session: Some(mut hydrated),
+            sync_revision: Some(rev0),
+        } = call(&backend, Command::HydrateSession { session_id: id })
+        else {
+            panic!("expected hydrated session with revision");
+        };
+
+        // Pipeline two deltas without an intervening hydrate.
+        let rev1 = Uuid::new_v4();
+        hydrated.turns[0].checkpoint = None;
+        hydrated.push_message(MessageRole::Assistant, "draft reply");
+        hydrated.transcript_blocks.push(TranscriptBlock {
+            after_message: 1,
+            turn_id: Some(hydrated.turns[0].id),
+            activities: vec![ActivityItem::new(
+                None,
+                ActivityKind::Tool,
+                "Read",
+                Some("lib.rs".into()),
+                false,
+            )],
+        });
+        hydrated.updated_at += 1;
+        let ResponsePayload::TaskStateSaved {
+            rejected_session_ids,
+            ..
+        } = call(
+            &backend,
+            Command::SaveTaskState {
+                projects: Vec::new(),
+                live_session_ids: vec![id],
+                sessions: Vec::new(),
+                session_deltas: vec![SessionSaveDelta {
+                    base_revision: rev0,
+                    next_revision: rev1,
+                    metadata: hydrated.metadata_snapshot(),
+                    message_count: hydrated.messages.len(),
+                    message_upserts: vec![IndexedMessage {
+                        position: 1,
+                        message: hydrated.messages[1].clone(),
+                    }],
+                    block_count: hydrated.transcript_blocks.len(),
+                    block_upserts: vec![IndexedTranscriptBlock {
+                        position: 0,
+                        block: hydrated.transcript_blocks[0].clone(),
+                    }],
+                }],
+                full_session_revisions: HashMap::new(),
+            },
+        )
+        else {
+            panic!("expected TaskStateSaved");
+        };
+        assert!(rejected_session_ids.is_empty());
+
+        let rev2 = Uuid::new_v4();
+        hydrated.messages[1].content = "final reply".into();
+        hydrated.transcript_blocks[0].activities[0].complete = true;
+        hydrated.updated_at += 1;
+        let ResponsePayload::TaskStateSaved {
+            rejected_session_ids,
+            ..
+        } = call(
+            &backend,
+            Command::SaveTaskState {
+                projects: Vec::new(),
+                live_session_ids: vec![id],
+                sessions: Vec::new(),
+                session_deltas: vec![SessionSaveDelta {
+                    base_revision: rev1,
+                    next_revision: rev2,
+                    metadata: hydrated.metadata_snapshot(),
+                    message_count: hydrated.messages.len(),
+                    message_upserts: vec![IndexedMessage {
+                        position: 1,
+                        message: Message {
+                            content: "final reply".into(),
+                            ..hydrated.messages[1].clone()
+                        },
+                    }],
+                    block_count: hydrated.transcript_blocks.len(),
+                    block_upserts: vec![IndexedTranscriptBlock {
+                        position: 0,
+                        block: hydrated.transcript_blocks[0].clone(),
+                    }],
+                }],
+                full_session_revisions: HashMap::new(),
+            },
+        )
+        else {
+            panic!("expected TaskStateSaved");
+        };
+        assert!(rejected_session_ids.is_empty());
+        drop(backend);
+
+        let reopened = open();
+        let ResponsePayload::Session {
+            session: Some(restored),
+            sync_revision: Some(_),
+        } = call(&reopened, Command::HydrateSession { session_id: id })
+        else {
+            panic!("expected persisted session");
+        };
+        assert_eq!(restored.messages.len(), 2);
+        assert_eq!(restored.messages[0].content, "first prompt");
+        assert_eq!(restored.messages[1].content, "final reply");
+        assert_eq!(restored.transcript_blocks.len(), 1);
+        assert!(restored.transcript_blocks[0].activities[0].complete);
+        assert_eq!(
+            restored.turns[0]
+                .checkpoint
+                .as_ref()
+                .map(|c| c.git_ref.as_str()),
+            Some("refs/raku/checkpoints/turn-1")
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn delta_save_rehydrates_after_resident_transcript_eviction() {
+        let directory = std::env::temp_dir().join(format!("raku-daemon-cold-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let backend = RakuBackend::new(
+            DaemonSettingsStore::open(directory.join("settings.json")).unwrap(),
+            StateStore::daemon(directory.join("app.db")),
+        )
+        .unwrap();
+        let call = |command: Command| {
+            backend
+                .handle(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id: Uuid::nil(),
+                        runtime_id: Uuid::nil(),
+                        command,
+                    },
+                    backend.hub.event_sink(Uuid::nil(), Uuid::nil()),
+                )
+                .unwrap()
+        };
+        let project = Project::from_path(directory.join("repo"));
+        let mut sessions = Vec::new();
+        for index in 0..=RESIDENT_TRANSCRIPT_WINDOW {
+            let mut session = AgentSession::new(project.id, ProviderKind::Codex);
+            session.begin_turn(&format!("session {index}"));
+            session.updated_at = 100 + index as u64;
+            sessions.push(session);
+        }
+        let target_id = sessions[0].id;
+        let rev0 = Uuid::new_v4();
+        let mut full_revisions = HashMap::new();
+        full_revisions.insert(target_id, rev0);
+        let live_ids = sessions.iter().map(|s| s.id).collect();
+        call(Command::SaveTaskState {
+            projects: vec![project],
+            live_session_ids: live_ids,
+            sessions,
+            session_deltas: Vec::new(),
+            full_session_revisions: full_revisions,
+        });
+
+        // Oldest session was evicted from memory by `trim_resident_transcripts`.
+        {
+            let state = backend.task_state.lock();
+            assert!(!state.sessions[0].detail_loaded);
+        }
+        let ResponsePayload::Session {
+            session: Some(mut full_target),
+            sync_revision: Some(hydrated_rev),
+        } = call(Command::HydrateSession {
+            session_id: target_id,
+        })
+        else {
+            panic!("expected target session");
+        };
+        assert_eq!(hydrated_rev, rev0);
+        // Evict target again by hydrating newer sessions or direct trim.
+        {
+            let mut state = backend.task_state.lock();
+            trim_resident_transcripts(&mut state, &HashSet::new());
+            assert!(
+                !state
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == target_id)
+                    .unwrap()
+                    .detail_loaded
+            );
+        }
+
+        full_target.push_message(crate::model::MessageRole::Assistant, "cold delta");
+        full_target.updated_at += 500;
+        let rev1 = Uuid::new_v4();
+        let ResponsePayload::TaskStateSaved {
+            rejected_session_ids,
+            ..
+        } = call(Command::SaveTaskState {
+            projects: Vec::new(),
+            live_session_ids: vec![target_id],
+            sessions: Vec::new(),
+            session_deltas: vec![SessionSaveDelta {
+                base_revision: rev0,
+                next_revision: rev1,
+                metadata: full_target.metadata_snapshot(),
+                message_count: full_target.messages.len(),
+                message_upserts: vec![IndexedMessage {
+                    position: 1,
+                    message: full_target.messages[1].clone(),
+                }],
+                block_count: 0,
+                block_upserts: Vec::new(),
+            }],
+            full_session_revisions: HashMap::new(),
+        })
+        else {
+            panic!("expected TaskStateSaved");
+        };
+        assert!(rejected_session_ids.is_empty());
+
+        let ResponsePayload::Session {
+            session: Some(reloaded),
+            sync_revision: Some(final_rev),
+        } = call(Command::HydrateSession {
+            session_id: target_id,
+        })
+        else {
+            panic!("expected hydrated session");
+        };
+        assert_eq!(final_rev, rev1);
+        assert_eq!(reloaded.messages.len(), 2);
+        assert_eq!(reloaded.messages[0].content, "session 0");
+        assert_eq!(reloaded.messages[1].content, "cold delta");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn delta_save_rejects_stale_revision_and_converges_after_full_save() {
+        let directory = std::env::temp_dir().join(format!("raku-daemon-reject-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let backend = RakuBackend::new(
+            DaemonSettingsStore::open(directory.join("settings.json")).unwrap(),
+            StateStore::daemon(directory.join("app.db")),
+        )
+        .unwrap();
+        let call = |command: Command| {
+            backend
+                .handle(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id: Uuid::nil(),
+                        runtime_id: Uuid::nil(),
+                        command,
+                    },
+                    backend.hub.event_sink(Uuid::nil(), Uuid::nil()),
+                )
+                .unwrap()
+        };
+        let project = Project::from_path(directory.join("repo"));
+        let mut session = AgentSession::new(project.id, ProviderKind::Codex);
+        session.begin_turn("original");
+        let id = session.id;
+        let rev0 = Uuid::new_v4();
+        call(Command::SaveTaskState {
+            projects: vec![project],
+            live_session_ids: vec![id],
+            sessions: vec![session.clone()],
+            session_deltas: Vec::new(),
+            full_session_revisions: HashMap::from([(id, rev0)]),
+        });
+
+        // Stale base revision is rejected without mutating existing session.
+        let mut divergent = session.clone();
+        divergent.push_message(crate::model::MessageRole::Assistant, "should reject");
+        divergent.updated_at += 10;
+        let ResponsePayload::TaskStateSaved {
+            rejected_session_ids,
+            ..
+        } = call(Command::SaveTaskState {
+            projects: Vec::new(),
+            live_session_ids: vec![id],
+            sessions: Vec::new(),
+            session_deltas: vec![SessionSaveDelta {
+                base_revision: Uuid::new_v4(),
+                next_revision: Uuid::new_v4(),
+                metadata: divergent.metadata_snapshot(),
+                message_count: divergent.messages.len(),
+                message_upserts: vec![IndexedMessage {
+                    position: 1,
+                    message: divergent.messages[1].clone(),
+                }],
+                block_count: 0,
+                block_upserts: Vec::new(),
+            }],
+            full_session_revisions: HashMap::new(),
+        })
+        else {
+            panic!("expected TaskStateSaved");
+        };
+        assert_eq!(rejected_session_ids, vec![id]);
+        assert_eq!(backend.task_state.lock().sessions[0].messages.len(), 1);
+
+        // Full save establishes a fresh revision and converges.
+        let rev2 = Uuid::new_v4();
+        let ResponsePayload::TaskStateSaved {
+            rejected_session_ids,
+            ..
+        } = call(Command::SaveTaskState {
+            projects: Vec::new(),
+            live_session_ids: vec![id],
+            sessions: vec![divergent.clone()],
+            session_deltas: Vec::new(),
+            full_session_revisions: HashMap::from([(id, rev2)]),
+        })
+        else {
+            panic!("expected TaskStateSaved");
+        };
+        assert!(rejected_session_ids.is_empty());
+
+        let rev3 = Uuid::new_v4();
+        divergent.push_message(crate::model::MessageRole::User, "after resync");
+        divergent.updated_at += 10;
+        let ResponsePayload::TaskStateSaved {
+            rejected_session_ids,
+            ..
+        } = call(Command::SaveTaskState {
+            projects: Vec::new(),
+            live_session_ids: vec![id],
+            sessions: Vec::new(),
+            session_deltas: vec![SessionSaveDelta {
+                base_revision: rev2,
+                next_revision: rev3,
+                metadata: divergent.metadata_snapshot(),
+                message_count: divergent.messages.len(),
+                message_upserts: vec![IndexedMessage {
+                    position: 2,
+                    message: divergent.messages[2].clone(),
+                }],
+                block_count: 0,
+                block_upserts: Vec::new(),
+            }],
+            full_session_revisions: HashMap::new(),
+        })
+        else {
+            panic!("expected TaskStateSaved");
+        };
+        assert!(rejected_session_ids.is_empty());
+        assert_eq!(backend.task_state.lock().sessions[0].messages.len(), 3);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn stale_full_save_reports_stale_session_ids_and_rotates_revision() {
+        let directory = std::env::temp_dir().join(format!("raku-daemon-stale-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let backend = RakuBackend::new(
+            DaemonSettingsStore::open(directory.join("settings.json")).unwrap(),
+            StateStore::daemon(directory.join("app.db")),
+        )
+        .unwrap();
+        let call = |command: Command| {
+            backend
+                .handle(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id: Uuid::nil(),
+                        runtime_id: Uuid::nil(),
+                        command,
+                    },
+                    backend.hub.event_sink(Uuid::nil(), Uuid::nil()),
+                )
+                .unwrap()
+        };
+        let project = Project::from_path(directory.join("repo"));
+        let mut daemon_session = AgentSession::new(project.id, ProviderKind::Codex);
+        let id = daemon_session.id;
+        daemon_session.begin_turn("first turn");
+        daemon_session.push_message(crate::model::MessageRole::Assistant, "authoritative reply");
+        daemon_session.updated_at = 200;
+
+        let daemon_rev = Uuid::new_v4();
+        call(Command::SaveTaskState {
+            projects: vec![project],
+            live_session_ids: vec![id],
+            sessions: vec![daemon_session.clone()],
+            session_deltas: Vec::new(),
+            full_session_revisions: HashMap::from([(id, daemon_rev)]),
+        });
+
+        // Stale client sends an older transcript (`updated_at = 100`) alongside a full revision.
+        let mut stale_full = AgentSession::new(daemon_session.project_id, ProviderKind::Codex);
+        stale_full.id = id;
+        stale_full.begin_turn("stale prompt");
+        stale_full.updated_at = 100;
+        let stale_rev = Uuid::new_v4();
+        let ResponsePayload::TaskStateSaved {
+            rejected_session_ids,
+            stale_session_ids,
+            ..
+        } = call(Command::SaveTaskState {
+            projects: Vec::new(),
+            live_session_ids: vec![id],
+            sessions: vec![stale_full.clone()],
+            session_deltas: Vec::new(),
+            full_session_revisions: HashMap::from([(id, stale_rev)]),
+        })
+        else {
+            panic!("expected TaskStateSaved");
+        };
+        assert!(rejected_session_ids.is_empty());
+        assert_eq!(stale_session_ids, vec![id]);
+        // Newer transcript was preserved on the daemon.
+        assert_eq!(backend.task_state.lock().sessions[0].messages.len(), 2);
+        assert_eq!(
+            backend.task_state.lock().sessions[0].messages[1].content,
+            "authoritative reply"
+        );
+        // Revision rotated away from both `daemon_rev` and `stale_rev`, so any
+        // subsequent delta from the stale client is rejected instead of splicing.
+        let current_rev = backend.session_revisions.lock().get(&id).copied().unwrap();
+        assert_ne!(current_rev, stale_rev);
+        assert_ne!(current_rev, daemon_rev);
+
+        stale_full.push_message(crate::model::MessageRole::Assistant, "should not splice");
+        stale_full.updated_at = 300;
+        let ResponsePayload::TaskStateSaved {
+            rejected_session_ids,
+            stale_session_ids,
+            ..
+        } = call(Command::SaveTaskState {
+            projects: Vec::new(),
+            live_session_ids: vec![id],
+            sessions: Vec::new(),
+            session_deltas: vec![SessionSaveDelta {
+                base_revision: stale_rev,
+                next_revision: Uuid::new_v4(),
+                metadata: stale_full.metadata_snapshot(),
+                message_count: stale_full.messages.len(),
+                message_upserts: vec![IndexedMessage {
+                    position: 1,
+                    message: stale_full.messages[1].clone(),
+                }],
+                block_count: 0,
+                block_upserts: Vec::new(),
+            }],
+            full_session_revisions: HashMap::new(),
+        })
+        else {
+            panic!("expected TaskStateSaved");
+        };
+        assert_eq!(rejected_session_ids, vec![id]);
+        assert!(stale_session_ids.is_empty());
+        assert_eq!(
+            backend.task_state.lock().sessions[0].messages[1].content,
+            "authoritative reply"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn delta_save_isolates_cold_hydrate_error_without_failing_batch() {
+        let directory =
+            std::env::temp_dir().join(format!("raku-daemon-hydrate-err-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let open = || {
+            RakuBackend::new(
+                DaemonSettingsStore::open(directory.join("settings.json")).unwrap(),
+                StateStore::daemon(directory.join("app.db")),
+            )
+            .unwrap()
+        };
+        let call = |backend: &RakuBackend, command: Command| {
+            backend
+                .handle(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id: Uuid::nil(),
+                        runtime_id: Uuid::nil(),
+                        command,
+                    },
+                    backend.hub.event_sink(Uuid::nil(), Uuid::nil()),
+                )
+                .unwrap()
+        };
+
+        let backend = open();
+        let project = Project::from_path(directory.join("repo"));
+        let mut corrupt = AgentSession::new(project.id, ProviderKind::Codex);
+        corrupt.begin_turn("corrupt initial");
+        corrupt.updated_at = 100;
+        let corrupt_id = corrupt.id;
+        let corrupt_rev0 = Uuid::new_v4();
+
+        let mut healthy = AgentSession::new(project.id, ProviderKind::Codex);
+        healthy.begin_turn("healthy initial");
+        healthy.updated_at = 100;
+        let healthy_id = healthy.id;
+        let healthy_rev0 = Uuid::new_v4();
+
+        call(
+            &backend,
+            Command::SaveTaskState {
+                projects: vec![project],
+                live_session_ids: vec![corrupt_id, healthy_id],
+                sessions: vec![corrupt.clone(), healthy.clone()],
+                session_deltas: Vec::new(),
+                full_session_revisions: HashMap::from([
+                    (corrupt_id, corrupt_rev0),
+                    (healthy_id, healthy_rev0),
+                ]),
+            },
+        );
+
+        // Evict `corrupt` in memory and corrupt its stored detail JSON in SQLite.
+        {
+            let mut state = backend.task_state.lock();
+            let entry = state
+                .sessions
+                .iter_mut()
+                .find(|s| s.id == corrupt_id)
+                .unwrap();
+            entry.detail_loaded = false;
+            entry.messages.clear();
+            entry.transcript_blocks.clear();
+        }
+        let connection = rusqlite::Connection::open(directory.join("app.db")).unwrap();
+        let updated = connection
+            .execute(
+                "UPDATE session_details SET data = 'not-json' WHERE session_id = ?1",
+                rusqlite::params![corrupt_id.to_string()],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        drop(connection);
+
+        corrupt.push_message(crate::model::MessageRole::Assistant, "corrupt delta");
+        corrupt.updated_at = 200;
+        healthy.push_message(crate::model::MessageRole::Assistant, "healthy delta");
+        healthy.updated_at = 200;
+        let healthy_rev1 = Uuid::new_v4();
+
+        let ResponsePayload::TaskStateSaved {
+            rejected_session_ids,
+            stale_session_ids,
+            ..
+        } = call(
+            &backend,
+            Command::SaveTaskState {
+                projects: Vec::new(),
+                live_session_ids: vec![corrupt_id, healthy_id],
+                sessions: Vec::new(),
+                session_deltas: vec![
+                    SessionSaveDelta {
+                        base_revision: corrupt_rev0,
+                        next_revision: Uuid::new_v4(),
+                        metadata: corrupt.metadata_snapshot(),
+                        message_count: corrupt.messages.len(),
+                        message_upserts: vec![IndexedMessage {
+                            position: 1,
+                            message: corrupt.messages[1].clone(),
+                        }],
+                        block_count: 0,
+                        block_upserts: Vec::new(),
+                    },
+                    SessionSaveDelta {
+                        base_revision: healthy_rev0,
+                        next_revision: healthy_rev1,
+                        metadata: healthy.metadata_snapshot(),
+                        message_count: healthy.messages.len(),
+                        message_upserts: vec![IndexedMessage {
+                            position: 1,
+                            message: healthy.messages[1].clone(),
+                        }],
+                        block_count: 0,
+                        block_upserts: Vec::new(),
+                    },
+                ],
+                full_session_revisions: HashMap::new(),
+            },
+        )
+        else {
+            panic!("expected TaskStateSaved");
+        };
+        assert_eq!(rejected_session_ids, vec![corrupt_id]);
+        assert!(stale_session_ids.is_empty());
+        assert!(!backend.session_revisions.lock().contains_key(&corrupt_id));
+        assert_eq!(
+            backend.session_revisions.lock().get(&healthy_id).copied(),
+            Some(healthy_rev1)
+        );
+        drop(backend);
+
+        let reopened = open();
+        let ResponsePayload::Session {
+            session: Some(restored_healthy),
+            ..
+        } = call(
+            &reopened,
+            Command::HydrateSession {
+                session_id: healthy_id,
+            },
+        )
+        else {
+            panic!("expected healthy session");
+        };
+        assert_eq!(restored_healthy.messages.len(), 2);
+        assert_eq!(restored_healthy.messages[1].content, "healthy delta");
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

@@ -30,7 +30,7 @@ use crate::i18n::AppLanguage;
 use crate::identity::DATA_DIRECTORY_NAME;
 use crate::model::{
     AgentSession, FavoriteModel, Message, MessageAttachment, MessageRole, Project, ProviderKind,
-    RuntimeMode, SessionWorkspace,
+    RuntimeMode, SessionWorkspace, message_fingerprint, transcript_block_fingerprint,
 };
 use crate::theme::ThemePreference;
 use raku_protocol::persistence::from_persisted_json;
@@ -699,22 +699,35 @@ impl PersistedState {
 /// Done on the way to disk so a screenshot is written once and then dropped
 /// from memory: the transcript keeps a short reference, and rendering loads the
 /// file through GPUI's image cache instead of base64-decoding on every frame.
-fn externalize_blobs<'a>(
+fn externalize_block_blobs(block: &mut crate::model::TranscriptBlock, blobs: &BlobStore) {
+    for activity in &mut block.activities {
+        for image in &mut activity.image_urls {
+            if crate::blob_store::is_blob_reference(image) {
+                continue;
+            }
+            let stored = blobs.store_data_url(image);
+            if stored.len() < image.len() {
+                *image = stored;
+            }
+        }
+    }
+}
+
+fn externalize_blobs_with_hints<'a>(
     sessions: impl IntoIterator<Item = &'a mut AgentSession>,
     blobs: &BlobStore,
+    delta_hints: &HashMap<Uuid, SessionDeltaHint>,
 ) {
     for session in sessions {
-        for block in &mut session.transcript_blocks {
-            for activity in &mut block.activities {
-                for image in &mut activity.image_urls {
-                    if crate::blob_store::is_blob_reference(image) {
-                        continue;
-                    }
-                    let stored = blobs.store_data_url(image);
-                    if stored.len() < image.len() {
-                        *image = stored;
-                    }
+        if let Some(hint) = delta_hints.get(&session.id) {
+            for &position in &hint.block_positions {
+                if let Some(block) = session.transcript_blocks.get_mut(position) {
+                    externalize_block_blobs(block, blobs);
                 }
+            }
+        } else {
+            for block in &mut session.transcript_blocks {
+                externalize_block_blobs(block, blobs);
             }
         }
     }
@@ -1259,15 +1272,22 @@ pub fn apply_migrations(connection: &Connection) -> io::Result<usize> {
     Ok(applied)
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionDeltaHint {
+    pub message_positions: Vec<usize>,
+    pub block_positions: Vec<usize>,
+}
+
 struct Storage {
     connection: Connection,
     /// Sessions known to have a row. Used to spot deletions and to catch a
     /// session that became persistable without being marked dirty.
     persisted_sessions: HashSet<Uuid>,
-    /// Per session, the fingerprint of each message row as this connection last
-    /// wrote it, so a save only touches the messages that actually changed.
+    /// Per session, the `(message id, fingerprint)` of each message row by
+    /// position as this connection last wrote it, so saves write only changed
+    /// rows and delta saves touch only modified positions.
     /// See [`write_messages`].
-    written_messages: HashMap<Uuid, HashMap<Uuid, u64>>,
+    written_messages: HashMap<Uuid, Vec<(Uuid, u64)>>,
     /// Per session, the fingerprint of each transcript-block row by position,
     /// as this connection last wrote it. See [`write_transcript_blocks`].
     written_blocks: HashMap<Uuid, Vec<u64>>,
@@ -1703,10 +1723,11 @@ impl StateStore {
                 saved_app_state: 0,
             });
         }
-        let connection = &guard.as_ref().expect("storage opened above").connection;
+        let storage = guard.as_mut().expect("storage opened above");
         let id = session.id.to_string();
 
-        let data: Option<String> = connection
+        let data: Option<String> = storage
+            .connection
             .query_row(
                 "SELECT data FROM session_details WHERE session_id = ?1",
                 params![id],
@@ -1716,6 +1737,8 @@ impl StateStore {
             .map_err(to_io_error)?;
         // A session with no row has nothing stored to load; it is already whole.
         let Some(data) = data else {
+            storage.written_messages.remove(&session.id);
+            storage.written_blocks.remove(&session.id);
             session.detail_loaded = true;
             return Ok(());
         };
@@ -1724,7 +1747,7 @@ impl StateStore {
         // written before that table existed (or by an older build since), so
         // its copy is the newer one; the next save moves it into rows.
         session.transcript_blocks = if stored.transcript_blocks.is_empty() {
-            read_transcript_blocks(connection, &id)?
+            read_transcript_blocks(&storage.connection, &id)?
         } else {
             stored.transcript_blocks
         };
@@ -1748,7 +1771,8 @@ impl StateStore {
         // already carries the current value, and a skeleton save never rewrites
         // this detail row, so the stored copy may be stale.
 
-        let mut statement = connection
+        let mut statement = storage
+            .connection
             .prepare(
                 "SELECT id, turn_id, role, content, display_content, attachments,
                         created_at, streaming, error, tokens, speaker, reply_to
@@ -1776,7 +1800,13 @@ impl StateStore {
             .filter_map(Result::ok)
             .filter_map(message_from_row)
             .collect();
+        drop(statement);
 
+        // Hydrate can skip unparseable rows or strip DeepSeek placeholders,
+        // shifting in-memory positions relative to SQLite. Clear cached row
+        // fingerprints so the next save performs a full reconciliation.
+        storage.written_messages.remove(&session.id);
+        storage.written_blocks.remove(&session.id);
         crate::pi_session::remove_deepseek_tool_placeholders(session);
         session.detail_loaded = true;
         Ok(())
@@ -1830,15 +1860,26 @@ impl StateStore {
     /// Persists whatever the app marked as changed, so a streaming turn writes
     /// one session row and a selection change writes no rows at all.
     pub fn save(&self, state: &mut PersistedState) -> io::Result<()> {
+        self.save_with_hints(state, &HashMap::new())
+    }
+
+    /// Persists changed state using optional per-session modified positions so
+    /// validated delta saves avoid re-hashing unchanged messages and blocks.
+    pub(crate) fn save_with_hints(
+        &self,
+        state: &mut PersistedState,
+        delta_hints: &HashMap<Uuid, SessionDeltaHint>,
+    ) -> io::Result<()> {
         // Only changed sessions can hold a new inline payload, so the blob walk
         // follows the same set rather than every transcript on every save.
         let dirty = state.dirty_sessions.clone();
-        externalize_blobs(
+        externalize_blobs_with_hints(
             state
                 .sessions
                 .iter_mut()
                 .filter(|session| dirty.contains(&session.id)),
             &self.blobs,
+            delta_hints,
         );
 
         let mut guard = self.storage.lock();
@@ -1948,12 +1989,14 @@ impl StateStore {
             transaction
                 .execute(UPSERT_SESSION_DETAIL, params![session.id.to_string(), data])
                 .map_err(to_io_error)?;
+            let hint = delta_hints.get(&session.id);
             written_messages.push((
                 session.id,
                 write_messages(
                     &transaction,
                     session,
-                    storage.written_messages.get(&session.id).unwrap_or(&EMPTY),
+                    storage.written_messages.get(&session.id).map(Vec::as_slice),
+                    hint,
                 )?,
             ));
             written_blocks.push((
@@ -1962,6 +2005,7 @@ impl StateStore {
                     &transaction,
                     session,
                     storage.written_blocks.get(&session.id).map(Vec::as_slice),
+                    hint,
                 )?,
             ));
             newly_persisted.push(session.id);
@@ -2228,27 +2272,56 @@ const UPSERT_TRANSCRIPT_BLOCK: &str = "INSERT INTO transcript_blocks(session_id,
 /// replacement so rows from an earlier layout or connection cannot linger.
 /// Returns the fingerprints to remember, which the caller installs only once
 /// the transaction commits.
-struct HashWriter(std::hash::DefaultHasher);
-
-impl io::Write for HashWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        use std::hash::Hasher as _;
-        self.0.write(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+fn upsert_transcript_block_row(
+    transaction: &Connection,
+    session_id: &str,
+    position: usize,
+    block: &crate::model::TranscriptBlock,
+) -> io::Result<()> {
+    let data = serde_json::to_string(block).map_err(to_io_error)?;
+    transaction
+        .execute(
+            UPSERT_TRANSCRIPT_BLOCK,
+            params![session_id, position as i64, data],
+        )
+        .map_err(to_io_error)?;
+    Ok(())
 }
 
 fn write_transcript_blocks(
     transaction: &Connection,
     session: &AgentSession,
     written: Option<&[u64]>,
+    hint: Option<&SessionDeltaHint>,
 ) -> io::Result<Vec<u64>> {
-    use std::hash::Hasher as _;
     let session_id = session.id.to_string();
+    if let (Some(prev), Some(hint)) = (written, hint) {
+        let len = session.transcript_blocks.len();
+        let mut current = prev.to_vec();
+        current.truncate(len);
+        current.resize(len, 0);
+        for &position in &hint.block_positions {
+            let Some(block) = session.transcript_blocks.get(position) else {
+                continue;
+            };
+            let fingerprint = transcript_block_fingerprint(block);
+            current[position] = fingerprint;
+            if prev.get(position) == Some(&fingerprint) {
+                continue;
+            }
+            upsert_transcript_block_row(transaction, &session_id, position, block)?;
+        }
+        if prev.len() > len {
+            transaction
+                .execute(
+                    "DELETE FROM transcript_blocks WHERE session_id = ?1 AND position >= ?2",
+                    params![session_id, len as i64],
+                )
+                .map_err(to_io_error)?;
+        }
+        return Ok(current);
+    }
+
     if written.is_none() {
         transaction
             .execute(
@@ -2257,28 +2330,17 @@ fn write_transcript_blocks(
             )
             .map_err(to_io_error)?;
     }
-    let written = written.unwrap_or_default();
+    let prev = written.unwrap_or_default();
     let mut current = Vec::with_capacity(session.transcript_blocks.len());
     for (position, block) in session.transcript_blocks.iter().enumerate() {
-        // In-memory only, so the hasher need not be stable across builds, and
-        // streaming directly into the hasher avoids allocating JSON for
-        // historical blocks that did not change.
-        let mut hasher = HashWriter(std::hash::DefaultHasher::new());
-        serde_json::to_writer(&mut hasher, block).map_err(to_io_error)?;
-        let fingerprint = hasher.0.finish();
+        let fingerprint = transcript_block_fingerprint(block);
         current.push(fingerprint);
-        if written.get(position) == Some(&fingerprint) {
+        if prev.get(position) == Some(&fingerprint) {
             continue;
         }
-        let data = serde_json::to_string(block).map_err(to_io_error)?;
-        transaction
-            .execute(
-                UPSERT_TRANSCRIPT_BLOCK,
-                params![session_id, position as i64, data],
-            )
-            .map_err(to_io_error)?;
+        upsert_transcript_block_row(transaction, &session_id, position, block)?;
     }
-    if written.len() > current.len() {
+    if prev.len() > current.len() {
         transaction
             .execute(
                 "DELETE FROM transcript_blocks WHERE session_id = ?1 AND position >= ?2",
@@ -2326,212 +2388,149 @@ const UPSERT_MESSAGE: &str = "INSERT INTO messages(
          speaker    = excluded.speaker,
          reply_to   = excluded.reply_to";
 
-/// Replaces a session's messages with the given list.
+fn upsert_message_row(
+    transaction: &Connection,
+    session_id: &str,
+    position: usize,
+    message: &Message,
+) -> io::Result<()> {
+    use rusqlite::types::Value;
+    let attachments = if message.attachments.is_empty() {
+        "[]".to_owned()
+    } else {
+        serde_json::to_string(&message.attachments).map_err(to_io_error)?
+    };
+    transaction
+        .execute(
+            UPSERT_MESSAGE,
+            rusqlite::params_from_iter([
+                Value::Text(message.id.to_string()),
+                Value::Text(session_id.to_owned()),
+                message
+                    .turn_id
+                    .map_or(Value::Null, |id| Value::Text(id.to_string())),
+                Value::Integer(position as i64),
+                Value::Text(tag_of(message.role)),
+                Value::Text(message.content.clone()),
+                message
+                    .display_content
+                    .clone()
+                    .map_or(Value::Null, Value::Text),
+                Value::Text(attachments),
+                Value::Integer(message.created_at as i64),
+                Value::Integer(i64::from(message.streaming)),
+                message
+                    .error
+                    .as_ref()
+                    .and_then(|error| serde_json::to_string(error).ok())
+                    .map_or(Value::Null, Value::Text),
+                Value::Text(serde_json::to_string(&message.tokens).map_err(to_io_error)?),
+                message
+                    .speaker
+                    .as_ref()
+                    .and_then(|speaker| serde_json::to_string(speaker).ok())
+                    .map_or(Value::Null, Value::Text),
+                message
+                    .reply_to
+                    .as_ref()
+                    .and_then(|reply| serde_json::to_string(reply).ok())
+                    .map_or(Value::Null, Value::Text),
+            ]),
+        )
+        .map_err(to_io_error)?;
+    Ok(())
+}
+
+/// Writes only the message rows whose content or position changed.
 ///
-/// Appending during a turn touches only the new rows; the delete clears any
-/// tail left behind when a conversation is forked or truncated.
-/// Writes the messages whose stored row would actually differ.
-///
-/// A streaming turn saves once a second, and every one of those saves used to
-/// re-upsert the whole transcript: a `to_string` of the id, a clone of the
-/// body, a `serde_json` round-trip for the role, and a statement, per message.
-/// At two thousand messages that is upwards of 15ms — several frames — spent
-/// rewriting rows that are byte-for-byte what SQLite already holds.
-///
-/// `written` is what the connection was last told, keyed by message id, so the
-/// comparison costs one hash of each body instead of a write of it. Returns the
-/// map to remember for next time; the caller installs it only once the
-/// transaction commits, so a rolled-back write is not recorded as done.
+/// With a validated `hint` and prior connection state `written`, skips scanning
+/// unchanged history altogether; replaced message IDs at modified positions are
+/// removed so primary-key rows cannot linger beside their replacements.
 fn write_messages(
     transaction: &Connection,
     session: &AgentSession,
-    written: &HashMap<Uuid, u64>,
-) -> io::Result<HashMap<Uuid, u64>> {
-    use rusqlite::types::Value;
+    written: Option<&[(Uuid, u64)]>,
+    hint: Option<&SessionDeltaHint>,
+) -> io::Result<Vec<(Uuid, u64)>> {
     let session_id = session.id.to_string();
-    if written.is_empty() {
-        // The first save on this connection is a full replacement. Loading
-        // may have removed provider filler from the middle of the transcript;
-        // deleting only the old tail would leave those rows at reused positions.
-        transaction
-            .execute(
-                "DELETE FROM messages WHERE session_id = ?1",
-                params![session_id],
-            )
-            .map_err(to_io_error)?;
+    if let (Some(prev), Some(hint)) = (written, hint) {
+        let len = session.messages.len();
+        let mut current = prev.to_vec();
+        current.truncate(len);
+        current.resize(len, (Uuid::nil(), 0));
+        for &position in &hint.message_positions {
+            let Some(message) = session.messages.get(position) else {
+                continue;
+            };
+            if let Some(&(old_id, _)) = prev.get(position)
+                && !old_id.is_nil()
+                && old_id != message.id
+                && !session.messages.iter().any(|candidate| candidate.id == old_id)
+            {
+                transaction
+                    .execute("DELETE FROM messages WHERE id = ?1", params![old_id.to_string()])
+                    .map_err(to_io_error)?;
+            }
+            let fp = message_fingerprint(message, position);
+            current[position] = (message.id, fp);
+            if prev.get(position) == Some(&(message.id, fp)) {
+                continue;
+            }
+            upsert_message_row(transaction, &session_id, position, message)?;
+        }
+        if prev.len() > len {
+            transaction
+                .execute(
+                    "DELETE FROM messages WHERE session_id = ?1 AND position >= ?2",
+                    params![session_id, len as i64],
+                )
+                .map_err(to_io_error)?;
+        }
+        return Ok(current);
     }
-    let mut current = HashMap::with_capacity(session.messages.len());
+
+    match written {
+        None => {
+            // The first save on this connection is a full replacement. Loading
+            // may have removed provider filler from the middle of the transcript;
+            // deleting only the old tail would leave those rows at reused positions.
+            transaction
+                .execute(
+                    "DELETE FROM messages WHERE session_id = ?1",
+                    params![session_id],
+                )
+                .map_err(to_io_error)?;
+        }
+        Some(prev) => {
+            let live_ids: HashSet<Uuid> = session.messages.iter().map(|m| m.id).collect();
+            for &(old_id, _) in prev {
+                if !old_id.is_nil() && !live_ids.contains(&old_id) {
+                    transaction
+                        .execute("DELETE FROM messages WHERE id = ?1", params![old_id.to_string()])
+                        .map_err(to_io_error)?;
+                }
+            }
+        }
+    }
+    let prev = written.unwrap_or_default();
+    let mut current = Vec::with_capacity(session.messages.len());
     for (position, message) in session.messages.iter().enumerate() {
-        let fingerprint = message_fingerprint(message, position);
-        current.insert(message.id, fingerprint);
-        if written.get(&message.id) == Some(&fingerprint) {
+        let fp = message_fingerprint(message, position);
+        current.push((message.id, fp));
+        if prev.get(position) == Some(&(message.id, fp)) {
             continue;
         }
-        let attachments = if message.attachments.is_empty() {
-            "[]".to_owned()
-        } else {
-            serde_json::to_string(&message.attachments).map_err(to_io_error)?
-        };
+        upsert_message_row(transaction, &session_id, position, message)?;
+    }
+    if prev.len() > current.len() {
         transaction
             .execute(
-                UPSERT_MESSAGE,
-                rusqlite::params_from_iter([
-                    Value::Text(message.id.to_string()),
-                    Value::Text(session_id.clone()),
-                    message
-                        .turn_id
-                        .map_or(Value::Null, |id| Value::Text(id.to_string())),
-                    Value::Integer(position as i64),
-                    Value::Text(tag_of(message.role)),
-                    Value::Text(message.content.clone()),
-                    message
-                        .display_content
-                        .clone()
-                        .map_or(Value::Null, Value::Text),
-                    Value::Text(attachments),
-                    Value::Integer(message.created_at as i64),
-                    Value::Integer(i64::from(message.streaming)),
-                    message
-                        .error
-                        .as_ref()
-                        .and_then(|error| serde_json::to_string(error).ok())
-                        .map_or(Value::Null, Value::Text),
-                    Value::Text(serde_json::to_string(&message.tokens).map_err(to_io_error)?),
-                    message
-                        .speaker
-                        .as_ref()
-                        .and_then(|speaker| serde_json::to_string(speaker).ok())
-                        .map_or(Value::Null, Value::Text),
-                    message
-                        .reply_to
-                        .as_ref()
-                        .and_then(|reply| serde_json::to_string(reply).ok())
-                        .map_or(Value::Null, Value::Text),
-                ]),
+                "DELETE FROM messages WHERE session_id = ?1 AND position >= ?2",
+                params![session_id, session.messages.len() as i64],
             )
             .map_err(to_io_error)?;
     }
-    transaction
-        .execute(
-            "DELETE FROM messages WHERE session_id = ?1 AND position >= ?2",
-            params![session_id, session.messages.len() as i64],
-        )
-        .map_err(to_io_error)?;
     Ok(current)
-}
-
-/// Fingerprint of every column [`write_messages`] stores for a message.
-///
-/// Covers the body as well as the metadata: an edit that preserves length —
-/// a typo fix — has to be caught, so length and position alone will not do.
-/// Folded a word at a time because this runs over the whole transcript on
-/// every save, which is what [`fingerprint`]'s byte-at-a-time loop is too slow
-/// for.
-/// Stand-in for "this connection has written nothing for that session yet".
-static EMPTY: std::sync::LazyLock<HashMap<Uuid, u64>> = std::sync::LazyLock::new(HashMap::new);
-
-fn message_fingerprint(message: &Message, position: usize) -> u64 {
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut fold = |value: u64| {
-        hash ^= value;
-        hash = hash.wrapping_mul(PRIME).rotate_left(23);
-    };
-
-    fold(position as u64);
-    fold(message.created_at);
-    fold(u64::from(message.streaming));
-    fold(fingerprint(&tag_of(message.role)));
-    let (high, low) = message.id.as_u64_pair();
-    fold(high);
-    fold(low);
-    match message.turn_id {
-        Some(turn_id) => {
-            let (high, low) = turn_id.as_u64_pair();
-            fold(high);
-            fold(low);
-        }
-        // Distinct from a turn id that happens to be zero.
-        None => fold(u64::MAX),
-    }
-
-    let bytes = message.content.as_bytes();
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        fold(u64::from_le_bytes(
-            chunk.try_into().expect("chunks_exact yields 8 bytes"),
-        ));
-    }
-    let mut tail = [0u8; 8];
-    let remainder = chunks.remainder();
-    tail[..remainder.len()].copy_from_slice(remainder);
-    fold(u64::from_le_bytes(tail));
-    fold(bytes.len() as u64);
-    match &message.error {
-        Some(error) => {
-            fold(2);
-            fold(fingerprint(error.detail.as_deref().unwrap_or_default()));
-        }
-        None => fold(3),
-    }
-    if let Some(display_content) = &message.display_content {
-        fold(1);
-        fold(fingerprint(display_content));
-    } else {
-        fold(0);
-    }
-    match &message.speaker {
-        Some(speaker) => {
-            fold(4);
-            fold(fingerprint(&speaker.member_session_id.to_string()));
-            fold(fingerprint(&speaker.name));
-        }
-        None => fold(5),
-    }
-    match &message.reply_to {
-        Some(reply) => {
-            fold(6);
-            fold(fingerprint(&reply.message_id.to_string()));
-            fold(fingerprint(&reply.member_session_id.to_string()));
-            fold(fingerprint(&reply.name));
-            fold(fingerprint(&reply.excerpt));
-        }
-        None => fold(7),
-    }
-    fold(message.tokens.len() as u64);
-    for token in &message.tokens {
-        fold(token.start as u64);
-        fold(token.end as u64);
-        fold(token.kind as u64);
-        fold(fingerprint(&token.name));
-    }
-    fold(message.attachments.len() as u64);
-    for attachment in &message.attachments {
-        fold(fingerprint(&attachment.path.to_string_lossy()));
-        fold(fingerprint(&attachment.mention));
-        fold(fingerprint(&attachment.name));
-        fold(u64::from(attachment.is_dir));
-        fold(u64::from(attachment.is_image));
-        if let Some(session_id) = attachment.session_id {
-            fold(1);
-            fold(fingerprint(&session_id.to_string()));
-        } else {
-            fold(0);
-        }
-        if let Some(reference) = &attachment.blob_reference {
-            fold(1);
-            fold(fingerprint(reference));
-        } else {
-            fold(0);
-        }
-        if let Some(pasted_text) = &attachment.pasted_text {
-            fold(1);
-            fold(fingerprint(pasted_text));
-        } else {
-            fold(0);
-        }
-    }
-    hash
 }
 
 /// Columns the sidebar sorts and filters on are stored alongside the JSON so
@@ -5790,6 +5789,177 @@ mod tests {
         assert!(!stale.exists());
         assert!(target.exists());
         assert!(unrelated.exists());
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn save_with_hints_persists_tail_updates_replacements_truncations_and_delta_blobs() {
+        let directory =
+            std::env::temp_dir().join(format!("raku-save-hints-{}", Uuid::new_v4()));
+        let store = store_in(&directory);
+        let mut state = store.load().unwrap();
+        let project = Project::from_path(directory.join("repo"));
+        state.projects.push(project.clone());
+        let mut session = AgentSession::new(project.id, ProviderKind::Codex);
+        let id = session.id;
+        session.push_message(MessageRole::User, "first");
+        session.push_message(MessageRole::Assistant, "second");
+        session.transcript_blocks.push(crate::model::TranscriptBlock {
+            after_message: 1,
+            turn_id: None,
+            activities: vec![crate::model::ActivityItem::new(
+                None,
+                crate::model::ActivityKind::Tool,
+                "First",
+                None,
+                true,
+            )],
+        });
+        state.push_session(session);
+        store.save(&mut state).unwrap();
+
+        // Hint updates tail message, appends third message, and adds a block
+        // carrying a large inline data URL that should be externalized.
+        let large_png_data_url = format!("data:image/png;base64,{}", "A".repeat(12 * 1024));
+        {
+            let s = state.session_mut(id).unwrap();
+            s.messages[1].content = "second edited".into();
+            s.messages.push(Message::new(MessageRole::User, "third"));
+            let mut img_activity = crate::model::ActivityItem::new(
+                None,
+                crate::model::ActivityKind::Tool,
+                "Screenshot",
+                None,
+                true,
+            );
+            img_activity.image_urls.push(large_png_data_url);
+            s.transcript_blocks.push(crate::model::TranscriptBlock {
+                after_message: 2,
+                turn_id: None,
+                activities: vec![img_activity],
+            });
+        }
+        let hints = HashMap::from([(
+            id,
+            SessionDeltaHint {
+                message_positions: vec![1, 2],
+                block_positions: vec![1],
+            },
+        )]);
+        store.save_with_hints(&mut state, &hints).unwrap();
+        assert!(crate::blob_store::is_blob_reference(
+            &state.sessions[0].transcript_blocks[1].activities[0].image_urls[0]
+        ));
+
+        // Replace message at position 1 with a brand new Uuid and truncate position 2 + block 1.
+        {
+            let s = state.session_mut(id).unwrap();
+            s.messages[1] = Message::new(MessageRole::Assistant, "replaced second");
+            s.messages.truncate(2);
+            s.transcript_blocks.truncate(1);
+        }
+        let replace_hints = HashMap::from([(
+            id,
+            SessionDeltaHint {
+                message_positions: vec![1],
+                block_positions: Vec::new(),
+            },
+        )]);
+        store.save_with_hints(&mut state, &replace_hints).unwrap();
+
+        let verify = store_in(&directory);
+        let mut loaded = verify.load().unwrap();
+        verify.hydrate(&mut loaded.sessions[0]).unwrap();
+        let hydrated = &loaded.sessions[0];
+        assert_eq!(hydrated.messages.len(), 2);
+        assert_eq!(hydrated.messages[0].content, "first");
+        assert_eq!(hydrated.messages[1].content, "replaced second");
+        assert_eq!(hydrated.transcript_blocks.len(), 1);
+        assert_eq!(hydrated.transcript_blocks[0].activities[0].title, "First");
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn save_with_hints_reconciles_positions_after_hydrate_drops_deepseek_placeholder() {
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = store.load().unwrap();
+        let project = Project::from_path(directory.join("repo"));
+        state.projects.push(project.clone());
+
+        let mut session = AgentSession::new(project.id, ProviderKind::Pi);
+        let id = session.id;
+        session.model = Some("deepseek/deepseek-chat".into());
+        session.begin_turn("user");
+        let turn_id = session.turns[0].id;
+        session.messages[0].turn_id = Some(turn_id);
+        let mut placeholder = Message::new(MessageRole::Assistant, ".");
+        placeholder.turn_id = Some(turn_id);
+        session.messages.push(placeholder);
+        let mut real_reply = Message::new(MessageRole::Assistant, "real");
+        real_reply.turn_id = Some(turn_id);
+        session.messages.push(real_reply);
+        session.messages.push(Message::new(MessageRole::User, "follow"));
+        session.transcript_blocks.push(TranscriptBlock {
+            after_message: 2,
+            turn_id: Some(turn_id),
+            activities: vec![ActivityItem::new(
+                None,
+                ActivityKind::Tool,
+                "Read",
+                None,
+                true,
+            )],
+        });
+        state.push_session(session);
+        store.save(&mut state).unwrap();
+
+        // Simulate eviction and re-hydration on the same StateStore: placeholder removal
+        // drops the in-memory length from 4 to 3 while storage previously cached 4 rows.
+        {
+            let s = state.session_mut(id).unwrap();
+            s.detail_loaded = false;
+            s.messages.clear();
+            s.transcript_blocks.clear();
+        }
+        store.hydrate(&mut state.sessions[0]).unwrap();
+        assert_eq!(state.sessions[0].messages.len(), 3);
+
+        // Appending 1 message brings length back to 4; a hinted save must reconcile
+        // the shifted positions cleanly without leaving duplicate positions or ".".
+        state
+            .sessions[0]
+            .messages
+            .push(Message::new(MessageRole::Assistant, "after hydrate"));
+        let hints = HashMap::from([(
+            id,
+            SessionDeltaHint {
+                message_positions: vec![3],
+                block_positions: Vec::new(),
+            },
+        )]);
+        store.save_with_hints(&mut state, &hints).unwrap();
+
+        let connection = Connection::open(directory.join("app.db")).unwrap();
+        let (count, distinct_positions): (i64, i64) = connection
+            .query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT position) FROM messages WHERE session_id = ?1",
+                params![id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(distinct_positions, 4);
+        drop(connection);
+
+        let verify = store_in(&directory);
+        let reopened = load_hydrated(&verify);
+        let contents = reopened.sessions[0]
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(contents, vec!["user", "real", "follow", "after hydrate"]);
         fs::remove_dir_all(directory).ok();
     }
 }

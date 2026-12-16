@@ -1692,6 +1692,88 @@ impl AgentSession {
         }
     }
 
+    /// Header-only snapshot carrying turns, cursors, and queued follow-ups
+    /// while leaving bulk `messages` and `transcript_blocks` empty for
+    /// incremental saves.
+    pub fn metadata_snapshot(&self) -> Self {
+        let Self {
+            id,
+            title,
+            auto_title,
+            project_id,
+            workspace,
+            provider,
+            model,
+            runtime_mode,
+            plan_mode,
+            reasoning_effort,
+            service_tier,
+            context_window,
+            agent_preset,
+            status,
+            created_at,
+            updated_at,
+            last_reply_at,
+            provider_cursor,
+            available_commands,
+            thread_goal,
+            context_usage,
+            session_cost,
+            active_compaction,
+            context_usage_pending,
+            runtime_event_cursor,
+            side_chat,
+            subagent,
+            group_chat,
+            group_member,
+            routine,
+            provider_session_id,
+            messages: _,
+            transcript_blocks: _,
+            turns,
+            queued_messages,
+            detail_loaded,
+        } = self;
+        Self {
+            id: *id,
+            title: title.clone(),
+            auto_title: auto_title.clone(),
+            project_id: *project_id,
+            workspace: workspace.clone(),
+            provider: *provider,
+            model: model.clone(),
+            runtime_mode: *runtime_mode,
+            plan_mode: *plan_mode,
+            reasoning_effort: reasoning_effort.clone(),
+            service_tier: service_tier.clone(),
+            context_window: context_window.clone(),
+            agent_preset: agent_preset.clone(),
+            status: *status,
+            created_at: *created_at,
+            updated_at: *updated_at,
+            last_reply_at: *last_reply_at,
+            provider_cursor: provider_cursor.clone(),
+            available_commands: available_commands.clone(),
+            thread_goal: thread_goal.clone(),
+            context_usage: *context_usage,
+            session_cost: *session_cost,
+            active_compaction: active_compaction.clone(),
+            context_usage_pending: *context_usage_pending,
+            runtime_event_cursor: *runtime_event_cursor,
+            side_chat: side_chat.clone(),
+            subagent: subagent.clone(),
+            group_chat: group_chat.clone(),
+            group_member: group_member.clone(),
+            routine: routine.clone(),
+            provider_session_id: provider_session_id.clone(),
+            messages: Vec::new(),
+            transcript_blocks: Vec::new(),
+            turns: turns.clone(),
+            queued_messages: queued_messages.clone(),
+            detail_loaded: *detail_loaded,
+        }
+    }
+
     /// Returns the lightweight projection used by task lists.
     ///
     /// A daemon can hold hydrated sessions in memory, but catalog refreshes
@@ -2365,7 +2447,7 @@ fn strip_legacy_codex_citations(text: &str) -> String {
     output
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MessageRole {
     User,
@@ -2376,7 +2458,7 @@ pub enum MessageRole {
 /// A file represented by a composer chip and retained with the sent message.
 ///
 /// Render paths consume only this cached metadata; they never stat the file.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct MessageAttachment {
     /// Absolute path on the daemon host, handed to the provider. Clients must
     /// use `blob_reference` rather than opening this path themselves.
@@ -2398,7 +2480,7 @@ pub struct MessageAttachment {
     pub session_id: Option<Uuid>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Hash, Serialize)]
 pub struct Message {
     pub id: Uuid,
     #[serde(default)]
@@ -2432,7 +2514,7 @@ pub struct Message {
 }
 
 /// What went wrong behind a failed turn's reply.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct MessageError {
     /// The provider's own error text, shown on request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2484,7 +2566,7 @@ impl Message {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ActivityKind {
     Reasoning,
@@ -2787,7 +2869,7 @@ pub enum DriverEvent {
 }
 
 /// Severity of a provider extension notice.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NoticeLevel {
     #[default]
@@ -3261,7 +3343,7 @@ pub enum PlanDecision {
 }
 
 /// What a provider says happened to a file, when it says anything at all.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ActivityFileChangeStatus {
     Added,
@@ -3269,7 +3351,7 @@ pub enum ActivityFileChangeStatus {
     Deleted,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Hash, Serialize)]
 pub struct ActivityFileChange {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3301,7 +3383,7 @@ impl ActivityFileChange {
 }
 
 /// Where one step of an agent's task list stands.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PlanStepStatus {
     #[default]
@@ -3323,7 +3405,7 @@ impl PlanStepStatus {
 }
 
 /// One step of an agent's task list, in the provider's order.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct PlanStep {
     pub text: String,
     #[serde(default)]
@@ -3359,7 +3441,7 @@ impl PlanStep {
 }
 
 /// The inclusive line range a file read covered, in file line numbers.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityReadRange {
     pub start: u32,
@@ -3378,7 +3460,7 @@ impl ActivityReadRange {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Hash, Serialize)]
 pub struct ActivityItem {
     pub id: Uuid,
     #[serde(default)]
@@ -4972,7 +5054,7 @@ fn merge_file_change(changes: &mut Vec<ActivityFileChange>, change: ActivityFile
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Hash, Serialize)]
 pub struct ReasoningBlock {
     pub content: String,
     /// Zero when only a final snapshot was available; no elapsed time can be
@@ -4986,7 +5068,7 @@ pub struct ReasoningBlock {
     pub headline: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct TranscriptBlock {
     /// Render this block immediately after this many persisted messages.
     pub after_message: usize,
@@ -5072,6 +5154,87 @@ pub fn unix_time() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default()
+}
+
+struct WordHasher {
+    hash: u64,
+}
+
+impl Default for WordHasher {
+    fn default() -> Self {
+        Self {
+            hash: 0xcbf2_9ce4_8422_2325,
+        }
+    }
+}
+
+impl WordHasher {
+    fn fold(&mut self, value: u64) {
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        self.hash ^= value;
+        self.hash = self.hash.wrapping_mul(PRIME).rotate_left(23);
+    }
+}
+
+impl std::hash::Hasher for WordHasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.fold(u64::from_le_bytes(
+                chunk.try_into().expect("chunks_exact yields 8 bytes"),
+            ));
+        }
+        let remainder = chunks.remainder();
+        if !remainder.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..remainder.len()].copy_from_slice(remainder);
+            self.fold(u64::from_le_bytes(tail));
+        }
+        self.fold(bytes.len() as u64);
+    }
+
+    fn write_u8(&mut self, i: u8) {
+        self.fold(u64::from(i));
+    }
+
+    fn write_u16(&mut self, i: u16) {
+        self.fold(u64::from(i));
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.fold(u64::from(i));
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.fold(i);
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.fold(i as u64);
+    }
+}
+
+/// Fast in-memory fingerprint covering every field persisted for a message
+/// at `position`, used by both the client delta diff and SQLite persistence.
+pub fn message_fingerprint(message: &Message, position: usize) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = WordHasher::default();
+    position.hash(&mut hasher);
+    message.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Fast in-memory fingerprint covering every field of a transcript block,
+/// avoiding JSON allocation when checking unchanged blocks.
+pub fn transcript_block_fingerprint(block: &TranscriptBlock) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = WordHasher::default();
+    block.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub fn unix_time_millis() -> u64 {
@@ -6738,5 +6901,69 @@ mod tests {
         assert_eq!(activity.tool_name.as_deref(), Some("delegate_batch"));
         assert!(activity.file_changes.is_empty());
         assert_eq!(activity.display_target, None);
+    }
+
+    #[test]
+    fn fingerprints_and_metadata_snapshot_track_changes_and_omit_bulk_history() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        session.title = "Refactor".into();
+        session.turns.push(AgentTurn {
+            id: Uuid::new_v4(),
+            turn_count: 1,
+            status: TurnStatus::Completed,
+            provider_turn_started: true,
+            provider_resume_at: None,
+            model: Some("gpt-5.4".into()),
+            reasoning_effort: None,
+            started_at: 10,
+            completed_at: Some(20),
+            checkpoint: None,
+        });
+        session
+            .queued_messages
+            .push(QueuedMessage::new("follow up"));
+
+        let mut msg = Message::new(MessageRole::Assistant, "initial");
+        msg.speaker = Some(MessageSpeaker {
+            member_session_id: Uuid::new_v4(),
+            name: "Reviewer".into(),
+            event: None,
+            provider: Some(ProviderKind::Claude),
+            model: Some("claude-sonnet".into()),
+            reasoning_effort: Some("high".into()),
+        });
+        let base_msg_fp = message_fingerprint(&msg, 0);
+        assert_ne!(base_msg_fp, message_fingerprint(&msg, 1));
+        msg.content = "updated".into();
+        let edited_msg_fp = message_fingerprint(&msg, 0);
+        assert_ne!(base_msg_fp, edited_msg_fp);
+        msg.speaker.as_mut().unwrap().model = Some("claude-opus".into());
+        assert_ne!(edited_msg_fp, message_fingerprint(&msg, 0));
+
+        let mut block = TranscriptBlock {
+            after_message: 0,
+            turn_id: Some(session.turns[0].id),
+            activities: vec![ActivityItem::new(
+                Some("call-1".into()),
+                ActivityKind::Tool,
+                "Read",
+                Some("src/lib.rs".into()),
+                true,
+            )],
+        };
+        let block_fp = transcript_block_fingerprint(&block);
+        block.activities[0].output = Some("ok".into());
+        assert_ne!(block_fp, transcript_block_fingerprint(&block));
+
+        session.messages.push(msg);
+        session.transcript_blocks.push(block);
+
+        let snapshot = session.metadata_snapshot();
+        assert_eq!(snapshot.title, "Refactor");
+        assert_eq!(snapshot.turns.len(), 1);
+        assert_eq!(snapshot.queued_messages.len(), 1);
+        assert!(snapshot.messages.is_empty());
+        assert!(snapshot.transcript_blocks.is_empty());
+        assert!(snapshot.detail_loaded);
     }
 }

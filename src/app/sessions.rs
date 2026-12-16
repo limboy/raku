@@ -146,8 +146,18 @@ impl Raku {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    match raku_client::persistence::hydrate_session(&daemon, session_id)? {
-                        Some(session) => Ok(session),
+                    match raku_client::persistence::hydrate_session_with_revision(
+                        &daemon, session_id,
+                    )? {
+                        Some(hydrated) => {
+                            let baseline = hydrated.sync_revision.map(|revision| {
+                                raku_client::persistence::SessionSyncBaseline::from_session(
+                                    &hydrated.session,
+                                    revision,
+                                )
+                            });
+                            Ok((hydrated.session, baseline))
+                        }
                         None => {
                             anyhow::bail!("the task no longer exists")
                         }
@@ -157,7 +167,7 @@ impl Raku {
             let _ = raku.update(cx, |raku, cx| {
                 raku.session_hydrations.remove(&session_id);
                 match result {
-                    Ok(session) => {
+                    Ok((session, baseline)) => {
                         let replaced = if let Some(existing) = raku
                             .state
                             .sessions
@@ -169,6 +179,9 @@ impl Raku {
                             // update and would drop it.
                             if !existing.detail_loaded {
                                 *existing = session;
+                                if let Some(baseline) = baseline {
+                                    raku.store.record_session_baseline(baseline);
+                                }
                             }
                             true
                         } else {

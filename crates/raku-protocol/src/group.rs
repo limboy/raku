@@ -199,7 +199,7 @@ fn read_only_default() -> bool {
 
 /// Who wrote a group reply. The name is copied so a later rename leaves the
 /// history alone.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageSpeaker {
     pub member_session_id: Uuid,
@@ -222,7 +222,7 @@ pub struct MessageSpeaker {
 /// A change to who is in a group, recorded where it happened so the
 /// transcript explains why a voice appears or goes quiet, and so the other
 /// members hear about it in their next delta.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum GroupMembershipEvent {
     /// Joined, with its agent's one-line description for the others.
@@ -270,7 +270,7 @@ pub const REPLY_EXCERPT_LIMIT: usize = 160;
 /// message, and it reaches the member as a quote so it knows what the user
 /// is answering. The name and excerpt are copied so the reference reads the
 /// same after a rename.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageReply {
     pub message_id: Uuid,

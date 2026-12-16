@@ -6,7 +6,7 @@
 //! backoff, and keeps a banner up until a later save covering it succeeds.
 
 use super::*;
-use raku_client::persistence::PendingTaskStateSave;
+use raku_client::persistence::{PendingTaskStateSave, TaskStateSaveOutcome};
 
 const SAVE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const SAVE_RETRY_MAX: Duration = Duration::from_secs(30);
@@ -14,8 +14,9 @@ const SAVE_RETRY_MAX: Duration = Duration::from_secs(30);
 pub(super) enum SaveOutcome {
     TaskState {
         sequence: u64,
+        save_id: u64,
         session_ids: Vec<Uuid>,
-        result: Result<(), String>,
+        result: Result<TaskStateSaveOutcome, String>,
     },
     Documents {
         sequence: u64,
@@ -99,11 +100,13 @@ pub(super) fn spawn_task_state_save_waiter(
         .name("raku-task-state-save".into())
         .spawn(move || {
             for (sequence, save) in pending {
+                let save_id = save.save_id();
                 let session_ids = save.session_ids().to_vec();
-                let result = save.wait().map_err(|error| error.to_string());
+                let result = save.wait_outcome().map_err(|error| error.to_string());
                 if outcomes
                     .send(SaveOutcome::TaskState {
                         sequence,
+                        save_id,
                         session_ids,
                         result,
                     })
@@ -123,19 +126,59 @@ impl Raku {
     pub(super) fn drain_save_outcomes(&mut self, cx: &mut Context<Self>) -> bool {
         let was_failing = self.save_status.failure().is_some();
         let mut failed = false;
+        let mut resync_needed = false;
         while let Ok(outcome) = self.save_outcomes.try_recv() {
             let latest = self.save_status.sequence;
             match outcome {
                 SaveOutcome::TaskState {
                     sequence,
+                    save_id,
                     session_ids,
                     result,
-                } => {
-                    if result.is_err() {
+                } => match result {
+                    Ok(TaskStateSaveOutcome::Saved) => {
+                        SaveStatus::record(&mut self.save_status.task_state, sequence, latest, Ok(()));
+                    }
+                    Ok(TaskStateSaveOutcome::SyncAdjusted {
+                        rejected_session_ids,
+                        stale_session_ids,
+                    }) => {
+                        if !stale_session_ids.is_empty() {
+                            let _ = self
+                                .store
+                                .invalidate_sync_baselines(&stale_session_ids, save_id);
+                        }
+                        let mut resync_this_outcome = false;
+                        if !rejected_session_ids.is_empty() {
+                            let re_dirty = self
+                                .store
+                                .invalidate_sync_baselines(&rejected_session_ids, save_id);
+                            for session_id in re_dirty {
+                                if self
+                                    .state
+                                    .sessions
+                                    .iter()
+                                    .any(|session| session.id == session_id)
+                                {
+                                    self.state.mark_session_dirty(session_id);
+                                    resync_this_outcome = true;
+                                    resync_needed = true;
+                                }
+                            }
+                        }
+                        if !resync_this_outcome {
+                            SaveStatus::record(
+                                &mut self.save_status.task_state,
+                                sequence,
+                                latest,
+                                Ok(()),
+                            );
+                        }
+                    }
+                    Err(error) => {
                         failed = true;
-                        // Put back what this save carried so the next one
-                        // resends it; saves are whole-session and idempotent.
-                        for session_id in session_ids {
+                        let re_dirty = self.store.invalidate_sync_baselines(&session_ids, save_id);
+                        for session_id in re_dirty {
                             if self
                                 .state
                                 .sessions
@@ -146,9 +189,14 @@ impl Raku {
                             }
                         }
                         self.stream_state_dirty = true;
+                        SaveStatus::record(
+                            &mut self.save_status.task_state,
+                            sequence,
+                            latest,
+                            Err(error),
+                        );
                     }
-                    SaveStatus::record(&mut self.save_status.task_state, sequence, latest, result);
-                }
+                },
                 SaveOutcome::Documents { sequence, result } => {
                     failed |= result.is_err();
                     SaveStatus::record(&mut self.save_status.documents, sequence, latest, result);
@@ -156,6 +204,9 @@ impl Raku {
             }
         }
         let failing = self.save_status.failure().is_some();
+        if resync_needed && !failed {
+            self.save();
+        }
         if failed {
             self.schedule_save_retry(cx);
         } else if !failing {

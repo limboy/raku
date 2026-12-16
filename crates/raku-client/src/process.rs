@@ -629,6 +629,8 @@ mod tests {
                         },
                         Command::SaveTaskState { .. } => ResponsePayload::TaskStateSaved {
                             sessions: Vec::new(),
+                            rejected_session_ids: Vec::new(),
+                            stale_session_ids: Vec::new(),
                         },
                         _ => panic!("unexpected test daemon command"),
                     };
@@ -686,6 +688,8 @@ mod tests {
                     projects: Vec::new(),
                     live_session_ids: Vec::new(),
                     sessions: Vec::new(),
+                    session_deltas: Vec::new(),
+                    full_session_revisions: std::collections::HashMap::new(),
                 },
             )
         });

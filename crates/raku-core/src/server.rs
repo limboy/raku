@@ -1263,7 +1263,7 @@ fn handle_request(
             (
                 TaskCatalogAction::Save { projects },
                 ResponseOutcome::Ok {
-                    payload: ResponsePayload::TaskStateSaved { sessions },
+                    payload: ResponsePayload::TaskStateSaved { sessions, .. },
                 },
             ) => hub.task_state_saved(source_subscriber_id, projects, sessions),
             (TaskCatalogAction::Changed, ResponseOutcome::Ok { .. }) => {
@@ -1283,12 +1283,26 @@ fn handle_request(
 
 /// What a client receives for `outcome`.
 ///
-/// A task-state save echoes every saved session so the hub can refresh its
-/// catalog, but the client already holds them. Streaming saves are awaited
-/// once a second; sending (and caching) multi-megabyte transcripts back each
-/// time would only churn the response cache, so the client gets an `Ack`.
+/// Streaming saves are awaited once a second; sending multi-megabyte transcripts
+/// back each time would churn the response cache, so clean saves return `Ack`
+/// while rejected deltas or stale full saves return `TaskStateDeltaRejected`.
 fn client_outcome(outcome: &ResponseOutcome) -> ResponseOutcome {
     match outcome {
+        ResponseOutcome::Ok {
+            payload:
+                ResponsePayload::TaskStateSaved {
+                    rejected_session_ids,
+                    stale_session_ids,
+                    ..
+                },
+        } if !rejected_session_ids.is_empty() || !stale_session_ids.is_empty() => {
+            ResponseOutcome::Ok {
+                payload: ResponsePayload::TaskStateDeltaRejected {
+                    session_ids: rejected_session_ids.clone(),
+                    stale_session_ids: stale_session_ids.clone(),
+                },
+            }
+        }
         ResponseOutcome::Ok {
             payload: ResponsePayload::TaskStateSaved { .. },
         } => ResponseOutcome::Ok {
@@ -1451,6 +1465,8 @@ mod tests {
                     }
                     Ok(ResponsePayload::TaskStateSaved {
                         sessions: stored.clone(),
+                        rejected_session_ids: Vec::new(),
+                        stale_session_ids: Vec::new(),
                     })
                 }
                 Command::LoadTaskState => Ok(ResponsePayload::TaskState {
@@ -1525,6 +1541,8 @@ mod tests {
                         projects: Vec::new(),
                         live_session_ids: vec![session_id],
                         sessions: vec![session],
+                        session_deltas: Vec::new(),
+                        full_session_revisions: HashMap::new(),
                     },
                 )
                 .unwrap(),
@@ -1557,6 +1575,8 @@ mod tests {
                     projects: Vec::new(),
                     live_session_ids: vec![session_id],
                     sessions: vec![checkpoint],
+                    session_deltas: Vec::new(),
+                    full_session_revisions: HashMap::new(),
                 },
             )
             .unwrap();
@@ -1579,6 +1599,8 @@ mod tests {
                     projects: Vec::new(),
                     live_session_ids: vec![session_id, second_id],
                     sessions: vec![second],
+                    session_deltas: Vec::new(),
+                    full_session_revisions: HashMap::new(),
                 },
             )
             .unwrap();
@@ -1638,6 +1660,8 @@ mod tests {
                     projects: vec![project.clone()],
                     live_session_ids: vec![session.id],
                     sessions: vec![session.clone()],
+                    session_deltas: Vec::new(),
+                    full_session_revisions: HashMap::new(),
                 },
             )
             .unwrap();
@@ -1653,6 +1677,8 @@ mod tests {
                         projects: vec![project],
                         live_session_ids: vec![session.id],
                         sessions: vec![session],
+                        session_deltas: Vec::new(),
+                        full_session_revisions: HashMap::new(),
                     },
                 )
                 .unwrap(),
@@ -2063,6 +2089,8 @@ mod tests {
                 projects: Vec::new(),
                 live_session_ids: Vec::new(),
                 sessions: Vec::new(),
+                session_deltas: Vec::new(),
+                full_session_revisions: HashMap::new(),
             },
         };
         dispatcher.dispatch(save(Uuid::nil()), outgoing.clone(), 0);
@@ -2401,6 +2429,41 @@ mod tests {
         assert!(matches!(
             events.try_recv(),
             Ok(ServerMessage::Event(event)) if event.event.kind == "live"
+        ));
+    }
+
+    #[test]
+    fn client_outcome_forwards_stale_session_ids_without_treating_as_rejected() {
+        let id = Uuid::new_v4();
+        let clean = client_outcome(&ResponseOutcome::Ok {
+            payload: ResponsePayload::TaskStateSaved {
+                sessions: Vec::new(),
+                rejected_session_ids: Vec::new(),
+                stale_session_ids: Vec::new(),
+            },
+        });
+        assert!(matches!(
+            clean,
+            ResponseOutcome::Ok {
+                payload: ResponsePayload::Ack,
+            }
+        ));
+
+        let stale = client_outcome(&ResponseOutcome::Ok {
+            payload: ResponsePayload::TaskStateSaved {
+                sessions: Vec::new(),
+                rejected_session_ids: Vec::new(),
+                stale_session_ids: vec![id],
+            },
+        });
+        assert!(matches!(
+            stale,
+            ResponseOutcome::Ok {
+                payload: ResponsePayload::TaskStateDeltaRejected {
+                    session_ids,
+                    stale_session_ids,
+                },
+            } if session_ids.is_empty() && stale_session_ids == vec![id]
         ));
     }
 }
