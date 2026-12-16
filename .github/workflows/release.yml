@@ -193,7 +193,7 @@ jobs:
 
       - name: Release
         env:
-          RAKU_SIGNING_IDENTITY: ${{ secrets.WAKU_SIGNING_IDENTITY || steps.certificate.outputs.identity }}
+          RAKU_SIGNING_IDENTITY: ${{ secrets.RAKU_SIGNING_IDENTITY || steps.certificate.outputs.identity }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
           RAKU_DOWNLOAD_URL_PREFIX: https://github.com/${{ github.repository }}/releases/download/${{ needs.version.outputs.tag }}/
         run: bun run release --local --skip-build

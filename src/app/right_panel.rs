@@ -1678,11 +1678,11 @@ fn pasted_text_preview_key(id: Uuid) -> String {
 /// Text selected in a pasted text attachment's rendered markdown, when that
 /// attachment is the visible surface and is showing markdown rather than its
 /// plain text.
-fn selected_pasted_text_preview_text(
+fn selected_pasted_text_preview_text<T: AsRef<str>>(
     right_panel_visible: bool,
     active_surface: Option<&RightPanelSurface>,
     is_plain_text: impl FnOnce(Uuid) -> bool,
-    selection: &crate::md::selection::Selection,
+    selection: &crate::md::selection::Selection<T>,
 ) -> Option<String> {
     if !right_panel_visible {
         return None;
@@ -1702,12 +1702,12 @@ fn selected_pasted_text_preview_text(
         .flatten()
 }
 
-fn selected_markdown_preview_text(
+fn selected_markdown_preview_text<T: AsRef<str>>(
     right_panel_visible: bool,
     markdown_preview: bool,
     active_surface: Option<&RightPanelSurface>,
     files_selected_path: Option<&str>,
-    selection: &crate::md::selection::Selection,
+    selection: &crate::md::selection::Selection<T>,
     is_reading_attachment: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
     if !right_panel_visible || !markdown_preview {
@@ -2931,7 +2931,7 @@ mod tests {
     fn markdown_preview_selection_only_copies_visible_active_markdown_file() {
         use crate::md::selection::{Selection, TextKey};
 
-        let mut selection = Selection::default();
+        let mut selection: Selection = Selection::default();
         selection.begin_with_span(
             TextKey::new("file-preview-docs/README.md", 0),
             "Selected heading".into(),
@@ -3031,7 +3031,7 @@ mod tests {
             None
         );
 
-        let mut attachment_selection = Selection::default();
+        let mut attachment_selection: Selection = Selection::default();
         attachment_selection.begin_with_span(
             TextKey::new(format!("file-preview-{attachment_path}"), 0),
             "Attachment text".into(),
@@ -3066,7 +3066,7 @@ mod tests {
         use crate::md::selection::{Selection, TextKey};
 
         let id = Uuid::new_v4();
-        let mut selection = Selection::default();
+        let mut selection: Selection = Selection::default();
         selection.begin_with_span(
             TextKey::new(format!("file-preview-{}", pasted_text_preview_key(id)), 0),
             "Pasted heading".into(),

@@ -141,7 +141,8 @@ main() {
     if [ -f "$entry" ]; then
         # The packaged entry is relocatable (bare Exec/Icon names). Pin both to
         # this install so the launcher works without PATH or icon-theme setup.
-        sed -e "s|^Exec=raku$|Exec=$app_dir/bin/raku|" \
+        sed -e "s|^Exec=raku |Exec=$app_dir/bin/raku |" \
+            -e "s|^Exec=raku$|Exec=$app_dir/bin/raku|" \
             -e "s|^Icon=sh.raku$|Icon=$app_dir/share/icons/hicolor/256x256/apps/sh.raku.png|" \
             "$entry" >"$desktop_file"
         if command -v update-desktop-database >/dev/null 2>&1; then

@@ -2071,7 +2071,7 @@ impl Raku {
             ) {
                 self.remote_images
                     .borrow_mut()
-                    .insert(reference.clone(), RemoteImageState::Ready(image.clone()));
+                    .insert_ready(reference.clone(), image.clone());
             }
         }
         let attachments = self

@@ -15,4 +15,5 @@ parking_lot = { workspace = true }
 raku-client = { path = "../raku-client" }
 raku-protocol = { path = "../raku-protocol" }
 raku-ui = { path = "../raku-ui" }
+smol = { workspace = true }
 url = { workspace = true }

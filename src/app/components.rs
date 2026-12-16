@@ -2720,6 +2720,74 @@ pub(super) struct ActivityDisclosureSection {
     pub(super) content: String,
 }
 
+/// Allocation-free check matching `!activity_disclosure_sections(activity).is_empty()`
+/// so collapsed activity rows on hot frames do not clone large arguments/outputs.
+pub(super) fn activity_has_disclosure_sections(activity: &ActivityItem) -> bool {
+    if activity.is_subagent() {
+        return activity
+            .output
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|output| {
+                !output.is_empty()
+                    && crate::model::parse_subagent_result(output).is_none_or(|result| {
+                        result.outcome != crate::model::SubagentOutcome::Running
+                    })
+            });
+    }
+    if activity.kind == ActivityKind::FileRead
+        && !activity.failed
+        && !activity.image_urls.is_empty()
+    {
+        return false;
+    }
+    if [
+        activity.mcp_server.as_deref(),
+        activity.tool_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .any(|content| !content.is_empty())
+    {
+        return true;
+    }
+    if activity.kind == ActivityKind::Command {
+        return activity
+            .arguments
+            .as_deref()
+            .or(activity.display_target.as_deref())
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+            || activity
+                .output
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty())
+            || !activity.image_urls.is_empty();
+    }
+    let shows_diff = activity_shows_diff(activity);
+    (!shows_diff
+        && activity
+            .arguments
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty()))
+        || activity
+            .output
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .filter(|_| !shows_diff || activity.failed)
+            .is_some_and(|output| activity.image_urls.is_empty() || !is_image_payload(output))
+        || !activity.image_urls.is_empty()
+        || activity
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+}
+
 pub(super) fn activity_disclosure_sections(
     activity: &ActivityItem,
 ) -> Vec<ActivityDisclosureSection> {
@@ -3157,10 +3225,86 @@ mod message_time_tests {
                 },
             ]
         );
+        assert!(activity_has_disclosure_sections(&activity));
         assert_eq!(
             activity_disclosure_text(&activity).as_deref(),
             Some("Command\ngit status --short\n\nOutput\nclean")
         );
+    }
+
+    #[test]
+    fn activity_has_disclosure_sections_matches_materialized_sections() {
+        let subagent_running = ActivityItem::new(
+            Some("sub-1".into()),
+            crate::model::ActivityKind::Tool,
+            "Delegate",
+            None,
+            true,
+        )
+        .with_tool_name(Some("subagent"))
+        .with_output(Some("<subagent state=\"running\">working</subagent>".into()));
+
+        let image_read = ActivityItem::new(
+            None,
+            crate::model::ActivityKind::FileRead,
+            "Read",
+            None,
+            true,
+        )
+        .with_tool_name(Some("read"))
+        .with_arguments(Some("{\"path\":\"/tmp/a.png\"}".into()))
+        .with_image_urls(vec!["waku-blob:a.png".into()]);
+
+        let empty_tool = ActivityItem::new(
+            None,
+            crate::model::ActivityKind::Tool,
+            "Tool",
+            Some("   ".into()),
+            true,
+        );
+
+        let command_with_output = ActivityItem::new(
+            None,
+            crate::model::ActivityKind::Command,
+            "bash",
+            None,
+            true,
+        )
+        .with_output(Some("ok".into()));
+
+        let image_only = ActivityItem::new(
+            None,
+            crate::model::ActivityKind::Tool,
+            "Shot",
+            None,
+            true,
+        )
+        .with_output(Some("{\"type\":\"image\",\"data\":\"abc\"}".into()))
+        .with_image_urls(vec!["waku-blob:a.png".into()]);
+
+        let detail_only = ActivityItem::new(
+            None,
+            crate::model::ActivityKind::Tool,
+            "Note",
+            Some("Timed out".into()),
+            true,
+        );
+
+        for item in [
+            subagent_running,
+            image_read,
+            empty_tool,
+            command_with_output,
+            image_only,
+            detail_only,
+        ] {
+            assert_eq!(
+                activity_has_disclosure_sections(&item),
+                !activity_disclosure_sections(&item).is_empty(),
+                "mismatch for activity {:?}",
+                item.title
+            );
+        }
     }
 
     #[test]

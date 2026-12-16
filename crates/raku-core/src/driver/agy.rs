@@ -2309,7 +2309,7 @@ fn normalize_plan_update(update: &Value) -> Option<ActivityItem> {
         ActivityItem::new(
             Some("agy-plan".into()),
             ActivityKind::Plan,
-            tr!("activity.plan"),
+            tr!("activity.plan_updated"),
             None,
             true,
         )

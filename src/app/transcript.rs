@@ -151,7 +151,9 @@ impl Raku {
         &self,
         message_index: usize,
     ) -> AssistantResponseFooter {
-        self.refresh_transcript_row_kinds();
+        if self.transcript_row_kinds_fingerprint.get().is_none() {
+            self.refresh_transcript_row_kinds();
+        }
         let fingerprint = self.transcript_row_kinds_fingerprint.get();
         if self.assistant_footer_fingerprint.get() != fingerprint {
             self.assistant_footer_cache.borrow_mut().clear();

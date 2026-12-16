@@ -302,6 +302,7 @@ impl Updater {
                 *status
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = UpdateStatus::Idle;
+                let _ = events.try_send(UpdaterEvent::StatusChanged(UpdateStatus::Idle));
                 let reason = acknowledgement
                     .strip_prefix("ERROR\t")
                     .map(str::trim)

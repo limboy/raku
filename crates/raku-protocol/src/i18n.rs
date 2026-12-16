@@ -219,4 +219,102 @@ mod tests {
             "Disabled for new tasks"
         );
     }
+
+    fn parse_top_level_locale_keys(contents: &str) -> std::collections::BTreeSet<String> {
+        contents
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with([' ', '\t', '#', '_']))
+            .filter_map(|line| line.split_once(':').map(|(key, _)| key.trim().to_owned()))
+            .collect()
+    }
+
+    fn scan_tr_keys(directory: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                scan_tr_keys(&path, out);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let bytes = text.as_bytes();
+            for needle in [concat!("tr", "!("), concat!("tr_cow", "!(")] {
+                let mut idx = 0;
+                while let Some(pos) = text[idx..].find(needle) {
+                    let start = idx + pos;
+                    let preceded_by_non_call = start > 0
+                        && (bytes[start - 1].is_ascii_alphanumeric()
+                            || matches!(bytes[start - 1], b'_' | b'"' | b'\''));
+                    idx = start + needle.len();
+                    if preceded_by_non_call {
+                        continue;
+                    }
+                    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                        idx += 1;
+                    }
+                    if bytes.get(idx) != Some(&b'"') {
+                        continue;
+                    }
+                    idx += 1;
+                    let key_start = idx;
+                    while idx < bytes.len() && bytes[idx] != b'"' {
+                        if bytes[idx] == b'\\' {
+                            idx += 2;
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    if idx < bytes.len() {
+                        out.push((path.clone(), text[key_start..idx].to_owned()));
+                        idx += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locale_files_stay_in_sync_and_cover_every_tr_key() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let en = parse_top_level_locale_keys(
+            &std::fs::read_to_string(repo_root.join("locales/app.yml")).unwrap(),
+        );
+        let zh = parse_top_level_locale_keys(
+            &std::fs::read_to_string(repo_root.join("locales/zh-CN.yml")).unwrap(),
+        );
+        let ja = parse_top_level_locale_keys(
+            &std::fs::read_to_string(repo_root.join("locales/ja.yml")).unwrap(),
+        );
+
+        let missing_zh: Vec<_> = en.difference(&zh).collect();
+        let extra_zh: Vec<_> = zh.difference(&en).collect();
+        let missing_ja: Vec<_> = en.difference(&ja).collect();
+        let extra_ja: Vec<_> = ja.difference(&en).collect();
+        assert!(
+            missing_zh.is_empty()
+                && extra_zh.is_empty()
+                && missing_ja.is_empty()
+                && extra_ja.is_empty(),
+            "locale key mismatch: missing_zh={missing_zh:?}, extra_zh={extra_zh:?}, missing_ja={missing_ja:?}, extra_ja={extra_ja:?}"
+        );
+
+        let mut used = Vec::new();
+        scan_tr_keys(&repo_root.join("src"), &mut used);
+        scan_tr_keys(&repo_root.join("crates"), &mut used);
+        let missing_keys: Vec<_> = used
+            .into_iter()
+            .filter(|(_, key)| !en.contains(key))
+            .collect();
+        assert!(
+            missing_keys.is_empty(),
+            "tr! keys missing from locales/app.yml: {missing_keys:?}"
+        );
+    }
 }

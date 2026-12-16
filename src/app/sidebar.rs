@@ -174,6 +174,14 @@ pub(super) fn sidebar_session_timestamp(session: &AgentSession) -> u64 {
     session.last_reply_at.unwrap_or(0).max(session.created_at)
 }
 
+fn sidebar_session_status_fingerprint(
+    status: SessionStatus,
+    compacting: bool,
+    waiting_on_subagent: bool,
+) -> u64 {
+    status as u64 * 4 + u64::from(compacting) * 2 + u64::from(waiting_on_subagent)
+}
+
 fn sort_sidebar_sessions(sessions: &mut Vec<&AgentSession>, ordering: SidebarOrdering) {
     sessions.sort_by_key(|session| (sidebar_session_timestamp(session), session.created_at));
     if ordering == SidebarOrdering::Newest {
@@ -1132,12 +1140,22 @@ impl Raku {
             if !session.is_listed_task() {
                 continue;
             }
+            let waiting_on_subagent = session.status == SessionStatus::Working
+                && (self.has_blocking_subagent_calls(session.id)
+                    || self
+                        .background_work
+                        .get(&session.id)
+                        .is_some_and(|work| work.has_live_foreground_subagent()));
             fingerprint = mix_uuid(fingerprint, session.id);
             fingerprint = mix_uuid(fingerprint, session.project_id);
             fingerprint = mix(fingerprint, sidebar_session_timestamp(session));
             fingerprint = mix(
                 fingerprint,
-                session.status as u64 * 2 + u64::from(session.active_compaction.is_some()),
+                sidebar_session_status_fingerprint(
+                    session.status,
+                    session.active_compaction.is_some(),
+                    waiting_on_subagent,
+                ),
             );
         }
         fingerprint = mix(fingerprint, self.state.language as u64);
@@ -3443,5 +3461,17 @@ mod tests {
         assert_eq!(list_state.logical_scroll_top().item_ix, 0);
         assert_eq!(list_state.logical_scroll_top().offset_in_item, px(0.0));
         assert!(cx.debug_bounds("sidebar-sticky-header").is_none());
+    }
+
+    #[test]
+    fn sidebar_session_status_fingerprint_tracks_subagent_waiting_state() {
+        assert_ne!(
+            sidebar_session_status_fingerprint(SessionStatus::Working, false, false),
+            sidebar_session_status_fingerprint(SessionStatus::Working, false, true),
+        );
+        assert_ne!(
+            sidebar_session_status_fingerprint(SessionStatus::Working, false, true),
+            sidebar_session_status_fingerprint(SessionStatus::Working, true, false),
+        );
     }
 }

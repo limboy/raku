@@ -110,6 +110,7 @@ impl ComposerDraftStore {
     }
 
     pub fn load(&self) -> io::Result<ComposerDrafts> {
+        cleanup_stale_temp_files(&self.path, Duration::from_secs(3600));
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -128,12 +129,7 @@ impl ComposerDraftStore {
         if generation < *latest_write {
             return Ok(());
         }
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let temporary = self.path.with_extension("json.tmp");
-        fs::write(&temporary, data)?;
-        fs::rename(temporary, &self.path)?;
+        write_bytes_atomically(&self.path, &data, true)?;
         *latest_write = generation;
         Ok(())
     }
@@ -159,14 +155,102 @@ impl ComposerDraftStore {
             return Ok(());
         }
         let data = serde_json::to_vec_pretty(&drafts).map_err(to_io_error)?;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let temporary = self.path.with_extension("json.tmp");
-        fs::write(&temporary, data)?;
-        fs::rename(temporary, &self.path)?;
+        write_bytes_atomically(&self.path, &data, true)?;
         *latest_write = latest_write.saturating_add(1);
         Ok(())
+    }
+}
+
+pub(crate) fn write_bytes_atomically(
+    path: &Path,
+    data: &[u8],
+    restrict_permissions: bool,
+) -> io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent)?;
+    }
+    let mut temporary_name = std::ffi::OsString::from(".");
+    if let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) {
+        temporary_name.push(file_name);
+    } else {
+        temporary_name.push("file");
+    }
+    temporary_name.push(format!(".{}.tmp", Uuid::new_v4().simple()));
+    let temporary = match parent {
+        Some(parent) => parent.join(temporary_name),
+        None => PathBuf::from(temporary_name),
+    };
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if restrict_permissions {
+        options.mode(0o600);
+    }
+    let write_result = (|| -> io::Result<()> {
+        let mut file = options.open(&temporary)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        #[cfg(unix)]
+        if restrict_permissions {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
+}
+
+pub(crate) fn cleanup_stale_temp_files(path: &Path, max_age: Duration) {
+    let Some(cutoff) = SystemTime::now().checked_sub(max_age) else {
+        return;
+    };
+    cleanup_stale_temp_files_before(path, cutoff);
+}
+
+fn cleanup_stale_temp_files_before(path: &Path, cutoff: SystemTime) {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("file");
+    let prefix = format!(".{file_name}.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&prefix)
+            || !name.ends_with(".tmp")
+            || name.len() <= prefix.len() + ".tmp".len()
+        {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_file()
+            && metadata
+                .modified()
+                .is_ok_and(|modified| modified < cutoff)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -1653,14 +1737,16 @@ impl StateStore {
         session.reasoning_effort = stored.reasoning_effort;
         session.service_tier = stored.service_tier;
         session.context_window = stored.context_window;
+        session.agent_preset = stored.agent_preset;
+        session.available_commands = stored.available_commands;
+        session.thread_goal = stored.thread_goal;
         session.context_usage = stored.context_usage;
         session.session_cost = stored.session_cost;
-        session.active_compaction = stored.active_compaction;
         session.context_usage_pending = stored.context_usage_pending;
         session.runtime_event_cursor = stored.runtime_event_cursor;
-        // `routine` is a list column: the skeleton already carries the current
-        // value, and a skeleton save never rewrites this detail row, so the
-        // stored copy may describe a routine that has since been removed.
+        // `active_compaction` and `routine` are list columns: the skeleton
+        // already carries the current value, and a skeleton save never rewrites
+        // this detail row, so the stored copy may be stale.
 
         let mut statement = connection
             .prepare(
@@ -1694,6 +1780,51 @@ impl StateStore {
         crate::pi_session::remove_deepseek_tool_placeholders(session);
         session.detail_loaded = true;
         Ok(())
+    }
+
+    /// Returns `(provider, native_id)` pairs for every persisted session that
+    /// holds a stored resume cursor, including unhydrated or evicted sessions.
+    pub fn imported_provider_cursors(
+        &self,
+    ) -> io::Result<HashSet<(crate::model::ProviderKind, String)>> {
+        let mut guard = self.storage.lock();
+        if guard.is_none() {
+            *guard = Some(Storage {
+                connection: self.open()?,
+                persisted_sessions: HashSet::new(),
+                written_messages: HashMap::new(),
+                written_blocks: HashMap::new(),
+                saved_projects: 0,
+                saved_app_settings: 0,
+                saved_app_state: 0,
+            });
+        }
+        let connection = &guard.as_ref().expect("storage opened above").connection;
+        let mut statement = connection
+            .prepare(
+                "SELECT json_extract(data, '$.provider_cursor')
+                 FROM session_details
+                 WHERE json_extract(data, '$.provider_cursor') IS NOT NULL",
+            )
+            .map_err(to_io_error)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(to_io_error)?;
+        let mut cursors = HashSet::new();
+        for row in rows {
+            let Ok(raw) = row else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            if let Ok(cursor) =
+                from_persisted_json::<crate::model::ProviderResumeCursor>(raw.as_bytes())
+            {
+                cursors.insert((cursor.provider(), cursor.native_id().to_owned()));
+            }
+        }
+        Ok(cursors)
     }
 
     /// Persists whatever the app marked as changed, so a streaming turn writes
@@ -1749,6 +1880,7 @@ impl StateStore {
 
         let projects = serde_json::to_string(&state.projects).map_err(to_io_error)?;
         let projects_fingerprint = fingerprint(&projects);
+        let mut next_saved_projects = None;
         if projects_fingerprint != storage.saved_projects {
             transaction
                 .execute("DELETE FROM projects", [])
@@ -1767,7 +1899,7 @@ impl StateStore {
                     )
                     .map_err(to_io_error)?;
             }
-            storage.saved_projects = projects_fingerprint;
+            next_saved_projects = Some(projects_fingerprint);
         }
 
         // Only sessions the app reported as changed are written. A draft that
@@ -1776,6 +1908,7 @@ impl StateStore {
         // Applied only after the commit below, so a transaction that rolls back
         // does not leave this connection believing rows it never wrote are on
         // disk — which would make the next save skip them for good.
+        let mut newly_persisted = Vec::new();
         let mut written_messages = Vec::new();
         let mut written_blocks = Vec::new();
         for session in state
@@ -1796,7 +1929,7 @@ impl StateStore {
                             rusqlite::params_from_iter(session_params(session)),
                         )
                         .map_err(to_io_error)?;
-                    storage.persisted_sessions.insert(session.id);
+                    newly_persisted.push(session.id);
                 }
                 continue;
             }
@@ -1831,7 +1964,7 @@ impl StateStore {
                     storage.written_blocks.get(&session.id).map(Vec::as_slice),
                 )?,
             ));
-            storage.persisted_sessions.insert(session.id);
+            newly_persisted.push(session.id);
         }
 
         let removed = storage
@@ -1840,7 +1973,7 @@ impl StateStore {
             .copied()
             .filter(|id| !live.contains(id))
             .collect::<Vec<_>>();
-        for id in removed {
+        for &id in &removed {
             let key = id.to_string();
             transaction
                 .execute("DELETE FROM sessions WHERE id = ?1", params![key])
@@ -1860,13 +1993,21 @@ impl StateStore {
                     params![key],
                 )
                 .map_err(to_io_error)?;
-            storage.persisted_sessions.remove(&id);
-            storage.written_messages.remove(&id);
-            storage.written_blocks.remove(&id);
         }
 
         transaction.commit().map_err(to_io_error)?;
         // Now that the rows are durable, and not before.
+        if let Some(projects_fingerprint) = next_saved_projects {
+            storage.saved_projects = projects_fingerprint;
+        }
+        for session_id in newly_persisted {
+            storage.persisted_sessions.insert(session_id);
+        }
+        for id in removed {
+            storage.persisted_sessions.remove(&id);
+            storage.written_messages.remove(&id);
+            storage.written_blocks.remove(&id);
+        }
         for (session_id, fingerprints) in written_messages {
             storage.written_messages.insert(session_id, fingerprints);
         }
@@ -2087,12 +2228,26 @@ const UPSERT_TRANSCRIPT_BLOCK: &str = "INSERT INTO transcript_blocks(session_id,
 /// replacement so rows from an earlier layout or connection cannot linger.
 /// Returns the fingerprints to remember, which the caller installs only once
 /// the transaction commits.
+struct HashWriter(std::hash::DefaultHasher);
+
+impl io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use std::hash::Hasher as _;
+        self.0.write(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn write_transcript_blocks(
     transaction: &Connection,
     session: &AgentSession,
     written: Option<&[u64]>,
 ) -> io::Result<Vec<u64>> {
-    use std::hash::{Hash as _, Hasher as _};
+    use std::hash::Hasher as _;
     let session_id = session.id.to_string();
     if written.is_none() {
         transaction
@@ -2105,15 +2260,17 @@ fn write_transcript_blocks(
     let written = written.unwrap_or_default();
     let mut current = Vec::with_capacity(session.transcript_blocks.len());
     for (position, block) in session.transcript_blocks.iter().enumerate() {
-        let data = serde_json::to_string(block).map_err(to_io_error)?;
-        // In-memory only, so the hasher need not be stable across builds.
-        let mut hasher = std::hash::DefaultHasher::new();
-        data.hash(&mut hasher);
-        let fingerprint = hasher.finish();
+        // In-memory only, so the hasher need not be stable across builds, and
+        // streaming directly into the hasher avoids allocating JSON for
+        // historical blocks that did not change.
+        let mut hasher = HashWriter(std::hash::DefaultHasher::new());
+        serde_json::to_writer(&mut hasher, block).map_err(to_io_error)?;
+        let fingerprint = hasher.0.finish();
         current.push(fingerprint);
         if written.get(position) == Some(&fingerprint) {
             continue;
         }
+        let data = serde_json::to_string(block).map_err(to_io_error)?;
         transaction
             .execute(
                 UPSERT_TRANSCRIPT_BLOCK,
@@ -5550,6 +5707,89 @@ mod tests {
         assert!(restored.sessions[0].routine.is_none());
         verify.hydrate(&mut restored.sessions[0]).unwrap();
         assert!(restored.sessions[0].routine.is_none());
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn hydrate_preserves_agent_preset_commands_goal_and_list_active_compaction() {
+        use crate::model::{ReportedCommand, ThreadGoal, ThreadGoalStatus};
+
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let id = state.sessions[0].id;
+        {
+            let session = state.session_mut(id).unwrap();
+            session.begin_turn("Inspect state");
+            session.finish_active_turn(crate::model::TurnStatus::Completed);
+            session.agent_preset = Some("architect".into());
+            session.available_commands = vec![ReportedCommand {
+                name: "review".into(),
+                description: "Review code".into(),
+                scope: None,
+                argument_hint: None,
+            }];
+            session.thread_goal = Some(ThreadGoal {
+                objective: "Ship release".into(),
+                status: ThreadGoalStatus::Active,
+                token_budget: None,
+                tokens_used: 200,
+                time_used_seconds: 15,
+            });
+            session.provider_cursor = Some(crate::model::ProviderResumeCursor::Codex {
+                thread_id: "thread-123".into(),
+            });
+            session.active_compaction = Some("stale-compaction".into());
+        }
+        store.save(&mut state).unwrap();
+
+        let reopened = store_in(&directory);
+        let mut loaded = reopened.load().unwrap();
+        {
+            let session = loaded.session_mut(id).unwrap();
+            session.active_compaction = None;
+            session.updated_at += 1;
+        }
+        reopened.save(&mut loaded).unwrap();
+
+        let verify = store_in(&directory);
+        let mut restored = verify.load().unwrap();
+        assert!(restored.sessions[0].active_compaction.is_none());
+        assert_eq!(
+            verify.imported_provider_cursors().unwrap(),
+            HashSet::from([(ProviderKind::Codex, "thread-123".to_owned())])
+        );
+        verify.hydrate(&mut restored.sessions[0]).unwrap();
+        let hydrated = &restored.sessions[0];
+        assert_eq!(hydrated.agent_preset.as_deref(), Some("architect"));
+        assert_eq!(hydrated.available_commands.len(), 1);
+        assert_eq!(hydrated.available_commands[0].name, "review");
+        assert_eq!(
+            hydrated.thread_goal.as_ref().map(|g| g.objective.as_str()),
+            Some("Ship release")
+        );
+        assert!(hydrated.active_compaction.is_none());
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn cleanup_stale_temp_files_removes_only_expired_matching_siblings() {
+        let directory = std::env::temp_dir().join(format!("raku-stale-tmp-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("composer-drafts.json");
+        let stale = directory.join(".composer-drafts.json.0123456789abcdef.tmp");
+        let unrelated = directory.join(".other.json.0123456789abcdef.tmp");
+        fs::write(&target, b"{}").unwrap();
+        fs::write(&stale, b"partial").unwrap();
+        fs::write(&unrelated, b"other").unwrap();
+
+        cleanup_stale_temp_files_before(&target, SystemTime::now() - Duration::from_secs(60));
+        assert!(stale.exists());
+
+        cleanup_stale_temp_files_before(&target, SystemTime::now() + Duration::from_secs(60));
+        assert!(!stale.exists());
+        assert!(target.exists());
+        assert!(unrelated.exists());
         fs::remove_dir_all(directory).ok();
     }
 }

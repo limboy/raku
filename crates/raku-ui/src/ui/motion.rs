@@ -74,6 +74,9 @@ pub fn pulse_lease_slow(view: EntityId, cx: &mut App) {
 }
 
 fn pulse_lease_with_stride(view: EntityId, stride: u32, cx: &mut App) {
+    if cx.reduce_motion() {
+        return;
+    }
     let clock = cx.default_global::<PulseClock>();
     let until = Instant::now() + PULSE_LEASE;
     // A view hosting both a full-rate and a strided loader keeps full rate.

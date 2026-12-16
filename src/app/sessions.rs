@@ -1002,6 +1002,10 @@ impl Raku {
         drop(activity_markdown);
         self.reasoning_window_starts.borrow_mut().clear();
         self.activity_scroll_viewports.borrow_mut().clear();
+        self.activity_diffs.borrow_mut().clear();
+        self.activity_reads.borrow_mut().clear();
+        self.activity_inputs.borrow_mut().clear();
+        self.activity_diff_viewports.borrow_mut().clear();
         // A menu still open here would never see its close, and every menu
         // holds the composer's visual focus while open — dropping it would
         // pin the caret on, unblinking, until restart. Park the open ones for

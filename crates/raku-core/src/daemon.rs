@@ -10,20 +10,22 @@ use crate::{
 };
 use anyhow::{Context as _, anyhow, bail};
 use parking_lot::Mutex;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::attachments::AttachmentStore;
 use crate::driver::{self, DriverHandle, DriverStartOptions, SessionOptions};
 use crate::model::{
-    ActivityKind, AgentSession, Checkpoint, CheckpointStatus, DriverEvent, PermissionOption,
-    Project, ProviderKind, ProviderResumeCursor, SessionStatus,
+    AgentSession, Checkpoint, CheckpointStatus, DriverEvent, Project, ProviderKind,
+    ProviderResumeCursor, SessionStatus, SessionWorkspace,
 };
 use crate::persistence::{ComposerDraftStore, PersistedState, StateStore};
 use crate::settings::DaemonSettingsStore;
 use raku_protocol::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
+pub use raku_protocol::encode_enum;
+#[cfg(test)]
+use raku_protocol::event_from_wire;
+use raku_protocol::{decode_enum, event_to_wire};
 
 /// How many fully hydrated transcripts the daemon keeps resident.
 ///
@@ -41,8 +43,26 @@ fn trim_resident_transcripts(state: &mut PersistedState, pinned: &HashSet<Uuid>)
     state.trim_idle_transcripts(pinned, RESIDENT_TRANSCRIPT_WINDOW);
 }
 
+struct CheckpointCaptureLockGuard<'a> {
+    locks: &'a Mutex<HashMap<(PathBuf, Uuid, usize), Arc<Mutex<()>>>>,
+    key: (PathBuf, Uuid, usize),
+    entry: Arc<Mutex<()>>,
+}
+
+impl Drop for CheckpointCaptureLockGuard<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.locks.lock();
+        if locks
+            .get(&self.key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.entry) && Arc::strong_count(existing) == 2)
+        {
+            locks.remove(&self.key);
+        }
+    }
+}
+
 pub struct RakuBackend {
-    sessions: Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>,
+    sessions: Arc<Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>>,
     settings: Arc<DaemonSettingsStore>,
     backup_lock: Mutex<()>,
     task_store: StateStore,
@@ -73,7 +93,7 @@ impl RakuBackend {
         let settings = Arc::new(settings);
         let hub = Arc::new(crate::server::Hub::default());
         Ok(Self {
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             settings,
             backup_lock: Mutex::new(()),
             task_store,
@@ -102,13 +122,18 @@ impl RakuBackend {
         turn_count: usize,
     ) -> anyhow::Result<Checkpoint> {
         let key = (cwd.clone(), session_id, turn_count);
-        let capture_lock = self
+        let entry = self
             .checkpoint_capture_locks
             .lock()
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
-        let _capture = capture_lock.lock();
+        let guard = CheckpointCaptureLockGuard {
+            locks: &self.checkpoint_capture_locks,
+            key,
+            entry,
+        };
+        let _capture = guard.entry.lock();
 
         {
             let mut state = self.task_state.lock();
@@ -436,12 +461,13 @@ impl Backend for RakuBackend {
                             .sessions
                             .iter()
                             .find(|session| session.id == session_id)
-                            .cloned()
+                            .map(catalog_session_summary)
                     })
                     .collect();
                 // The save above can adopt full transcripts for every session
                 // the client touched. Keep only the recent window resident;
-                // the echoed clones above still carry the saved detail.
+                // the echoed catalog summaries above carry only the metadata
+                // needed by `Hub::task_state_saved`.
                 trim_resident_transcripts(&mut state, &active_runtimes.keys().copied().collect());
                 Ok(ResponsePayload::TaskStateSaved { sessions })
             }
@@ -538,15 +564,20 @@ impl Backend for RakuBackend {
                         sessions: Vec::new(),
                     });
                 };
-                let imported = {
+                let mut imported = self
+                    .task_store
+                    .imported_provider_cursors()
+                    .unwrap_or_default();
+                {
                     let state = self.task_state.lock();
-                    state
-                        .sessions
-                        .iter()
-                        .filter_map(|session| session.provider_cursor.as_ref())
-                        .map(|cursor| (cursor.provider(), cursor.native_id().to_owned()))
-                        .collect::<HashSet<_>>()
-                };
+                    imported.extend(
+                        state
+                            .sessions
+                            .iter()
+                            .filter_map(|session| session.provider_cursor.as_ref())
+                            .map(|cursor| (cursor.provider(), cursor.native_id().to_owned())),
+                    );
+                }
                 let excluded_codex_ids = imported
                     .iter()
                     .filter(|(imported_provider, _)| *imported_provider == ProviderKind::Codex)
@@ -762,13 +793,31 @@ impl Backend for RakuBackend {
                 let handle = driver::start_local(provider, options, event_sender)?;
                 let capabilities = handle.capabilities();
                 let blobs = self.task_store.blobs();
-                std::thread::Builder::new()
+                self.sessions
+                    .lock()
+                    .insert(session_id, (runtime_id, handle));
+                let sessions = Arc::clone(&self.sessions);
+                let spawned = std::thread::Builder::new()
                     .name(format!("raku-daemon-events-{session_id}"))
                     .spawn(move || {
+                        let evict_exited_session = || {
+                            let removed = {
+                                let mut sessions = sessions.lock();
+                                sessions
+                                    .get(&session_id)
+                                    .is_some_and(|(active_runtime_id, _)| {
+                                        *active_runtime_id == runtime_id
+                                    })
+                                    .then(|| sessions.remove(&session_id))
+                                    .flatten()
+                            };
+                            drop(removed);
+                        };
                         while let Ok(mut event) = event_receiver.recv() {
                             if let DriverEvent::RichActivity(activity) = &mut event {
                                 crate::image_generation::externalize(activity, &blobs);
                             }
+                            let exited = matches!(event, DriverEvent::ProcessExited);
                             let wire = event_to_wire(event).unwrap_or_else(|error| {
                                 WireDriverEvent::new(
                                     "error",
@@ -777,15 +826,28 @@ impl Backend for RakuBackend {
                                     )),
                                 )
                             });
-                            if events.send(wire).is_err() {
+                            let sent = events.send(wire);
+                            if exited {
+                                evict_exited_session();
+                            }
+                            if sent.is_err() {
                                 break;
                             }
                         }
-                    })
-                    .context("could not start daemon event forwarding thread")?;
-                self.sessions
-                    .lock()
-                    .insert(session_id, (runtime_id, handle));
+                        evict_exited_session();
+                    });
+                if let Err(error) = spawned {
+                    let removed = {
+                        let mut sessions = self.sessions.lock();
+                        sessions
+                            .get(&session_id)
+                            .is_some_and(|(active_runtime_id, _)| *active_runtime_id == runtime_id)
+                            .then(|| sessions.remove(&session_id))
+                            .flatten()
+                    };
+                    drop(removed);
+                    return Err(error).context("could not start daemon event forwarding thread");
+                }
                 Ok(ResponsePayload::Started { capabilities })
             }
             Command::CloseSession => {
@@ -1128,8 +1190,10 @@ impl RakuBackend {
         // Every provider resumes from the newly stored cursor on the next
         // prompt. Dropping a resident source driver also prevents its late
         // events from racing the rewound transcript.
-        let removed = self.sessions.lock().remove(&session_id);
-        drop(removed);
+        if let Some((old_runtime_id, driver)) = self.sessions.lock().remove(&session_id) {
+            drop(driver);
+            self.hub.end_runtime(session_id, Some(old_runtime_id));
+        }
 
         let mut rewound = source.clone();
         if !message_ids.is_empty() {
@@ -1812,403 +1876,45 @@ mod capability_tests {
     }
 }
 
-fn decode_enum<T: DeserializeOwned>(value: &str) -> anyhow::Result<T> {
-    serde_json::from_value(Value::String(value.to_owned()))
-        .with_context(|| format!("invalid protocol enum value {value:?}"))
-}
-
-pub fn encode_enum<T: Serialize>(value: T) -> anyhow::Result<String> {
-    serde_json::to_value(value)?
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow!("protocol enum did not serialize as a string"))
-}
-
-fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
-    let (kind, payload) = match event {
-        DriverEvent::RuntimeEventCursorAdvanced(_) => {
-            bail!("client-only runtime cursors cannot be sent by the daemon")
-        }
-        DriverEvent::Connected { provider_cursor } => {
-            ("connected", serde_json::to_value(provider_cursor)?)
-        }
-        DriverEvent::AgentPresetSelected(preset) => {
-            ("agentPresetSelected", serde_json::to_value(preset)?)
-        }
-        DriverEvent::PermissionModeUpdated { mode, plan_mode } => (
-            "permissionModeUpdated",
-            json!({"mode": mode, "planMode": plan_mode}),
-        ),
-        DriverEvent::AutoTitleUpdated(title) => ("autoTitleUpdated", serde_json::to_value(title)?),
-        DriverEvent::AvailableCommands(commands) => {
-            ("availableCommands", serde_json::to_value(commands)?)
-        }
-        DriverEvent::TurnStarted => ("turnStarted", Value::Null),
-        DriverEvent::TurnParked => ("turnParked", Value::Null),
-        DriverEvent::TurnOutputReset => ("turnOutputReset", Value::Null),
-        DriverEvent::ConversationReset => ("conversationReset", Value::Null),
-        DriverEvent::TextDelta(text) => ("textDelta", Value::String(text)),
-        DriverEvent::ReasoningDelta(text) => ("reasoningDelta", Value::String(text)),
-        DriverEvent::ReasoningStarted { id, timestamp_ms } => (
-            "reasoningStarted",
-            json!({ "id": id, "timestampMs": timestamp_ms }),
-        ),
-        DriverEvent::ReasoningBlockDelta { id, delta } => {
-            ("reasoningBlockDelta", json!({ "id": id, "delta": delta }))
-        }
-        DriverEvent::ReasoningCompleted {
-            id,
-            timestamp_ms,
-            content,
-        } => (
-            "reasoningCompleted",
-            json!({ "id": id, "timestampMs": timestamp_ms, "content": content }),
-        ),
-        DriverEvent::Activity {
-            id,
-            kind,
-            title,
-            detail,
-            complete,
-        } => (
-            "activity",
-            json!({
-                "id": id,
-                "kind": kind,
-                "title": title,
-                "detail": detail,
-                "complete": complete,
-            }),
-        ),
-        DriverEvent::CompactionUpdated(compaction) => {
-            ("compactionUpdated", serde_json::to_value(compaction)?)
-        }
-        DriverEvent::RichActivity(activity) => ("richActivity", serde_json::to_value(activity)?),
-        DriverEvent::BackgroundWork(work) => ("backgroundWork", serde_json::to_value(work)?),
-        DriverEvent::Permission {
-            request_id,
-            title,
-            detail,
-            options,
-        } => (
-            "permission",
-            json!({
-                "requestId": request_id,
-                "title": title,
-                "detail": detail,
-                "options": options,
-            }),
-        ),
-        DriverEvent::SubagentRequested(request) => {
-            ("subagentRequested", serde_json::to_value(request)?)
-        }
-        DriverEvent::PlanProposed { request_id } => {
-            ("planProposed", json!({ "requestId": request_id }))
-        }
-        DriverEvent::UserInputRequested {
-            request_id,
-            questions,
-            delivery,
-        } => (
-            "userInputRequested",
-            json!({
-                "requestId": request_id,
-                "questions": questions,
-                "delivery": delivery,
-            }),
-        ),
-        DriverEvent::RequestResolved { request_id } => (
-            "requestResolved",
-            json!({ "requestId": request_id }),
-        ),
-        DriverEvent::SteerAccepted { message } => ("steerAccepted", json!({ "message": message })),
-        DriverEvent::SteerRejected { message, reason } => (
-            "steerRejected",
-            json!({ "message": message, "reason": reason }),
-        ),
-        DriverEvent::SteerWithdrawn { message } => {
-            ("steerWithdrawn", json!({ "message": message }))
-        }
-        DriverEvent::SessionCostUpdated(cost) => ("sessionCostUpdated", json!(cost)),
-        DriverEvent::ExtensionNotice { level, message } => (
-            "extensionNotice",
-            json!({ "level": level, "message": message }),
-        ),
-        DriverEvent::ExtensionStatus { key, text } => {
-            ("extensionStatus", json!({ "key": key, "text": text }))
-        }
-        DriverEvent::UsageUpdated {
-            context_tokens,
-            context_window,
-        } => (
-            "usageUpdated",
-            json!({
-                "contextTokens": context_tokens,
-                "contextWindow": context_window,
-            }),
-        ),
-        DriverEvent::PlanUsageUpdated(usage) => ("planUsageUpdated", serde_json::to_value(usage)?),
-        DriverEvent::GoalUpdated(goal) => ("goalUpdated", serde_json::to_value(goal)?),
-        DriverEvent::LaunchManifest(manifest) => {
-            ("launchManifest", serde_json::to_value(manifest)?)
-        }
-        DriverEvent::PromptInjected(injection) => {
-            ("promptInjected", serde_json::to_value(injection)?)
-        }
-        DriverEvent::RakuToolsUpdated(tools) => ("rakuToolsUpdated", serde_json::to_value(tools)?),
-        DriverEvent::ContextBreakdownUpdated(breakdown) => {
-            ("contextBreakdownUpdated", serde_json::to_value(breakdown)?)
-        }
-        DriverEvent::ContextBreakdownFailed(error) => {
-            ("contextBreakdownFailed", Value::String(error))
-        }
-        DriverEvent::TurnFinished { success, summary } => (
-            "turnFinished",
-            json!({ "success": success, "summary": summary }),
-        ),
-        DriverEvent::Error(error) => ("error", Value::String(error)),
-        DriverEvent::ProcessExited => ("processExited", Value::Null),
-    };
-    Ok(WireDriverEvent::new(kind, payload))
-}
-
-pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
-    let payload = event.payload;
-    Ok(match event.kind.as_str() {
-        "connected" => DriverEvent::Connected {
-            provider_cursor: serde_json::from_value(payload)?,
-        },
-        "agentPresetSelected" => DriverEvent::AgentPresetSelected(serde_json::from_value(payload)?),
-        "permissionModeUpdated" => DriverEvent::PermissionModeUpdated {
-            mode: serde_json::from_value(payload.get("mode").cloned().unwrap_or(Value::Null))?,
-            plan_mode: payload
-                .get("planMode")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        },
-        "autoTitleUpdated" => DriverEvent::AutoTitleUpdated(serde_json::from_value(payload)?),
-        "availableCommands" => DriverEvent::AvailableCommands(serde_json::from_value(payload)?),
-        "turnStarted" => DriverEvent::TurnStarted,
-        "turnParked" => DriverEvent::TurnParked,
-        "turnOutputReset" => DriverEvent::TurnOutputReset,
-        "conversationReset" => DriverEvent::ConversationReset,
-        "textDelta" => DriverEvent::TextDelta(serde_json::from_value(payload)?),
-        "reasoningDelta" => DriverEvent::ReasoningDelta(serde_json::from_value(payload)?),
-        "reasoningStarted" => {
-            let value: ReasoningLifecycleWire = serde_json::from_value(payload)?;
-            DriverEvent::ReasoningStarted {
-                id: value.id,
-                timestamp_ms: value.timestamp_ms,
-            }
-        }
-        "reasoningBlockDelta" => {
-            let value: ReasoningDeltaWire = serde_json::from_value(payload)?;
-            DriverEvent::ReasoningBlockDelta {
-                id: value.id,
-                delta: value.delta,
-            }
-        }
-        "reasoningCompleted" => {
-            let value: ReasoningLifecycleWire = serde_json::from_value(payload)?;
-            DriverEvent::ReasoningCompleted {
-                id: value.id,
-                timestamp_ms: value.timestamp_ms,
-                content: value.content,
-            }
-        }
-        "activity" => {
-            let activity: ActivityWire = serde_json::from_value(payload)?;
-            DriverEvent::Activity {
-                id: activity.id,
-                kind: activity.kind,
-                title: activity.title,
-                detail: activity.detail,
-                complete: activity.complete,
-            }
-        }
-        "compactionUpdated" => DriverEvent::CompactionUpdated(serde_json::from_value(payload)?),
-        "richActivity" => DriverEvent::RichActivity(serde_json::from_value(payload)?),
-        "backgroundWork" => DriverEvent::BackgroundWork(serde_json::from_value(payload)?),
-        "permission" => {
-            let permission: PermissionWire = serde_json::from_value(payload)?;
-            DriverEvent::Permission {
-                request_id: permission.request_id,
-                title: permission.title,
-                detail: permission.detail,
-                options: permission.options,
-            }
-        }
-        "subagentRequested" => DriverEvent::SubagentRequested(serde_json::from_value(payload)?),
-        "planProposed" => DriverEvent::PlanProposed {
-            request_id: payload
-                .get("requestId")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        },
-        "userInputRequested" => {
-            let request: UserInputWire = serde_json::from_value(payload)?;
-            DriverEvent::UserInputRequested {
-                request_id: request.request_id,
-                questions: request.questions,
-                delivery: request.delivery,
-            }
-        }
-        "requestResolved" => {
-            let resolved: RequestResolvedWire = serde_json::from_value(payload)?;
-            DriverEvent::RequestResolved {
-                request_id: resolved.request_id,
-            }
-        }
-        "steerAccepted" => {
-            let steer: AcceptedSteerWire = serde_json::from_value(payload)?;
-            DriverEvent::SteerAccepted {
-                message: steer.message,
-            }
-        }
-        "steerRejected" => {
-            let steer: RejectedSteerWire = serde_json::from_value(payload)?;
-            DriverEvent::SteerRejected {
-                message: steer.message,
-                reason: steer.reason,
-            }
-        }
-        "steerWithdrawn" => {
-            let steer: AcceptedSteerWire = serde_json::from_value(payload)?;
-            DriverEvent::SteerWithdrawn {
-                message: steer.message,
-            }
-        }
-        "sessionCostUpdated" => DriverEvent::SessionCostUpdated(serde_json::from_value(payload)?),
-        "extensionNotice" => {
-            let notice: ExtensionNoticeWire = serde_json::from_value(payload)?;
-            DriverEvent::ExtensionNotice {
-                level: notice.level,
-                message: notice.message,
-            }
-        }
-        "extensionStatus" => {
-            let status: ExtensionStatusWire = serde_json::from_value(payload)?;
-            DriverEvent::ExtensionStatus {
-                key: status.key,
-                text: status.text,
-            }
-        }
-        "usageUpdated" => {
-            let usage: UsageWire = serde_json::from_value(payload)?;
-            DriverEvent::UsageUpdated {
-                context_tokens: usage.context_tokens,
-                context_window: usage.context_window,
-            }
-        }
-        "planUsageUpdated" => DriverEvent::PlanUsageUpdated(serde_json::from_value(payload)?),
-        "goalUpdated" => DriverEvent::GoalUpdated(serde_json::from_value(payload)?),
-        "launchManifest" => DriverEvent::LaunchManifest(serde_json::from_value(payload)?),
-        "promptInjected" => DriverEvent::PromptInjected(serde_json::from_value(payload)?),
-        "rakuToolsUpdated" => DriverEvent::RakuToolsUpdated(serde_json::from_value(payload)?),
-        "contextBreakdownUpdated" => {
-            DriverEvent::ContextBreakdownUpdated(serde_json::from_value(payload)?)
-        }
-        "contextBreakdownFailed" => {
-            DriverEvent::ContextBreakdownFailed(serde_json::from_value(payload)?)
-        }
-        "turnFinished" => {
-            let finished: TurnFinishedWire = serde_json::from_value(payload)?;
-            DriverEvent::TurnFinished {
-                success: finished.success,
-                summary: finished.summary,
-            }
-        }
-        "error" => DriverEvent::Error(serde_json::from_value(payload)?),
-        "processExited" => DriverEvent::ProcessExited,
-        kind => bail!("daemon sent an unsupported driver event {kind:?}"),
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ActivityWire {
-    id: Option<String>,
-    kind: ActivityKind,
-    title: String,
-    detail: Option<String>,
-    complete: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReasoningLifecycleWire {
-    id: String,
-    timestamp_ms: u64,
-    #[serde(default)]
-    content: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ReasoningDeltaWire {
-    id: String,
-    delta: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PermissionWire {
-    request_id: String,
-    title: String,
-    detail: String,
-    options: Vec<PermissionOption>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UserInputWire {
-    request_id: String,
-    questions: Vec<crate::model::UserInputQuestion>,
-    #[serde(default)]
-    delivery: crate::model::UserInputDelivery,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RequestResolvedWire {
-    request_id: String,
-}
-
-#[derive(Deserialize)]
-struct AcceptedSteerWire {
-    message: String,
-}
-
-#[derive(Deserialize)]
-struct RejectedSteerWire {
-    message: String,
-    reason: String,
-}
-
-#[derive(Deserialize)]
-struct ExtensionNoticeWire {
-    #[serde(default)]
-    level: crate::model::NoticeLevel,
-    message: String,
-}
-
-#[derive(Deserialize)]
-struct ExtensionStatusWire {
-    key: String,
-    #[serde(default)]
-    text: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UsageWire {
-    context_tokens: Option<u64>,
-    context_window: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct TurnFinishedWire {
-    success: bool,
-    summary: Option<String>,
+fn catalog_session_summary(session: &AgentSession) -> AgentSession {
+    AgentSession {
+        id: session.id,
+        title: session.title.clone(),
+        auto_title: session.auto_title.clone(),
+        project_id: session.project_id,
+        workspace: SessionWorkspace::Local,
+        provider: session.provider,
+        model: session.model.clone(),
+        runtime_mode: session.runtime_mode,
+        plan_mode: session.plan_mode,
+        reasoning_effort: None,
+        service_tier: None,
+        context_window: None,
+        agent_preset: None,
+        status: session.status,
+        created_at: session.created_at,
+        updated_at: session.updated_at,
+        last_reply_at: session.last_reply_at,
+        provider_cursor: None,
+        available_commands: Vec::new(),
+        thread_goal: None,
+        context_usage: None,
+        session_cost: None,
+        active_compaction: None,
+        context_usage_pending: false,
+        runtime_event_cursor: None,
+        side_chat: None,
+        subagent: None,
+        routine: session.routine.clone(),
+        group_chat: None,
+        group_member: None,
+        provider_session_id: None,
+        messages: Vec::new(),
+        transcript_blocks: Vec::new(),
+        turns: Vec::new(),
+        queued_messages: Vec::new(),
+        detail_loaded: false,
+    }
 }
 
 #[cfg(test)]

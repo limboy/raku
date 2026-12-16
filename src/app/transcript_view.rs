@@ -68,10 +68,11 @@ pub(super) struct ConversationNavigationRail {
 }
 
 impl ConversationNavigationRail {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        let view_id = cx.entity_id();
         let turn_list_state = ListState::new(0, ListAlignment::Top, px(48.0))
             .with_uniform_item_height(px(NAVIGATION_RAIL_TURN_HEIGHT));
-        turn_list_state.set_scroll_handler(|_, window, _| window.refresh());
+        turn_list_state.set_scroll_handler(move |_, _, cx| cx.notify(view_id));
         Self {
             raku: None,
             snapshot: ConversationNavigationRailSnapshot::default(),
@@ -3076,10 +3077,10 @@ impl Raku {
                     .output
                     .as_deref()
                     .is_some_and(|output| !output.trim().is_empty());
-            let sections = if reasoning.is_some() || read_preview_available {
-                Vec::new()
+            let has_sections = if reasoning.is_some() || read_preview_available {
+                false
             } else {
-                activity_disclosure_sections(activity)
+                activity_has_disclosure_sections(activity)
             };
             let preview = if reasoning.is_some() {
                 String::new()
@@ -3154,7 +3155,7 @@ impl Raku {
             let has_detail = reasoning
                 .is_some_and(|reasoning| !reasoning.content.trim().is_empty())
                 || read_preview_available
-                || !sections.is_empty()
+                || has_sections
                 || shows_diff
                 || !activity.image_urls.is_empty();
             let item_expanded = has_detail
@@ -3443,8 +3444,13 @@ impl Raku {
                     theme,
                 ));
             } else if reasoning.is_none()
-                && (!sections.is_empty() || !activity.image_urls.is_empty())
+                && (has_sections || !activity.image_urls.is_empty())
             {
+                let sections = if has_sections {
+                    activity_disclosure_sections(activity)
+                } else {
+                    Vec::new()
+                };
                 let palette = MarkdownPalette::from_theme(theme);
                 let ctx = self.markdown_ctx(
                     format!("activity-{id}"),
@@ -4448,7 +4454,7 @@ mod navigation_rail_scroll_tests {
                 })
                 .collect::<Vec<_>>();
             let rail = cx.new(|cx| {
-                let mut rail = ConversationNavigationRail::new();
+                let mut rail = ConversationNavigationRail::new(cx);
                 rail.set_snapshot(
                     ConversationNavigationRailSnapshot {
                         visible: true,

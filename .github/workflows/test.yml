@@ -44,4 +44,4 @@ jobs:
             macos-latest-rust-1.96.0-cargo-
 
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test --locked --workspace

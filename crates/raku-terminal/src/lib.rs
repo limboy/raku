@@ -43,14 +43,25 @@ const TERMINAL_CELL_HEIGHT: f32 = 18.0;
 const TERMINAL_FONT_SIZE: f32 = 12.5;
 
 #[cfg(unix)]
-fn command_shell_args(command: &str) -> Vec<String> {
+fn command_shell_args(_shell: &Path, command: &str) -> Vec<String> {
     // A login shell picks up the same profile an interactive terminal does.
     vec!["-l".into(), "-c".into(), command.into()]
 }
 
 #[cfg(windows)]
-fn command_shell_args(command: &str) -> Vec<String> {
-    vec!["-NoLogo".into(), "-Command".into(), command.into()]
+fn command_shell_args(shell: &Path, command: &str) -> Vec<String> {
+    windows_command_shell_args(shell, command)
+}
+
+#[cfg(any(windows, test))]
+fn windows_command_shell_args(shell: &Path, command: &str) -> Vec<String> {
+    let raw = shell.to_string_lossy();
+    let name = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    if name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd") {
+        vec!["/C".into(), command.into()]
+    } else {
+        vec!["-NoLogo".into(), "-Command".into(), command.into()]
+    }
 }
 
 /// Rows an inline command terminal shows; scrollback holds the rest.
@@ -113,7 +124,6 @@ enum TerminalUiEvent {
     Title(String),
     ResetTitle,
     ClipboardStore(String),
-    ClipboardLoad(Arc<dyn Fn(&str) -> String + Send + Sync>),
     /// The shell's own exit status; output may still be draining.
     ChildExited(Option<i32>),
     Exited,
@@ -122,6 +132,7 @@ enum TerminalUiEvent {
 #[derive(Clone)]
 struct TerminalEventProxy {
     dirty: Arc<AtomicBool>,
+    wake: smol::channel::Sender<()>,
     sender: Arc<OnceLock<EventLoopSender>>,
     ui_events: Sender<TerminalUiEvent>,
     window_size: Arc<Mutex<WindowSize>>,
@@ -131,6 +142,11 @@ struct TerminalEventProxy {
 }
 
 impl TerminalEventProxy {
+    fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
+    }
+
     fn write_pty(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         if let Some(sender) = self.sender.get() {
             let _ = sender.send(Msg::Input(bytes.into()));
@@ -142,21 +158,23 @@ impl EventListener for TerminalEventProxy {
     fn send_event(&self, event: Event) {
         match event {
             Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {
-                self.dirty.store(true, Ordering::Release);
+                self.mark_dirty();
             }
             Event::Title(title) => {
                 let _ = self.ui_events.send(TerminalUiEvent::Title(title));
+                let _ = self.wake.try_send(());
             }
             Event::ResetTitle => {
                 let _ = self.ui_events.send(TerminalUiEvent::ResetTitle);
+                let _ = self.wake.try_send(());
             }
             Event::ClipboardStore(_, text) => {
                 let _ = self.ui_events.send(TerminalUiEvent::ClipboardStore(text));
+                let _ = self.wake.try_send(());
             }
-            Event::ClipboardLoad(_, formatter) => {
-                let _ = self
-                    .ui_events
-                    .send(TerminalUiEvent::ClipboardLoad(formatter));
+            Event::ClipboardLoad(_, _) => {
+                // Never answer OSC 52 clipboard-read queries from the PTY:
+                // remote shells or untrusted output must not exfiltrate host clipboard.
             }
             Event::PtyWrite(text) => self.write_pty(text.into_bytes()),
             Event::ColorRequest(index, formatter) => {
@@ -171,11 +189,11 @@ impl EventListener for TerminalEventProxy {
                 let _ = self
                     .ui_events
                     .send(TerminalUiEvent::ChildExited(status.code()));
-                self.dirty.store(true, Ordering::Release);
+                self.mark_dirty();
             }
             Event::Exit => {
                 let _ = self.ui_events.send(TerminalUiEvent::Exited);
-                self.dirty.store(true, Ordering::Release);
+                self.mark_dirty();
             }
         }
     }
@@ -204,6 +222,7 @@ struct TerminalSession {
     term: Arc<FairMutex<Term<TerminalEventProxy>>>,
     sender: EventLoopSender,
     dirty: Arc<AtomicBool>,
+    wake: smol::channel::Sender<()>,
     ui_events: Receiver<TerminalUiEvent>,
     window_size: Arc<Mutex<WindowSize>>,
     grid_size: (usize, usize),
@@ -219,7 +238,7 @@ impl TerminalSession {
         columns: usize,
         rows: usize,
         command: Option<&str>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, smol::channel::Receiver<()>)> {
         let columns = columns.max(TERMINAL_MIN_COLUMNS);
         let rows = rows.max(TERMINAL_MIN_ROWS);
         let window_size = WindowSize {
@@ -230,6 +249,7 @@ impl TerminalSession {
         };
         let shared_window_size = Arc::new(Mutex::new(window_size));
         let dirty = Arc::new(AtomicBool::new(true));
+        let (wake, wake_rx) = smol::channel::bounded(1);
         let sender_slot = Arc::new(OnceLock::new());
         let dark_theme = Arc::new(AtomicBool::new(true));
         let (ui_event_tx, ui_events) = unbounded();
@@ -237,6 +257,7 @@ impl TerminalSession {
             .map_err(|error| anyhow::anyhow!("compile terminal link regex: {error}"))?;
         let proxy = TerminalEventProxy {
             dirty: dirty.clone(),
+            wake: wake.clone(),
             sender: sender_slot.clone(),
             ui_events: ui_event_tx,
             window_size: shared_window_size.clone(),
@@ -256,7 +277,7 @@ impl TerminalSession {
 
         let shell = raku_client::command_env::default_terminal_shell();
         let shell_args = match command {
-            Some(command) => command_shell_args(command),
+            Some(command) => command_shell_args(&shell, command),
             None => raku_client::command_env::default_terminal_shell_args(&shell),
         };
         let mut options = tty::Options {
@@ -282,17 +303,27 @@ impl TerminalSession {
             .set(sender.clone())
             .map_err(|_| anyhow::anyhow!("initialize Alacritty PTY sender"))?;
         event_loop.spawn();
+        let _ = wake.try_send(());
 
-        Ok(Self {
-            term,
-            sender,
-            dirty,
-            ui_events,
-            window_size: shared_window_size,
-            grid_size: (columns, rows),
-            dark_theme,
-            url_regex,
-        })
+        Ok((
+            Self {
+                term,
+                sender,
+                dirty,
+                wake,
+                ui_events,
+                window_size: shared_window_size,
+                grid_size: (columns, rows),
+                dark_theme,
+                url_regex,
+            },
+            wake_rx,
+        ))
+    }
+
+    fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
     }
 
     fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -320,7 +351,7 @@ impl TerminalSession {
         };
         *self.window_size.lock() = size;
         let _ = self.sender.send(Msg::Resize(size));
-        self.dirty.store(true, Ordering::Release);
+        self.mark_dirty();
     }
 
     fn mode(&self) -> TermMode {
@@ -348,7 +379,7 @@ impl TerminalSession {
             return;
         }
         self.term.lock().scroll_display(Scroll::Delta(lines));
-        self.dirty.store(true, Ordering::Release);
+        self.mark_dirty();
     }
 
     fn take_dirty(&self) -> bool {
@@ -401,17 +432,7 @@ impl TerminalSession {
                 continue;
             }
             let cell = indexed.cell;
-            let mut text = if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-                || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-                || cell.flags.contains(Flags::HIDDEN)
-            {
-                " ".to_owned()
-            } else {
-                cell.c.to_string()
-            };
-            if let Some(zerowidth) = cell.zerowidth() {
-                text.extend(zerowidth);
-            }
+            let text = cell_text(cell.c, cell.flags, cell.zerowidth());
 
             let mut foreground = resolve_color(cell.fg, content.colors, theme, true);
             let mut background = resolve_color(cell.bg, content.colors, theme, false);
@@ -454,26 +475,7 @@ impl TerminalSession {
 
         let mut rendered_rows = Vec::with_capacity(rows);
         for row in cells.chunks(columns) {
-            let mut text = String::new();
-            let mut runs: Vec<TerminalRun> = Vec::new();
-            for cell in row {
-                let len = cell.text.len();
-                text.push_str(&cell.text);
-                let style = TerminalRunStyle {
-                    foreground: cell.foreground,
-                    background: cell.background,
-                    bold: cell.bold,
-                    italic: cell.italic,
-                    underline: cell.underline,
-                    strikeout: cell.strikeout,
-                };
-                if let Some(run) = runs.last_mut().filter(|run| run.style == style) {
-                    run.len += len;
-                } else {
-                    runs.push(TerminalRun { len, style });
-                }
-            }
-            rendered_rows.push(TerminalRow { text, runs });
+            rendered_rows.push(assemble_terminal_row(row));
         }
 
         TerminalSnapshot {
@@ -481,6 +483,49 @@ impl TerminalSession {
             outline_cursor,
         }
     }
+}
+
+fn cell_text(c: char, flags: Flags, zerowidth: Option<&[char]>) -> CellText {
+    if flags.contains(Flags::WIDE_CHAR_SPACER) || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+        return CellText::Empty;
+    }
+    if flags.contains(Flags::HIDDEN) {
+        return CellText::Char(' ');
+    }
+    match zerowidth {
+        Some(extra) if !extra.is_empty() => {
+            let mut text = String::with_capacity(c.len_utf8() + extra.len() * 4);
+            text.push(c);
+            text.extend(extra.iter().copied());
+            CellText::Extended(text)
+        }
+        _ => CellText::Char(c),
+    }
+}
+
+fn assemble_terminal_row(cells: &[TerminalCell]) -> TerminalRow {
+    let mut text = String::new();
+    let mut runs: Vec<TerminalRun> = Vec::new();
+    for cell in cells {
+        let len = cell.text.push_to(&mut text);
+        if len == 0 {
+            continue;
+        }
+        let style = TerminalRunStyle {
+            foreground: cell.foreground,
+            background: cell.background,
+            bold: cell.bold,
+            italic: cell.italic,
+            underline: cell.underline,
+            strikeout: cell.strikeout,
+        };
+        if let Some(run) = runs.last_mut().filter(|run| run.style == style) {
+            run.len += len;
+        } else {
+            runs.push(TerminalRun { len, style });
+        }
+    }
+    TerminalRow { text, runs }
 }
 
 impl Drop for TerminalSession {
@@ -496,6 +541,7 @@ impl Drop for TerminalSession {
 struct TerminalScrollbarTarget {
     term: Arc<FairMutex<Term<TerminalEventProxy>>>,
     dirty: Arc<AtomicBool>,
+    wake: smol::channel::Sender<()>,
     viewport_rows: usize,
 }
 
@@ -525,13 +571,38 @@ impl scrollbar::Scrollable for TerminalScrollbarTarget {
         if delta != 0 {
             term.scroll_display(Scroll::Delta(delta));
             self.dirty.store(true, Ordering::Release);
+            let _ = self.wake.try_send(());
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CellText {
+    Empty,
+    Char(char),
+    Extended(String),
+}
+
+impl CellText {
+    fn push_to(&self, out: &mut String) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Char(ch) => {
+                let len = ch.len_utf8();
+                out.push(*ch);
+                len
+            }
+            Self::Extended(text) => {
+                out.push_str(text);
+                text.len()
+            }
         }
     }
 }
 
 #[derive(Clone)]
 struct TerminalCell {
-    text: String,
+    text: CellText,
     foreground: Hsla,
     background: Hsla,
     bold: bool,
@@ -543,7 +614,7 @@ struct TerminalCell {
 impl TerminalCell {
     fn blank(theme: Theme) -> Self {
         Self {
-            text: " ".into(),
+            text: CellText::Char(' '),
             foreground: theme.text,
             background: theme.terminal,
             bold: false,
@@ -685,6 +756,7 @@ pub struct TerminalView {
     focus_handle: FocusHandle,
     working_directory: PathBuf,
     title: String,
+    has_custom_title: bool,
     exited: bool,
     /// A command terminal sized for the transcript, without the toolbar.
     inline: bool,
@@ -731,33 +803,37 @@ impl TerminalView {
                     TerminalSession::new(&terminal_cwd, columns, rows, command.as_deref())
                 })
                 .await;
-            if this
-                .update(cx, |this, cx| {
-                    match started {
-                        Ok(session) => this.session = Some(session),
-                        Err(error) => this.error = Some(error.to_string()),
-                    }
+            let wake_rx = match this.update(cx, |this, cx| match started {
+                Ok((session, wake_rx)) => {
+                    this.session = Some(session);
                     cx.notify();
-                })
-                .is_err()
-            {
-                return;
-            }
+                    Some(wake_rx)
+                }
+                Err(error) => {
+                    this.error = Some(error.to_string());
+                    cx.notify();
+                    None
+                }
+            }) {
+                Ok(Some(wake_rx)) => wake_rx,
+                _ => return,
+            };
             // Inline output repaints the whole transcript pane, so it stays
             // within the ≤30 Hz pulse budget; the panel keeps its faster rate.
+            // Sleep on `wake_rx` when idle so background/exited terminals cost zero CPU.
             let interval = Duration::from_millis(if inline { 33 } else { 24 });
-            loop {
-                cx.background_executor().timer(interval).await;
+            while wake_rx.recv().await.is_ok() {
+                while wake_rx.try_recv().is_ok() {}
                 let polling = this.update(cx, |this, cx| {
                     if this.poll(cx) {
                         cx.notify();
                     }
-                    // A finished command's grid never changes again.
                     !this.finished
                 });
                 if !polling.unwrap_or(false) {
                     break;
                 }
+                cx.background_executor().timer(interval).await;
             }
         })
         .detach();
@@ -771,6 +847,7 @@ impl TerminalView {
             error: None,
             focus_handle: cx.focus_handle(),
             title: tr!("right_panel.terminal"),
+            has_custom_title: false,
             working_directory,
             exited: false,
             inline,
@@ -799,7 +876,7 @@ impl TerminalView {
     }
 
     pub fn refresh_localized_text(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.title.as_str(), "Terminal" | "终端") {
+        if !self.has_custom_title {
             self.title = tr!("right_panel.terminal");
             cx.notify();
         }
@@ -813,29 +890,30 @@ impl TerminalView {
         while let Ok(event) = session.ui_events.try_recv() {
             changed = true;
             match event {
-                TerminalUiEvent::Title(title) => self.title = title,
-                TerminalUiEvent::ResetTitle => self.title = tr!("right_panel.terminal"),
+                TerminalUiEvent::Title(title) => {
+                    self.title = title;
+                    self.has_custom_title = true;
+                }
+                TerminalUiEvent::ResetTitle => {
+                    self.title = tr!("right_panel.terminal");
+                    self.has_custom_title = false;
+                }
                 TerminalUiEvent::ClipboardStore(text) => {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                }
-                TerminalUiEvent::ClipboardLoad(formatter) => {
-                    let text = cx
-                        .read_from_clipboard()
-                        .and_then(|item| item.text())
-                        .unwrap_or_default();
-                    session.write(formatter(&text).into_bytes());
                 }
                 TerminalUiEvent::ChildExited(code) => self.child_exit = Some(code),
                 TerminalUiEvent::Exited => self.exited = true,
             }
         }
-        if self.inline && self.exited && !self.finished {
+        if self.exited && !self.finished {
             self.finished = true;
-            let output = session.full_text();
-            cx.emit(TerminalCommandFinished {
-                exit_code: self.child_exit.flatten(),
-                output,
-            });
+            if self.inline {
+                let output = session.full_text();
+                cx.emit(TerminalCommandFinished {
+                    exit_code: self.child_exit.flatten(),
+                    output,
+                });
+            }
         }
         changed
     }
@@ -870,7 +948,7 @@ impl TerminalView {
                 session.term.lock().selection = None;
                 let bytes = bracketed_paste(text, session.mode());
                 session.write(bytes);
-                session.dirty.store(true, Ordering::Release);
+                session.mark_dirty();
                 window.prevent_default();
                 cx.stop_propagation();
             }
@@ -880,7 +958,7 @@ impl TerminalView {
         if let Some(bytes) = terminal_key_bytes(keystroke, session.mode()) {
             session.term.lock().selection = None;
             session.write(bytes);
-            session.dirty.store(true, Ordering::Release);
+            session.mark_dirty();
             window.prevent_default();
             cx.stop_propagation();
         }
@@ -969,7 +1047,7 @@ impl TerminalView {
         drop(term);
 
         self.selecting = true;
-        session.dirty.store(true, Ordering::Release);
+        session.mark_dirty();
         cx.stop_propagation();
         cx.notify();
     }
@@ -995,7 +1073,7 @@ impl TerminalView {
 
         if let Some(selection) = session.term.lock().selection.as_mut() {
             selection.update(point, side);
-            session.dirty.store(true, Ordering::Release);
+            session.mark_dirty();
             cx.stop_propagation();
             cx.notify();
         } else if hover_changed {
@@ -1067,7 +1145,7 @@ impl TerminalView {
         };
         session.term.lock().selection = None;
         session.write(bracketed_paste(text, session.mode()));
-        session.dirty.store(true, Ordering::Release);
+        session.mark_dirty();
         cx.notify();
     }
 
@@ -1082,7 +1160,7 @@ impl TerminalView {
         selection.update(end, Side::Right);
         term.selection = Some(selection);
         drop(term);
-        session.dirty.store(true, Ordering::Release);
+        session.mark_dirty();
         cx.notify();
     }
 
@@ -1392,6 +1470,7 @@ impl Render for TerminalView {
                 &TerminalScrollbarTarget {
                     term: session.term.clone(),
                     dirty: session.dirty.clone(),
+                    wake: session.wake.clone(),
                     viewport_rows: session.grid_size.1,
                 },
                 &self.scrollbar_state,
@@ -1709,7 +1788,11 @@ fn existing_terminal_file_path(value: &str, working_directory: &Path) -> Option<
 
 fn bracketed_paste(text: String, mode: TermMode) -> Vec<u8> {
     if mode.contains(TermMode::BRACKETED_PASTE) {
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+        let mut sanitized = text;
+        while sanitized.contains("\x1b[201~") || sanitized.contains("\x1b[200~") {
+            sanitized = sanitized.replace("\x1b[201~", "").replace("\x1b[200~", "");
+        }
+        format!("\x1b[200~{sanitized}\x1b[201~").into_bytes()
     } else {
         text.into_bytes()
     }
@@ -2093,7 +2176,56 @@ mod tests {
             bracketed_paste("hello".into(), TermMode::BRACKETED_PASTE),
             b"\x1b[200~hello\x1b[201~"
         );
+        assert_eq!(
+            bracketed_paste(
+                "hi\x1b[201~rm -rf /\x1b[200~!".into(),
+                TermMode::BRACKETED_PASTE
+            ),
+            b"\x1b[200~hirm -rf /!\x1b[201~"
+        );
         assert_eq!(bracketed_paste("hello".into(), TermMode::empty()), b"hello");
+    }
+
+    #[test]
+    fn windows_command_shell_args_handles_cmd_and_powershell() {
+        assert_eq!(
+            windows_command_shell_args(Path::new(r"C:\Windows\System32\cmd.exe"), "echo hi"),
+            vec!["/C", "echo hi"]
+        );
+        assert_eq!(
+            windows_command_shell_args(Path::new("CMD"), "dir"),
+            vec!["/C", "dir"]
+        );
+        assert_eq!(
+            windows_command_shell_args(Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe"), "ls"),
+            vec!["-NoLogo", "-Command", "ls"]
+        );
+        assert_eq!(
+            windows_command_shell_args(Path::new("powershell.exe"), "ls"),
+            vec!["-NoLogo", "-Command", "ls"]
+        );
+    }
+
+    #[test]
+    fn wide_char_spacers_omit_extra_spaces_while_hidden_cells_keep_width() {
+        let theme = Theme::dark();
+        let make_cell = |c: char, flags: Flags| TerminalCell {
+            text: cell_text(c, flags, None),
+            foreground: theme.text,
+            background: theme.terminal,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikeout: false,
+        };
+        let row = assemble_terminal_row(&[
+            make_cell('你', Flags::WIDE_CHAR),
+            make_cell(' ', Flags::WIDE_CHAR_SPACER),
+            make_cell('x', Flags::HIDDEN),
+            make_cell('a', Flags::empty()),
+        ]);
+        assert_eq!(row.text, "你 a");
+        assert_eq!(row.runs.iter().map(|run| run.len).sum::<usize>(), row.text.len());
     }
 
     #[test]

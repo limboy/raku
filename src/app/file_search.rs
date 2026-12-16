@@ -9,6 +9,7 @@
 use regex::Regex;
 
 use super::*;
+use crate::ui::ActivationExt;
 
 /// Where a match scan stops. Everything under the cap is highlighted and
 /// navigable; a file with more occurrences than this reports a `+` count.
@@ -851,58 +852,97 @@ impl Raku {
         };
         let count_is_bad = !query_empty && (search.invalid || !has_matches);
 
+        let toggle_case = find_toggle(
+            "find-toggle-case",
+            "icons/case-sensitive.svg",
+            tr!(
+                "find.match_case",
+                shortcut = crate::platform::primary_shortcut("⌥⌘C", "Ctrl+Alt+C")
+            ),
+            search.case_sensitive,
+            theme,
+            cx,
+            |this, _, cx| this.toggle_file_search_flag(SearchFlagKind::CaseSensitive, cx),
+        );
+        let toggle_word = find_toggle(
+            "find-toggle-word",
+            "icons/whole-word.svg",
+            tr!(
+                "find.match_whole_word",
+                shortcut = crate::platform::primary_shortcut("⌥⌘W", "Ctrl+Alt+W")
+            ),
+            search.whole_word,
+            theme,
+            cx,
+            |this, _, cx| this.toggle_file_search_flag(SearchFlagKind::WholeWord, cx),
+        );
+        let toggle_regex = find_toggle(
+            "find-toggle-regex",
+            "icons/regex.svg",
+            tr!(
+                "find.use_regex",
+                shortcut = crate::platform::primary_shortcut("⌥⌘R", "Ctrl+Alt+R")
+            ),
+            search.use_regex,
+            theme,
+            cx,
+            |this, _, cx| this.toggle_file_search_flag(SearchFlagKind::Regex, cx),
+        );
+        let prev_button = find_bar_button(
+            "find-previous",
+            "icons/arrow-up.svg",
+            tr!("find.previous_match"),
+            has_matches,
+            theme,
+            cx,
+            |this, _, cx| this.file_search_navigate(true, cx),
+        );
+        let next_button = find_bar_button(
+            "find-next",
+            "icons/arrow-down.svg",
+            tr!("find.next_match"),
+            has_matches,
+            theme,
+            cx,
+            |this, _, cx| this.file_search_navigate(false, cx),
+        );
+        let close_button = find_bar_button(
+            "find-close",
+            "icons/x.svg",
+            tr!("find.close"),
+            true,
+            theme,
+            cx,
+            |this, window, cx| this.close_file_search(window, cx),
+        );
+        let replace_box = replace_shown.then(|| {
+            self.find_input_box(
+                "find-replace",
+                &search.replace,
+                input_width,
+                false,
+                window,
+                cx,
+            )
+        });
+        let query_box = self.find_input_box(
+            "find-query",
+            &search.query,
+            input_width,
+            search.invalid,
+            window,
+            cx,
+        );
+
         let find_row = div()
             .flex()
             .items_center()
             .gap(px(4.0))
             .child(
-                self.find_input_box(
-                    "find-query",
-                    &search.query,
-                    input_width,
-                    search.invalid,
-                    window,
-                    cx,
-                )
-                .child(find_toggle(
-                    "find-toggle-case",
-                    "icons/case-sensitive.svg",
-                    tr!(
-                        "find.match_case",
-                        shortcut = crate::platform::primary_shortcut("⌥⌘C", "Ctrl+Alt+C")
-                    ),
-                    search.case_sensitive,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_file_search_flag(SearchFlagKind::CaseSensitive, cx);
-                    }),
-                ))
-                .child(find_toggle(
-                    "find-toggle-word",
-                    "icons/whole-word.svg",
-                    tr!(
-                        "find.match_whole_word",
-                        shortcut = crate::platform::primary_shortcut("⌥⌘W", "Ctrl+Alt+W")
-                    ),
-                    search.whole_word,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_file_search_flag(SearchFlagKind::WholeWord, cx);
-                    }),
-                ))
-                .child(find_toggle(
-                    "find-toggle-regex",
-                    "icons/regex.svg",
-                    tr!(
-                        "find.use_regex",
-                        shortcut = crate::platform::primary_shortcut("⌥⌘R", "Ctrl+Alt+R")
-                    ),
-                    search.use_regex,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_file_search_flag(SearchFlagKind::Regex, cx);
-                    }),
-                )),
+                query_box
+                    .child(toggle_case)
+                    .child(toggle_word)
+                    .child(toggle_regex),
             )
             .child(
                 div()
@@ -924,65 +964,78 @@ impl Raku {
                     .flex_none()
                     .bg(theme.border_strong),
             )
-            .child(find_bar_button(
-                "find-previous",
-                "icons/arrow-up.svg",
-                tr!("find.previous_match"),
-                has_matches,
-                theme,
-                cx.listener(|this, _, _, cx| this.file_search_navigate(true, cx)),
-            ))
-            .child(find_bar_button(
-                "find-next",
-                "icons/arrow-down.svg",
-                tr!("find.next_match"),
-                has_matches,
-                theme,
-                cx.listener(|this, _, _, cx| this.file_search_navigate(false, cx)),
-            ))
+            .child(prev_button)
+            .child(next_button)
             .child(div().flex_1())
-            .child(find_bar_button(
-                "find-close",
-                "icons/x.svg",
-                tr!("find.close"),
-                true,
-                theme,
-                cx.listener(|this, _, window, cx| this.close_file_search(window, cx)),
-            ));
+            .child(close_button);
 
-        let replace_row = replace_shown.then(|| {
+        let replace_row = replace_box.map(|replace_box| {
+            let replace_one = find_bar_button(
+                "replace-one",
+                "icons/replace.svg",
+                tr!("find.replace"),
+                has_matches,
+                theme,
+                cx,
+                |this, _, cx| this.file_search_replace_current(cx),
+            );
+            let replace_all = find_bar_button(
+                "replace-all",
+                "icons/replace-all.svg",
+                tr!(
+                    "find.replace_all",
+                    shortcut = crate::platform::primary_shortcut("⌥⌘Enter", "Ctrl+Alt+Enter")
+                ),
+                has_matches,
+                theme,
+                cx,
+                |this, _, cx| this.file_search_replace_all(cx),
+            );
             div()
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .child(self.find_input_box(
-                    "find-replace",
-                    &search.replace,
-                    input_width,
-                    false,
-                    window,
-                    cx,
-                ))
-                .child(find_bar_button(
-                    "replace-one",
-                    "icons/replace.svg",
-                    tr!("find.replace"),
-                    has_matches,
-                    theme,
-                    cx.listener(|this, _, _, cx| this.file_search_replace_current(cx)),
-                ))
-                .child(find_bar_button(
-                    "replace-all",
-                    "icons/replace-all.svg",
-                    tr!(
-                        "find.replace_all",
-                        shortcut = crate::platform::primary_shortcut("⌥⌘Enter", "Ctrl+Alt+Enter")
-                    ),
-                    has_matches,
-                    theme,
-                    cx.listener(|this, _, _, cx| this.file_search_replace_all(cx)),
-                ))
+                .child(replace_box)
+                .child(replace_one)
+                .child(replace_all)
         });
+
+        let mut toggle_replace = div()
+            .id("find-toggle-replace")
+            .w(px(18.0))
+            .h(px(24.0))
+            .flex_none()
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .child(icon(
+                if replace_shown {
+                    "icons/chevron-down.svg"
+                } else {
+                    "icons/chevron-right.svg"
+                },
+                10.0,
+                if writable {
+                    theme.text_tertiary
+                } else {
+                    theme.text_ghost
+                },
+            ));
+        if writable {
+            toggle_replace = toggle_replace
+                .tab_index(0)
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .hover(|element| element.bg(theme.overlay))
+                .tooltip(|window, cx| Tooltip::new(tr!("find.toggle_replace")).build(window, cx))
+                .on_activation(cx, |this, _, cx| {
+                    if let Some(search) = this.file_search.as_mut().filter(|search| search.open) {
+                        search.replace_visible = !search.replace_visible;
+                        cx.notify();
+                    }
+                });
+        }
 
         Some(
             div()
@@ -1001,46 +1054,7 @@ impl Raku {
                 .py(px(6.0))
                 .pl(px(4.0))
                 .pr(px(10.0))
-                .child(
-                    div()
-                        .id("find-toggle-replace")
-                        .w(px(18.0))
-                        .h(px(24.0))
-                        .flex_none()
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_default()
-                        .when(writable, |element| {
-                            element
-                                .hover(|element| element.bg(theme.overlay))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(search) =
-                                        this.file_search.as_mut().filter(|search| search.open)
-                                    {
-                                        search.replace_visible = !search.replace_visible;
-                                        cx.notify();
-                                    }
-                                }))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new(tr!("find.toggle_replace")).build(window, cx)
-                                })
-                        })
-                        .child(icon(
-                            if replace_shown {
-                                "icons/chevron-down.svg"
-                            } else {
-                                "icons/chevron-right.svg"
-                            },
-                            10.0,
-                            if writable {
-                                theme.text_tertiary
-                            } else {
-                                theme.text_ghost
-                            },
-                        )),
-                )
+                .child(toggle_replace)
                 .child(
                     div()
                         .min_w_0()
@@ -1110,10 +1124,12 @@ fn find_toggle(
     tooltip_label: String,
     active: bool,
     theme: Theme,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &mut Context<Raku>,
+    on_activate: impl Fn(&mut Raku, &mut Window, &mut Context<Raku>) + 'static,
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .tab_index(0)
         .size(px(18.0))
         .flex_none()
         .rounded(px(4.0))
@@ -1128,6 +1144,7 @@ fn find_toggle(
         } else {
             gpui::transparent_black()
         })
+        .focus_visible(|style| style.border_color(theme.accent))
         .when(active, |element| element.bg(theme.accent.opacity(0.22)))
         .when(!active, |element| {
             element.hover(|element| element.bg(theme.overlay_strong))
@@ -1142,10 +1159,7 @@ fn find_toggle(
             },
         ))
         .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
-        .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            on_click(event, window, cx);
-        })
+        .on_activation(cx, on_activate)
 }
 
 /// A ghost icon button in the bar; disabled ones dim and ignore clicks.
@@ -1155,10 +1169,12 @@ fn find_bar_button(
     tooltip_label: String,
     enabled: bool,
     theme: Theme,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &mut Context<Raku>,
+    on_activate: impl Fn(&mut Raku, &mut Window, &mut Context<Raku>) + 'static,
 ) -> Stateful<Div> {
-    div()
+    let base = div()
         .id(id)
+        .tab_index(0)
         .size(px(22.0))
         .flex_none()
         .rounded(px(5.0))
@@ -1166,6 +1182,7 @@ fn find_bar_button(
         .items_center()
         .justify_center()
         .cursor_default()
+        .focus_visible(|style| style.border_1().border_color(theme.accent))
         .child(icon(
             icon_path,
             12.0,
@@ -1175,16 +1192,14 @@ fn find_bar_button(
                 theme.text_ghost
             },
         ))
-        .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
-        .when(enabled, |element| {
-            element
-                .hover(|element| element.bg(theme.overlay))
-                .active(|element| element.bg(theme.overlay_strong))
-                .on_click(move |event, window, cx| {
-                    cx.stop_propagation();
-                    on_click(event, window, cx);
-                })
-        })
+        .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx));
+    if enabled {
+        base.hover(|element| element.bg(theme.overlay))
+            .active(|element| element.bg(theme.overlay_strong))
+            .on_activation(cx, on_activate)
+    } else {
+        base
+    }
 }
 
 #[cfg(test)]

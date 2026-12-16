@@ -38,31 +38,42 @@ impl TextKey {
 
 /// One element's slice of the selection, in document order.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Span {
+pub struct Span<T = Rc<str>> {
     pub key: TextKey,
     /// Selected byte range of the element's flat text.
     pub range: Range<usize>,
     /// The element's full flat text. Snapshotted when the drag resolves, so
     /// copy still works after the element scrolls out of the registry.
-    pub text: Rc<str>,
+    pub text: T,
     /// True when this element starts a new block, so joined copy inserts a
     /// paragraph break rather than a single newline.
     pub block_break: bool,
 }
 
 /// The selection state for one transcript.
-#[derive(Debug, Default)]
-pub struct Selection {
+#[derive(Debug)]
+pub struct Selection<T = Rc<str>> {
     /// Element that owns the drag: where the mouse went down.
     anchor: Option<TextKey>,
     /// Byte offset of the anchor within its element.
     anchor_offset: usize,
     dragging: bool,
     /// Resolved spans in document order. Empty until a drag moves.
-    spans: Vec<Span>,
+    spans: Vec<Span<T>>,
 }
 
-impl Selection {
+impl<T> Default for Selection<T> {
+    fn default() -> Self {
+        Self {
+            anchor: None,
+            anchor_offset: 0,
+            dragging: false,
+            spans: Vec::new(),
+        }
+    }
+}
+
+impl<T> Selection<T> {
     pub fn is_empty(&self) -> bool {
         self.spans.iter().all(|span| span.range.is_empty())
     }
@@ -76,7 +87,7 @@ impl Selection {
     }
 
     /// Begin with an immediate span: double- or triple-click in one element.
-    pub fn begin_with_span(&mut self, key: TextKey, text: Rc<str>, range: Range<usize>) {
+    pub fn begin_with_span(&mut self, key: TextKey, text: T, range: Range<usize>) {
         self.anchor = Some(key.clone());
         self.anchor_offset = range.start;
         self.dragging = true;
@@ -96,29 +107,20 @@ impl Selection {
     pub fn anchor(&self) -> Option<&TextKey> {
         self.anchor.as_ref()
     }
+}
 
+impl<T: PartialEq> Selection<T> {
     /// Replace the resolved spans. True when they changed and a repaint is due.
-    pub fn set_spans(&mut self, spans: Vec<Span>) -> bool {
+    pub fn set_spans(&mut self, spans: Vec<Span<T>>) -> bool {
         if self.spans == spans {
             return false;
         }
         self.spans = spans;
         true
     }
+}
 
-    /// Finish `key`'s drag. Returns the selected text when non-empty.
-    pub fn end_drag(&mut self, key: &TextKey) -> Option<String> {
-        if self.anchor.as_ref() != Some(key) || !self.dragging {
-            return None;
-        }
-        self.dragging = false;
-        if self.is_empty() {
-            self.clear();
-            return None;
-        }
-        Some(self.text())
-    }
-
+impl<T> Selection<T> {
     pub fn clear(&mut self) {
         self.anchor = None;
         self.anchor_offset = 0;
@@ -135,8 +137,23 @@ impl Selection {
     }
 
     /// Resolved spans in document order.
-    pub fn spans(&self) -> &[Span] {
+    pub fn spans(&self) -> &[Span<T>] {
         &self.spans
+    }
+}
+
+impl<T: AsRef<str>> Selection<T> {
+    /// Finish `key`'s drag. Returns the selected text when non-empty.
+    pub fn end_drag(&mut self, key: &TextKey) -> Option<String> {
+        if self.anchor.as_ref() != Some(key) || !self.dragging {
+            return None;
+        }
+        self.dragging = false;
+        if self.is_empty() {
+            self.clear();
+            return None;
+        }
+        Some(self.text())
     }
 
     /// The full selected text, or `None` when nothing is selected.
@@ -155,7 +172,7 @@ impl Selection {
                     out.push('\n');
                 }
             }
-            out.push_str(&span.text[span.range.clone()]);
+            out.push_str(&span.text.as_ref()[span.range.clone()]);
             has_span = true;
         }
         out
@@ -166,9 +183,9 @@ impl Selection {
 /// geometry the renderer needs to hit-test it — a `TextLayout` in practice, and
 /// `()` in tests, which keeps this module free of any UI dependency.
 #[derive(Clone, Debug)]
-pub struct RegisteredText<G = ()> {
+pub struct RegisteredText<G = (), T = Rc<str>> {
     pub key: TextKey,
-    pub text: Rc<str>,
+    pub text: T,
     /// True when this element begins a markdown block, for copy spacing.
     pub block_break: bool,
     pub geometry: G,
@@ -181,11 +198,11 @@ pub struct RegisteredText<G = ()> {
 /// what lets the transcript install exactly one set of mouse listeners per
 /// frame instead of three per painted text element.
 #[derive(Debug)]
-pub struct SelectionRegistry<G = ()> {
-    entries: Vec<RegisteredText<G>>,
+pub struct SelectionRegistry<G = (), T = Rc<str>> {
+    entries: Vec<RegisteredText<G, T>>,
 }
 
-impl<G> Default for SelectionRegistry<G> {
+impl<G, T> Default for SelectionRegistry<G, T> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
@@ -193,12 +210,12 @@ impl<G> Default for SelectionRegistry<G> {
     }
 }
 
-impl<G> SelectionRegistry<G> {
+impl<G, T> SelectionRegistry<G, T> {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
-    pub fn push(&mut self, entry: RegisteredText<G>) {
+    pub fn push(&mut self, entry: RegisteredText<G, T>) {
         self.entries.push(entry);
     }
 
@@ -207,34 +224,33 @@ impl<G> SelectionRegistry<G> {
         self.entries.is_empty()
     }
 
-    pub fn entries(&self) -> &[RegisteredText<G>] {
+    pub fn entries(&self) -> &[RegisteredText<G, T>] {
         &self.entries
     }
 
     pub fn position(&self, key: &TextKey) -> Option<usize> {
         self.entries.iter().position(|entry| entry.key == *key)
     }
+}
 
+impl<G, T: Clone + AsRef<str>> SelectionRegistry<G, T> {
     /// Resolve a selection between two `(element index, byte offset)` points
     /// into per-element spans. Either direction works; empty slices are
     /// skipped, and the first span never carries a block break.
-    pub fn resolve(&self, a: (usize, usize), b: (usize, usize)) -> Vec<Span> {
+    pub fn resolve(&self, a: (usize, usize), b: (usize, usize)) -> Vec<Span<T>> {
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
         let mut spans = Vec::new();
         let last = self.entries.len().saturating_sub(1);
         for index in start.0..=end.0.min(last) {
             let entry = &self.entries[index];
+            let text = entry.text.as_ref();
             let from = if index == start.0 { start.1 } else { 0 };
-            let to = if index == end.0 {
-                end.1
-            } else {
-                entry.text.len()
-            };
-            let from = clamp_boundary(&entry.text, from);
-            let to = clamp_boundary(&entry.text, to);
+            let to = if index == end.0 { end.1 } else { text.len() };
+            let from = clamp_boundary(text, from);
+            let to = clamp_boundary(text, to);
             // A fully crossed empty code line carries no glyph range to wash,
             // but keeping its span preserves the blank line when copying.
-            let crossed_empty = entry.text.is_empty() && index > start.0 && index < end.0;
+            let crossed_empty = text.is_empty() && index > start.0 && index < end.0;
             if from < to || crossed_empty {
                 spans.push(Span {
                     key: entry.key.clone(),
@@ -259,12 +275,12 @@ fn clamp_boundary(text: &str, offset: usize) -> usize {
 }
 
 /// Shared handles the renderer clones into paint closures.
-pub struct SelectionState<G = ()> {
-    pub selection: Rc<RefCell<Selection>>,
-    pub registry: Rc<RefCell<SelectionRegistry<G>>>,
+pub struct SelectionState<G = (), T = Rc<str>> {
+    pub selection: Rc<RefCell<Selection<T>>>,
+    pub registry: Rc<RefCell<SelectionRegistry<G, T>>>,
 }
 
-impl<G> Clone for SelectionState<G> {
+impl<G, T> Clone for SelectionState<G, T> {
     fn clone(&self) -> Self {
         Self {
             selection: self.selection.clone(),
@@ -273,7 +289,7 @@ impl<G> Clone for SelectionState<G> {
     }
 }
 
-impl<G> Default for SelectionState<G> {
+impl<G, T> Default for SelectionState<G, T> {
     fn default() -> Self {
         Self {
             selection: Rc::default(),
@@ -282,7 +298,7 @@ impl<G> Default for SelectionState<G> {
     }
 }
 
-impl<G> SelectionState<G> {
+impl<G, T> SelectionState<G, T> {
     /// Drop both the persisted spans and this frame's hit-test geometry.
     pub fn clear(&self) {
         self.selection.borrow_mut().clear();
@@ -450,7 +466,7 @@ mod tests {
 
     #[test]
     fn a_click_without_movement_clears_on_release() {
-        let mut selection = Selection::default();
+        let mut selection: Selection = Selection::default();
         let key = TextKey::new("r1", 0);
         selection.begin(key.clone(), 3);
         assert_eq!(selection.end_drag(&key), None);
@@ -493,7 +509,7 @@ mod tests {
 
     #[test]
     fn registry_positions_survive_rebuilds() {
-        let mut registry = SelectionRegistry::default();
+        let mut registry: SelectionRegistry<(), Rc<str>> = SelectionRegistry::default();
         registry.push(RegisteredText {
             key: TextKey::new("row-a", 0),
             text: Rc::from("a"),
@@ -505,5 +521,21 @@ mod tests {
         registry.clear();
         assert!(registry.is_empty());
         assert_eq!(registry.position(&TextKey::new("row-a", 0)), None);
+    }
+
+    #[test]
+    fn resolve_clones_shared_text_handles_without_reallocating() {
+        let mut registry: SelectionRegistry<(), Rc<str>> = SelectionRegistry::default();
+        let handle: Rc<str> = Rc::from("shared block text");
+        registry.push(RegisteredText {
+            key: TextKey::new("row-a", 0),
+            text: handle.clone(),
+            block_break: false,
+            geometry: (),
+        });
+
+        let spans = registry.resolve((0, 0), (0, 6));
+        assert_eq!(spans.len(), 1);
+        assert!(Rc::ptr_eq(&spans[0].text, &handle));
     }
 }

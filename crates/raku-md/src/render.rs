@@ -88,7 +88,7 @@ impl TextGeometry {
 }
 
 /// The transcript's shared selection handles, specialised to real geometry.
-pub type TranscriptSelection = SelectionState<TextGeometry>;
+pub type TranscriptSelection = SelectionState<TextGeometry, SharedString>;
 
 /// An optional app-owned override for clicked markdown links.
 ///
@@ -1138,7 +1138,7 @@ fn text_element_with_selection(
             // rebuilds the frame's selection continuity.
             selection.registry.borrow_mut().push(RegisteredText {
                 key: key.clone(),
-                text: Rc::from(text.as_ref()),
+                text: text.clone(),
                 block_break,
                 geometry: geometry.clone(),
             });
@@ -1452,7 +1452,7 @@ fn layout_missing(layout: &TextLayout) -> bool {
 /// The registry entry containing `position`, else the nearest by vertical
 /// distance so a drag through a gutter or between blocks clamps sensibly.
 fn registry_point(
-    registry: &SelectionRegistry<TextGeometry>,
+    registry: &SelectionRegistry<TextGeometry, SharedString>,
     position: Point<Pixels>,
 ) -> Option<(usize, usize)> {
     let mut best: Option<(usize, f32)> = None;

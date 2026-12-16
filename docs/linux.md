@@ -58,7 +58,9 @@ can be relocated):
 ```sh
 install -D ~/.local/raku.app/share/applications/sh.raku.desktop \
   -t ~/.local/share/applications
-sed -i "s|^Exec=raku$|Exec=$HOME/.local/raku.app/bin/raku|" \
+sed -i \
+  -e "s|^Exec=raku |Exec=$HOME/.local/raku.app/bin/raku |" \
+  -e "s|^Exec=raku$|Exec=$HOME/.local/raku.app/bin/raku|" \
   ~/.local/share/applications/sh.raku.desktop
 sed -i "s|^Icon=sh.raku$|Icon=$HOME/.local/raku.app/share/icons/hicolor/256x256/apps/sh.raku.png|" \
   ~/.local/share/applications/sh.raku.desktop

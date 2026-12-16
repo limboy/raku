@@ -1067,6 +1067,7 @@ backup.description: "备份 Raku 的会话记录、附件、草稿和设置。�
 backup.directory: "备份目录"
 backup.choose_directory: "选择目录"
 backup.no_directory: "请选择用于保存备份的目录。"
+backup.turn_off: "关闭"
 backup.restore: "恢复"
 backup.empty: "尚无备份。选择目录后，Raku 会自动创建备份。"
 backup.loading: "正在检查最新备份…"

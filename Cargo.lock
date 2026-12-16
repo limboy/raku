@@ -5512,7 +5512,6 @@ dependencies = [
  "dirs",
  "libc",
  "nucleo-matcher",
- "objc2-foundation 0.3.2",
  "parking_lot",
  "polling",
  "raku-client",
@@ -5613,6 +5612,7 @@ dependencies = [
  "raku-client",
  "raku-protocol",
  "raku-ui",
+ "smol",
  "url",
 ]
 

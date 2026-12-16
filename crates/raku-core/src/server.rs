@@ -40,10 +40,11 @@ const MAX_REPLAY_EVENTS_PER_SESSION: usize = 2048;
 /// Per-subscriber cap on queued daemon messages. A subscriber that falls this
 /// far behind live events is dropped instead of buffered for, so a stalled
 /// client cannot make the daemon's heap grow at the stream rate forever.
-/// (Max 8 replaying runtimes at `MAX_REPLAY_EVENTS_PER_SESSION` fits; an
-/// overflow during replay or live emission closes the connection and the
-/// client reconnects from its last replayed cursor.)
 const MAX_QUEUED_MESSAGES_PER_SUBSCRIBER: usize = 16384;
+/// Subscribe replay is capped at half the subscriber queue, keeping the newest
+/// events per active runtime so live broadcasts have headroom and reconnecting
+/// clients never enter a kick loop when many sessions have full journals.
+const MAX_REPLAY_MESSAGES_ON_SUBSCRIBE: usize = MAX_QUEUED_MESSAGES_PER_SUBSCRIBER / 2;
 const MAX_CACHED_RESPONSES: usize = 2048;
 /// Responses are cached by request id so a client that missed a reply can
 /// fetch it after reconnecting. Caching is bounded by bytes as well as count:
@@ -282,15 +283,14 @@ impl Hub {
         let mut state = self.state.lock();
         let id = state.next_subscriber_id;
         state.next_subscriber_id = state.next_subscriber_id.saturating_add(1);
-        // The subscriber is registered before replay so an oversized journal
-        // can only truncate the replay, never leave a live connection without
-        // events. Replay runs under the hub lock so no live event can
-        // interleave with the journal catch-up, and pushes into the bounded
-        // queue are non-blocking. Dropping the oldest replayed events matches
-        // the journal's own rollover semantics; clients reconcile any gap
-        // from session state.
+        // Register before replay so no live event between replay and
+        // `serve_connection` is missed. Replay runs under the hub lock and is
+        // capped to leave headroom for live broadcasts; oversized journals keep
+        // each runtime's newest events, and clients reconcile gaps from state.
         let messages = subscriber.messages.clone();
         state.subscribers.insert(id, subscriber);
+        let mut pending_journals = Vec::new();
+        let mut total_pending = 0usize;
         for (&(session_id, runtime_id), events) in &state.journal {
             let sequence = resume_from
                 .iter()
@@ -301,11 +301,31 @@ impl Hub {
                 })
                 .map(|cursor| cursor.sequence)
                 .unwrap_or_default();
-            for event in events.iter().filter(|event| event.sequence > sequence) {
-                if messages.len() >= MAX_QUEUED_MESSAGES_PER_SUBSCRIBER
-                    || messages
-                        .try_send(ServerMessage::Event(event.clone()))
-                        .is_err()
+            let start_idx = events.partition_point(|event| event.sequence <= sequence);
+            let pending = events.len().saturating_sub(start_idx);
+            if pending > 0 {
+                pending_journals.push((events, start_idx, pending));
+                total_pending = total_pending.saturating_add(pending);
+            }
+        }
+        if total_pending > MAX_REPLAY_MESSAGES_ON_SUBSCRIBE {
+            pending_journals.sort_by_key(|(_, _, pending)| *pending);
+            let mut remaining_budget = MAX_REPLAY_MESSAGES_ON_SUBSCRIBE;
+            let len = pending_journals.len();
+            for (idx, (_, start_idx, pending)) in pending_journals.iter_mut().enumerate() {
+                let remaining_journals = len - idx;
+                let share = remaining_budget / remaining_journals;
+                let take = (*pending).min(share);
+                remaining_budget -= take;
+                *start_idx += *pending - take;
+                *pending = take;
+            }
+        }
+        for (events, start_idx, pending) in pending_journals {
+            for event in events.range(start_idx..start_idx + pending) {
+                if messages
+                    .try_send(ServerMessage::Event(event.clone()))
+                    .is_err()
                 {
                     return id;
                 }
@@ -824,6 +844,9 @@ fn handle_connection(
     // wait on a `ReadableSignal` and then read without blocking.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // A client that stops reading must not let its handshake or outgoing queue
+    // stall the daemon indefinitely; a write stalled past this timeout drops it.
+    stream.set_write_timeout(Some(SOCKET_WRITE_STALL_TIMEOUT))?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_HANDSHAKE_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_HANDSHAKE_MESSAGE_BYTES));
@@ -881,11 +904,6 @@ fn handle_connection(
         config.max_frame_size = Some(MAX_WIRE_MESSAGE_BYTES);
     });
     socket.get_mut().set_read_timeout(None)?;
-    // A client that stops reading must not let its outgoing queue grow at the
-    // daemon's event rate; a write stalled past this timeout drops it.
-    socket
-        .get_mut()
-        .set_write_timeout(Some(SOCKET_WRITE_STALL_TIMEOUT))?;
     let readable = ReadableSignal::new(socket.get_ref())?;
 
     let (outgoing, outgoing_rx) = bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
@@ -995,6 +1013,21 @@ fn serve_connection(
     Ok(())
 }
 
+fn is_allowed_origin(value: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(value) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 fn validate_handshake(
     request: &HandshakeRequest,
     response: HandshakeResponse,
@@ -1004,6 +1037,15 @@ fn validate_handshake(
             StatusCode::NOT_FOUND,
             "unknown daemon endpoint",
         ));
+    }
+    if let Some(origin) = request.headers().get("origin") {
+        let allowed = origin.to_str().is_ok_and(is_allowed_origin);
+        if !allowed {
+            return Err(handshake_error(
+                StatusCode::FORBIDDEN,
+                "disallowed origin",
+            ));
+        }
     }
     Ok(response)
 }
@@ -1028,6 +1070,8 @@ fn command_targets_runtime(command: &Command) -> bool {
             | Command::Steer { .. }
             | Command::Cancel
             | Command::Compact { .. }
+            | Command::Goal { .. }
+            | Command::FetchContextBreakdown { .. }
             | Command::RefreshBackgroundWork
             | Command::StopBackgroundWork { .. }
             | Command::Respond { .. }
@@ -1068,6 +1112,10 @@ fn run_runtime_mailbox(
             &dispatched.request.command,
             Command::CloseSession | Command::RemoveSession
         );
+        let rewinds_runtime = matches!(
+            &dispatched.request.command,
+            Command::RewindSessionToMessage { .. }
+        );
         let removes_session = matches!(&dispatched.request.command, Command::RemoveSession);
         let handled = handle_request(
             dispatched.request,
@@ -1099,7 +1147,10 @@ fn run_runtime_mailbox(
                     hub.end_runtime(session_id, (!removes_session).then_some(runtime_id));
                     active_runtime_id = None;
                 }
+            } else if rewinds_runtime && matches!(&handled.outcome, ResponseOutcome::Ok { .. }) {
+                active_runtime_id = None;
             } else if active_runtime_id.is_none()
+                && !runtime_id.is_nil()
                 && !matches!(
                     &handled.outcome,
                     ResponseOutcome::Ok {
@@ -2273,5 +2324,83 @@ mod tests {
             read_only: false,
             subagent: Default::default(),
         }
+    }
+
+    #[test]
+    fn runtime_command_routing_includes_goal_and_context_breakdown() {
+        assert!(command_targets_runtime(&Command::Goal {
+            operation: crate::model::GoalOperation::Refresh,
+        }));
+        assert!(command_targets_runtime(&Command::FetchContextBreakdown {
+            detail: raku_protocol::context_inspection::ContextDetail::Summary,
+        }));
+    }
+
+    #[test]
+    fn handshake_validation_restricts_browser_origins_to_loopback() {
+        let make_request = |origin: Option<&str>| {
+            let mut builder = tungstenite::http::Request::builder().uri("/v1");
+            if let Some(origin) = origin {
+                builder = builder.header("Origin", origin);
+            }
+            builder.body(()).unwrap()
+        };
+        let ok_response = || HandshakeResponse::new(());
+        assert!(validate_handshake(&make_request(None), ok_response()).is_ok());
+        assert!(validate_handshake(&make_request(Some("http://127.0.0.1:3000")), ok_response()).is_ok());
+        assert!(validate_handshake(&make_request(Some("http://localhost:8080")), ok_response()).is_ok());
+        assert!(validate_handshake(&make_request(Some("https://[::1]:4000")), ok_response()).is_ok());
+        assert!(validate_handshake(&make_request(Some("https://evil.example")), ok_response()).is_err());
+        assert!(validate_handshake(&make_request(Some("javascript://127.0.0.1")), ok_response()).is_err());
+    }
+
+    #[test]
+    fn subscribe_truncates_oversized_replay_without_kicking_subscriber() {
+        let hub = Arc::new(Hub::default());
+        let mut runtimes = Vec::new();
+        for _ in 0..10 {
+            let session_id = Uuid::new_v4();
+            let runtime_id = Uuid::new_v4();
+            hub.begin_runtime(session_id, runtime_id);
+            let sink = hub.event_sink(session_id, runtime_id);
+            for _ in 0..MAX_REPLAY_EVENTS_PER_SESSION {
+                sink.send(WireDriverEvent::new("tick", serde_json::Value::Null))
+                    .unwrap();
+            }
+            runtimes.push((session_id, runtime_id));
+        }
+
+        let (outgoing, events) = bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
+        let (subscriber, kicked) = Subscriber::new(outgoing);
+        hub.subscribe(&[], subscriber);
+        assert!(kicked.try_recv().is_err());
+
+        let mut latest_by_runtime: HashMap<(Uuid, Uuid), u64> = HashMap::new();
+        let mut replayed = 0usize;
+        while let Ok(ServerMessage::Event(event)) = events.try_recv() {
+            replayed += 1;
+            let entry = latest_by_runtime
+                .entry((event.session_id, event.runtime_id))
+                .or_default();
+            *entry = (*entry).max(event.sequence);
+        }
+        assert!(replayed > 0);
+        assert!(replayed <= MAX_REPLAY_MESSAGES_ON_SUBSCRIBE);
+        for key in &runtimes {
+            assert_eq!(
+                latest_by_runtime.get(key).copied(),
+                Some(MAX_REPLAY_EVENTS_PER_SESSION as u64)
+            );
+        }
+
+        let (live_session, live_runtime) = runtimes[0];
+        hub.event_sink(live_session, live_runtime)
+            .send(WireDriverEvent::new("live", serde_json::Value::Null))
+            .unwrap();
+        assert!(kicked.try_recv().is_err());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ServerMessage::Event(event)) if event.event.kind == "live"
+        ));
     }
 }

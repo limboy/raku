@@ -320,8 +320,12 @@ fn active_chain(session: &ParsedSession) -> Vec<&NativeEntry> {
     let Some(mut current) = session.entries.last() else {
         return Vec::new();
     };
+    let mut visited = HashSet::new();
     let mut chain = Vec::new();
     loop {
+        if !visited.insert(current.id.as_str()) {
+            break;
+        }
         chain.push(current);
         let Some(parent) = current.parent_id.as_deref() else {
             break;
@@ -656,5 +660,40 @@ mod tests {
             .unwrap()
             .push(serde_json::json!({"type": "text", "text": "Keep this commentary"}));
         assert!(!is_deepseek_tool_placeholder(&real));
+    }
+
+    #[test]
+    fn active_chain_terminates_on_cyclic_parent_links() {
+        let parsed = ParsedSession {
+            session_id: "sess".into(),
+            cwd: PathBuf::from("/tmp"),
+            title: None,
+            created_at: 1,
+            updated_at: 2,
+            entries: vec![
+                NativeEntry {
+                    id: "a".into(),
+                    parent_id: Some("b".into()),
+                    kind: "message".into(),
+                    role: Some("user".into()),
+                    text: Some("hi".into()),
+                    stop_reason: None,
+                    timestamp: 1,
+                },
+                NativeEntry {
+                    id: "b".into(),
+                    parent_id: Some("a".into()),
+                    kind: "message".into(),
+                    role: Some("assistant".into()),
+                    text: Some("hello".into()),
+                    stop_reason: Some("stop".into()),
+                    timestamp: 2,
+                },
+            ],
+        };
+        let chain = active_chain(&parsed);
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].id, "a");
+        assert_eq!(chain[1].id, "b");
     }
 }

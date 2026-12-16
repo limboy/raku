@@ -240,7 +240,13 @@ fn typeset(latex: &Arc<str>, display: bool) -> anyhow::Result<Arc<DisplayList>> 
         "math source limit"
     );
     let key = (latex.clone(), display);
-    if let Some(layout) = LAYOUTS.lock().unwrap().entries.get(&key).cloned() {
+    if let Some(layout) = LAYOUTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entries
+        .get(&key)
+        .cloned()
+    {
         return Ok(layout);
     }
     let ast = ratex_parser::parse(latex).map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -255,7 +261,9 @@ fn typeset(latex: &Arc<str>, display: bool) -> anyhow::Result<Arc<DisplayList>> 
     let layout = ratex_layout::layout(&ast, &options);
     let list = Arc::new(ratex_layout::to_display_list(&layout));
     anyhow::ensure!(list.items.len() <= 8192, "math layout limit");
-    let mut cache = LAYOUTS.lock().unwrap();
+    let mut cache = LAYOUTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(existing) = cache.entries.get(&key) {
         return Ok(existing.clone());
     }

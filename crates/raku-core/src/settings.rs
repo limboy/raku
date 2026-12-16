@@ -61,6 +61,7 @@ impl DaemonSettingsStore {
             Err(error) => return Err(error),
         };
         settings.discard_legacy_app_keys();
+        crate::persistence::cleanup_stale_temp_files(&path, std::time::Duration::from_secs(3600));
         if write_current {
             write_atomic(&path, &settings)?;
         }
@@ -91,13 +92,8 @@ fn quarantine_corrupt_settings(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn write_atomic(path: &Path, settings: &DaemonSettings) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let data = serde_json::to_vec_pretty(settings).map_err(to_io_error)?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, data)?;
-    fs::rename(temporary, path)
+    crate::persistence::write_bytes_atomically(path, &data, true)
 }
 
 fn to_io_error(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {

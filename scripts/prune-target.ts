@@ -132,7 +132,7 @@ async function findProfileDirs(filter: string[]): Promise<string[]> {
     if (!entry.isDirectory()) continue;
     if (filter.length > 0 && !filter.includes(entry.name)) continue;
     const candidate = join(targetDir, entry.name);
-    const subEntries = await readdir(candidate).catch(() => []);
+    const subEntries = await readdir(candidate).catch((): string[] => []);
     if (
       subEntries.includes("build") ||
       subEntries.includes("incremental") ||

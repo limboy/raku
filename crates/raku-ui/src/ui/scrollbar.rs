@@ -147,8 +147,13 @@ impl ScrollbarState {
 }
 
 /// Overlay opacity: solid while hovered or dragging, otherwise held briefly
-/// after a scroll and then faded out. Pure, so the timing is testable.
-fn opacity(since_scroll: Option<Duration>, hovered: bool, grabbed: bool) -> f32 {
+/// after a scroll and then faded out (or hidden immediately under reduce-motion).
+fn opacity(
+    since_scroll: Option<Duration>,
+    hovered: bool,
+    grabbed: bool,
+    reduce_motion: bool,
+) -> f32 {
     if hovered || grabbed {
         return 1.0;
     }
@@ -157,6 +162,9 @@ fn opacity(since_scroll: Option<Duration>, hovered: bool, grabbed: bool) -> f32 
     };
     if elapsed < HOLD {
         return 1.0;
+    }
+    if reduce_motion {
+        return 0.0;
     }
     let fading = (elapsed - HOLD).as_secs_f32() / FADE.as_secs_f32();
     (1.0 - fading).clamp(0.0, 1.0)
@@ -577,7 +585,8 @@ where
                 .last_scroll
                 .get()
                 .map(|last| now.saturating_duration_since(last));
-            let opacity = opacity(since_scroll, hovered, grabbed);
+            let reduce_motion = cx.reduce_motion();
+            let opacity = opacity(since_scroll, hovered, grabbed, reduce_motion);
 
             let resolved = if let Some(drag) = state.drag.get() {
                 let thumb_height = drag.thumb_height.min(track.size.height);
@@ -649,23 +658,26 @@ where
                         }
                         // The fade itself animates; ride the shared pulse
                         // clock, which parks shortly after the bar hides.
-                        _ => super::motion::pulse_lease(window.current_view(), cx),
+                        _ if !reduce_motion => super::motion::pulse_lease(window.current_view(), cx),
+                        _ => {}
                     }
                 }
             }
+
+            let view = window.current_view();
 
             // Hover is tracked from move events rather than by an interactive
             // child: the bar has to be able to reveal itself while invisible,
             // and a hidden child could not be hovered.
             window.on_mouse_event({
                 let state = state.clone();
-                move |event: &MouseMoveEvent, phase, window, _| {
+                move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase != gpui::DispatchPhase::Bubble {
                         return;
                     }
                     let hovering = track.contains(&event.position);
                     if state.hovered.replace(hovering) != hovering {
-                        window.refresh();
+                        cx.notify(view);
                     }
                 }
             });
@@ -673,7 +685,7 @@ where
             window.on_mouse_event({
                 let list = list.clone();
                 let state = state.clone();
-                move |event: &MouseDownEvent, phase, window, _| {
+                move |event: &MouseDownEvent, phase, _, cx| {
                     if phase != gpui::DispatchPhase::Bubble
                         || event.button != MouseButton::Left
                         || !track.contains(&event.position)
@@ -712,14 +724,14 @@ where
                             drag_max_offset: max_offset,
                         }));
                     }
-                    window.refresh();
+                    cx.notify(view);
                 }
             });
 
             window.on_mouse_event({
                 let list = list.clone();
                 let state = state.clone();
-                move |event: &MouseMoveEvent, phase, window, _| {
+                move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase != gpui::DispatchPhase::Bubble {
                         return;
                     }
@@ -734,14 +746,14 @@ where
                     drag.thumb_top_offset = next_thumb_top;
                     state.drag.set(Some(drag));
                     scroll_to(&list, target_offset, drag.drag_max_offset);
-                    window.refresh();
+                    cx.notify(view);
                 }
             });
 
             window.on_mouse_event({
                 let list = list.clone();
                 let state = state.clone();
-                move |_: &MouseUpEvent, phase, window, _| {
+                move |_: &MouseUpEvent, phase, _, cx| {
                     if phase != gpui::DispatchPhase::Bubble {
                         return;
                     }
@@ -773,7 +785,7 @@ where
                             post_drag: true,
                         }));
                     }
-                    window.refresh();
+                    cx.notify(view);
                 }
             });
         },
@@ -796,33 +808,40 @@ mod tests {
     #[test]
     fn the_bar_rests_hidden_and_reveals_on_scroll() {
         // Nothing has scrolled yet, so there is nothing to show.
-        assert_eq!(opacity(None, false, false), 0.0);
+        assert_eq!(opacity(None, false, false, false), 0.0);
 
         // A scroll reveals it at full strength, and it holds there.
-        assert_eq!(opacity(Some(Duration::ZERO), false, false), 1.0);
+        assert_eq!(opacity(Some(Duration::ZERO), false, false, false), 1.0);
         assert_eq!(
-            opacity(Some(HOLD - Duration::from_millis(1)), false, false),
+            opacity(Some(HOLD - Duration::from_millis(1)), false, false, false),
             1.0
         );
 
         // Then it fades out over FADE and stays gone.
-        let midway = opacity(Some(HOLD + FADE / 2), false, false);
+        let midway = opacity(Some(HOLD + FADE / 2), false, false, false);
         assert!(
             (0.4..0.6).contains(&midway),
             "expected a half fade, got {midway}"
         );
-        assert_eq!(opacity(Some(HOLD + FADE), false, false), 0.0);
-        assert_eq!(opacity(Some(HOLD + FADE * 10), false, false), 0.0);
+        assert_eq!(opacity(Some(HOLD + FADE), false, false, false), 0.0);
+        assert_eq!(opacity(Some(HOLD + FADE * 10), false, false, false), 0.0);
+
+        // Reduce-motion keeps the hold, then hides in one step with no fade.
+        assert_eq!(
+            opacity(Some(HOLD - Duration::from_millis(1)), false, false, true),
+            1.0
+        );
+        assert_eq!(opacity(Some(HOLD), false, false, true), 0.0);
     }
 
     #[test]
     fn hovering_or_dragging_pins_the_bar_visible() {
         // Long past the fade, but the pointer is on the track.
-        assert_eq!(opacity(Some(HOLD + FADE * 10), true, false), 1.0);
+        assert_eq!(opacity(Some(HOLD + FADE * 10), true, false, false), 1.0);
         // Mid-drag the pointer may leave the track entirely.
-        assert_eq!(opacity(Some(HOLD + FADE * 10), false, true), 1.0);
+        assert_eq!(opacity(Some(HOLD + FADE * 10), false, true, false), 1.0);
         // A drag that began before anything scrolled still shows.
-        assert_eq!(opacity(None, false, true), 1.0);
+        assert_eq!(opacity(None, false, true, false), 1.0);
     }
 
     #[test]

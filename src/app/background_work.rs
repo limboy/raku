@@ -228,17 +228,17 @@ struct EnvironmentSummary {
 }
 
 impl BackgroundWorkRegistry {
-    /// Report changes to the sidebar's detached process count. Output is
-    /// frequent and can only settle its own process, so avoid scanning the
-    /// registry for every chunk.
+    /// Report changes that affect the sidebar snapshot (detached process count
+    /// or foreground subagent waiting state). Output is frequent and can only
+    /// settle a single item, so avoid rescanning the registry on every chunk.
     fn apply(&mut self, event: BackgroundWorkEvent) -> bool {
         let before = (!matches!(event, BackgroundWorkEvent::OutputDelta { .. }))
-            .then(|| self.live_detached_process_count());
-        let mut detached_exited = false;
+            .then(|| (self.live_detached_process_count(), self.has_live_foreground_subagent()));
+        let mut settled_sidebar_item = false;
         match event {
             BackgroundWorkEvent::Upsert(item) => self.upsert(item),
             BackgroundWorkEvent::OutputDelta { key, delta } => {
-                detached_exited = self.append_output(&key, &delta);
+                settled_sidebar_item = self.append_output(&key, &delta);
             }
             BackgroundWorkEvent::ReconcileProcesses { items } => self.reconcile_processes(items),
             BackgroundWorkEvent::ReconcileLive { items } => self.reconcile_live(items),
@@ -266,7 +266,13 @@ impl BackgroundWorkRegistry {
             }
         }
         self.trim_settled();
-        detached_exited || before.is_some_and(|count| count != self.live_detached_process_count())
+        settled_sidebar_item
+            || before.is_some_and(|prev| {
+                prev != (
+                    self.live_detached_process_count(),
+                    self.has_live_foreground_subagent(),
+                )
+            })
     }
 
     fn upsert(&mut self, mut incoming: BackgroundWorkItem) {
@@ -341,7 +347,8 @@ impl BackgroundWorkRegistry {
         }
     }
 
-    /// Returns true when this chunk reports a detached process exiting.
+    /// Returns true when this chunk reports a detached item or foreground
+    /// subagent settling.
     fn append_output(&mut self, key: &BackgroundWorkKey, delta: &str) -> bool {
         if delta.is_empty() {
             return false;
@@ -357,11 +364,12 @@ impl BackgroundWorkRegistry {
         if !item.settle_from_output() {
             return false;
         }
+        let is_foreground_subagent = !item.background && item.key.kind == BackgroundWorkKind::Subagent;
         if item.background {
             return true;
         }
         self.remove(key);
-        false
+        is_foreground_subagent
     }
 
     fn reconcile_processes(&mut self, items: Vec<BackgroundWorkItem>) {
@@ -526,7 +534,7 @@ impl BackgroundWorkRegistry {
 
     /// A provider-native subagent the running turn is blocked on, such as
     /// Claude's foreground `Agent` call.
-    fn has_live_foreground_subagent(&self) -> bool {
+    pub(super) fn has_live_foreground_subagent(&self) -> bool {
         self.items.values().any(|item| {
             !item.background
                 && item.status.is_live()
@@ -750,7 +758,8 @@ impl Raku {
 
     pub(super) fn mark_background_work_lost(&mut self, session_id: Uuid) {
         if let Some(registry) = self.background_work.get_mut(&session_id) {
-            if registry.live_detached_process_count() > 0 {
+            if registry.live_detached_process_count() > 0 || registry.has_live_foreground_subagent()
+            {
                 self.sidebar_rows_fingerprint.set(None);
             }
             registry.mark_live_lost();
@@ -763,6 +772,9 @@ impl Raku {
         status: BackgroundWorkStatus,
     ) {
         if let Some(registry) = self.background_work.get_mut(&session_id) {
+            if registry.has_live_foreground_subagent() {
+                self.sidebar_rows_fingerprint.set(None);
+            }
             registry.settle_foreground(status);
         }
     }
@@ -2462,5 +2474,31 @@ mod tests {
         subagent.background = true;
         registry.upsert(subagent);
         assert!(registry.has_live_parking_work());
+    }
+
+    #[test]
+    fn sidebar_cache_invalidates_when_foreground_subagent_starts_and_settles() {
+        let mut registry = BackgroundWorkRegistry::default();
+        let running = BackgroundWorkItem::new(
+            BackgroundWorkKind::Subagent,
+            "agent-fg",
+            "Inspect auth",
+            BackgroundWorkStatus::Running,
+        );
+        let key = running.key.clone();
+        assert!(registry.apply(BackgroundWorkEvent::Upsert(running)));
+        assert!(!registry.apply(BackgroundWorkEvent::OutputDelta {
+            key: key.clone(),
+            delta: "reading files\n".into(),
+        }));
+
+        let completed = BackgroundWorkItem::new(
+            BackgroundWorkKind::Subagent,
+            "agent-fg",
+            "Inspect auth",
+            BackgroundWorkStatus::Completed,
+        );
+        assert!(registry.apply(BackgroundWorkEvent::Upsert(completed)));
+        assert!(!registry.has_live_foreground_subagent());
     }
 }

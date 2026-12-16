@@ -899,24 +899,61 @@ mod feed {
         compare_versions(candidate, current) == std::cmp::Ordering::Greater
     }
 
-    /// Compare dotted release numbers field by field. Raku's versions are
-    /// plain `major.minor.patch`; anything after a `-` or `+` is build
-    /// metadata and is not ordered.
+    /// Compare dotted release numbers field by field, ordering optional
+    /// `-prerelease` tags below the matching release while ignoring `+build`
+    /// metadata.
     fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+        fn split_parts(version: &str) -> (&str, Option<&str>) {
+            let without_build = version.split('+').next().unwrap_or(version);
+            match without_build.split_once('-') {
+                Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
+                Some((core, _)) => (core, None),
+                None => (without_build, None),
+            }
+        }
         fn fields(version: &str) -> impl Iterator<Item = u64> + '_ {
             version
-                .split(['-', '+'])
-                .next()
-                .unwrap_or(version)
                 .split('.')
                 .map(|field| field.trim().parse::<u64>().unwrap_or(0))
         }
+        fn compare_prerelease(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
+            match (left, right) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(left), Some(right)) => {
+                    let mut left_ids = left.split('.');
+                    let mut right_ids = right.split('.');
+                    loop {
+                        match (left_ids.next(), right_ids.next()) {
+                            (None, None) => return std::cmp::Ordering::Equal,
+                            (None, Some(_)) => return std::cmp::Ordering::Less,
+                            (Some(_), None) => return std::cmp::Ordering::Greater,
+                            (Some(l), Some(r)) => {
+                                let ordering =
+                                    match (l.trim().parse::<u64>(), r.trim().parse::<u64>()) {
+                                        (Ok(ln), Ok(rn)) => ln.cmp(&rn),
+                                        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                                        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                                        (Err(_), Err(_)) => l.cmp(r),
+                                    };
+                                if ordering != std::cmp::Ordering::Equal {
+                                    return ordering;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
-        let mut left = fields(left);
-        let mut right = fields(right);
+        let (left_core, left_pre) = split_parts(left);
+        let (right_core, right_pre) = split_parts(right);
+        let mut left_fields = fields(left_core);
+        let mut right_fields = fields(right_core);
         loop {
-            match (left.next(), right.next()) {
-                (None, None) => return std::cmp::Ordering::Equal,
+            match (left_fields.next(), right_fields.next()) {
+                (None, None) => break,
                 (left, right) => {
                     let ordering = left.unwrap_or(0).cmp(&right.unwrap_or(0));
                     if ordering != std::cmp::Ordering::Equal {
@@ -925,6 +962,7 @@ mod feed {
                 }
             }
         }
+        compare_prerelease(left_pre, right_pre)
     }
 
     #[cfg(test)]
@@ -991,6 +1029,26 @@ mod feed {
             assert_eq!(item.signature, "newsig");
             assert_eq!(item.length, Some(2048));
             assert!(item.url.ends_with("Raku-0.2.0-x86_64-Setup.exe"));
+        }
+
+        #[test]
+        fn compare_versions_orders_prereleases_below_releases() {
+            assert_eq!(
+                compare_versions("1.2.1-beta.1", "1.2.1"),
+                std::cmp::Ordering::Less
+            );
+            assert_eq!(
+                compare_versions("1.2.1", "1.2.1-beta.1"),
+                std::cmp::Ordering::Greater
+            );
+            assert_eq!(
+                compare_versions("1.2.1-beta.2", "1.2.1-beta.10"),
+                std::cmp::Ordering::Less
+            );
+            assert_eq!(
+                compare_versions("1.2.1+build1", "1.2.1+build2"),
+                std::cmp::Ordering::Equal
+            );
         }
 
         #[test]
@@ -1246,6 +1304,7 @@ mod windows {
                     true
                 }
                 Err(error) => {
+                    self.set_status(UpdateStatus::Idle);
                     let _ = self
                         .events
                         .try_send(UpdaterEvent::Failed(format!("{installer:?}: {error}")));

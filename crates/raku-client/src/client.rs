@@ -104,6 +104,7 @@ impl DaemonClient {
             tungstenite::client::connect_with_config(url.as_str(), Some(config), 3)
                 .context("could not connect to Raku daemon")?;
         set_client_read_timeout(&mut socket, Some(Duration::from_secs(5)))?;
+        set_client_write_timeout(&mut socket, Some(Duration::from_secs(5)))?;
         write_json(
             &mut socket,
             &ClientMessage::Hello {
@@ -348,6 +349,12 @@ impl PendingResponse {
                 Err(anyhow!("timed out waiting for Raku daemon: {error}"))
             }
         }
+    }
+}
+
+impl Drop for PendingResponse {
+    fn drop(&mut self) {
+        self.inner.pending.lock().remove(&self.request_id);
     }
 }
 
@@ -686,6 +693,18 @@ fn set_client_read_timeout(
     match socket.get_mut() {
         MaybeTlsStream::Plain(stream) => stream.set_read_timeout(timeout),
         MaybeTlsStream::Rustls(stream) => stream.sock.set_read_timeout(timeout),
+        #[allow(unreachable_patterns)]
+        _ => Ok(()),
+    }
+}
+
+fn set_client_write_timeout(
+    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    match socket.get_mut() {
+        MaybeTlsStream::Plain(stream) => stream.set_write_timeout(timeout),
+        MaybeTlsStream::Rustls(stream) => stream.sock.set_write_timeout(timeout),
         #[allow(unreachable_patterns)]
         _ => Ok(()),
     }
@@ -1080,5 +1099,31 @@ mod tests {
             daemon_url("wss://raku.example.test/old?ignored=1").unwrap(),
             "wss://raku.example.test/v1"
         );
+    }
+
+    #[test]
+    fn dropping_pending_response_removes_pending_entry() {
+        let (outgoing, _outgoing_rx) = unbounded();
+        let inner = Arc::new(ClientInner {
+            outgoing,
+            pending: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            pending_events: Mutex::new(HashMap::new()),
+            task_state_subscribers: Mutex::new(Vec::new()),
+            last_sequences: Mutex::new(HashMap::new()),
+            disconnected: AtomicBool::new(false),
+        });
+        let request_id = Uuid::new_v4();
+        let (_tx, rx) = unbounded();
+        inner.pending.lock().insert(request_id, _tx);
+        let pending = PendingResponse {
+            inner: inner.clone(),
+            request_id,
+            response: rx,
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        assert!(inner.pending.lock().contains_key(&request_id));
+        drop(pending);
+        assert!(!inner.pending.lock().contains_key(&request_id));
     }
 }

@@ -15,6 +15,147 @@ const IMAGE_PREVIEW_CONTEXT: &str = "ImagePreview";
 const IMAGE_PREVIEW_ANIMATION_DURATION: Duration = Duration::from_millis(140);
 const IMAGE_PREVIEW_PRIORITY: usize = 5;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_REMOTE_IMAGE_CACHE_ENTRIES: usize = 64;
+const MAX_REMOTE_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub(super) enum RemoteImageState {
+    Loading,
+    Ready(Arc<gpui::Image>),
+    Unavailable,
+}
+
+#[derive(Clone, Debug)]
+struct RemoteImageEntry {
+    state: RemoteImageState,
+    last_used: u64,
+    last_frame: u64,
+}
+
+pub(super) struct RemoteImageCache {
+    entries: HashMap<String, RemoteImageEntry>,
+    clock: u64,
+    render_epoch: u64,
+}
+
+impl Default for RemoteImageCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+            render_epoch: 1,
+        }
+    }
+}
+
+impl RemoteImageCache {
+    fn next_clock(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.prune(None);
+        self.render_epoch = self.render_epoch.saturating_add(1);
+    }
+
+    pub(super) fn touch_and_get(&mut self, key: &str) -> Option<RemoteImageState> {
+        let clock = self.next_clock();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = clock;
+        entry.last_frame = self.render_epoch;
+        Some(entry.state.clone())
+    }
+
+    pub(super) fn insert_loading(&mut self, key: String) {
+        let clock = self.next_clock();
+        self.entries.insert(
+            key,
+            RemoteImageEntry {
+                state: RemoteImageState::Loading,
+                last_used: clock,
+                last_frame: self.render_epoch,
+            },
+        );
+    }
+
+    pub(super) fn insert_ready(&mut self, key: String, image: Arc<gpui::Image>) {
+        let clock = self.next_clock();
+        self.entries.insert(
+            key.clone(),
+            RemoteImageEntry {
+                state: RemoteImageState::Ready(image),
+                last_used: clock,
+                last_frame: self.render_epoch,
+            },
+        );
+        self.prune(Some(&key));
+    }
+
+    pub(super) fn finish_load(&mut self, key: String, image: Option<Arc<gpui::Image>>) {
+        let clock = self.next_clock();
+        self.entries.insert(
+            key.clone(),
+            RemoteImageEntry {
+                state: image.map_or(RemoteImageState::Unavailable, RemoteImageState::Ready),
+                last_used: clock,
+                last_frame: self.render_epoch,
+            },
+        );
+        self.prune(Some(&key));
+    }
+
+    pub(super) fn is_loading(&self, key: &str) -> bool {
+        matches!(
+            self.entries.get(key).map(|entry| &entry.state),
+            Some(RemoteImageState::Loading)
+        )
+    }
+
+    fn prune(&mut self, keep_key: Option<&str>) {
+        let mut current_bytes: usize = self
+            .entries
+            .values()
+            .filter_map(|entry| match &entry.state {
+                RemoteImageState::Ready(image) => Some(image.bytes().len()),
+                RemoteImageState::Loading | RemoteImageState::Unavailable => None,
+            })
+            .sum();
+        if self.entries.len() <= MAX_REMOTE_IMAGE_CACHE_ENTRIES
+            && current_bytes <= MAX_REMOTE_IMAGE_CACHE_BYTES
+        {
+            return;
+        }
+        let mut evictable = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                if keep_key == Some(key.as_str()) || entry.last_frame >= self.render_epoch {
+                    return None;
+                }
+                match &entry.state {
+                    RemoteImageState::Unavailable => Some((key.clone(), entry.last_used, 0usize)),
+                    RemoteImageState::Ready(image) => {
+                        Some((key.clone(), entry.last_used, image.bytes().len()))
+                    }
+                    RemoteImageState::Loading => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        // Evict least-recently-used entries that were not seen on the current frame.
+        evictable.sort_by_key(|(_, last_used, _)| *last_used);
+        for (key, _, bytes) in evictable {
+            if self.entries.len() <= MAX_REMOTE_IMAGE_CACHE_ENTRIES
+                && current_bytes <= MAX_REMOTE_IMAGE_CACHE_BYTES
+            {
+                break;
+            }
+            if self.entries.remove(&key).is_some() {
+                current_bytes = current_bytes.saturating_sub(bytes);
+            }
+        }
+    }
+}
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(
@@ -195,9 +336,9 @@ impl Raku {
         workspace_file: Option<(&Path, &Path)>,
         cx: &mut Context<Self>,
     ) -> Option<Arc<gpui::Image>> {
-        if let Some(state) = self.remote_images.borrow().get(reference) {
+        if let Some(state) = self.remote_images.borrow_mut().touch_and_get(reference) {
             return match state {
-                RemoteImageState::Ready(image) => Some(image.clone()),
+                RemoteImageState::Ready(image) => Some(image),
                 RemoteImageState::Loading | RemoteImageState::Unavailable => None,
             };
         }
@@ -228,7 +369,7 @@ impl Raku {
 
         self.remote_images
             .borrow_mut()
-            .insert(reference.to_owned(), RemoteImageState::Loading);
+            .insert_loading(reference.to_owned());
         let cache_key = reference.to_owned();
         let fetch_reference = cache_key.clone();
         let daemon_path = daemon_path.map(Path::to_path_buf);
@@ -301,10 +442,9 @@ impl Raku {
                 })
                 .await;
             let _ = raku.update(cx, |raku, cx| {
-                raku.remote_images.borrow_mut().insert(
-                    cache_key,
-                    image.map_or(RemoteImageState::Unavailable, RemoteImageState::Ready),
-                );
+                raku.remote_images
+                    .borrow_mut()
+                    .finish_load(cache_key.clone(), image);
                 cx.notify();
             });
         })
@@ -539,10 +679,7 @@ impl Raku {
                 move |_| image_menu_items(&image, source_path.clone(), &raku),
             );
         } else {
-            let unavailable = !matches!(
-                self.remote_images.borrow().get(&reference),
-                Some(RemoteImageState::Loading)
-            );
+            let unavailable = !self.remote_images.borrow().is_loading(&reference);
             tile = tile
                 .when(unavailable, |tile| tile.px(px(10.0)).py(px(6.0)))
                 .when(!unavailable, |tile| {
@@ -923,5 +1060,59 @@ mod tests {
         assert!(
             matches!(clipboard.entries(), [ClipboardEntry::Image(copied)] if copied == image.as_ref())
         );
+    }
+
+    #[test]
+    fn remote_image_cache_evicts_least_recently_used_before_smaller_visible_entries() {
+        let mut cache = RemoteImageCache::default();
+        let small = sample_image();
+        let larger = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            vec![7u8; 4096],
+        ));
+
+        cache.insert_ready("small".into(), small);
+        for index in 0..MAX_REMOTE_IMAGE_CACHE_ENTRIES {
+            cache.insert_ready(format!("large-{index}"), larger.clone());
+        }
+        // Promote "small" so "large-0" becomes the least recently used entry
+        // even though "small" has fewer bytes.
+        assert!(cache.touch_and_get("small").is_some());
+
+        cache.begin_frame();
+        cache.insert_ready("newest".into(), larger);
+
+        assert_eq!(cache.entries.len(), MAX_REMOTE_IMAGE_CACHE_ENTRIES);
+        assert!(cache.entries.contains_key("small"));
+        assert!(!cache.entries.contains_key("large-0"));
+        assert!(cache.entries.contains_key("newest"));
+    }
+
+    #[test]
+    fn remote_image_cache_pins_current_frame_entries_even_above_cap_then_prunes_once_offscreen() {
+        let mut cache = RemoteImageCache::default();
+        let image = sample_image();
+        let total = MAX_REMOTE_IMAGE_CACHE_ENTRIES + 5;
+
+        for index in 0..total {
+            cache.insert_ready(format!("img-{index}"), image.clone());
+        }
+        assert_eq!(cache.entries.len(), total);
+
+        cache.begin_frame();
+        for index in 10..total {
+            assert!(cache.touch_and_get(&format!("img-{index}")).is_some());
+        }
+
+        // Next frame prunes entries not touched in the prior frame (0..10),
+        // keeping every visible image pinned.
+        cache.begin_frame();
+        assert_eq!(cache.entries.len(), MAX_REMOTE_IMAGE_CACHE_ENTRIES);
+        for index in 0..5 {
+            assert!(!cache.entries.contains_key(&format!("img-{index}")));
+        }
+        for index in 5..total {
+            assert!(cache.entries.contains_key(&format!("img-{index}")));
+        }
     }
 }

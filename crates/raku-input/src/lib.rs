@@ -2525,7 +2525,9 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end)
+        let start = self.offset_from_utf16(range.start);
+        let end = self.offset_from_utf16(range.end);
+        start.min(end)..start.max(end)
     }
 
     /// Resolves a range whose endpoints count UTF-16 units from `base`, the
@@ -2534,7 +2536,9 @@ impl TextInput {
     /// adding to `base` overshoots once anything multi-byte precedes it.
     fn range_from_relative_utf16(&self, base: usize, range: &Range<usize>) -> Range<usize> {
         let base_utf16 = self.offset_to_utf16(base);
-        self.range_from_utf16(&(base_utf16 + range.start..base_utf16 + range.end))
+        self.range_from_utf16(
+            &(base_utf16.saturating_add(range.start)..base_utf16.saturating_add(range.end)),
+        )
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -2729,11 +2733,12 @@ impl EntityInputHandler for TextInput {
         let range = match (range_utf16.as_ref(), self.marked_range.as_ref()) {
             (Some(range_utf16), Some(marked)) => {
                 let absolute = self.range_from_relative_utf16(marked.start, range_utf16);
-                absolute.start.clamp(marked.start, marked.end)
-                    ..absolute.end.clamp(marked.start, marked.end)
+                let start = absolute.start.clamp(marked.start, marked.end);
+                let end = absolute.end.clamp(marked.start, marked.end);
+                start.min(end)..start.max(end)
             }
             (Some(range_utf16), None) => self.range_from_utf16(range_utf16),
-            (None, Some(marked)) => marked.clone(),
+            (None, Some(marked)) => marked.start.min(marked.end)..marked.start.max(marked.end),
             (None, None) => self.selected_range.clone(),
         };
         let range = if self.marked_range.is_none() {
@@ -5400,6 +5405,30 @@ mod tests {
         );
         cx.read_entity(&input, |input, _| {
             assert_eq!(input.content(), "abc\n🔑中");
+        });
+    }
+
+    #[gpui::test]
+    fn ime_inverted_and_overflowing_utf16_ranges_do_not_panic(cx: &mut TestAppContext) {
+        let (input, cx) = setup_input(cx, "hello👋", px(300.));
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.range_from_utf16(&(5..2)), 2..5);
+            assert_eq!(
+                input.range_from_relative_utf16(2, &(usize::MAX..1)),
+                3..input.content().len()
+            );
+        });
+
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.select_range(1..1, cx);
+                input.replace_and_mark_text_in_range(None, "abc", Some(2..2), window, cx);
+                input.replace_and_mark_text_in_range(Some(3..1), "Z", Some(1..1), window, cx);
+            });
+        });
+
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.content(), "haZello👋");
         });
     }
 }

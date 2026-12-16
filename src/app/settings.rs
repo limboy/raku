@@ -952,10 +952,10 @@ impl Raku {
             } else {
                 tr!("common.refresh")
             })
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_activation(cx, |this, _, cx| {
                 this.refresh_provider_detection(None);
                 cx.notify();
-            }));
+            });
 
         let mut rows = div().mt(px(4.0)).flex().flex_col();
         let provider_count = ProviderKind::ALL.len();
@@ -1032,9 +1032,9 @@ impl Raku {
             )
             .tab_index(0)
             .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_activation(cx, move |this, window, cx| {
                 this.toggle_provider_expanded(kind, window, cx);
-            }));
+            });
 
             let header = div()
                 .flex()
@@ -1222,11 +1222,11 @@ impl Raku {
             .text_color(theme.text_secondary)
             .hover(|element| element.bg(theme.overlay))
             .child(tr!("common.reset"))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_activation(cx, |this, _, cx| {
                 this.provider_path_input
                     .update(cx, |input, cx| input.clear(cx));
                 this.apply_provider_path_override(cx);
-            }));
+            });
 
         div()
             .mt(px(10.0))

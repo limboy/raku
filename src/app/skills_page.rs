@@ -15,6 +15,7 @@ use gpui::KeyBinding;
 
 use super::composer::next_picker_highlight;
 use crate::skills::{SkillEntry, SkillSource, SkillsCatalog};
+use crate::ui::ActivationExt;
 
 use super::*;
 
@@ -860,40 +861,19 @@ impl Raku {
         };
         let caption = format!("{} · {}", skill.sources_label(), scope_caption);
 
-        let toggle = div()
-            .id(SharedString::from(format!(
-                "skill-enabled-{}",
-                skill.row_key
-            )))
-            .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent))
-            .w(px(36.0))
-            .h(px(20.0))
-            .p(px(2.0))
-            .flex_none()
-            .rounded_full()
-            .cursor_default()
-            .bg(if enabled { theme.inverse } else { theme.inset })
-            .border_1()
-            .border_color(if enabled {
-                theme.inverse
-            } else {
-                theme.border_strong
-            })
-            .flex()
-            .items_center()
-            .when(enabled, |element| element.justify_end())
-            .child(div().w(px(14.0)).h(px(14.0)).rounded_full().bg(if enabled {
-                theme.on_inverse
-            } else {
-                theme.text_tertiary
-            }))
-            .on_click(cx.listener({
+        let toggle = toggle_switch(
+            SharedString::from(format!("skill-enabled-{}", skill.row_key)),
+            enabled,
+            false,
+            *theme,
+            cx,
+            {
                 let dir = dir.clone();
-                move |this, _, _, cx| {
+                move |this, _, cx| {
                     this.toggle_skill_enabled(dir.clone(), !enabled, cx);
                 }
-            }));
+            },
+        );
 
         let mut contents = Vec::new();
         if skill.supporting_files == 1 {
@@ -982,24 +962,24 @@ impl Raku {
             "icons/pencil.svg",
             tr!("skills.open_file"),
         )
-        .on_click(cx.listener({
+        .on_activation(cx, {
             let skill_file = skill_file.clone();
-            move |_, _, _, cx| {
+            move |_, _, cx| {
                 crate::platform::open_with_default_app(&skill_file, cx);
             }
-        }));
+        });
 
         let reveal_button = action_button(
             SharedString::from(format!("skill-reveal-{}", skill.row_key)),
             "icons/folder.svg",
             crate::platform::reveal_label(),
         )
-        .on_click(cx.listener({
+        .on_activation(cx, {
             let skill_file = skill_file.clone();
-            move |_, _, _, cx| {
+            move |_, _, cx| {
                 crate::platform::reveal_in_file_manager(&skill_file, cx);
             }
-        }));
+        });
 
         let copy_feedback_id = format!("skill-copy-{}", skill.row_key);
         let copied = self.control_was_copied(&copy_feedback_id);
@@ -1016,14 +996,14 @@ impl Raku {
                 tr!("skills.copy_path")
             },
         )
-        .on_click(cx.listener({
+        .on_activation(cx, {
             let dir = dir.clone();
             let copy_feedback_id = copy_feedback_id.clone();
-            move |this, _, _, cx| {
+            move |this, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(dir.display().to_string()));
                 this.show_control_copied(copy_feedback_id.clone(), cx);
             }
-        }));
+        });
 
         let delete_button = div()
             .id(SharedString::from(format!(
@@ -1068,15 +1048,24 @@ impl Raku {
             } else {
                 tr!("skills.delete")
             })
-            .on_click(cx.listener({
+            .on_activation(cx, {
                 let dir = dir.clone();
-                move |this, _, _, cx| {
+                move |this, _, cx| {
                     if this.skills_delete_arming.as_ref() == Some(&dir) {
                         this.delete_skill(dir.clone(), cx);
                     } else {
                         this.skills_delete_arming = Some(dir.clone());
                         cx.notify();
                     }
+                }
+            })
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && event.keystroke.key == "escape"
+                    && this.skills_delete_arming.take().is_some()
+                {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
             }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {

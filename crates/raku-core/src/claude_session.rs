@@ -1,6 +1,6 @@
 //! Claude native transcript and fork helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom, Write};
 #[cfg(unix)]
@@ -626,8 +626,14 @@ fn active_chain(entries: &[Value]) -> Vec<&Map<String, Value>> {
     let Some(mut current) = transcript.last().copied() else {
         return Vec::new();
     };
+    let mut visited = HashSet::new();
     let mut chain = Vec::new();
     loop {
+        if let Some(uuid) = current.get("uuid").and_then(Value::as_str)
+            && !visited.insert(uuid)
+        {
+            break;
+        }
         chain.push(current);
         let Some(parent) = current.get("parentUuid").and_then(Value::as_str) else {
             break;
@@ -1107,5 +1113,25 @@ mod tests {
                 .contains(&fork.session_id)
         );
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn active_chain_terminates_on_cyclic_parent_uuids() {
+        let entries = vec![
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": "u2",
+                "message": {"role": "user", "content": "hi"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "u2",
+                "parentUuid": "u1",
+                "message": {"role": "assistant", "content": "hello"}
+            }),
+        ];
+        let chain = active_chain(&entries);
+        assert_eq!(chain.len(), 2);
     }
 }

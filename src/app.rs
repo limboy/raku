@@ -289,13 +289,6 @@ struct ComposerAttachment {
     session_id: Option<Uuid>,
 }
 
-#[derive(Clone, Debug)]
-enum RemoteImageState {
-    Loading,
-    Ready(Arc<gpui::Image>),
-    Unavailable,
-}
-
 /// One accepted composer submission. `prompt` preserves the composer and
 /// transcript syntax; provider-specific command syntax resolves only at the
 /// transport boundary. Presentation metadata keeps appended attachment
@@ -1450,7 +1443,7 @@ pub struct Raku {
     /// In-memory GPUI images for daemon-owned bytes. A missing entry schedules
     /// one background fetch only when a visible row asks to render it; the
     /// desktop never creates another attachment file.
-    remote_images: RefCell<HashMap<String, RemoteImageState>>,
+    remote_images: RefCell<image_preview::RemoteImageCache>,
     /// Coalesced edge trigger for provider and background result queues. The
     /// payloads stay in their typed channels; this channel only wakes the UI.
     event_wake_tx: smol::channel::Sender<()>,
@@ -2237,7 +2230,7 @@ impl Raku {
                 .clear_on_escape()
                 .placeholder(tr!("files.filter_files"))
         });
-        let navigation_rail = cx.new(|_| ConversationNavigationRail::new());
+        let navigation_rail = cx.new(ConversationNavigationRail::new);
         let sidebar_pane = RakuPane::new(Raku::sidebar_pane_content, cx);
         let transcript_pane = RakuPane::new(Raku::transcript_pane_content, cx);
         let right_panel_pane = RakuPane::new(Raku::right_panel_pane_content, cx);
@@ -2447,26 +2440,27 @@ impl Raku {
         // when a bottom-aligned list reaches the end — it represents that end as
         // no logical offset — but a turn renders through the top-aligned
         // anchored list, whose end is an ordinary offset, so only this can.
+        let transcript_pane_id = transcript_pane.entity_id();
         transcript_rows.set_scroll_handler({
             let transcript_is_scrolled = transcript_is_scrolled.clone();
             let transcript_anchor_following = transcript_anchor_following.clone();
             let transcript_tail_recheck = transcript_tail_recheck.clone();
-            move |event, window, _| {
+            move |event, _, cx| {
                 transcript_is_scrolled.set(event.is_scrolled);
                 transcript_anchor_following.set(false);
                 transcript_tail_recheck.set(true);
-                window.refresh();
+                cx.notify(transcript_pane_id);
             }
         });
         anchored_transcript_rows.set_scroll_handler({
             let transcript_is_scrolled = transcript_is_scrolled.clone();
             let transcript_anchor_following = transcript_anchor_following.clone();
             let transcript_tail_recheck = transcript_tail_recheck.clone();
-            move |event, window, _| {
+            move |event, _, cx| {
                 transcript_is_scrolled.set(event.is_scrolled);
                 transcript_anchor_following.set(false);
                 transcript_tail_recheck.set(true);
-                window.refresh();
+                cx.notify(transcript_pane_id);
             }
         });
         // Enable GPUI's experimental overlay plane so deferred draws (menus,
@@ -3110,7 +3104,7 @@ impl Raku {
                 session_link_imports: Vec::new(),
                 image_preview: None,
                 image_preview_generation: 0,
-                remote_images: RefCell::new(HashMap::new()),
+                remote_images: RefCell::new(image_preview::RemoteImageCache::default()),
                 event_wake_tx,
                 task_state_sync_tx,
                 task_state_sync_events,

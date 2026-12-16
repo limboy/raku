@@ -249,6 +249,8 @@ impl Render for Raku {
             // The manual drive for the width tweens — the same scheduling
             // `with_animation` would do, minus its element-id keying.
             window.request_animation_frame();
+        } else {
+            self.remote_images.borrow_mut().begin_frame();
         }
         // Settle native browser visibility before rendering the workspace
         // and its overlays.

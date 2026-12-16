@@ -1115,6 +1115,7 @@ backup.description: "Raku の会話、添付ファイル、下書き、設定を
 backup.directory: "バックアップ先"
 backup.choose_directory: "フォルダーを選択"
 backup.no_directory: "バックアップ先のフォルダーを選択してください。"
+backup.turn_off: "オフにする"
 backup.restore: "復元"
 backup.empty: "バックアップはまだありません。フォルダーを選択すると自動で作成されます。"
 backup.loading: "最新のバックアップを確認中…"

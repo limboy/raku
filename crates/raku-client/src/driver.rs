@@ -306,49 +306,53 @@ fn connect_remote(
                 // Wait for the supervisor's next connection, then ask that
                 // daemon whether this exact runtime survived before changing
                 // the task status.
-                let replacement = loop {
-                    select! {
-                        recv(forwarding_shutdown) -> _ => return,
-                        recv(client_updates) -> replacement => {
-                            let Ok(replacement) = replacement else {
-                                return;
-                            };
-                            if !client.same_connection(&replacement) {
-                                break replacement;
+                'reconnect: loop {
+                    let replacement = loop {
+                        select! {
+                            recv(forwarding_shutdown) -> _ => return,
+                            recv(client_updates) -> replacement => {
+                                let Ok(replacement) = replacement else {
+                                    return;
+                                };
+                                if !client.same_connection(&replacement) {
+                                    break replacement;
+                                }
                             }
                         }
-                    }
-                };
-                let attached = replacement.request(
-                    session_id,
-                    uuid::Uuid::nil(),
-                    crate::Command::AttachSession,
-                );
-                match attached {
-                    Ok(crate::ResponsePayload::SessionRuntime {
-                        runtime_id: Some(attached_runtime_id),
-                        ..
-                    }) if attached_runtime_id == runtime_id => {
-                        *forwarding_client.lock() = replacement.clone();
-                        client = replacement;
-                        remote_events = client.subscribe(session_id, runtime_id);
-                    }
-                    Ok(crate::ResponsePayload::SessionRuntime { .. }) => {
-                        let _ = forwarding_events.send(DriverEvent::ProcessExited);
-                        break;
-                    }
-                    Ok(_) => {
-                        let _ = forwarding_events.send(DriverEvent::Error(
-                            "Raku daemon returned an invalid runtime attachment response".into(),
-                        ));
-                        break;
-                    }
-                    Err(_) => {
-                        // This replacement also disappeared. Its client
-                        // channel will be followed by another supervisor
-                        // publication; keep the task live until one can answer
-                        // authoritatively.
-                        client = replacement;
+                    };
+                    let attached = replacement.request(
+                        session_id,
+                        uuid::Uuid::nil(),
+                        crate::Command::AttachSession,
+                    );
+                    match attached {
+                        Ok(crate::ResponsePayload::SessionRuntime {
+                            runtime_id: Some(attached_runtime_id),
+                            ..
+                        }) if attached_runtime_id == runtime_id => {
+                            *forwarding_client.lock() = replacement.clone();
+                            client = replacement;
+                            remote_events = client.subscribe(session_id, runtime_id);
+                            break 'reconnect;
+                        }
+                        Ok(crate::ResponsePayload::SessionRuntime { .. }) => {
+                            let _ = forwarding_events.send(DriverEvent::ProcessExited);
+                            return;
+                        }
+                        Ok(_) => {
+                            let _ = forwarding_events.send(DriverEvent::Error(
+                                "Raku daemon returned an invalid runtime attachment response"
+                                    .into(),
+                            ));
+                            return;
+                        }
+                        Err(_) => {
+                            // This replacement also disappeared. Its client
+                            // channel will be followed by another supervisor
+                            // publication; keep waiting inside `'reconnect` until
+                            // a connection can answer authoritatively.
+                            client = replacement;
+                        }
                     }
                 }
             }

@@ -68,7 +68,18 @@ pub fn is_blob_reference(value: &str) -> bool {
 
 fn resolve_path(root: &Path, reference: &str) -> Option<PathBuf> {
     let name = reference.strip_prefix(BLOB_SCHEME)?;
-    if name.is_empty() || name.contains('/') || name.contains("..") {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains("..")
+    {
+        return None;
+    }
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
         return None;
     }
     let shard = name.get(..2)?;
@@ -145,10 +156,7 @@ impl BlobStore {
                 return Ok(());
             }
         }
-        fs::create_dir_all(&directory)?;
-        let temporary = path.with_extension("tmp");
-        fs::write(&temporary, bytes)?;
-        fs::rename(&temporary, &path)?;
+        crate::persistence::write_bytes_atomically(&path, bytes, true)?;
         self.written_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         Ok(())
@@ -319,6 +327,10 @@ mod tests {
     fn traversal_references_are_rejected() {
         let store = BlobStore::new(temporary_root());
         assert!(store.path_for("waku-blob:../../etc/passwd").is_none());
+        assert!(store.path_for("waku-blob:\\etc\\passwd").is_none());
+        assert!(store.path_for("waku-blob:C:\\temp\\payload.png").is_none());
+        assert!(store.path_for("waku-blob:ab/payload.png").is_none());
+        assert!(store.path_for("waku-blob:..").is_none());
         assert!(store.path_for("data:image/png;base64,AAAA").is_none());
     }
 }
