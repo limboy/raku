@@ -15,6 +15,32 @@ const ACTIVITY_DIFF_MAX_HEIGHT: f32 = 400.0;
 const ACTIVITY_FIELD_LABEL_WIDTH: f32 = 120.0;
 /// Aligns a hunk separator with the line numbers in the rows below it; see
 /// `DiffRowStyle::ACTIVITY`.
+pub(super) fn shared_menu_handle_with(
+    menus: &RefCell<HashMap<SharedString, ContextMenuHandle>>,
+    composer: &Entity<ComposerInput>,
+    id: SharedString,
+    cx: &mut App,
+    extra: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> ContextMenuHandle {
+    if let Some(handle) = menus.borrow().get(&id) {
+        return handle.clone();
+    }
+    let composer = composer.clone();
+    let handle = ContextMenuHandle::new(cx)
+        .on_toggle(move |open, window, cx| {
+            composer.update(cx, |composer, cx| {
+                if open {
+                    composer.preserve_visual_focus_for_context_menu(window, cx);
+                } else {
+                    composer.release_visual_focus_for_context_menu(window, cx);
+                }
+            });
+        })
+        .on_toggle(extra);
+    menus.borrow_mut().insert(id, handle.clone());
+    handle
+}
+
 const ACTIVITY_DIFF_GUTTER_WIDTH: f32 = 52.0;
 
 #[derive(Clone, Debug)]
@@ -423,24 +449,13 @@ impl Raku {
 
     /// Copy the active text selection across Raku's non-editor surfaces.
     fn copy_active_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let reviewing_diff = self.right_panel_visible
-            && self
-                .right_panel_active_surface
-                .and_then(|index| self.right_panel_surfaces.get(index))
-                .is_some_and(|surface| matches!(surface, RightPanelSurface::Diff));
-        let reviewing_background_work = self.right_panel_visible
-            && self
-                .right_panel_active_surface
-                .and_then(|index| self.right_panel_surfaces.get(index))
-                .is_some_and(|surface| matches!(surface, RightPanelSurface::BackgroundWork { .. }));
-        let selected = reviewing_diff
-            .then(|| {
-                self.right_panel_diff_selection
-                    .selection
-                    .borrow()
-                    .selected_text()
-            })
-            .flatten()
+        let right_panel = self.right_panel.read(cx);
+        let diff_selected = right_panel.diff_selected_text(self.right_panel_visible);
+        let reviewing_background_work =
+            self.right_panel_visible && right_panel.is_background_work_active();
+        let preview_selected = right_panel
+            .markdown_preview_selected_text(self.right_panel_visible, self.state.markdown_preview);
+        let selected = diff_selected
             .or_else(|| {
                 reviewing_background_work
                     .then(|| {
@@ -451,7 +466,7 @@ impl Raku {
                     })
                     .flatten()
             })
-            .or_else(|| self.markdown_preview_selected_text())
+            .or(preview_selected)
             .or_else(|| self.toast_selection.selection.borrow().selected_text())
             .or_else(|| self.skills_selection.selection.borrow().selected_text())
             .or_else(|| self.side_chat.selection.selection.borrow().selected_text())
@@ -1431,24 +1446,7 @@ impl Raku {
         cx: &mut App,
         extra: impl Fn(bool, &mut Window, &mut App) + 'static,
     ) -> ContextMenuHandle {
-        let id = id.into();
-        if let Some(handle) = self.menus.borrow().get(&id) {
-            return handle.clone();
-        }
-        let composer = self.composer.clone();
-        let handle = ContextMenuHandle::new(cx)
-            .on_toggle(move |open, window, cx| {
-                composer.update(cx, |composer, cx| {
-                    if open {
-                        composer.preserve_visual_focus_for_context_menu(window, cx);
-                    } else {
-                        composer.release_visual_focus_for_context_menu(window, cx);
-                    }
-                });
-            })
-            .on_toggle(extra);
-        self.menus.borrow_mut().insert(id, handle.clone());
-        handle
+        shared_menu_handle_with(&self.menus, &self.composer, id.into(), cx, extra)
     }
 
     pub(super) fn transcript_row(

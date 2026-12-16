@@ -226,7 +226,7 @@ impl Raku {
         if session_changed {
             self.remember_transcript_position();
             self.capture_and_save_current_composer_draft(cx);
-            self.store_selected_right_panel_state();
+            self.store_selected_right_panel_state(cx);
         }
         self.state.selected_session = Some(session_id);
         self.task_switcher.record_access(session_id);
@@ -383,7 +383,7 @@ impl Raku {
         self.reset_session_runtime(session_id);
         self.background_work.remove(&session_id);
         self.task_lists.remove(&session_id);
-        self.remove_right_panel_session_state(session_id);
+        self.remove_right_panel_session_state(session_id, cx);
         self.remove_composer_draft(composer_draft_key, cx);
         self.navigation.positions.remove(&session_id);
         self.state.sessions.remove(index);
@@ -626,9 +626,13 @@ impl Raku {
 
     pub(super) fn set_right_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if visible {
-            self.request_active_terminal_focus();
+            self.right_panel.update(cx, |panel, cx| {
+                panel.request_active_terminal_focus();
+                cx.notify();
+            });
         } else {
-            self.right_panel_pending_terminal_focus = None;
+            self.right_panel
+                .update(cx, |panel, _| panel.clear_pending_terminal_focus());
         }
         if self.right_panel_visible == visible {
             return;
@@ -709,6 +713,17 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_panel_resize_at(target, f32::from(event.position.x), window, cx);
+        cx.stop_propagation();
+    }
+
+    pub(super) fn begin_panel_resize_at(
+        &mut self,
+        target: PanelResizeTarget,
+        start_mouse_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let projects = self.projects_target_width(window);
         self.navigation.slide.settle(projects, false);
         let (sidebar_width, right_panel_width) = self.effective_panel_widths(window);
@@ -725,19 +740,25 @@ impl Raku {
                 right_panel_width
             }
             PanelResizeTarget::FileTree => {
-                let width =
-                    fitted_file_tree_width(right_panel_width, self.right_panel_file_tree_width);
-                self.right_panel_file_tree_width = width;
+                let width = fitted_file_tree_width(
+                    right_panel_width,
+                    self.right_panel.read(cx).file_tree_width(),
+                );
+                self.right_panel.update(cx, |panel, cx| {
+                    panel.set_file_tree_width(width);
+                    cx.notify();
+                });
                 width
             }
         };
         self.panel_resize_drag = Some(PanelResizeDrag {
             target,
-            start_mouse_x: f32::from(event.position.x),
+            start_mouse_x,
             start_width,
         });
-        cx.stop_propagation();
-        cx.notify();
+        if target != PanelResizeTarget::FileTree {
+            cx.notify();
+        }
     }
 
     pub(super) fn resize_panel_mouse_move(
@@ -783,10 +804,15 @@ impl Raku {
                     .min(right_panel_width - FILE_EDITOR_MIN_WIDTH)
                     .max(FILE_TREE_MIN_WIDTH);
                 let width = (drag.start_width - delta).clamp(FILE_TREE_MIN_WIDTH, maximum);
-                if (self.right_panel_file_tree_width - width).abs() < 0.5 {
+                let current = self.right_panel.read(cx).file_tree_width();
+                if (current - width).abs() < 0.5 {
                     return;
                 }
-                self.right_panel_file_tree_width = width;
+                self.right_panel.update(cx, |panel, cx| {
+                    panel.set_file_tree_width(width);
+                    cx.notify();
+                });
+                return;
             }
         }
         cx.notify();
@@ -803,8 +829,8 @@ impl Raku {
         {
             if drag.target != PanelResizeTarget::FileTree {
                 self.persist_panel_layout();
+                cx.notify();
             }
-            cx.notify();
         }
     }
 

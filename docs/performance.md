@@ -26,12 +26,18 @@ price:
 | `request_animation_frame` | Display-rate (120 Hz) re-render of the current view for as long as it re-arms | Nothing during streaming. One mounted repeating `with_animation` pinned the window at 120 Hz for a whole turn (~36% CPU by itself). The one sanctioned transient: the 200 ms panel show/hide slide ([src/app/render.rs](../src/app/render.rs)), which re-arms only while an edge is moving and gates the pane fan-out (below) |
 
 The root `Raku` view re-renders on every frame regardless of what is dirty, so
-it must stay thin: the sidebar, transcript, and right panel are `RakuPane`
-islands ([src/app.rs](../src/app.rs)) embedded with the fork's
-`Entity::cached`. Each pane observes the root — any root notify still
-re-renders every island, so caching can never show stale state — while a
-notify targeted at one pane (the pulse clock leases `window.current_view()`)
-rebuilds only that island and replays the rest.
+it must stay thin: the sidebar and transcript are `RakuPane` islands
+([src/app.rs](../src/app.rs)) embedded with the fork's `Entity::cached`, and the
+right panel ([src/app/right_panel/mod.rs](../src/app/right_panel/mod.rs)) is its
+own `Entity<RightPanel>` mounted the same way. `RakuPane` islands observe the
+root unconditionally outside slides, while `RightPanel` gates root
+invalidations through `RightPanelRootSnapshot` and
+`should_notify_from_root_change` so main-transcript streaming commits skip
+rebuilding self-contained right-panel surfaces (`Files`, `File`, `Diff`,
+`Terminal`, `Browser`, `PastedText`, `AttachmentFile`). Conversely, interactions
+owned by `RightPanel` notify only `RightPanel` (plus targeted `transcript_pane`
+invalidation when the header's `Files` toggle active state flips) and let the
+cached sibling panes replay without rebuilding.
 
 The Settings popup uses another cached pane while it is open. Background
 spinner ticks can replay the form; settings edits and root state changes still

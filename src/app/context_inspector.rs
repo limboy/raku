@@ -386,7 +386,7 @@ impl Raku {
             .or_default()
             .set_breakdown(breakdown);
         self.save_context_snapshot(session_id, cx);
-        cx.notify();
+        self.right_panel.update(cx, |_, cx| cx.notify());
     }
 
     pub(super) fn record_raku_tool_context(
@@ -401,7 +401,7 @@ impl Raku {
             .or_default()
             .set_raku_tools(tools);
         self.save_context_snapshot(session_id, cx);
-        cx.notify();
+        self.right_panel.update(cx, |_, cx| cx.notify());
     }
 
     pub(super) fn record_context_error(
@@ -414,7 +414,7 @@ impl Raku {
             .entry(session_id)
             .or_default()
             .set_error(error);
-        cx.notify();
+        self.right_panel.update(cx, |_, cx| cx.notify());
     }
 
     pub(super) fn stop_context_fetch(&mut self, session_id: Uuid) {
@@ -479,7 +479,7 @@ impl Raku {
                 }
                 inspection.snapshot_loading = false;
                 raku.save_context_snapshot(session_id, cx);
-                cx.notify();
+                raku.right_panel.update(cx, |_, cx| cx.notify());
             });
         })
         .detach();
@@ -528,12 +528,12 @@ impl Raku {
                     .filter(|inspection| inspection.pending && inspection.generation == generation)
                 {
                     inspection.set_error(tr!("context_inspector.fetch_timed_out"));
-                    cx.notify();
+                    raku.right_panel.update(cx, |_, cx| cx.notify());
                 }
             });
         })
         .detach();
-        cx.notify();
+        self.right_panel.update(cx, |_, cx| cx.notify());
     }
 
     fn refresh_context_panel(&mut self, cx: &mut Context<Self>) {
@@ -561,7 +561,7 @@ impl Raku {
         if !expanded.remove(&key) {
             expanded.insert(key);
         }
-        cx.notify();
+        self.right_panel.update(cx, |_, cx| cx.notify());
     }
 
     /// The Context tab's body for the selected task.

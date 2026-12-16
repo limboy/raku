@@ -870,8 +870,9 @@ impl Raku {
             self.state.language,
             cx,
         );
+        self.fonts_generation = self.fonts_generation.wrapping_add(1);
         cx.set_global(self.fonts.clone());
-        self.remeasure_font_sized_surfaces();
+        self.remeasure_font_sized_surfaces(cx);
         self.save();
         cx.refresh_windows();
         cx.notify();
@@ -886,7 +887,7 @@ impl Raku {
         let text_size = px(size.px());
         self.composer
             .update(cx, |composer, cx| composer.set_text_size(text_size, cx));
-        self.remeasure_font_sized_surfaces();
+        self.remeasure_font_sized_surfaces(cx);
         self.save();
         cx.notify();
     }
@@ -897,7 +898,7 @@ impl Raku {
             return;
         }
         self.state.code_font_size = size;
-        self.remeasure_font_sized_surfaces();
+        self.remeasure_font_sized_surfaces(cx);
         self.save();
         cx.notify();
     }
@@ -906,16 +907,10 @@ impl Raku {
     /// virtualized lists remember measured heights, so a stale entry would
     /// misplace scroll anchors until the row happened to remeasure. The
     /// sidebar list keeps its uniform row height and needs no reset.
-    fn remeasure_font_sized_surfaces(&self) {
+    fn remeasure_font_sized_surfaces(&self, cx: &mut App) {
         self.transcript_row_heights.borrow_mut().clear();
         self.reset_transcript_rows(self.transcript_row_count());
-        let line_count = self
-            .right_panel_diff_snapshot
-            .as_ref()
-            .map_or(0, |snapshot| snapshot.lines.len());
-        self.right_panel_diff_list_state.reset(line_count);
-        self.right_panel_diff_tree_list_state
-            .reset(self.right_panel_diff_tree_rows.borrow().len());
+        self.right_panel.read(cx).remeasure_font_sized_surfaces();
         self.skills_list_state
             .reset(self.skills_rows.borrow().len());
         self.side_chat.remeasure_rows();
@@ -1419,8 +1414,9 @@ impl Raku {
             self.state.language,
             cx,
         );
+        self.fonts_generation = self.fonts_generation.wrapping_add(1);
         cx.set_global(self.fonts.clone());
-        self.remeasure_font_sized_surfaces();
+        self.remeasure_font_sized_surfaces(cx);
 
         self.composer.update(cx, |input, cx| {
             input.set_placeholder(tr!("input.do_anything"), cx)
@@ -1437,9 +1433,6 @@ impl Raku {
         self.skills_search.update(cx, |input, cx| {
             input.set_placeholder(tr!("skills.search"), cx)
         });
-        self.right_panel_files_filter.update(cx, |input, cx| {
-            input.set_placeholder(tr!("files.filter_files"), cx)
-        });
         self.provider_path_input.update(cx, |input, cx| {
             input.set_placeholder(tr!("input.detected_automatically"), cx)
         });
@@ -1449,14 +1442,9 @@ impl Raku {
             self.load_provider_prompt_editor(provider, cx);
         }
         self.refresh_command_palette_localized_text(cx);
-        self.refresh_file_search_localized_text(cx);
         self.refresh_transcript_search_localized_text(cx);
-        for browser in self.right_panel_browsers.values() {
-            browser.update(cx, |browser, cx| browser.refresh_localized_text(cx));
-        }
-        for terminal in self.right_panel_terminals.values() {
-            terminal.update(cx, |terminal, cx| terminal.refresh_localized_text(cx));
-        }
+        self.right_panel
+            .update(cx, |panel, cx| panel.refresh_localized_text(cx));
         for probe in &mut self.probes {
             probe.models = crate::model_catalog::fallback_models(probe.provider);
         }

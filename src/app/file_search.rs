@@ -213,7 +213,7 @@ fn revealed_scroll_offset(
     (next != current_offset).then_some(next)
 }
 
-impl Raku {
+impl RightPanel {
     pub(super) fn refresh_file_search_localized_text(&mut self, cx: &mut Context<Self>) {
         let Some(search) = &self.file_search else {
             return;
@@ -226,11 +226,11 @@ impl Raku {
         });
     }
 
-    fn file_search_open(&self) -> bool {
+    pub(super) fn file_search_open(&self) -> bool {
         self.file_search.as_ref().is_some_and(|search| search.open)
     }
 
-    fn file_search_target_focused(&self, window: &Window, cx: &App) -> bool {
+    pub(super) fn file_search_target_focused(&self, window: &Window, cx: &App) -> bool {
         if self.file_search.as_ref().is_some_and(|search| {
             search.open
                 && (search.query.read(cx).focus().is_focused(window)
@@ -238,15 +238,15 @@ impl Raku {
         }) {
             return true;
         }
-        self.visible_right_panel_file_path()
-            .and_then(|path| self.right_panel_file_editors.get(&path))
+        self.visible_file_path()
+            .and_then(|path| self.file_editors.get(&path))
             .is_some_and(|editor| editor.state.read(cx).focus().is_focused(window))
     }
 
     /// The editor entity the open search operates on.
     fn file_search_editor(&self) -> Option<Entity<TextInput>> {
         let search = self.file_search.as_ref().filter(|search| search.open)?;
-        self.right_panel_file_editors
+        self.file_editors
             .get(&search.path)
             .map(|editor| editor.state.clone())
     }
@@ -293,16 +293,18 @@ impl Raku {
         });
     }
 
-    fn open_file_search(
+    pub(super) fn open_file_search(
         &mut self,
+        right_panel_visible: bool,
+        selected_session: Option<Uuid>,
         with_replace: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.right_panel_visible {
+        if !right_panel_visible {
             return;
         }
-        let Some(path) = self.visible_right_panel_file_path() else {
+        let Some(path) = self.visible_file_path() else {
             return;
         };
         if super::artifacts::is_pdf_file(&path) {
@@ -315,18 +317,18 @@ impl Raku {
             || super::artifacts::is_html_file(&path)
             || super::artifacts::is_tabular_file(&path))
             && self
-                .right_panel_file_editors
+                .file_editors
                 .get(&path)
                 .is_some_and(|editor| editor.preview)
         {
-            self.toggle_file_preview(&path, cx);
+            self.toggle_file_preview(&path, selected_session, false, cx);
         }
         self.ensure_file_search(window, cx);
 
         // Seed the query from the editor's selection, the way editors
         // conventionally do, but only a single-line one: a multi-line
         // selection means "search within", which this bar does not model.
-        let seed = self.right_panel_file_editors.get(&path).and_then(|editor| {
+        let seed = self.file_editors.get(&path).and_then(|editor| {
             let editor = editor.state.read(cx);
             let selection = editor.selected_range();
             let text = editor.content().get(selection)?;
@@ -358,7 +360,7 @@ impl Raku {
         self.close_file_search_with_focus(true, window, cx);
     }
 
-    fn close_file_search_with_focus(
+    pub(super) fn close_file_search_with_focus(
         &mut self,
         restore_editor_focus: bool,
         window: &mut Window,
@@ -370,14 +372,14 @@ impl Raku {
         search.open = false;
         search.matches = Vec::new();
         search.current = None;
-        for editor in self.right_panel_file_editors.values() {
+        for editor in self.file_editors.values() {
             editor.state.update(cx, |editor, cx| {
                 editor.set_search_matches(Vec::new(), None, cx)
             });
         }
         if restore_editor_focus
-            && let Some(path) = self.visible_right_panel_file_path()
-            && let Some(editor) = self.right_panel_file_editors.get(&path)
+            && let Some(path) = self.visible_file_path()
+            && let Some(editor) = self.file_editors.get(&path)
         {
             let focus = editor.state.read(cx).focus();
             window.focus(&focus, cx);
@@ -395,7 +397,7 @@ impl Raku {
             search.matches = Vec::new();
             search.current = None;
         }
-        for editor in self.right_panel_file_editors.values() {
+        for editor in self.file_editors.values() {
             editor.state.update(cx, |editor, cx| {
                 editor.set_search_matches(Vec::new(), None, cx)
             });
@@ -450,7 +452,7 @@ impl Raku {
 
         // The editor the search is leaving keeps no washes.
         if path != previous_path
-            && let Some(editor) = self.right_panel_file_editors.get(&previous_path)
+            && let Some(editor) = self.file_editors.get(&previous_path)
         {
             editor.state.update(cx, |editor, cx| {
                 editor.set_search_matches(Vec::new(), None, cx)
@@ -458,7 +460,7 @@ impl Raku {
         }
 
         let editor = self
-            .right_panel_file_editors
+            .file_editors
             .get(&path)
             .map(|editor| editor.state.clone());
         let (matches, limited, invalid) = match (
@@ -542,7 +544,7 @@ impl Raku {
         let Some((position, line_height)) = editor.read(cx).position_for_offset(offset) else {
             return;
         };
-        let scroll = &self.right_panel_editor_scroll_handle;
+        let scroll = &self.editor_scroll_handle;
         let viewport = scroll.bounds();
         let current = scroll.offset();
         if let Some(next) = revealed_scroll_offset(
@@ -557,7 +559,7 @@ impl Raku {
         }
     }
 
-    fn file_search_navigate(&mut self, backwards: bool, cx: &mut Context<Self>) {
+    pub(super) fn file_search_navigate(&mut self, backwards: bool, cx: &mut Context<Self>) {
         let Some(editor) = self.file_search_editor() else {
             return;
         };
@@ -587,7 +589,7 @@ impl Raku {
         self.file_search
             .as_ref()
             .filter(|search| search.open)
-            .and_then(|search| self.right_panel_file_editors.get(&search.path))
+            .and_then(|search| self.file_editors.get(&search.path))
             .is_some_and(|editor| editor.writable)
     }
 
@@ -640,7 +642,7 @@ impl Raku {
         }
     }
 
-    fn file_search_replace_all(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn file_search_replace_all(&mut self, cx: &mut Context<Self>) {
         if !self.file_search_writable() {
             return;
         }
@@ -680,9 +682,8 @@ impl Raku {
         self.refresh_file_search(SearchRefresh::Content, cx);
     }
 
-    fn toggle_file_search_flag(&mut self, flag: SearchFlagKind, cx: &mut Context<Self>) {
+    pub(super) fn toggle_file_search_flag(&mut self, flag: SearchFlagKind, cx: &mut Context<Self>) {
         let Some(search) = self.file_search.as_mut().filter(|search| search.open) else {
-            cx.propagate();
             return;
         };
         match flag {
@@ -691,126 +692,6 @@ impl Raku {
             SearchFlagKind::Regex => search.use_regex = !search.use_regex,
         }
         self.refresh_file_search(SearchRefresh::Query, cx);
-    }
-
-    // Action handlers, registered on the root in `render`.
-
-    pub(super) fn open_find_action(
-        &mut self,
-        _: &OpenFind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.file_search_target_focused(window, cx) {
-            if self.transcript_search_open() {
-                self.close_transcript_search(false, window, cx);
-            }
-            self.open_file_search(false, window, cx);
-        } else {
-            if self.file_search_open() {
-                self.close_file_search_with_focus(false, window, cx);
-            }
-            self.open_transcript_search(window, cx);
-        }
-    }
-
-    pub(super) fn open_find_replace_action(
-        &mut self,
-        _: &OpenFindReplace,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.transcript_search_open() {
-            self.close_transcript_search(false, window, cx);
-        }
-        self.open_file_search(true, window, cx);
-    }
-
-    pub(super) fn close_find_action(
-        &mut self,
-        _: &CloseFind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.transcript_search_open() {
-            self.close_transcript_search(true, window, cx);
-        } else if self.file_search_open() {
-            self.close_file_search(window, cx);
-        } else {
-            // Unhandled, so the keystroke falls through to the next binding —
-            // escape reaches CancelTurn when no find bar is up.
-            cx.propagate();
-        }
-    }
-
-    pub(super) fn find_next_action(
-        &mut self,
-        _: &FindNext,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.transcript_search_open() {
-            self.navigate_transcript_search(false, cx);
-        } else if self.file_search_open() {
-            self.file_search_navigate(false, cx);
-        } else {
-            cx.propagate();
-        }
-    }
-
-    pub(super) fn find_previous_action(
-        &mut self,
-        _: &FindPrevious,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.transcript_search_open() {
-            self.navigate_transcript_search(true, cx);
-        } else if self.file_search_open() {
-            self.file_search_navigate(true, cx);
-        } else {
-            cx.propagate();
-        }
-    }
-
-    pub(super) fn toggle_find_case_action(
-        &mut self,
-        _: &ToggleFindCaseSensitive,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_file_search_flag(SearchFlagKind::CaseSensitive, cx);
-    }
-
-    pub(super) fn toggle_find_whole_word_action(
-        &mut self,
-        _: &ToggleFindWholeWord,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_file_search_flag(SearchFlagKind::WholeWord, cx);
-    }
-
-    pub(super) fn toggle_find_regex_action(
-        &mut self,
-        _: &ToggleFindRegex,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_file_search_flag(SearchFlagKind::Regex, cx);
-    }
-
-    pub(super) fn replace_all_matches_action(
-        &mut self,
-        _: &ReplaceAllMatches,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.file_search_open() {
-            self.file_search_replace_all(cx);
-        } else {
-            cx.propagate();
-        }
     }
 
     /// The find bar, or `None` while closed. The editor body lays it out as a
@@ -1047,7 +928,7 @@ impl Raku {
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(theme.surface)
-                .font_family(self.fonts.interface.clone())
+                .font_family(crate::theme::Fonts::current(cx).interface)
                 .cursor_default()
                 .flex()
                 .items_start()
@@ -1110,10 +991,172 @@ impl Raku {
 }
 
 #[derive(Clone, Copy)]
-enum SearchFlagKind {
+pub(super) enum SearchFlagKind {
     CaseSensitive,
     WholeWord,
     Regex,
+}
+
+impl Raku {
+    // Action handlers, registered on the root in `render`.
+
+    pub(super) fn open_find_action(
+        &mut self,
+        _: &OpenFind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .right_panel
+            .read(cx)
+            .file_search_target_focused(window, cx)
+        {
+            if self.transcript_search_open() {
+                self.close_transcript_search(false, window, cx);
+            }
+            let visible = self.right_panel_visible;
+            let selected_session = self.state.selected_session;
+            self.right_panel.update(cx, |panel, cx| {
+                panel.open_file_search(visible, selected_session, false, window, cx);
+            });
+        } else {
+            if self.right_panel.read(cx).file_search_open() {
+                self.right_panel.update(cx, |panel, cx| {
+                    panel.close_file_search_with_focus(false, window, cx);
+                });
+            }
+            self.open_transcript_search(window, cx);
+        }
+    }
+
+    pub(super) fn open_find_replace_action(
+        &mut self,
+        _: &OpenFindReplace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transcript_search_open() {
+            self.close_transcript_search(false, window, cx);
+        }
+        let visible = self.right_panel_visible;
+        let selected_session = self.state.selected_session;
+        self.right_panel.update(cx, |panel, cx| {
+            panel.open_file_search(visible, selected_session, true, window, cx);
+        });
+    }
+
+    pub(super) fn close_find_action(
+        &mut self,
+        _: &CloseFind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transcript_search_open() {
+            self.close_transcript_search(true, window, cx);
+        } else if self.right_panel.read(cx).file_search_open() {
+            self.right_panel.update(cx, |panel, cx| {
+                panel.close_file_search(window, cx);
+            });
+        } else {
+            // Unhandled, so the keystroke falls through to the next binding —
+            // escape reaches CancelTurn when no find bar is up.
+            cx.propagate();
+        }
+    }
+
+    pub(super) fn find_next_action(
+        &mut self,
+        _: &FindNext,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transcript_search_open() {
+            self.navigate_transcript_search(false, cx);
+        } else if self.right_panel.read(cx).file_search_open() {
+            self.right_panel.update(cx, |panel, cx| {
+                panel.file_search_navigate(false, cx);
+            });
+        } else {
+            cx.propagate();
+        }
+    }
+
+    pub(super) fn find_previous_action(
+        &mut self,
+        _: &FindPrevious,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transcript_search_open() {
+            self.navigate_transcript_search(true, cx);
+        } else if self.right_panel.read(cx).file_search_open() {
+            self.right_panel.update(cx, |panel, cx| {
+                panel.file_search_navigate(true, cx);
+            });
+        } else {
+            cx.propagate();
+        }
+    }
+
+    pub(super) fn toggle_find_case_action(
+        &mut self,
+        _: &ToggleFindCaseSensitive,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_panel.read(cx).file_search_open() {
+            self.right_panel.update(cx, |panel, cx| {
+                panel.toggle_file_search_flag(SearchFlagKind::CaseSensitive, cx);
+            });
+        } else {
+            cx.propagate();
+        }
+    }
+
+    pub(super) fn toggle_find_whole_word_action(
+        &mut self,
+        _: &ToggleFindWholeWord,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_panel.read(cx).file_search_open() {
+            self.right_panel.update(cx, |panel, cx| {
+                panel.toggle_file_search_flag(SearchFlagKind::WholeWord, cx);
+            });
+        } else {
+            cx.propagate();
+        }
+    }
+
+    pub(super) fn toggle_find_regex_action(
+        &mut self,
+        _: &ToggleFindRegex,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_panel.read(cx).file_search_open() {
+            self.right_panel.update(cx, |panel, cx| {
+                panel.toggle_file_search_flag(SearchFlagKind::Regex, cx);
+            });
+        } else {
+            cx.propagate();
+        }
+    }
+
+    pub(super) fn replace_all_matches_action(
+        &mut self,
+        _: &ReplaceAllMatches,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_panel.read(cx).file_search_open() {
+            self.right_panel.update(cx, |panel, cx| {
+                panel.file_search_replace_all(cx);
+            });
+        } else {
+            cx.propagate();
+        }
+    }
 }
 
 /// A small square toggle inside the find input, VS Code style: quiet when
@@ -1124,8 +1167,8 @@ fn find_toggle(
     tooltip_label: String,
     active: bool,
     theme: Theme,
-    cx: &mut Context<Raku>,
-    on_activate: impl Fn(&mut Raku, &mut Window, &mut Context<Raku>) + 'static,
+    cx: &mut Context<RightPanel>,
+    on_activate: impl Fn(&mut RightPanel, &mut Window, &mut Context<RightPanel>) + 'static,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -1169,8 +1212,8 @@ fn find_bar_button(
     tooltip_label: String,
     enabled: bool,
     theme: Theme,
-    cx: &mut Context<Raku>,
-    on_activate: impl Fn(&mut Raku, &mut Window, &mut Context<Raku>) + 'static,
+    cx: &mut Context<RightPanel>,
+    on_activate: impl Fn(&mut RightPanel, &mut Window, &mut Context<RightPanel>) + 'static,
 ) -> Stateful<Div> {
     let base = div()
         .id(id)

@@ -12,6 +12,46 @@ pub(super) struct SelectAdjacentSidebarSession {
     forward: bool,
 }
 
+pub(super) fn bind_window_drag_region<T: 'static>(
+    region: Stateful<Div>,
+    cx: &mut Context<T>,
+    armed: impl Fn(&mut T) -> &mut bool + Copy + 'static,
+) -> Stateful<Div> {
+    // Windows drags from the hit test, not from a mouse-move handler:
+    // `DefWindowProc` moves the window once the region reports itself as
+    // caption, and performs the user's configured double-click action.
+    #[cfg(target_os = "windows")]
+    let region = region.window_control_area(gpui::WindowControlArea::Drag);
+
+    region
+        .on_click(|event, window, _| {
+            if event.click_count() == 2 {
+                crate::platform::titlebar_double_click(window);
+            }
+        })
+        .on_mouse_down_out(cx.listener(move |this, _, _, _| {
+            *armed(this) = false;
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, _| {
+                *armed(this) = true;
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, _| {
+                *armed(this) = false;
+            }),
+        )
+        .on_mouse_move(cx.listener(move |this, _, window, _| {
+            if *armed(this) {
+                *armed(this) = false;
+                crate::platform::start_window_move(window);
+            }
+        }))
+}
+
 const SESSION_RENAME_PARENT_CONTEXT: &str = "SessionRename";
 const SESSION_RENAME_FIELD_CONTEXT: &str = "SessionRename > TextInput";
 
@@ -640,39 +680,7 @@ impl Raku {
         region: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        // Windows drags from the hit test, not from a mouse-move handler:
-        // `DefWindowProc` moves the window once the region reports itself as
-        // caption, and performs the user's configured double-click action.
-        #[cfg(target_os = "windows")]
-        let region = region.window_control_area(gpui::WindowControlArea::Drag);
-
-        region
-            .on_click(|event, window, _| {
-                if event.click_count() == 2 {
-                    crate::platform::titlebar_double_click(window);
-                }
-            })
-            .on_mouse_down_out(cx.listener(|this, _, _, _| {
-                this.header_drag_armed = false;
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.header_drag_armed = true;
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.header_drag_armed = false;
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, _, window, _| {
-                if this.header_drag_armed {
-                    this.header_drag_armed = false;
-                    crate::platform::start_window_move(window);
-                }
-            }))
+        bind_window_drag_region(region, cx, |this| &mut this.header_drag_armed)
     }
     // ── Sidebar ────────────────────────────────────────────────────────────
 

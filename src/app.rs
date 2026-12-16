@@ -523,35 +523,6 @@ fn fitted_panel_widths(
     (sidebar, right_panel)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum RightPanelSurface {
-    Browser(Uuid),
-    Terminal(Uuid),
-    BackgroundWork {
-        key: BackgroundWorkKey,
-        title: String,
-    },
-    Files,
-    Diff,
-    /// What occupies the selected task's context window.
-    Context,
-    File(String),
-    AttachmentFile(right_panel::AttachmentFile),
-    /// A pasted text attachment, shown from the in-memory text its chip
-    /// carries rather than from a workspace file.
-    PastedText {
-        id: Uuid,
-        name: SharedString,
-        text: SharedString,
-    },
-    /// A read-only side chat branched off the task. The title is captured
-    /// when the tab opens, like a background-work tab's.
-    SideChat {
-        id: Uuid,
-        title: SharedString,
-    },
-}
-
 /// A turn whose checkpoint still has to be captured.
 struct PendingCheckpointCapture {
     session_id: Uuid,
@@ -741,97 +712,6 @@ impl Render for RakuPane {
         };
         let content = self.content;
         raku.update(cx, |raku, cx| content(raku, window, cx))
-    }
-}
-
-struct RightPanelFileEditor {
-    state: Entity<TextInput>,
-    /// Uploaded files retain their daemon reference and are always read-only.
-    attachment: Option<right_panel::AttachmentFile>,
-    disk_content: String,
-    /// Workspace file path confirmed on a background worker for direct local
-    /// WebView loads (relative `<script>`/`<link>`/images resolve against it).
-    local_path: Option<PathBuf>,
-    /// Image bytes are fetched and prepared on a worker. Rendering only reads
-    /// this source; GPUI decodes encoded images through its background cache.
-    image: Option<Result<right_panel::FileImageSource, String>>,
-    /// Local path (workspace file or disposable temp cache) for PDF previews.
-    pdf_path: Option<Result<PathBuf, String>>,
-    pdf_fingerprint: Option<(u64, Option<std::time::SystemTime>)>,
-    /// Parsed table data for CSV/TSV previews, computed off the UI thread.
-    csv: Option<Result<Arc<artifacts::CsvTable>, String>>,
-    csv_view: Option<artifacts::CsvTableViewState>,
-    /// Embedded `BrowserView` id in `right_panel_browsers` for HTML/PDF previews.
-    webview_id: Option<Uuid>,
-    /// `preview_epoch` last loaded into the embedded `BrowserView`.
-    webview_loaded_epoch: u64,
-    preview: bool,
-    /// Bumped only when the embedded WebView must (re)load: the file's disk
-    /// content or PDF changed, HTML preview was switched on, or the user asked
-    /// for a reload. Session restores and saves leave it alone so scroll and
-    /// page state survive.
-    preview_epoch: u64,
-    /// Guards in-flight SVG decodes and CSV parses started from the buffer. A
-    /// result whose epoch no longer matches describes superseded content.
-    parse_epoch: u64,
-    writable: bool,
-    dirty: bool,
-    /// A read is in flight on the background executor. Set from the moment the
-    /// editor is created, because `render` may not touch the filesystem: until
-    /// the first read lands the editor is empty and locked, and that means
-    /// "not read yet", never "empty file".
-    reading: bool,
-    /// Bumped whenever the editor's idea of the file changes, so a read that
-    /// started earlier cannot apply over a newer truth — a save in particular,
-    /// which makes any read already in flight describe the pre-save file.
-    read_epoch: u64,
-    /// No project is open, so there is no file to read. HTML previews show
-    /// the "preview unavailable" card instead of an empty native WebView;
-    /// cleared by the next read that lands.
-    source_unavailable: bool,
-}
-
-struct RightPanelSessionState {
-    visible: bool,
-    surfaces: Vec<RightPanelSurface>,
-    active_surface: Option<usize>,
-    tabs_scroll_handle: ScrollHandle,
-    pending_tab_reveal: Option<usize>,
-    expanded_paths: HashSet<PathBuf>,
-    files_selected_path: Option<String>,
-    file_tree_visible: bool,
-    file_tree_width: f32,
-    file_editors: HashMap<String, RightPanelFileEditor>,
-    diff_source: ReviewDiffSource,
-    diff_snapshot: Option<Arc<ReviewDiffSnapshot>>,
-    diff_selected_file: Option<usize>,
-    diff_expanded_paths: HashSet<String>,
-}
-
-impl RightPanelSessionState {
-    fn empty(visible: bool) -> Self {
-        Self {
-            visible,
-            surfaces: Vec::new(),
-            active_surface: None,
-            tabs_scroll_handle: ScrollHandle::new(),
-            pending_tab_reveal: None,
-            expanded_paths: HashSet::new(),
-            files_selected_path: None,
-            file_tree_visible: true,
-            file_tree_width: DEFAULT_FILE_TREE_WIDTH,
-            file_editors: HashMap::new(),
-            diff_source: ReviewDiffSource::default(),
-            diff_snapshot: None,
-            diff_selected_file: None,
-            diff_expanded_paths: HashSet::new(),
-        }
-    }
-
-    fn take_or_closed(states: &mut HashMap<Uuid, Self>, session_id: Uuid) -> Self {
-        states
-            .remove(&session_id)
-            .unwrap_or_else(|| Self::empty(false))
     }
 }
 
@@ -1260,6 +1140,9 @@ pub struct Raku {
     pending_session_activation: Option<PendingSessionActivation>,
     state: PersistedState,
     fonts: crate::theme::Fonts,
+    /// Bumped whenever resolved UI/code fonts change (`set_font`, `set_language`)
+    /// so [`RightPanel`]'s snapshot detects font changes cheaply without hashing font lists.
+    fonts_generation: u64,
     /// Enumerated once on a worker; font menus only read this snapshot.
     font_families: Rc<Vec<SharedString>>,
     font_family_indexes: HashMap<SharedString, usize>,
@@ -1540,83 +1423,11 @@ pub struct Raku {
     right_panel_rendered_width: f32,
     fps_counter_visible: bool,
     panel_resize_drag: Option<PanelResizeDrag>,
-    right_panel_session_states: HashMap<Uuid, RightPanelSessionState>,
-    right_panel_surfaces: Vec<RightPanelSurface>,
-    right_panel_active_surface: Option<usize>,
-    right_panel_tabs_scroll_handle: ScrollHandle,
-    right_panel_files_filter: Entity<TextInput>,
-    right_panel_files_list_state: ListState,
-    right_panel_files_scrollbar: Rc<ScrollbarState>,
-    right_panel_diff_filter: Entity<TextInput>,
-    /// Unified diff rows and changed-file tree rows are independently
-    /// virtualized. Large generated patches stay proportional to what is on
-    /// screen rather than the size of the repository change.
-    right_panel_diff_list_state: ListState,
-    right_panel_diff_scrollbar: Rc<ScrollbarState>,
-    /// Selection spans and visible glyph geometry for the Review surface.
-    /// Kept separate from the transcript because both surfaces paint at once.
-    right_panel_diff_selection: TranscriptSelection,
-    right_panel_diff_tree_list_state: ListState,
-    right_panel_diff_tree_scrollbar: Rc<ScrollbarState>,
-    right_panel_editor_scroll_handle: ScrollHandle,
-    right_panel_editor_scrollbar: Rc<ScrollbarState>,
-    /// Rendered-markdown preview of the visible file editor, cached per path
-    /// the way `skills_detail_markdown` caches the skill document.
-    file_preview_markdown: RefCell<Option<(String, MarkdownView)>>,
-    file_preview_selection: TranscriptSelection,
-    file_preview_scroll_handle: ScrollHandle,
-    file_preview_scrollbar: Rc<ScrollbarState>,
-    right_panel_pending_tab_reveal: Option<usize>,
-    right_panel_pending_terminal_focus: Option<Uuid>,
-    right_panel_expanded_paths: HashSet<PathBuf>,
-    right_panel_files_selected_path: Option<String>,
-    right_panel_file_tree_visible: bool,
-    right_panel_file_tree_width: f32,
-    right_panel_file_editors: HashMap<String, RightPanelFileEditor>,
-    /// Read-only viewers for pasted text attachments, keyed by the attachment
-    /// they show so reopening a chip's tab reuses its scroll and selection.
-    pasted_text_views: HashMap<Uuid, Entity<TextInput>>,
-    /// Pasted text attachments switched from rendered markdown, the default,
-    /// to their plain text.
-    pasted_text_plain: HashSet<Uuid>,
-    pasted_text_scroll: ScrollHandle,
-    pasted_text_scrollbar: Rc<ScrollbarState>,
-    /// Find-and-replace over the visible file editor. Created on first use of
-    /// the primary find shortcut and kept for the window's lifetime so the
-    /// query and toggles survive closing the bar; `open` says whether it shows.
-    file_search: Option<file_search::FileSearch>,
-    right_panel_diff_source: ReviewDiffSource,
-    right_panel_diff_snapshot: Option<Arc<ReviewDiffSnapshot>>,
-    right_panel_diff_loading: bool,
-    right_panel_diff_error: Option<String>,
-    right_panel_diff_generation: u64,
-    right_panel_diff_selected_file: Option<usize>,
-    /// A file to scroll to once the pending diff snapshot lands.
-    right_panel_diff_reveal_path: Option<String>,
-    right_panel_diff_expanded_paths: HashSet<String>,
-    right_panel_diff_tree_rows: RefCell<Vec<right_panel::ReviewDiffTreeRow>>,
-    right_panel_diff_tree_cursor: Option<usize>,
-    /// The working tree as currently drawn. Held so a refresh can redraw the
-    /// previous listing instead of blanking the panel.
-    right_panel_working_tree: Vec<right_panel::WorkingTreeEntry>,
-    /// Filtered rows come from the shared file index, including collapsed
-    /// directories. Matching and sorting run off-thread, once per query.
-    right_panel_filtered_working_tree: Option<Vec<right_panel::WorkingTreeEntry>>,
-    right_panel_files_filter_generation: u64,
-    right_panel_files_filter_collapsed_paths: HashSet<PathBuf>,
-    /// Working tree per project path. Walking it is filesystem I/O and must
-    /// never happen in a frame.
-    working_trees: QueryCache<PathBuf, Vec<right_panel::WorkingTreeEntry>>,
     /// Set when a turn finishes; the drain loop drops the workspace queries,
     /// since the event handler has no `Context` to refresh them itself.
     workspace_queries_stale: bool,
     /// The quit confirmation is on screen; another Quit only refocuses it.
     quit_prompt_open: bool,
-    right_panel_terminals: HashMap<Uuid, Entity<TerminalView>>,
-    right_panel_browsers: HashMap<Uuid, Entity<BrowserView>>,
-    /// A Browser surface was just opened; the next right panel render moves
-    /// focus into its address bar.
-    right_panel_pending_browser_focus: Option<Uuid>,
     /// GPUI is compositing deferred draws on a plane above native views, so
     /// menus render over the live webview and no snapshot occlusion is needed.
     /// When the overlay could not be enabled, the browser falls back to
@@ -1829,8 +1640,9 @@ pub struct Raku {
     toast_selection: TranscriptSelection,
     transcript_scrollbar: Rc<ScrollbarState>,
     /// Every menu site in the app, keyed by a stable id. Handles are created on
-    /// first use and live as long as the window.
-    menus: RefCell<HashMap<SharedString, ContextMenuHandle>>,
+    /// first use and live as long as the window. Shared with [`RightPanel`] so
+    /// right-panel popovers do not need a root borrow when creating handles.
+    menus: Rc<RefCell<HashMap<SharedString, ContextMenuHandle>>>,
     /// Menus dropped from `menus` while still open, closed on the next frame
     /// so their toggle observers (the composer's caret hold) still run.
     orphaned_menus: RefCell<Vec<ContextMenuHandle>>,
@@ -1839,7 +1651,7 @@ pub struct Raku {
     /// Cached islands of the root view; see [`RakuPane`].
     sidebar_pane: Entity<RakuPane>,
     transcript_pane: Entity<RakuPane>,
-    right_panel_pane: Entity<RakuPane>,
+    right_panel: Entity<RightPanel>,
     settings_pane: Entity<RakuPane>,
     /// The unix second the pending time-label wake-up targets, or `None` when
     /// none is armed. See `schedule_time_label_wake`.
@@ -1915,6 +1727,7 @@ pub use composer_history::init as init_composer_history;
 pub use goal_dialog::init as init_goal_dialog_keys;
 pub use group_chat::dialog::init as init_group_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
+use right_panel::{RightPanel, RightPanelEvent, RightPanelSurface};
 pub use routine_dialog::init as init_routine_dialog_keys;
 pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;
@@ -2223,17 +2036,12 @@ impl Raku {
                 .select_all_on_focus_click()
                 .placeholder(tr!("input.detected_automatically"))
         });
-        let right_panel_diff_filter =
-            cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("diff.filter_files")));
-        let right_panel_files_filter = cx.new(|cx| {
-            TextInput::new(window, cx)
-                .clear_on_escape()
-                .placeholder(tr!("files.filter_files"))
-        });
+        let menus = Rc::new(RefCell::new(HashMap::new()));
+        let right_panel =
+            cx.new(|cx| RightPanel::new(daemon.clone(), composer.clone(), menus.clone(), window, cx));
         let navigation_rail = cx.new(ConversationNavigationRail::new);
         let sidebar_pane = RakuPane::new(Raku::sidebar_pane_content, cx);
         let transcript_pane = RakuPane::new(Raku::transcript_pane_content, cx);
-        let right_panel_pane = RakuPane::new(Raku::right_panel_pane_content, cx);
         let settings_pane = RakuPane::new(Raku::settings_pane_content, cx);
         let workspace_client = raku_client::WorkspaceClient::new(daemon.client());
         let (projectless_migrated, projectless_migration_error) =
@@ -2641,7 +2449,7 @@ impl Raku {
                         this.submit_side_chat(prompt.clone(), tokens.clone(), true, cx);
                     }
                     ComposerEvent::Edited => {
-                        this.right_panel_pane.update(cx, |_, cx| cx.notify());
+                        this.right_panel.update(cx, |_, cx| cx.notify());
                     }
                     ComposerEvent::SteerQueued => {
                         if let Some(id) = this.side_chat.composer_target {
@@ -2653,6 +2461,14 @@ impl Raku {
             )
             .detach();
 
+            cx.subscribe_in(
+                &right_panel,
+                window,
+                |this: &mut Self, _, event: &RightPanelEvent, window, cx| {
+                    this.handle_right_panel_event(event, window, cx);
+                },
+            )
+            .detach();
             cx.subscribe(
                 &user_input_answer,
                 |this: &mut Self, input, event: &InputEvent, cx| match event {
@@ -2809,31 +2625,6 @@ impl Raku {
                     InputEvent::Submit(_) => this.commit_session_rename(cx),
                     InputEvent::Edited if this.session_rename.is_some() => cx.notify(),
                     _ => {}
-                },
-            )
-            .detach();
-            cx.subscribe(
-                &right_panel_files_filter,
-                |this: &mut Self, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Edited) {
-                        this.right_panel_files_filter_collapsed_paths.clear();
-                        this.right_panel_files_list_state.scroll_to(ListOffset {
-                            item_ix: 0,
-                            offset_in_item: px(0.0),
-                        });
-                        this.sync_right_panel_files_filter(cx);
-                        cx.notify();
-                    }
-                },
-            )
-            .detach();
-            cx.subscribe(
-                &right_panel_diff_filter,
-                |this: &mut Self, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Edited) {
-                        this.sync_right_panel_diff_tree_rows(cx);
-                        cx.notify();
-                    }
                 },
             )
             .detach();
@@ -3001,6 +2792,7 @@ impl Raku {
                 pending_session_activation: None,
                 state,
                 fonts,
+                fonts_generation: 0,
                 font_families: Rc::new(Vec::new()),
                 font_family_indexes: HashMap::new(),
                 font_menu_lists: std::array::from_fn(|_| {
@@ -3147,59 +2939,8 @@ impl Raku {
                 right_panel_rendered_width: 0.0,
                 fps_counter_visible: false,
                 panel_resize_drag: None,
-                right_panel_session_states: HashMap::new(),
-                right_panel_surfaces: Vec::new(),
-                right_panel_active_surface: None,
-                right_panel_tabs_scroll_handle: ScrollHandle::new(),
-                right_panel_files_filter,
-                right_panel_files_list_state: ListState::new(0, ListAlignment::Top, px(180.0))
-                    .with_uniform_item_height(px(30.0)),
-                right_panel_files_scrollbar: ScrollbarState::new(),
-                right_panel_diff_filter,
-                right_panel_diff_list_state: ListState::new(0, ListAlignment::Top, px(512.0)),
-                right_panel_diff_scrollbar: ScrollbarState::new(),
-                right_panel_diff_selection: TranscriptSelection::default(),
-                right_panel_diff_tree_list_state: ListState::new(0, ListAlignment::Top, px(180.0))
-                    .with_uniform_item_height(px(30.0)),
-                right_panel_diff_tree_scrollbar: ScrollbarState::new(),
-                right_panel_editor_scroll_handle: ScrollHandle::new(),
-                right_panel_editor_scrollbar: ScrollbarState::new(),
-                file_preview_markdown: RefCell::new(None),
-                file_preview_selection: TranscriptSelection::default(),
-                file_preview_scroll_handle: ScrollHandle::new(),
-                file_preview_scrollbar: ScrollbarState::new(),
-                right_panel_pending_tab_reveal: None,
-                right_panel_pending_terminal_focus: None,
-                right_panel_expanded_paths: HashSet::new(),
-                right_panel_files_selected_path: None,
-                right_panel_file_tree_visible: true,
-                right_panel_file_tree_width: DEFAULT_FILE_TREE_WIDTH,
-                right_panel_file_editors: HashMap::new(),
-                pasted_text_views: HashMap::new(),
-                pasted_text_plain: HashSet::new(),
-                pasted_text_scroll: ScrollHandle::new(),
-                pasted_text_scrollbar: ScrollbarState::new(),
-                file_search: None,
-                right_panel_diff_source: ReviewDiffSource::default(),
-                right_panel_diff_snapshot: None,
-                right_panel_diff_loading: false,
-                right_panel_diff_error: None,
-                right_panel_diff_generation: 0,
-                right_panel_diff_selected_file: None,
-                right_panel_diff_reveal_path: None,
-                right_panel_diff_expanded_paths: HashSet::new(),
-                right_panel_diff_tree_rows: RefCell::new(Vec::new()),
-                right_panel_diff_tree_cursor: None,
-                right_panel_working_tree: Vec::new(),
-                right_panel_filtered_working_tree: None,
-                right_panel_files_filter_generation: 0,
-                right_panel_files_filter_collapsed_paths: HashSet::new(),
-                working_trees: QueryCache::new(MAX_CACHED_WORKSPACES),
                 workspace_queries_stale: false,
                 quit_prompt_open: false,
-                right_panel_terminals: HashMap::new(),
-                right_panel_browsers: HashMap::new(),
-                right_panel_pending_browser_focus: None,
                 scene_overlay_enabled,
                 settings_page: None,
                 skills_catalog: None,
@@ -3296,13 +3037,13 @@ impl Raku {
                 message_reveal: None,
                 toast_selection: TranscriptSelection::default(),
                 transcript_scrollbar: ScrollbarState::new(),
-                menus: RefCell::new(HashMap::new()),
+                menus,
                 orphaned_menus: RefCell::new(Vec::new()),
                 navigation_rail: navigation_rail.clone(),
                 navigation_rail_reset_generation: Cell::new(0),
                 sidebar_pane: sidebar_pane.clone(),
                 transcript_pane: transcript_pane.clone(),
-                right_panel_pane: right_panel_pane.clone(),
+                right_panel: right_panel.clone(),
                 settings_pane: settings_pane.clone(),
                 time_label_wake: Cell::new(None),
                 time_label_wake_generation: Cell::new(0),
@@ -3312,14 +3053,10 @@ impl Raku {
             }
         });
         navigation_rail.update(cx, |rail, _| rail.set_raku(entity.downgrade()));
-        for pane in [
-            &sidebar_pane,
-            &transcript_pane,
-            &right_panel_pane,
-            &settings_pane,
-        ] {
+        for pane in [&sidebar_pane, &transcript_pane, &settings_pane] {
             pane.update(cx, |pane, cx| pane.bind(&entity, cx));
         }
+        right_panel.update(cx, |panel, cx| panel.bind(&entity, cx));
         let initial_row_count = entity.read(cx).transcript_row_count();
         entity.read(cx).reset_transcript_rows(initial_row_count);
         // Everything launch needs from `git` or the filesystem, started now

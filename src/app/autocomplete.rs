@@ -278,14 +278,7 @@ impl Raku {
                 self.markdown_file_links = Some(files.links.clone());
                 self.mention_file_index_path = Some(project_path);
                 self.mention_file_index_loading = false;
-                if changed
-                    && !self
-                        .right_panel_files_filter
-                        .read(cx)
-                        .content()
-                        .trim()
-                        .is_empty()
-                {
+                if changed && self.right_panel.read(cx).has_active_files_filter(cx) {
                     self.sync_right_panel_files_filter(cx);
                 }
             }

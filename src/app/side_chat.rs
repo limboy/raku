@@ -592,11 +592,7 @@ impl Raku {
             .and_then(|parent| self.standard_side_chat_id(parent.id));
         if self.right_panel_visible
             && let Some(standard) = standard
-            && let Some(index) = self.right_panel_active_surface
-            && matches!(
-                self.right_panel_surfaces.get(index),
-                Some(RightPanelSurface::SideChat { id, .. }) if *id == standard
-            )
+            && let Some(index) = self.right_panel.read(cx).active_side_chat_tab_index(standard)
         {
             self.close_right_panel_surface(index, cx);
             let focus = self.composer_focus(cx);
@@ -696,21 +692,7 @@ impl Raku {
                 .composer
                 .update(cx, |composer, cx| composer.clear(cx));
         }
-        let is_tab = |surface: &RightPanelSurface| matches!(surface, RightPanelSurface::SideChat { id: tab, .. } if *tab == id);
-        if let Some(position) = self.right_panel_surfaces.iter().position(is_tab) {
-            self.close_right_panel_surface(position, cx);
-        }
-        for state in self.right_panel_session_states.values_mut() {
-            while let Some(position) = state.surfaces.iter().position(is_tab) {
-                state.surfaces.remove(position);
-                state.active_surface = match state.active_surface {
-                    _ if state.surfaces.is_empty() => None,
-                    Some(active) if active > position => Some(active - 1),
-                    Some(active) => Some(active.min(state.surfaces.len() - 1)),
-                    None => None,
-                };
-            }
-        }
+        self.remove_side_chat_right_panel_tabs(id, cx);
         self.invalidate_side_chat_index();
         self.save();
         cx.notify();

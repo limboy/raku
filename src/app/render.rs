@@ -12,6 +12,31 @@ fn should_render_empty_state(session: Option<&AgentSession>) -> bool {
         .unwrap_or(true)
 }
 
+pub(super) fn panel_resize_handle<T: 'static>(
+    id: &'static str,
+    target: PanelResizeTarget,
+    cx: &mut Context<T>,
+    on_mouse_down: impl Fn(&mut T, &MouseDownEvent, &mut Window, &mut Context<T>) + 'static,
+) -> Stateful<Div> {
+    // The right panel's left edge abuts the browser webview, a native view
+    // that composites above every base-scene pixel at or beyond the edge.
+    // Keep its resize hit area mostly left of the edge, where GPUI still
+    // owns input; the other edges keep the conventional straddle.
+    let (strip_left, strip_width) = match target {
+        PanelResizeTarget::RightPanel => (-7.0, 8.0),
+        PanelResizeTarget::Sidebar | PanelResizeTarget::FileTree => (-5.0, 10.0),
+    };
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left(px(strip_left))
+        .w(px(strip_width))
+        .h_full()
+        .cursor_col_resize()
+        .on_mouse_down(MouseButton::Left, cx.listener(on_mouse_down))
+}
+
 impl Raku {
     pub(super) fn render_panel_resize_handle(
         &self,
@@ -19,28 +44,9 @@ impl Raku {
         target: PanelResizeTarget,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        // The right panel's left edge abuts the browser webview, a native view
-        // that composites above every base-scene pixel at or beyond the edge.
-        // Keep its resize hit area mostly left of the edge, where GPUI still
-        // owns input; the other edges keep the conventional straddle.
-        let (strip_left, strip_width) = match target {
-            PanelResizeTarget::RightPanel => (-7.0, 8.0),
-            PanelResizeTarget::Sidebar | PanelResizeTarget::FileTree => (-5.0, 10.0),
-        };
-        div()
-            .id(id)
-            .absolute()
-            .top_0()
-            .left(px(strip_left))
-            .w(px(strip_width))
-            .h_full()
-            .cursor_col_resize()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event, window, cx| {
-                    this.begin_panel_resize(target, event, window, cx);
-                }),
-            )
+        panel_resize_handle(id, target, cx, move |this, event, window, cx| {
+            this.begin_panel_resize(target, event, window, cx);
+        })
     }
 }
 
@@ -207,17 +213,6 @@ impl Raku {
             .flex_col()
             .min_h_0()
             .child(self.render_transcript(window, chat_viewport_width, cx))
-            .into_any_element()
-    }
-
-    /// [`RakuPane`] delegate for the right-panel island.
-    pub(super) fn right_panel_pane_content(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (_, right_panel_width) = self.effective_panel_widths(window);
-        self.render_right_panel(right_panel_width, window, cx)
             .into_any_element()
     }
 
@@ -410,7 +405,7 @@ impl Render for Raku {
                         // uncovered from that edge inward rather than dragged
                         // across the screen.
                         .child(
-                            self.right_panel_pane.clone().cached(
+                            self.right_panel.clone().cached(
                                 StyleRefinement::default()
                                     .absolute()
                                     .top_0()

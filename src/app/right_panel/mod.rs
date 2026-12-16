@@ -1,0 +1,2310 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use super::*;
+
+mod diff;
+mod editor;
+mod files;
+#[cfg(test)]
+mod tests;
+
+pub(super) use diff::{DiffRowStyle, ReviewDiffTreeRow, render_diff_code_row};
+pub(super) use editor::{FileImageSource, is_image_file, is_svg_file, read_workspace_image};
+pub(super) use files::{AttachmentFile, WorkingTreeEntry, file_icon_for_path, markdown_workspace_file};
+
+const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
+const RIGHT_TITLEBAR_INSET: f32 = 14.0;
+const RIGHT_TITLEBAR_GAP: f32 = 6.0;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum RightPanelSurface {
+    Browser(Uuid),
+    Terminal(Uuid),
+    BackgroundWork {
+        key: BackgroundWorkKey,
+        title: String,
+    },
+    Files,
+    Diff,
+    /// What occupies the selected task's context window.
+    Context,
+    File(String),
+    AttachmentFile(AttachmentFile),
+    /// A pasted text attachment, shown from the in-memory text its chip
+    /// carries rather than from a workspace file.
+    PastedText {
+        id: Uuid,
+        name: SharedString,
+        text: SharedString,
+    },
+    /// A read-only side chat branched off the task. The title is captured
+    /// when the tab opens, like a background-work tab's.
+    SideChat {
+        id: Uuid,
+        title: SharedString,
+    },
+}
+
+impl RightPanelSurface {
+    // Keep the browser and terminal implementations while their entry points are hidden.
+    #[allow(dead_code)]
+    fn new_browser() -> Self {
+        Self::Browser(Uuid::new_v4())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn new_terminal() -> Self {
+        Self::Terminal(Uuid::new_v4())
+    }
+
+    pub(super) fn terminal_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Terminal(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn browser_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Browser(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn take_editor_path_on_close(self, files_selected_path: &mut Option<String>) -> Option<String> {
+        match self {
+            Self::Files => files_selected_path.take(),
+            Self::File(path) => Some(path),
+            Self::AttachmentFile(attachment) => Some(attachment.editor_path()),
+            _ => None,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Browser(_) => tr!("right_panel.browser"),
+            Self::Terminal(_) => tr!("right_panel.terminal"),
+            Self::BackgroundWork { key, title } => {
+                if title.is_empty() {
+                    match key.kind {
+                        BackgroundWorkKind::Process => tr!("background.process"),
+                        BackgroundWorkKind::Monitor => tr!("background.monitor"),
+                        BackgroundWorkKind::Subagent => tr!("background.subagent"),
+                    }
+                } else {
+                    title.clone()
+                }
+            }
+            Self::Files => tr!("right_panel.files"),
+            Self::Diff => tr!("right_panel.diff"),
+            Self::Context => tr!("context_inspector.title"),
+            Self::File(path) => path.rsplit('/').next().unwrap_or(path).to_owned(),
+            Self::AttachmentFile(attachment) => attachment.name.to_string(),
+            Self::PastedText { name, .. } => name.to_string(),
+            Self::SideChat { title, .. } => title.to_string(),
+        }
+    }
+
+    fn icon_path(&self) -> &'static str {
+        match self {
+            Self::Browser(_) => "icons/globe.svg",
+            Self::Terminal(_) => "icons/terminal.svg",
+            Self::BackgroundWork { key, .. } => work_kind_icon(key.kind),
+            Self::Files => "icons/folder.svg",
+            Self::Diff => "icons/file-diff.svg",
+            Self::Context => "icons/eye.svg",
+            Self::File(path) => file_icon_for_path(path),
+            Self::AttachmentFile(attachment) => file_icon_for_path(&attachment.name),
+            Self::PastedText { .. } => "icons/file.svg",
+            Self::SideChat { .. } => "icons/ant/messages.svg",
+        }
+    }
+
+    fn is_root_hosted(&self) -> bool {
+        matches!(
+            self,
+            Self::BackgroundWork { .. } | Self::Context | Self::SideChat { .. }
+        )
+    }
+}
+
+pub(super) struct RightPanelFileEditor {
+    pub(super) state: Entity<TextInput>,
+    /// Uploaded files retain their daemon reference and are always read-only.
+    pub(super) attachment: Option<AttachmentFile>,
+    pub(super) disk_content: String,
+    /// Workspace file path confirmed on a background worker for direct local
+    /// WebView loads (relative `<script>`/`<link>`/images resolve against it).
+    pub(super) local_path: Option<PathBuf>,
+    /// Image bytes are fetched and prepared on a worker. Rendering only reads
+    /// this source; GPUI decodes encoded images through its background cache.
+    pub(super) image: Option<Result<FileImageSource, String>>,
+    /// Local path (workspace file or disposable temp cache) for PDF previews.
+    pub(super) pdf_path: Option<Result<PathBuf, String>>,
+    pub(super) pdf_fingerprint: Option<(u64, Option<std::time::SystemTime>)>,
+    /// Parsed table data for CSV/TSV previews, computed off the UI thread.
+    pub(super) csv: Option<Result<Arc<artifacts::CsvTable>, String>>,
+    pub(super) csv_view: Option<artifacts::CsvTableViewState>,
+    /// Embedded `BrowserView` id in `RightPanel::browsers` for HTML/PDF previews.
+    pub(super) webview_id: Option<Uuid>,
+    /// `preview_epoch` last loaded into the embedded `BrowserView`.
+    pub(super) webview_loaded_epoch: u64,
+    pub(super) preview: bool,
+    /// Bumped only when the embedded WebView must (re)load: the file's disk
+    /// content or PDF changed, HTML preview was switched on, or the user asked
+    /// for a reload. Session restores and saves leave it alone so scroll and
+    /// page state survive.
+    pub(super) preview_epoch: u64,
+    /// Guards in-flight SVG decodes and CSV parses started from the buffer. A
+    /// result whose epoch no longer matches describes superseded content.
+    pub(super) parse_epoch: u64,
+    pub(super) writable: bool,
+    pub(super) dirty: bool,
+    /// A read is in flight on the background executor. Set from the moment the
+    /// editor is created, because `render` may not touch the filesystem: until
+    /// the first read lands the editor is empty and locked, and that means
+    /// "not read yet", never "empty file".
+    pub(super) reading: bool,
+    /// Bumped whenever the editor's idea of the file changes, so a read that
+    /// started earlier cannot apply over a newer truth — a save in particular,
+    /// which makes any read already in flight describe the pre-save file.
+    pub(super) read_epoch: u64,
+    /// No project is open, so there is no file to read. HTML previews show
+    /// the "preview unavailable" card instead of an empty native WebView;
+    /// cleared by the next read that lands.
+    pub(super) source_unavailable: bool,
+}
+
+pub(super) struct RightPanelSessionState {
+    pub(super) visible: bool,
+    pub(super) surfaces: Vec<RightPanelSurface>,
+    pub(super) active_surface: Option<usize>,
+    pub(super) tabs_scroll_handle: ScrollHandle,
+    pub(super) pending_tab_reveal: Option<usize>,
+    pub(super) expanded_paths: HashSet<PathBuf>,
+    pub(super) files_selected_path: Option<String>,
+    pub(super) file_tree_visible: bool,
+    pub(super) file_tree_width: f32,
+    pub(super) file_editors: HashMap<String, RightPanelFileEditor>,
+    pub(super) diff_source: ReviewDiffSource,
+    pub(super) diff_snapshot: Option<Arc<ReviewDiffSnapshot>>,
+    pub(super) diff_selected_file: Option<usize>,
+    pub(super) diff_expanded_paths: HashSet<String>,
+}
+
+impl RightPanelSessionState {
+    fn empty(visible: bool) -> Self {
+        Self {
+            visible,
+            surfaces: Vec::new(),
+            active_surface: None,
+            tabs_scroll_handle: ScrollHandle::new(),
+            pending_tab_reveal: None,
+            expanded_paths: HashSet::new(),
+            files_selected_path: None,
+            file_tree_visible: true,
+            file_tree_width: DEFAULT_FILE_TREE_WIDTH,
+            file_editors: HashMap::new(),
+            diff_source: ReviewDiffSource::default(),
+            diff_snapshot: None,
+            diff_selected_file: None,
+            diff_expanded_paths: HashSet::new(),
+        }
+    }
+
+    fn take_or_closed(states: &mut HashMap<Uuid, Self>, session_id: Uuid) -> Self {
+        states
+            .remove(&session_id)
+            .unwrap_or_else(|| Self::empty(false))
+    }
+}
+
+/// Snapshot of host-owned state that [`RightPanel`] renders or compares against,
+/// passed by value from [`Raku`] so [`RightPanel`] never borrows [`Raku`] while
+/// [`Raku`] is already mutably borrowed.
+#[derive(Clone)]
+pub(super) struct RightPanelHostContext {
+    pub(super) selected_session: Option<Uuid>,
+    pub(super) workspace_path: Option<PathBuf>,
+    pub(super) has_selected_project: bool,
+    pub(super) markdown_preview: bool,
+    pub(super) render_math: bool,
+    pub(super) code_font_size: f32,
+    pub(super) transcript_markdown_metrics: MarkdownMetrics,
+    pub(super) mention_file_index: Arc<Vec<FileEntry>>,
+    pub(super) mention_file_index_path: Option<PathBuf>,
+    pub(super) mention_file_index_loading: bool,
+    pub(super) latest_review_turn_source: Option<ReviewDiffSource>,
+    pub(super) can_side_chat: bool,
+    pub(super) markdown_link_handler: md::render::LinkHandler,
+}
+
+/// Deferred mutations that [`RightPanel`] asks [`Raku`] to apply after
+/// releasing its borrow of [`RightPanel`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct RightPanelEffects {
+    pub(super) visible: Option<bool>,
+    pub(super) widen_for_file_editor: Option<u32>,
+    pub(super) widen_for_review: bool,
+    pub(super) toast: Option<String>,
+    pub(super) refresh_composer_sources: bool,
+    pub(super) notify_transcript_pane: bool,
+}
+
+impl RightPanelEffects {
+    pub(super) fn is_empty(&self) -> bool {
+        self.visible.is_none()
+            && self.widen_for_file_editor.is_none()
+            && !self.widen_for_review
+            && self.toast.is_none()
+            && !self.refresh_composer_sources
+            && !self.notify_transcript_pane
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        if other.visible.is_some() {
+            self.visible = other.visible;
+        }
+        if other.widen_for_file_editor.is_some() {
+            self.widen_for_file_editor = other.widen_for_file_editor;
+        }
+        self.widen_for_review |= other.widen_for_review;
+        if other.toast.is_some() {
+            self.toast = other.toast;
+        }
+        self.refresh_composer_sources |= other.refresh_composer_sources;
+        self.notify_transcript_pane |= other.notify_transcript_pane;
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum RightPanelEvent {
+    ApplyEffects(RightPanelEffects),
+    ToggleMarkdownPreview,
+    BeginPanelResize {
+        target: PanelResizeTarget,
+        mouse_x: f32,
+    },
+}
+
+/// Cheaply comparable projection of root state that can invalidate a cached
+/// self-contained [`RightPanel`] surface. Unrelated root updates (such as main
+/// transcript streaming commits) leave this identical and skip rebuilding the
+/// right panel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RightPanelRootSnapshot {
+    pub(super) theme_is_dark: bool,
+    pub(super) fonts_generation: u64,
+    pub(super) language: raku_protocol::i18n::AppLanguage,
+    pub(super) code_font_size_bits: u32,
+    pub(super) transcript_font_size: raku_client::persistence::TranscriptFontSize,
+    pub(super) render_math: bool,
+    pub(super) markdown_preview: bool,
+    pub(super) selected_session: Option<Uuid>,
+    pub(super) has_selected_project: bool,
+    pub(super) workspace_path_hash: u64,
+    pub(super) latest_review_turn: Option<ReviewDiffSource>,
+    pub(super) side_chat_tabs_hash: u64,
+}
+
+/// Decides whether an incoming root change should invalidate [`RightPanel`].
+///
+/// Panel slides suppress fan-out, root-hosted surfaces (`BackgroundWork`,
+/// `Context`, `SideChat`) always refresh when visible, and self-contained
+/// surfaces only rebuild when a field in [`RightPanelRootSnapshot`] changed.
+pub(super) fn should_notify_from_root_change(
+    panels_sliding: bool,
+    right_panel_visible: bool,
+    active_surface: Option<&RightPanelSurface>,
+    last_snapshot: Option<&RightPanelRootSnapshot>,
+    next_snapshot: &RightPanelRootSnapshot,
+) -> bool {
+    if panels_sliding {
+        return false;
+    }
+    if right_panel_visible && active_surface.is_some_and(RightPanelSurface::is_root_hosted) {
+        return true;
+    }
+    last_snapshot != Some(next_snapshot)
+}
+
+fn right_panel_tab_label(surface: &RightPanelSurface, files_selected_path: Option<&str>) -> String {
+    let label = match surface {
+        RightPanelSurface::Files => files_selected_path
+            .and_then(|path| Path::new(path).file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr!("right_panel.files")),
+        _ => surface.label(),
+    };
+    single_line_label(&label)
+}
+
+fn right_panel_tab_icon(
+    surface: &RightPanelSurface,
+    files_selected_path: Option<&str>,
+) -> &'static str {
+    match surface {
+        RightPanelSurface::Files => files_selected_path
+            .map(file_icon_for_path)
+            .unwrap_or_else(|| surface.icon_path()),
+        _ => surface.icon_path(),
+    }
+}
+
+fn reusable_surface_index(
+    surfaces: &[RightPanelSurface],
+    requested: &RightPanelSurface,
+) -> Option<usize> {
+    match requested {
+        RightPanelSurface::Browser(_) | RightPanelSurface::Terminal(_) => None,
+        RightPanelSurface::BackgroundWork { key, .. } => surfaces.iter().position(|surface| {
+            matches!(surface, RightPanelSurface::BackgroundWork { key: candidate, .. } if candidate == key)
+        }),
+        RightPanelSurface::PastedText { id, .. } => surfaces.iter().position(|surface| {
+            matches!(
+                surface,
+                RightPanelSurface::PastedText { id: candidate, .. } if candidate == id
+            )
+        }),
+        RightPanelSurface::SideChat { id, .. } => surfaces.iter().position(|surface| {
+            matches!(surface, RightPanelSurface::SideChat { id: candidate, .. } if candidate == id)
+        }),
+        RightPanelSurface::Files
+        | RightPanelSurface::Diff
+        | RightPanelSurface::Context
+        | RightPanelSurface::File(_)
+        | RightPanelSurface::AttachmentFile(_) => {
+            surfaces.iter().position(|surface| surface == requested)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TabScrollFadeSide {
+    Left,
+    Right,
+}
+
+fn tab_scroll_fade_visibility(offset_x: Pixels, max_offset: Pixels) -> (bool, bool) {
+    let scrolled = -offset_x;
+    let threshold = px(0.5);
+    (scrolled > threshold, max_offset - scrolled > threshold)
+}
+
+fn fade_safe_tab_offset(
+    current_offset: Pixels,
+    max_offset: Pixels,
+    item_left: Pixels,
+    item_right: Pixels,
+    viewport_left: Pixels,
+    viewport_right: Pixels,
+) -> Pixels {
+    let inset = px(TAB_SCROLL_FADE_WIDTH);
+    let mut offset = current_offset;
+    let visible_left = item_left + offset;
+    let visible_right = item_right + offset;
+    if visible_left < viewport_left + inset {
+        offset += viewport_left + inset - visible_left;
+    } else if visible_right > viewport_right - inset {
+        offset -= visible_right - (viewport_right - inset);
+    }
+    offset.clamp(-max_offset, px(0.0))
+}
+
+fn tab_scroll_reveal_guard(
+    scroll_handle: ScrollHandle,
+    tab_index: usize,
+    panel: WeakEntity<RightPanel>,
+) -> impl IntoElement {
+    canvas(
+        move |_, window, _| {
+            if let Some(item) = scroll_handle.bounds_for_item(tab_index) {
+                let viewport = scroll_handle.bounds();
+                let offset = scroll_handle.offset();
+                let safe_offset = fade_safe_tab_offset(
+                    offset.x,
+                    scroll_handle.max_offset().x,
+                    item.left(),
+                    item.right(),
+                    viewport.left(),
+                    viewport.right(),
+                );
+                if safe_offset != offset.x {
+                    scroll_handle.set_offset(point(safe_offset, offset.y));
+                }
+            }
+
+            window.on_next_frame(move |_, cx| {
+                let _ = panel.update(cx, |this, cx| {
+                    if this.pending_tab_reveal == Some(tab_index) {
+                        this.pending_tab_reveal = None;
+                        cx.notify();
+                    }
+                });
+            });
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+fn tab_scroll_fade(
+    scroll_handle: ScrollHandle,
+    side: TabScrollFadeSide,
+    surface: Hsla,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| {
+            let (show_left, show_right) =
+                tab_scroll_fade_visibility(scroll_handle.offset().x, scroll_handle.max_offset().x);
+            let visible = match side {
+                TabScrollFadeSide::Left => show_left,
+                TabScrollFadeSide::Right => show_right,
+            };
+            visible.then(|| {
+                let transparent = surface.opacity(0.0);
+                let background = match side {
+                    TabScrollFadeSide::Left => linear_gradient(
+                        90.0,
+                        linear_color_stop(surface, 0.0),
+                        linear_color_stop(transparent, 1.0),
+                    ),
+                    TabScrollFadeSide::Right => linear_gradient(
+                        90.0,
+                        linear_color_stop(transparent, 0.0),
+                        linear_color_stop(surface, 1.0),
+                    ),
+                };
+                fill(bounds, background)
+            })
+        },
+        |_, fade, window, _| {
+            if let Some(fade) = fade {
+                window.paint_quad(fade);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .bottom_0()
+    .when(matches!(side, TabScrollFadeSide::Left), |element| {
+        element.left_0()
+    })
+    .when(matches!(side, TabScrollFadeSide::Right), |element| {
+        element.right_0()
+    })
+    .w(px(TAB_SCROLL_FADE_WIDTH))
+}
+
+fn hash_workspace_path(path: Option<&Path>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Independent GPUI view entity owning all right-panel state (tabs, working tree,
+/// file editors, markdown/CSV/HTML/PDF previews, file search, unified diff,
+/// terminals, and browsers).
+///
+/// Mounted via `Entity::cached` on [`Raku`]. Interactions inside the panel notify
+/// only `RightPanel` so cached sibling islands (`sidebar_pane`, `transcript_pane`,
+/// `settings_pane`) replay without rebuilding, while [`RightPanel::bind`] observes
+/// [`Raku`] through a lightweight [`RightPanelRootSnapshot`] so main-transcript
+/// streaming does not rebuild self-contained right-panel surfaces.
+pub(super) struct RightPanel {
+    raku: WeakEntity<Raku>,
+    daemon: raku_client::DaemonSupervisor,
+    composer: Entity<ComposerInput>,
+    menus: Rc<RefCell<HashMap<SharedString, ContextMenuHandle>>>,
+    header_drag_armed: bool,
+    control_focuses: RefCell<HashMap<String, FocusHandle>>,
+    last_root_snapshot: Option<RightPanelRootSnapshot>,
+
+    session_states: HashMap<Uuid, RightPanelSessionState>,
+    surfaces: Vec<RightPanelSurface>,
+    active_surface: Option<usize>,
+    tabs_scroll_handle: ScrollHandle,
+    pending_tab_reveal: Option<usize>,
+    pending_terminal_focus: Option<Uuid>,
+    pending_browser_focus: Option<Uuid>,
+
+    pub(super) files_filter: Entity<TextInput>,
+    pub(super) files_list_state: ListState,
+    pub(super) files_scrollbar: Rc<ScrollbarState>,
+    pub(super) expanded_paths: HashSet<PathBuf>,
+    pub(super) files_selected_path: Option<String>,
+    pub(super) file_tree_visible: bool,
+    pub(super) file_tree_width: f32,
+    pub(super) working_tree: Vec<WorkingTreeEntry>,
+    pub(super) filtered_working_tree: Option<Vec<WorkingTreeEntry>>,
+    pub(super) files_filter_generation: u64,
+    pub(super) files_filter_collapsed_paths: HashSet<PathBuf>,
+    pub(super) working_trees: QueryCache<PathBuf, Vec<WorkingTreeEntry>>,
+
+    pub(super) file_editors: HashMap<String, RightPanelFileEditor>,
+    pub(super) editor_scroll_handle: ScrollHandle,
+    pub(super) editor_scrollbar: Rc<ScrollbarState>,
+    pub(super) file_preview_markdown: RefCell<Option<(String, MarkdownView)>>,
+    pub(super) file_preview_selection: TranscriptSelection,
+    pub(super) file_preview_scroll_handle: ScrollHandle,
+    pub(super) file_preview_scrollbar: Rc<ScrollbarState>,
+    pub(super) file_search: Option<file_search::FileSearch>,
+
+    pub(super) pasted_text_views: HashMap<Uuid, Entity<TextInput>>,
+    pub(super) pasted_text_plain: HashSet<Uuid>,
+    pub(super) pasted_text_scroll: ScrollHandle,
+    pub(super) pasted_text_scrollbar: Rc<ScrollbarState>,
+
+    pub(super) diff_filter: Entity<TextInput>,
+    pub(super) diff_list_state: ListState,
+    pub(super) diff_scrollbar: Rc<ScrollbarState>,
+    pub(super) diff_selection: TranscriptSelection,
+    pub(super) diff_tree_list_state: ListState,
+    pub(super) diff_tree_scrollbar: Rc<ScrollbarState>,
+    pub(super) diff_source: ReviewDiffSource,
+    pub(super) diff_snapshot: Option<Arc<ReviewDiffSnapshot>>,
+    pub(super) diff_loading: bool,
+    pub(super) diff_error: Option<String>,
+    pub(super) diff_generation: u64,
+    pub(super) diff_selected_file: Option<usize>,
+    pub(super) diff_reveal_path: Option<String>,
+    pub(super) diff_expanded_paths: HashSet<String>,
+    pub(super) diff_tree_rows: RefCell<Vec<ReviewDiffTreeRow>>,
+    pub(super) diff_tree_cursor: Option<usize>,
+
+    pub(super) terminals: HashMap<Uuid, Entity<TerminalView>>,
+    pub(super) browsers: HashMap<Uuid, Entity<BrowserView>>,
+}
+
+impl gpui::EventEmitter<RightPanelEvent> for RightPanel {}
+
+impl RightPanel {
+    pub(super) fn new(
+        daemon: raku_client::DaemonSupervisor,
+        composer: Entity<ComposerInput>,
+        menus: Rc<RefCell<HashMap<SharedString, ContextMenuHandle>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let files_filter = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .clear_on_escape()
+                .placeholder(tr!("files.filter_files"))
+        });
+        let diff_filter =
+            cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("diff.filter_files")));
+        cx.subscribe(
+            &files_filter,
+            |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Edited) {
+                    this.files_filter_collapsed_paths.clear();
+                    this.files_list_state.scroll_to(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.0),
+                    });
+                    if let Some(host) = this.host_context(cx) {
+                        let effects = this.sync_files_filter(&host, cx);
+                        this.emit_effects(effects, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &diff_filter,
+            |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Edited) {
+                    this.sync_diff_tree_rows(cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        let view_id = cx.entity_id();
+        let diff_list_state = ListState::new(0, ListAlignment::Top, px(512.0));
+        diff_list_state.set_scroll_handler(move |_, _, cx| cx.notify(view_id));
+
+        Self {
+            raku: WeakEntity::new_invalid(),
+            daemon,
+            composer,
+            menus,
+            header_drag_armed: false,
+            control_focuses: RefCell::new(HashMap::new()),
+            last_root_snapshot: None,
+            session_states: HashMap::new(),
+            surfaces: Vec::new(),
+            active_surface: None,
+            tabs_scroll_handle: ScrollHandle::new(),
+            pending_tab_reveal: None,
+            pending_terminal_focus: None,
+            pending_browser_focus: None,
+            files_filter,
+            files_list_state: ListState::new(0, ListAlignment::Top, px(180.0))
+                .with_uniform_item_height(px(30.0)),
+            files_scrollbar: ScrollbarState::new(),
+            expanded_paths: HashSet::new(),
+            files_selected_path: None,
+            file_tree_visible: true,
+            file_tree_width: DEFAULT_FILE_TREE_WIDTH,
+            working_tree: Vec::new(),
+            filtered_working_tree: None,
+            files_filter_generation: 0,
+            files_filter_collapsed_paths: HashSet::new(),
+            working_trees: QueryCache::new(MAX_CACHED_WORKSPACES),
+            file_editors: HashMap::new(),
+            editor_scroll_handle: ScrollHandle::new(),
+            editor_scrollbar: ScrollbarState::new(),
+            file_preview_markdown: RefCell::new(None),
+            file_preview_selection: TranscriptSelection::default(),
+            file_preview_scroll_handle: ScrollHandle::new(),
+            file_preview_scrollbar: ScrollbarState::new(),
+            file_search: None,
+            pasted_text_views: HashMap::new(),
+            pasted_text_plain: HashSet::new(),
+            pasted_text_scroll: ScrollHandle::new(),
+            pasted_text_scrollbar: ScrollbarState::new(),
+            diff_filter,
+            diff_list_state,
+            diff_scrollbar: ScrollbarState::new(),
+            diff_selection: TranscriptSelection::default(),
+            diff_tree_list_state: ListState::new(0, ListAlignment::Top, px(180.0))
+                .with_uniform_item_height(px(30.0)),
+            diff_tree_scrollbar: ScrollbarState::new(),
+            diff_source: ReviewDiffSource::default(),
+            diff_snapshot: None,
+            diff_loading: false,
+            diff_error: None,
+            diff_generation: 0,
+            diff_selected_file: None,
+            diff_reveal_path: None,
+            diff_expanded_paths: HashSet::new(),
+            diff_tree_rows: RefCell::new(Vec::new()),
+            diff_tree_cursor: None,
+            terminals: HashMap::new(),
+            browsers: HashMap::new(),
+        }
+    }
+
+    pub(super) fn bind(&mut self, raku: &Entity<Raku>, cx: &mut Context<Self>) {
+        self.raku = raku.downgrade();
+        self.last_root_snapshot = Some(self.compute_root_snapshot(raku.read(cx), cx));
+        cx.observe(raku, |this, raku, cx| {
+            let raku = raku.read(cx);
+            if raku.panels_sliding() {
+                return;
+            }
+            let snapshot = this.compute_root_snapshot(raku, cx);
+            let should_notify = should_notify_from_root_change(
+                false,
+                raku.right_panel_visible,
+                this.active_surface(),
+                this.last_root_snapshot.as_ref(),
+                &snapshot,
+            );
+            this.last_root_snapshot = Some(snapshot);
+            if should_notify {
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
+    fn compute_root_snapshot(&self, raku: &Raku, cx: &App) -> RightPanelRootSnapshot {
+        let latest_review_turn = matches!(self.active_surface(), Some(RightPanelSurface::Diff))
+            .then(|| raku.latest_review_turn_source())
+            .flatten();
+        let side_chat_tabs_hash = if self
+            .surfaces
+            .iter()
+            .any(|surface| matches!(surface, RightPanelSurface::SideChat { .. }))
+        {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for surface in &self.surfaces {
+                if let RightPanelSurface::SideChat { id, .. } = surface {
+                    id.hash(&mut hasher);
+                    raku.side_chat_title(*id).hash(&mut hasher);
+                    raku.is_subagent_session(*id).hash(&mut hasher);
+                }
+            }
+            hasher.finish()
+        } else {
+            0
+        };
+        RightPanelRootSnapshot {
+            theme_is_dark: Theme::current(cx).is_dark,
+            fonts_generation: raku.fonts_generation,
+            language: raku.state.language,
+            code_font_size_bits: raku.state.code_font_size.to_bits(),
+            transcript_font_size: raku.state.transcript_font_size,
+            render_math: raku.state.render_math,
+            markdown_preview: raku.state.markdown_preview,
+            selected_session: raku.state.selected_session,
+            has_selected_project: raku.selected_project().is_some(),
+            workspace_path_hash: hash_workspace_path(raku.selected_workspace_path()),
+            latest_review_turn,
+            side_chat_tabs_hash,
+        }
+    }
+
+    /// Reads host context from [`Raku`]. Must only be called from `RightPanel`-
+    /// initiated callbacks/tasks, never inside methods entered from [`Raku`].
+    pub(super) fn host_context(&self, cx: &App) -> Option<RightPanelHostContext> {
+        self.raku
+            .upgrade()
+            .map(|raku| raku.read(cx).right_panel_context())
+    }
+
+    pub(super) fn emit_effects(&mut self, effects: RightPanelEffects, cx: &mut Context<Self>) {
+        if !effects.is_empty() {
+            cx.emit(RightPanelEvent::ApplyEffects(effects));
+        }
+    }
+
+    fn control_focus(&self, key: impl Into<String>, cx: &mut App) -> FocusHandle {
+        self.control_focuses
+            .borrow_mut()
+            .entry(key.into())
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    pub(super) fn menu_handle(
+        &self,
+        id: impl Into<SharedString>,
+        cx: &mut App,
+    ) -> ContextMenuHandle {
+        self.menu_handle_with(id, cx, |_, _, _| {})
+    }
+
+    pub(super) fn menu_handle_with(
+        &self,
+        id: impl Into<SharedString>,
+        cx: &mut App,
+        extra: impl Fn(bool, &mut Window, &mut App) + 'static,
+    ) -> ContextMenuHandle {
+        super::transcript_view::shared_menu_handle_with(
+            &self.menus,
+            &self.composer,
+            id.into(),
+            cx,
+            extra,
+        )
+    }
+
+    fn window_drag_region(&self, region: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        super::sidebar::bind_window_drag_region(region, cx, |this| &mut this.header_drag_armed)
+    }
+
+    pub(super) fn render_resize_handle(
+        &self,
+        id: &'static str,
+        target: PanelResizeTarget,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        super::render::panel_resize_handle(id, target, cx, move |_, event, _, cx| {
+            cx.emit(RightPanelEvent::BeginPanelResize {
+                target,
+                mouse_x: f32::from(event.position.x),
+            });
+            cx.stop_propagation();
+        })
+    }
+
+    pub(super) fn render_empty_message(
+        &self,
+        title: String,
+        description: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = Theme::current(cx);
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .pb(px(32.0))
+            .child(
+                div()
+                    .text_size(sp(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .max_w(px(300.0))
+                    .text_center()
+                    .text_size(sp(SMALL_UI_FONT_SIZE))
+                    .line_height(sp(17.0))
+                    .text_color(theme.text_tertiary)
+                    .child(description),
+            )
+    }
+
+    pub(super) fn store_session_state(&mut self, session_id: Uuid, visible: bool) {
+        let state = self.take_active_state(visible);
+        self.session_states.insert(session_id, state);
+    }
+
+    pub(super) fn restore_session_state(
+        &mut self,
+        session_id: Uuid,
+        host: &RightPanelHostContext,
+        right_panel_visible_out: &mut bool,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        let state = RightPanelSessionState::take_or_closed(&mut self.session_states, session_id);
+        let restored_visible = state.visible;
+        *right_panel_visible_out = restored_visible;
+        self.replace_active_state(state);
+        self.sync_diff_tree_rows(cx);
+        // A read in flight when this session was switched away from had its
+        // result dropped, and the flag it left behind would stop the editor
+        // ever asking again. Clear it and read afresh, which also picks up
+        // edits made while another session was on screen.
+        // Leave `preview_epoch` alone: the embedded WebViews survived the
+        // switch, and reloading them would throw away scroll and page state.
+        // A fresh read bumps it if the file actually changed.
+        for editor in self.file_editors.values_mut() {
+            editor.reading = false;
+        }
+        // The find bar pointed into the editors that were just swapped out;
+        // its match list means nothing here, and restored editors may carry
+        // washes stored mid-search.
+        self.reset_file_search_for_session(cx);
+        self.reload_clean_file_editors(host, cx);
+        if self.active_surface() == Some(&RightPanelSurface::Diff) {
+            self.refresh_right_panel_diff(host, cx);
+        }
+        let mut effects = RightPanelEffects::default();
+        if matches!(
+            self.active_surface(),
+            Some(RightPanelSurface::Files | RightPanelSurface::File(_))
+        ) {
+            effects.merge(self.refresh_working_tree(host, cx));
+        }
+        self.ensure_terminals(host.workspace_path.as_deref(), cx);
+        self.retain_browsers();
+        if restored_visible {
+            self.request_active_terminal_focus();
+            self.request_active_browser_focus();
+        }
+        cx.notify();
+        effects
+    }
+
+    pub(super) fn remove_session_state(&mut self, session_id: Uuid, is_selected: bool) {
+        let state = if is_selected {
+            let state = self.take_active_state(false);
+            self.replace_active_state(RightPanelSessionState::empty(false));
+            Some(state)
+        } else {
+            self.session_states.remove(&session_id)
+        };
+        if let Some(state) = state {
+            for surface in &state.surfaces {
+                if let Some(terminal_id) = surface.terminal_id() {
+                    self.terminals.remove(&terminal_id);
+                }
+                if let Some(browser_id) = surface.browser_id() {
+                    self.browsers.remove(&browser_id);
+                }
+            }
+            for editor in state.file_editors.values() {
+                if let Some(browser_id) = editor.webview_id {
+                    self.browsers.remove(&browser_id);
+                }
+            }
+        }
+    }
+
+    pub(super) fn remove_side_chat_tabs(
+        &mut self,
+        id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        let is_tab = |surface: &RightPanelSurface| {
+            matches!(surface, RightPanelSurface::SideChat { id: tab, .. } if *tab == id)
+        };
+        let mut effects = RightPanelEffects::default();
+        if let Some(position) = self.surfaces.iter().position(is_tab) {
+            effects.merge(self.close_surface(position, cx));
+        }
+        for state in self.session_states.values_mut() {
+            while let Some(position) = state.surfaces.iter().position(is_tab) {
+                state.surfaces.remove(position);
+                state.active_surface = match state.active_surface {
+                    _ if state.surfaces.is_empty() => None,
+                    Some(active) if active > position => Some(active - 1),
+                    Some(active) => Some(active.min(state.surfaces.len() - 1)),
+                    None => None,
+                };
+            }
+        }
+        effects
+    }
+
+    fn take_active_state(&mut self, visible: bool) -> RightPanelSessionState {
+        RightPanelSessionState {
+            visible,
+            surfaces: std::mem::take(&mut self.surfaces),
+            active_surface: self.active_surface.take(),
+            tabs_scroll_handle: std::mem::replace(
+                &mut self.tabs_scroll_handle,
+                ScrollHandle::new(),
+            ),
+            pending_tab_reveal: self.pending_tab_reveal.take(),
+            expanded_paths: std::mem::take(&mut self.expanded_paths),
+            files_selected_path: self.files_selected_path.take(),
+            file_tree_visible: self.file_tree_visible,
+            file_tree_width: self.file_tree_width,
+            file_editors: std::mem::take(&mut self.file_editors),
+            diff_source: self.diff_source,
+            diff_snapshot: self.diff_snapshot.take(),
+            diff_selected_file: self.diff_selected_file.take(),
+            diff_expanded_paths: std::mem::take(&mut self.diff_expanded_paths),
+        }
+    }
+
+    fn replace_active_state(&mut self, state: RightPanelSessionState) {
+        self.files_filter_generation = self.files_filter_generation.wrapping_add(1);
+        self.filtered_working_tree = None;
+        self.files_filter_collapsed_paths.clear();
+        self.surfaces = state.surfaces;
+        self.active_surface = state.active_surface;
+        self.tabs_scroll_handle = state.tabs_scroll_handle;
+        self.pending_tab_reveal = state.pending_tab_reveal;
+        self.expanded_paths = state.expanded_paths;
+        self.files_selected_path = state.files_selected_path;
+        self.file_tree_visible = state.file_tree_visible;
+        self.file_tree_width = state.file_tree_width;
+        self.file_editors = state.file_editors;
+        self.diff_generation = self.diff_generation.wrapping_add(1);
+        self.diff_selection.clear();
+        self.diff_source = state.diff_source;
+        self.diff_snapshot = state.diff_snapshot;
+        self.diff_loading = false;
+        self.diff_error = None;
+        self.diff_selected_file = state.diff_selected_file;
+        self.diff_expanded_paths = state.diff_expanded_paths;
+        self.diff_tree_cursor = None;
+        self.diff_tree_rows.borrow_mut().clear();
+        self.diff_tree_list_state.reset(0);
+        let line_count = self
+            .diff_snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.lines.len());
+        self.diff_list_state.reset(line_count);
+    }
+
+    fn reveal_tab(&mut self, index: usize) {
+        self.pending_tab_reveal = Some(index);
+        self.tabs_scroll_handle.scroll_to_item(index);
+    }
+
+    pub(super) fn active_surface(&self) -> Option<&RightPanelSurface> {
+        self.active_surface
+            .and_then(|index| self.surfaces.get(index))
+    }
+
+    pub(super) fn active_surface_index(&self) -> Option<usize> {
+        self.active_surface
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.surfaces.is_empty()
+    }
+
+    pub(super) fn files_are_active(&self) -> bool {
+        matches!(
+            self.active_surface(),
+            Some(
+                RightPanelSurface::Files
+                    | RightPanelSurface::File(_)
+                    | RightPanelSurface::AttachmentFile(_)
+                    | RightPanelSurface::PastedText { .. }
+            )
+        )
+    }
+
+    pub(super) fn is_side_chat_active(&self, session_id: Uuid) -> bool {
+        matches!(
+            self.active_surface(),
+            Some(RightPanelSurface::SideChat { id, .. }) if *id == session_id
+        )
+    }
+
+    pub(super) fn active_side_chat_tab_index(&self, session_id: Uuid) -> Option<usize> {
+        let index = self.active_surface?;
+        matches!(
+            self.surfaces.get(index),
+            Some(RightPanelSurface::SideChat { id, .. }) if *id == session_id
+        )
+        .then_some(index)
+    }
+
+    pub(super) fn is_background_work_active(&self) -> bool {
+        matches!(
+            self.active_surface(),
+            Some(RightPanelSurface::BackgroundWork { .. })
+        )
+    }
+
+    pub(super) fn has_active_files_filter(&self, cx: &App) -> bool {
+        !self.files_filter.read(cx).content().trim().is_empty()
+    }
+
+    pub(super) fn file_tree_width(&self) -> f32 {
+        self.file_tree_width
+    }
+
+    pub(super) fn set_file_tree_width(&mut self, width: f32) {
+        self.file_tree_width = width;
+    }
+
+    pub(super) fn request_active_terminal_focus(&mut self) {
+        self.pending_terminal_focus = self
+            .active_surface()
+            .and_then(RightPanelSurface::terminal_id);
+    }
+
+    pub(super) fn clear_pending_terminal_focus(&mut self) {
+        self.pending_terminal_focus = None;
+    }
+
+    pub(super) fn request_active_browser_focus(&mut self) {
+        self.pending_browser_focus = self
+            .active_surface()
+            .and_then(RightPanelSurface::browser_id);
+    }
+
+    /// The file the active editor surface is showing, whether via a File tab
+    /// or the Files browser's selection — regardless of whether the panel is
+    /// currently visible, which is a per-caller decision: save works on a
+    /// hidden panel, find does not.
+    pub(super) fn visible_file_path(&self) -> Option<String> {
+        match self.active_surface() {
+            Some(RightPanelSurface::Files) => self.files_selected_path.clone(),
+            Some(RightPanelSurface::File(path)) => Some(path.clone()),
+            Some(RightPanelSurface::AttachmentFile(attachment)) => Some(attachment.editor_path()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn diff_selected_text(&self, right_panel_visible: bool) -> Option<String> {
+        (right_panel_visible && matches!(self.active_surface(), Some(RightPanelSurface::Diff)))
+            .then(|| self.diff_selection.selection.borrow().selected_text())
+            .flatten()
+    }
+
+    /// Text selected in the active file's rendered markdown preview.
+    ///
+    /// The preview's selection registry is only reset while the preview
+    /// paints, so a hidden tab keeps its last selection. Gate on the surface
+    /// actually on screen instead of copying text the reader cannot see.
+    pub(super) fn markdown_preview_selected_text(
+        &self,
+        right_panel_visible: bool,
+        markdown_preview: bool,
+    ) -> Option<String> {
+        let selection = self.file_preview_selection.selection.borrow();
+        if let Some(text) = editor::selected_pasted_text_preview_text(
+            right_panel_visible,
+            self.active_surface(),
+            |id| self.pasted_text_plain.contains(&id),
+            &selection,
+        ) {
+            return Some(text);
+        }
+        editor::selected_markdown_preview_text(
+            right_panel_visible,
+            markdown_preview,
+            self.active_surface(),
+            self.files_selected_path.as_deref(),
+            &selection,
+            |editor_path| {
+                self.file_editors
+                    .get(editor_path)
+                    .is_some_and(|editor| editor.reading && editor.attachment.is_some())
+            },
+        )
+    }
+
+    pub(super) fn file_is_dirty(&self, relative_path: &str) -> bool {
+        self.file_editors
+            .get(relative_path)
+            .is_some_and(|editor| editor.dirty)
+    }
+
+    fn surface_is_dirty(&self, surface: &RightPanelSurface) -> bool {
+        match surface {
+            RightPanelSurface::Files => self
+                .files_selected_path
+                .as_deref()
+                .is_some_and(|path| self.file_is_dirty(path)),
+            RightPanelSurface::File(path) => self.file_is_dirty(path),
+            _ => false,
+        }
+    }
+
+    pub(super) fn merge_initial_file_editor_width(&self, effects: &mut RightPanelEffects) {
+        if !self
+            .file_editors
+            .values()
+            .any(|editor| editor.attachment.is_none())
+        {
+            effects.widen_for_file_editor = Some(self.file_tree_width.to_bits());
+        }
+    }
+
+    pub(super) fn open_surface(
+        &mut self,
+        surface: RightPanelSurface,
+        host: &RightPanelHostContext,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        let mut effects = RightPanelEffects::default();
+        let was_files_active = self.files_are_active();
+        let reusable_index = reusable_surface_index(&self.surfaces, &surface);
+        if matches!(
+            &surface,
+            RightPanelSurface::Files | RightPanelSurface::File(_)
+        ) {
+            self.merge_initial_file_editor_width(&mut effects);
+        }
+        if surface == RightPanelSurface::Diff {
+            if reusable_index.is_none() {
+                effects.widen_for_review = true;
+            }
+            self.refresh_right_panel_diff(host, cx);
+        }
+        if matches!(
+            surface,
+            RightPanelSurface::Files | RightPanelSurface::File(_)
+        ) {
+            effects.merge(self.refresh_working_tree(host, cx));
+        }
+        if let Some(terminal_id) = surface.terminal_id() {
+            self.ensure_terminal(terminal_id, host.workspace_path.as_deref(), cx);
+        }
+        // Browser views are created on the surface's first render, which has
+        // the `Window` their webview must attach to.
+        let index = match reusable_index {
+            Some(index) => index,
+            None => {
+                self.surfaces.push(surface);
+                self.surfaces.len() - 1
+            }
+        };
+        self.active_surface = Some(index);
+        self.reveal_tab(index);
+        self.request_active_terminal_focus();
+        self.request_active_browser_focus();
+        effects.visible = Some(true);
+        if was_files_active != self.files_are_active() {
+            effects.notify_transcript_pane = true;
+        }
+        cx.notify();
+        effects
+    }
+
+    pub(super) fn release_unreferenced_file_webview(&mut self, editor_path: &str) {
+        let still_open = self.surfaces.iter().any(|surface| match surface {
+            RightPanelSurface::Files => self.files_selected_path.as_deref() == Some(editor_path),
+            RightPanelSurface::File(path) => path == editor_path,
+            RightPanelSurface::AttachmentFile(attachment) => {
+                attachment.editor_path() == editor_path
+            }
+            _ => false,
+        });
+        if !still_open && let Some(editor) = self.file_editors.get_mut(editor_path) {
+            if let Some(webview_id) = editor.webview_id.take() {
+                self.browsers.remove(&webview_id);
+            }
+            editor.webview_loaded_epoch = 0;
+        }
+    }
+
+    pub(super) fn close_surface(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        let mut effects = RightPanelEffects::default();
+        if index >= self.surfaces.len() {
+            return effects;
+        }
+        let was_files_active = self.files_are_active();
+        let closed = self.surfaces.remove(index);
+        if let Some(terminal_id) = closed.terminal_id() {
+            self.terminals.remove(&terminal_id);
+        }
+        if let Some(browser_id) = closed.browser_id() {
+            self.browsers.remove(&browser_id);
+        }
+        if let RightPanelSurface::PastedText { id, .. } = &closed {
+            self.pasted_text_views.remove(id);
+            self.pasted_text_plain.remove(id);
+        }
+        if let Some(editor_path) = closed.take_editor_path_on_close(&mut self.files_selected_path) {
+            self.release_unreferenced_file_webview(&editor_path);
+        }
+        self.active_surface = if self.surfaces.is_empty() {
+            None
+        } else {
+            Some(match self.active_surface {
+                Some(active) if active > index => active - 1,
+                Some(active) if active == index => index.saturating_sub(1),
+                Some(active) => active.min(self.surfaces.len() - 1),
+                None => 0,
+            })
+        };
+        if let Some(active) = self.active_surface {
+            self.reveal_tab(active);
+            self.request_active_terminal_focus();
+            self.request_active_browser_focus();
+        } else {
+            self.pending_tab_reveal = None;
+            self.pending_terminal_focus = None;
+            self.pending_browser_focus = None;
+            effects.visible = Some(false);
+        }
+        if was_files_active != self.files_are_active() {
+            effects.notify_transcript_pane = true;
+        }
+        cx.notify();
+        effects
+    }
+
+    fn ensure_browser_view_with(
+        &mut self,
+        browser_id: Uuid,
+        embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::browser::BrowserView> {
+        if let Some(browser) = self.browsers.get(&browser_id) {
+            return browser.clone();
+        }
+        let browser = cx.new(|cx| {
+            if embedded {
+                crate::browser::BrowserView::new_embedded(window, cx)
+            } else {
+                crate::browser::BrowserView::new(window, cx)
+            }
+        });
+        // Tab titles and toolbar state live on the browser entity; the panel
+        // chrome re-renders when they move.
+        cx.observe(&browser, |_, _, cx| cx.notify()).detach();
+        self.browsers.insert(browser_id, browser.clone());
+        browser
+    }
+
+    fn ensure_browser(
+        &mut self,
+        browser_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::browser::BrowserView> {
+        self.ensure_browser_view_with(browser_id, false, window, cx)
+    }
+
+    pub(super) fn ensure_embedded_browser(
+        &mut self,
+        browser_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::browser::BrowserView> {
+        self.ensure_browser_view_with(browser_id, true, window, cx)
+    }
+
+    /// Drop browser views whose tab or file editor no longer exists in any session.
+    pub(super) fn retain_browsers(&mut self) {
+        let retained_browser_ids = self
+            .surfaces
+            .iter()
+            .filter_map(RightPanelSurface::browser_id)
+            .chain(
+                self.file_editors
+                    .values()
+                    .filter_map(|editor| editor.webview_id),
+            )
+            .chain(self.session_states.values().flat_map(|state| {
+                state
+                    .surfaces
+                    .iter()
+                    .filter_map(RightPanelSurface::browser_id)
+                    .chain(
+                        state
+                            .file_editors
+                            .values()
+                            .filter_map(|editor| editor.webview_id),
+                    )
+            }))
+            .collect::<HashSet<_>>();
+        self.browsers
+            .retain(|browser_id, _| retained_browser_ids.contains(browser_id));
+    }
+
+    fn active_file_webview_id(&self, display_path: &str, editor_path: &str) -> Option<Uuid> {
+        let editor = self.file_editors.get(editor_path)?;
+        if editor.source_unavailable {
+            return None;
+        }
+        editor::file_webview_id_if_active(
+            display_path,
+            editor.preview,
+            editor.reading,
+            editor.webview_loaded_epoch,
+            matches!(editor.pdf_path, Some(Ok(_))),
+            editor.webview_id,
+        )
+    }
+
+    /// The native WebView that belongs on screen right now, across Browser tabs,
+    /// HTML artifact previews, and PDF previews.
+    pub(super) fn active_webview_id(
+        &self,
+        right_panel_visible: bool,
+        sliding: bool,
+    ) -> Option<Uuid> {
+        editor::active_webview_id_for_state(
+            right_panel_visible,
+            sliding,
+            self.active_surface(),
+            self.files_selected_path.as_deref(),
+            |display_path, editor_path| self.active_file_webview_id(display_path, editor_path),
+        )
+    }
+
+    pub(super) fn has_browsers(&self) -> bool {
+        !self.browsers.is_empty()
+    }
+
+    pub(super) fn any_browser_overlay_open(&self, cx: &App) -> bool {
+        self.browsers
+            .values()
+            .any(|browser| browser.read(cx).overlay_open(cx))
+    }
+
+    pub(super) fn sync_browser_webviews(
+        &mut self,
+        right_panel_visible: bool,
+        sliding: bool,
+        overlay_open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.browsers.is_empty() {
+            return;
+        }
+        // A webview composites above the GPUI scene, so the panel's clip does
+        // not apply to it: shown mid-slide it would hang over the transcript
+        // at full width. Keep it down until the panel has finished moving.
+        let active_browser = self.active_webview_id(right_panel_visible, sliding);
+        for (browser_id, browser) in &self.browsers {
+            let surface_visible = active_browser == Some(*browser_id);
+            browser.update(cx, |view, cx| {
+                view.sync_native_state(surface_visible, overlay_open, cx);
+            });
+        }
+    }
+
+    fn ensure_terminal(
+        &mut self,
+        terminal_id: Uuid,
+        working_directory: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(working_directory) = working_directory.map(Path::to_path_buf) else {
+            self.terminals.remove(&terminal_id);
+            return;
+        };
+        let matches_project = self
+            .terminals
+            .get(&terminal_id)
+            .is_some_and(|terminal| terminal.read(cx).working_directory() == working_directory);
+        if !matches_project {
+            self.terminals.insert(
+                terminal_id,
+                cx.new(|cx| TerminalView::new(working_directory.clone(), cx)),
+            );
+        }
+    }
+
+    pub(super) fn ensure_terminals(
+        &mut self,
+        working_directory: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) {
+        let active_terminal_ids = self
+            .surfaces
+            .iter()
+            .filter_map(RightPanelSurface::terminal_id)
+            .collect::<Vec<_>>();
+        let retained_terminal_ids = active_terminal_ids
+            .iter()
+            .copied()
+            .chain(self.session_states.values().flat_map(|state| {
+                state
+                    .surfaces
+                    .iter()
+                    .filter_map(RightPanelSurface::terminal_id)
+            }))
+            .collect::<HashSet<_>>();
+        self.terminals
+            .retain(|terminal_id, _| retained_terminal_ids.contains(terminal_id));
+        for terminal_id in active_terminal_ids {
+            self.ensure_terminal(terminal_id, working_directory, cx);
+        }
+    }
+
+    pub(super) fn remeasure_font_sized_surfaces(&self) {
+        let line_count = self
+            .diff_snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.lines.len());
+        self.diff_list_state.reset(line_count);
+        self.diff_tree_list_state
+            .reset(self.diff_tree_rows.borrow().len());
+    }
+
+    pub(super) fn refresh_localized_text(&mut self, cx: &mut Context<Self>) {
+        self.files_filter.update(cx, |input, cx| {
+            input.set_placeholder(tr!("files.filter_files"), cx)
+        });
+        self.diff_filter.update(cx, |input, cx| {
+            input.set_placeholder(tr!("diff.filter_files"), cx)
+        });
+        self.refresh_file_search_localized_text(cx);
+        for browser in self.browsers.values() {
+            browser.update(cx, |browser, cx| browser.refresh_localized_text(cx));
+        }
+        for terminal in self.terminals.values() {
+            terminal.update(cx, |terminal, cx| terminal.refresh_localized_text(cx));
+        }
+    }
+
+    fn render_right_panel_header(
+        &self,
+        right_titlebar_controls_width: f32,
+        side_chat_tab_meta: &HashMap<Uuid, (Option<String>, bool)>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        let active_surface = self.active_surface;
+        let mut tabs = div()
+            .id("right-panel-tabs")
+            .h_full()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .overflow_x_scroll()
+            .track_scroll(&self.tabs_scroll_handle);
+        for (index, surface) in self.surfaces.iter().cloned().enumerate() {
+            let active = active_surface == Some(index);
+            let dirty = self.surface_is_dirty(&surface);
+            let label = SharedString::from(match &surface {
+                // Browser tabs read like browser tabs: the page title once
+                // known, the address until then.
+                RightPanelSurface::Browser(browser_id) => self
+                    .browsers
+                    .get(browser_id)
+                    .and_then(|browser| browser.read(cx).tab_label())
+                    .unwrap_or_else(|| surface.label()),
+                // A side chat's title can arrive after its tab opened.
+                RightPanelSurface::SideChat { id, .. } => side_chat_tab_meta
+                    .get(id)
+                    .and_then(|(title, _)| title.clone())
+                    .unwrap_or_else(|| surface.label()),
+                _ => right_panel_tab_label(&surface, self.files_selected_path.as_deref()),
+            });
+            let icon_path = match &surface {
+                RightPanelSurface::SideChat { id, .. }
+                    if side_chat_tab_meta
+                        .get(id)
+                        .is_some_and(|(_, is_subagent)| *is_subagent) =>
+                {
+                    "icons/bot.svg"
+                }
+                _ => right_panel_tab_icon(&surface, self.files_selected_path.as_deref()),
+            };
+            let uses_file_icon = matches!(
+                &surface,
+                RightPanelSurface::File(_) | RightPanelSurface::AttachmentFile(_)
+            ) || matches!(&surface, RightPanelSurface::Files)
+                && self.files_selected_path.is_some();
+            let activate_weak = cx.entity().downgrade();
+            let close_weak = cx.entity().downgrade();
+            tabs = tabs.child(
+                div()
+                    .id(SharedString::from(format!("right-panel-tab-{index}")))
+                    .h(px(28.0))
+                    .min_w(px(100.0))
+                    .max_w(px(176.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_default()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .when(active, |element| element.bg(theme.overlay_strong))
+                    .when(!active, |element| {
+                        element.hover(|element| element.bg(theme.overlay))
+                    })
+                    .child(if uses_file_icon {
+                        file_icon(icon_path, files::RIGHT_PANEL_FILE_ICON_SIZE).into_any_element()
+                    } else {
+                        let size = if matches!(surface, RightPanelSurface::Files) {
+                            files::RIGHT_PANEL_FOLDER_ICON_SIZE
+                        } else {
+                            files::RIGHT_PANEL_ICON_SIZE
+                        };
+                        icon(icon_path, size, theme.text_secondary).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .text_color(if active {
+                                theme.text
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(label),
+                    )
+                    .when(dirty, |element| {
+                        element.child(
+                            div()
+                                .id(SharedString::from(format!("right-panel-tab-dirty-{index}")))
+                                .size(px(7.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(theme.warning)
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(tr!(
+                                        "files.unsaved_changes",
+                                        shortcut =
+                                            crate::platform::primary_shortcut("⌘S", "Ctrl+S")
+                                    ))
+                                    .build(window, cx)
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("close-right-panel-tab-{index}")))
+                            .size(px(16.0))
+                            .flex_none()
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|element| element.bg(theme.overlay_strong))
+                            .child(icon("icons/x.svg", 10.0, theme.text_tertiary))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = close_weak.update(cx, |this, cx| {
+                                    let effects = this.close_surface(index, cx);
+                                    this.emit_effects(effects, cx);
+                                });
+                            }),
+                    )
+                    .on_click(move |_, _, cx| {
+                        let _ = activate_weak.update(cx, |this, cx| {
+                            let was_files_active = this.files_are_active();
+                            this.active_surface = Some(index);
+                            this.reveal_tab(index);
+                            this.request_active_terminal_focus();
+                            if was_files_active != this.files_are_active() {
+                                this.emit_effects(
+                                    RightPanelEffects {
+                                        notify_transcript_pane: true,
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        tabs = tabs.child(div().w(px(TAB_SCROLL_FADE_WIDTH)).h(px(1.0)).flex_none());
+
+        let header = div()
+            .id("right-panel-header")
+            .h(px(48.0))
+            .flex_none()
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(RIGHT_TITLEBAR_GAP))
+            .pl(px(10.0))
+            .pr(px(right_titlebar_controls_width + RIGHT_TITLEBAR_GAP))
+            .child(
+                div()
+                    .relative()
+                    .h_full()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(tabs)
+                    .when_some(self.pending_tab_reveal, |element, tab_index| {
+                        element.child(tab_scroll_reveal_guard(
+                            self.tabs_scroll_handle.clone(),
+                            tab_index,
+                            cx.entity().downgrade(),
+                        ))
+                    })
+                    .child(tab_scroll_fade(
+                        self.tabs_scroll_handle.clone(),
+                        TabScrollFadeSide::Left,
+                        theme.surface,
+                    ))
+                    .child(tab_scroll_fade(
+                        self.tabs_scroll_handle.clone(),
+                        TabScrollFadeSide::Right,
+                        theme.surface,
+                    )),
+            );
+
+        self.window_drag_region(header, cx)
+    }
+}
+
+impl Render for RightPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(raku) = self.raku.upgrade() else {
+            return div().into_any_element();
+        };
+        let (width, right_titlebar_controls_width, host_ctx, snapshot, side_chat_tab_meta) = {
+            let raku_ref = raku.read(cx);
+            let (_, width) = raku_ref.effective_panel_widths(window);
+            let right_titlebar_controls_width = raku_ref.right_titlebar_controls_width(window, cx);
+            let host_ctx = raku_ref.right_panel_context();
+            let snapshot = self.compute_root_snapshot(raku_ref, cx);
+            let side_chat_tab_meta = self
+                .surfaces
+                .iter()
+                .filter_map(|surface| {
+                    if let RightPanelSurface::SideChat { id, .. } = surface {
+                        Some((
+                            *id,
+                            (
+                                raku_ref.side_chat_title(*id),
+                                raku_ref.is_subagent_session(*id),
+                            ),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<HashMap<_, _>>();
+            (
+                width,
+                right_titlebar_controls_width,
+                host_ctx,
+                snapshot,
+                side_chat_tab_meta,
+            )
+        };
+        self.last_root_snapshot = Some(snapshot);
+
+        let theme = Theme::current(cx);
+        let active_terminal_id = self
+            .active_surface()
+            .and_then(RightPanelSurface::terminal_id);
+        if self.pending_terminal_focus == active_terminal_id
+            && let Some(terminal_id) = active_terminal_id
+            && let Some(terminal) = self.terminals.get(&terminal_id)
+        {
+            let focus_handle = terminal.read(cx).focus_handle(cx);
+            window.focus(&focus_handle, cx);
+            self.pending_terminal_focus = None;
+        }
+
+        let body = match self.active_surface().cloned() {
+            None => div().into_any_element(),
+            Some(RightPanelSurface::BackgroundWork { key, .. }) => raku.update(cx, |raku, cx| {
+                raku.render_background_work_surface(&key, cx)
+                    .into_any_element()
+            }),
+            Some(RightPanelSurface::Files) => self
+                .render_files(
+                    self.files_selected_path.clone(),
+                    width,
+                    &host_ctx,
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            Some(RightPanelSurface::Diff) => self
+                .render_right_panel_diff(width, &host_ctx, window, cx)
+                .into_any_element(),
+            Some(RightPanelSurface::Context) => {
+                raku.update(cx, |raku, cx| raku.render_context_surface(cx))
+            }
+            Some(RightPanelSurface::Terminal(terminal_id)) => self
+                .terminals
+                .get(&terminal_id)
+                .cloned()
+                .inspect(|terminal| {
+                    terminal.update(cx, |terminal, _| terminal.set_panel_width(width));
+                })
+                .map(IntoElement::into_any_element)
+                .unwrap_or_else(|| {
+                    self.render_empty_message(
+                        tr!("right_panel.terminal_unavailable"),
+                        tr!("right_panel.terminal_unavailable_description"),
+                        cx,
+                    )
+                    .into_any_element()
+                }),
+            Some(RightPanelSurface::File(path)) => self
+                .render_files(Some(path), width, &host_ctx, window, cx)
+                .into_any_element(),
+            Some(RightPanelSurface::AttachmentFile(attachment)) => self
+                .render_right_panel_file(
+                    attachment.editor_path(),
+                    Some(attachment),
+                    width,
+                    &host_ctx,
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            Some(RightPanelSurface::PastedText { id, name, text }) => self
+                .render_pasted_text(id, &name, &text, &host_ctx, window, cx)
+                .into_any_element(),
+            Some(RightPanelSurface::SideChat { id, .. }) => {
+                raku.update(cx, |raku, cx| raku.render_side_chat_surface(id, window, cx))
+            }
+            Some(RightPanelSurface::Browser(browser_id)) => {
+                let browser = self.ensure_browser(browser_id, window, cx);
+                if self
+                    .pending_browser_focus
+                    .take_if(|pending| *pending == browser_id)
+                    .is_some()
+                {
+                    browser.update(cx, |view, cx| view.focus_default(window, cx));
+                }
+                browser.into_any_element()
+            }
+        };
+
+        div()
+            .id("right-panel")
+            .w(px(width))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .border_l_1()
+            .border_color(theme.border_strong)
+            .bg(theme.surface)
+            .relative()
+            .child(self.render_right_panel_header(
+                right_titlebar_controls_width,
+                &side_chat_tab_meta,
+                cx,
+            ))
+            .child(body)
+            .child(self.render_resize_handle(
+                "right-panel-resize-handle",
+                PanelResizeTarget::RightPanel,
+                cx,
+            ))
+            .into_any_element()
+    }
+}
+
+impl Raku {
+    pub(super) fn latest_review_turn_source(&self) -> Option<ReviewDiffSource> {
+        let session = self.selected_session()?;
+        session
+            .turns
+            .iter()
+            .rev()
+            .find(|turn| {
+                turn.turn_count > 0
+                    && turn
+                        .checkpoint
+                        .as_ref()
+                        .is_some_and(|checkpoint| checkpoint.status == CheckpointStatus::Ready)
+            })
+            .map(|turn| ReviewDiffSource::LastTurn {
+                session_id: session.id,
+                turn_id: turn.id,
+                turn_count: turn.turn_count,
+            })
+    }
+
+    pub(super) fn right_panel_context(&self) -> RightPanelHostContext {
+        RightPanelHostContext {
+            selected_session: self.state.selected_session,
+            workspace_path: self.selected_workspace_path().map(Path::to_path_buf),
+            has_selected_project: self.selected_project().is_some(),
+            markdown_preview: self.state.markdown_preview,
+            render_math: self.state.render_math,
+            code_font_size: self.state.code_font_size,
+            transcript_markdown_metrics: self.transcript_markdown_metrics(MarkdownMetrics::BODY),
+            mention_file_index: self.mention_file_index.clone(),
+            mention_file_index_path: self.mention_file_index_path.clone(),
+            mention_file_index_loading: self.mention_file_index_loading,
+            latest_review_turn_source: self.latest_review_turn_source(),
+            can_side_chat: self.side_chat_parent_session().is_some(),
+            markdown_link_handler: self.markdown_link_handler.clone(),
+        }
+    }
+
+    pub(super) fn apply_right_panel_effects(
+        &mut self,
+        effects: RightPanelEffects,
+        cx: &mut Context<Self>,
+    ) {
+        if effects.is_empty() {
+            return;
+        }
+        let old_width = self.right_panel_width;
+        if let Some(tree_width_bits) = effects.widen_for_file_editor {
+            self.right_panel_width = widened_panel_width_for_file_editor(
+                self.right_panel_width,
+                f32::from_bits(tree_width_bits),
+            );
+        }
+        if effects.widen_for_review {
+            self.right_panel_width = widened_panel_width_for_review(self.right_panel_width);
+        }
+        let width_changed = (self.right_panel_width - old_width).abs() > f32::EPSILON;
+        let visibility_changed = effects
+            .visible
+            .is_some_and(|visible| visible != self.right_panel_visible);
+        if let Some(visible) = effects.visible {
+            self.set_right_panel_visible(visible, cx);
+        }
+        if width_changed && !visibility_changed {
+            self.persist_panel_layout();
+            cx.notify();
+        }
+        if effects.notify_transcript_pane && !visibility_changed && !width_changed {
+            self.transcript_pane.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(toast) = effects.toast {
+            self.show_toast(toast);
+            cx.notify();
+        }
+        if effects.refresh_composer_sources {
+            self.refresh_composer_sources(cx);
+        }
+    }
+
+    pub(super) fn handle_right_panel_event(
+        &mut self,
+        event: &RightPanelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RightPanelEvent::ApplyEffects(effects) => {
+                self.apply_right_panel_effects(effects.clone(), cx);
+            }
+            RightPanelEvent::ToggleMarkdownPreview => {
+                self.state.markdown_preview = !self.state.markdown_preview;
+                self.save();
+            }
+            RightPanelEvent::BeginPanelResize { target, mouse_x } => {
+                self.begin_panel_resize_at(*target, *mouse_x, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn open_transcript_link(&mut self, target: &str, cx: &mut Context<Self>) -> bool {
+        if side_chat::side_chat_link_target(target).is_some() {
+            // Routed with a window by the markdown link handler.
+            return true;
+        }
+        match files::transcript_link_route(target, self.selected_workspace_path()) {
+            files::TranscriptLinkRoute::ProjectFile(relative_path) => {
+                let host = self.right_panel_context();
+                let effects = self.right_panel.update(cx, |panel, cx| {
+                    let mut effects = panel.open_surface(RightPanelSurface::Files, &host, cx);
+                    effects.merge(panel.open_right_panel_file(relative_path, &host, cx));
+                    effects
+                });
+                self.apply_right_panel_effects(effects, cx);
+            }
+            files::TranscriptLinkRoute::Finder(path) => {
+                crate::platform::reveal_in_file_manager(&path, cx);
+            }
+            files::TranscriptLinkRoute::External => return false,
+        }
+        true
+    }
+
+    /// Open a path a tool reported, from an activity in the transcript.
+    ///
+    /// Providers name a changed file however they like — absolute, or relative
+    /// to the session's workspace — so resolve it before routing. Inside the
+    /// workspace it opens in the file viewer; anywhere else it goes to the file
+    /// manager, the same split a file link in the transcript takes.
+    pub(super) fn open_activity_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        let path = Path::new(path.trim());
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(workspace) = self.selected_workspace_path() {
+            workspace.join(path)
+        } else {
+            return;
+        };
+        self.open_transcript_link(&resolved.to_string_lossy(), cx);
+    }
+
+    pub(super) fn store_selected_right_panel_state(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.state.selected_session else {
+            return;
+        };
+        let visible = self.right_panel_visible;
+        self.right_panel
+            .update(cx, |panel, _| panel.store_session_state(session_id, visible));
+    }
+
+    pub(super) fn restore_right_panel_state(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        self.navigation.show_during_review = false;
+        let host = self.right_panel_context();
+        let mut visible = false;
+        let effects = self.right_panel.update(cx, |panel, cx| {
+            panel.restore_session_state(session_id, &host, &mut visible, cx)
+        });
+        self.right_panel_visible = visible;
+        self.state.right_panel_visible = visible;
+        self.apply_right_panel_effects(effects, cx);
+    }
+
+    pub(super) fn remove_right_panel_session_state(
+        &mut self,
+        session_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let is_selected = self.state.selected_session == Some(session_id);
+        self.right_panel
+            .update(cx, |panel, _| panel.remove_session_state(session_id, is_selected));
+        if is_selected {
+            self.right_panel_visible = false;
+            self.state.right_panel_visible = false;
+        }
+    }
+
+    pub(super) fn remove_side_chat_right_panel_tabs(
+        &mut self,
+        id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let effects = self
+            .right_panel
+            .update(cx, |panel, cx| panel.remove_side_chat_tabs(id, cx));
+        self.apply_right_panel_effects(effects, cx);
+    }
+
+    pub(super) fn toggle_right_panel_files(&mut self, cx: &mut Context<Self>) {
+        if self.right_panel_visible && self.right_panel.read(cx).files_are_active() {
+            self.set_right_panel_visible(false, cx);
+        } else {
+            self.open_right_panel_surface(RightPanelSurface::Files, cx);
+        }
+    }
+
+    pub(super) fn open_right_panel_surface(
+        &mut self,
+        surface: RightPanelSurface,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.right_panel_context();
+        let effects = self
+            .right_panel
+            .update(cx, |panel, cx| panel.open_surface(surface, &host, cx));
+        self.apply_right_panel_effects(effects, cx);
+    }
+
+    pub(super) fn open_turn_diff(&mut self, turn_id: Uuid, cx: &mut Context<Self>) {
+        self.open_turn_diff_with_reveal(turn_id, None, cx);
+    }
+
+    /// Opens a turn's diff scrolled to one file. The diff loads off the UI
+    /// thread, so the path is held until that snapshot lands.
+    pub(super) fn open_turn_diff_file(
+        &mut self,
+        turn_id: Uuid,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_turn_diff_with_reveal(turn_id, Some(path), cx);
+    }
+
+    fn open_turn_diff_with_reveal(
+        &mut self,
+        turn_id: Uuid,
+        reveal_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((session_id, turn_count)) = self.selected_session().and_then(|session| {
+            session
+                .turns
+                .iter()
+                .find(|turn| turn.id == turn_id)
+                .map(|turn| (session.id, turn.turn_count))
+        }) else {
+            return;
+        };
+        let host = self.right_panel_context();
+        let effects = self.right_panel.update(cx, |panel, cx| {
+            panel.open_turn_diff(session_id, turn_id, turn_count, reveal_path, &host, cx)
+        });
+        self.apply_right_panel_effects(effects, cx);
+    }
+
+    /// Show a pasted text attachment in the right panel.
+    ///
+    /// The snippet's text travels with its chip, so this opens without an I/O
+    /// pass; the read-only viewer is created on the surface's first render and
+    /// kept per attachment, which is what lets a reopened tab keep its scroll
+    /// position and text selection.
+    pub(super) fn open_pasted_text(
+        &mut self,
+        id: Uuid,
+        name: SharedString,
+        text: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_right_panel_surface(RightPanelSurface::PastedText { id, name, text }, cx);
+    }
+
+    pub(super) fn open_attachment_file(
+        &mut self,
+        attachment: AttachmentFile,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_right_panel_surface(RightPanelSurface::AttachmentFile(attachment), cx);
+    }
+
+    pub(super) fn close_right_panel_surface(&mut self, index: usize, cx: &mut Context<Self>) {
+        let effects = self
+            .right_panel
+            .update(cx, |panel, cx| panel.close_surface(index, cx));
+        self.apply_right_panel_effects(effects, cx);
+    }
+
+    pub(super) fn close_window_or_right_panel_tab_action(
+        &mut self,
+        _: &CloseWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(active) = self.right_panel.read(cx).active_surface_index() {
+            self.close_right_panel_surface(active, cx);
+            if self.right_panel.read(cx).is_empty() {
+                let focus_handle = self.composer_focus(cx);
+                window.focus(&focus_handle, cx);
+            }
+        } else {
+            crate::platform::hide_window(window);
+        }
+    }
+
+    pub(super) fn save_right_panel_file_action(
+        &mut self,
+        _: &SaveFile,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.right_panel_context();
+        let effects = self
+            .right_panel
+            .update(cx, |panel, cx| panel.save_visible_file(&host, cx));
+        self.apply_right_panel_effects(effects, cx);
+    }
+
+    pub(super) fn refresh_workspace_surfaces(&mut self, cx: &mut Context<Self>) {
+        let host = self.right_panel_context();
+        let effects = self
+            .right_panel
+            .update(cx, |panel, cx| panel.refresh_workspace_surfaces(&host, cx));
+        self.apply_right_panel_effects(effects, cx);
+    }
+
+    pub(super) fn reload_clean_right_panel_file_editors(&mut self, cx: &mut Context<Self>) {
+        let host = self.right_panel_context();
+        self.right_panel
+            .update(cx, |panel, cx| panel.reload_clean_file_editors(&host, cx));
+    }
+
+    pub(super) fn ensure_right_panel_terminals(&mut self, cx: &mut Context<Self>) {
+        let workspace_path = self.selected_workspace_path().map(Path::to_path_buf);
+        self.right_panel.update(cx, |panel, cx| {
+            panel.ensure_terminals(workspace_path.as_deref(), cx)
+        });
+    }
+
+    pub(super) fn sync_right_panel_files_filter(&mut self, cx: &mut Context<Self>) {
+        let host = self.right_panel_context();
+        let effects = self
+            .right_panel
+            .update(cx, |panel, cx| panel.sync_files_filter(&host, cx));
+        self.apply_right_panel_effects(effects, cx);
+    }
+
+    pub(super) fn set_right_panel_diff_source(
+        &mut self,
+        source: ReviewDiffSource,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.right_panel_context();
+        let effects = self
+            .right_panel
+            .update(cx, |panel, cx| panel.set_diff_source(source, &host, cx));
+        self.apply_right_panel_effects(effects, cx);
+    }
+
+    /// Whether any GPUI overlay that could float above the right panel is
+    /// open. The native webview always draws over GPUI, so while this holds
+    /// the live page swaps for a frozen snapshot.
+    fn any_overlay_open(&self, cx: &App) -> bool {
+        self.menus.borrow().values().any(ContextMenuHandle::is_open)
+            || self.settings_page.is_some()
+            || self.command_palette.is_open()
+            || self.task_switcher.is_open()
+            || self.commit_dialog.is_some()
+            || self.goal_dialog.is_some()
+            || self.routine_dialog.is_some()
+            || self.image_preview.is_some()
+            || self.composer.read(cx).context_menu_open(cx)
+            || self.right_panel.read(cx).any_browser_overlay_open(cx)
+    }
+
+    /// Once per frame, from the very top of the app's render: push down to
+    /// every browser whether its native view belongs on screen. This is the
+    /// single authority — tab switches, panel toggles, session switches, the
+    /// settings page and overlay menus all funnel through here, so a webview
+    /// can never linger over unrelated UI.
+    pub(super) fn sync_browser_webviews(&mut self, cx: &mut Context<Self>) {
+        if !self.right_panel.read(cx).has_browsers() {
+            return;
+        }
+        // With the scene overlay compositing GPUI's deferred draws above
+        // native views, open menus never occlude the webview — the snapshot
+        // swap is purely the fallback for a window where enabling it failed.
+        let overlay_open = !self.scene_overlay_enabled && self.any_overlay_open(cx);
+        let right_panel_visible = self.right_panel_visible;
+        let sliding = self.right_panel_slide.is_some();
+        self.right_panel.update(cx, |panel, cx| {
+            panel.sync_browser_webviews(right_panel_visible, sliding, overlay_open, cx);
+        });
+    }
+
+    pub(super) fn right_titlebar_controls_width(&self, window: &Window, cx: &App) -> f32 {
+        let window_controls = self.client_window_controls_width(
+            super::window_chrome::WindowControlSide::Right,
+            window,
+            cx,
+        );
+        if window_controls > 0.0 {
+            RIGHT_TITLEBAR_INSET + window_controls
+        } else {
+            0.0
+        }
+    }
+
+    /// Native window controls stay anchored to the window; workspace controls
+    /// live in the main header, outside the right panel.
+    pub(super) fn render_right_titlebar_controls(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let width = self.right_titlebar_controls_width(window, cx);
+        (width > 0.0).then(|| {
+            div()
+                .id("right-titlebar-controls")
+                .absolute()
+                .top_0()
+                .right_0()
+                .w(px(width))
+                .h(px(48.0))
+                .pr(px(RIGHT_TITLEBAR_INSET))
+                .flex()
+                .items_center()
+                .children(self.render_client_window_controls(
+                    super::window_chrome::WindowControlSide::Right,
+                    window,
+                    cx,
+                ))
+        })
+    }
+
+    pub(super) fn render_right_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        let selected = self.right_panel_visible && self.right_panel.read(cx).files_are_active();
+        let focus = self.transcript_control_focus("toggle-right-panel", cx);
+        div()
+            .id("toggle-right-panel")
+            .track_focus(&focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .size(px(files::RIGHT_PANEL_TOGGLE_SIZE))
+            .flex_none()
+            .rounded(px(7.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .when(selected, |element| element.bg(theme.overlay_strong))
+            .when(!selected, |element| {
+                element.hover(|element| element.bg(theme.overlay))
+            })
+            .active(|element| element.bg(theme.overlay_strong))
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .child(icon(
+                "icons/folder.svg",
+                files::RIGHT_PANEL_ICON_SIZE,
+                theme.text,
+            ))
+            .tooltip(Tooltip::text(tr!("right_panel.files")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_right_panel_files(cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    this.toggle_right_panel_files(cx);
+                    cx.stop_propagation();
+                }
+            }))
+    }
+}
