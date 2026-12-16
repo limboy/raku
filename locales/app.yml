@@ -128,8 +128,6 @@ session_search.last_seven:
   en: "Last 7 days"
 session_search.older_week:
   en: "Over 7 days ago"
-session_search.open:
-  en: "Open ↵"
 session_search.run:
   en: "Run ↵"
 session_search.preview:

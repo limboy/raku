@@ -298,7 +298,14 @@ impl Raku {
             panel.date.trigger_focus_handle(),
             &panel.saved,
         ];
-        if !palette.retained_results && !palette.results.is_empty() {
+        // Only command results render the Run button; session previews have
+        // no header, so their Open control is not on screen to focus.
+        if !palette.retained_results
+            && palette
+                .results
+                .get(palette.selected)
+                .is_some_and(|item| !matches!(item.action, PaletteAction::SelectTask(_)))
+        {
             controls.push(&panel.open);
         }
         if matches!(panel.preview, Preview::Messages(_)) {
@@ -559,38 +566,36 @@ impl Raku {
                 }))
                 .into_any_element();
         };
-        let session = matches!(item.action, PaletteAction::SelectTask(_));
-        let open = chip(
-            "search-open",
-            "icons/ant/arrow-right.svg",
-            if session {
-                tr!("session_search.open")
-            } else {
-                tr!("session_search.run")
-            },
-            true,
-            theme,
-        )
-        .flex_none()
-        .track_focus(&panel.open)
-        .tab_index(0)
-        .tab_stop(true)
-        .on_activation(cx, |this, window, cx| {
-            this.execute_command_palette_selection(None, window, cx)
-        });
-        let title = div()
-            .min_w_0()
-            .truncate()
-            .text_size(sp(15.))
-            .text_color(theme.text)
-            .child(palette_title_text(
-                &item.label,
-                &palette.history_query.text,
+        // Sessions preview their transcript with no header: the result row
+        // already names the session, and Enter opens it. Commands have no
+        // transcript, so they keep a centered title and Run button.
+        if !matches!(item.action, PaletteAction::SelectTask(_)) {
+            let open = chip(
+                "search-open",
+                "icons/ant/arrow-right.svg",
+                tr!("session_search.run"),
                 true,
-                window,
                 theme,
-            ));
-        if !session {
+            )
+            .flex_none()
+            .track_focus(&panel.open)
+            .tab_index(0)
+            .tab_stop(true)
+            .on_activation(cx, |this, window, cx| {
+                this.execute_command_palette_selection(None, window, cx)
+            });
+            let title = div()
+                .min_w_0()
+                .truncate()
+                .text_size(sp(15.))
+                .text_color(theme.text)
+                .child(palette_title_text(
+                    &item.label,
+                    &palette.history_query.text,
+                    true,
+                    window,
+                    theme,
+                ));
             return pane
                 .items_center()
                 .justify_center()
@@ -600,35 +605,6 @@ impl Raku {
                 .child(open)
                 .into_any_element();
         }
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .px(px(20.))
-            .h(px(FILTER_HEIGHT))
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(title)
-                    .when_some(item.detail.clone(), |col, detail| {
-                        col.child(
-                            div()
-                                .truncate()
-                                .text_size(sp(12.))
-                                .text_color(theme.text_tertiary)
-                                .child(detail),
-                        )
-                    }),
-            )
-            .child(open);
-        let pane = pane.child(header);
         let rows = match &panel.preview {
             Preview::Loading => {
                 return pane
