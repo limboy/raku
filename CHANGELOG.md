@@ -16,8 +16,14 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.6.0] - 2026-12-16
+
 - Preview matching messages alongside search results, filter by project, date, or saved status, and jump to highlighted text in the conversation
 - Save individual messages, browse them with `is:saved` in search, and copy links to specific messages
+- Show an hourglass indicator on projects with background tasks
+- Improve reliability of the background daemon, session saving, and terminal input
+- Add keyboard navigation between tabs
+- Improve responsiveness of the right panel
 
 ## [3.5.5] - 2026-12-15
 
