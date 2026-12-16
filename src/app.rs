@@ -1617,6 +1617,7 @@ pub struct Raku {
     /// does not.
     markdown_link_handler: md::render::LinkHandler,
     markdown_image_renderer: md::render::ImageRenderer,
+    side_chat_markdown_image_renderer: md::render::ImageRenderer,
     /// Transcript-wide text selection, spanning messages and tool output.
     transcript_selection: TranscriptSelection,
     /// Read-only side chats: shared composer, drafts, lists and indexes.
@@ -2783,8 +2784,14 @@ impl Raku {
                     }
                 })
             };
-            let markdown_image_renderer =
-                image_preview::markdown_image_renderer(cx.entity().downgrade());
+            let markdown_image_renderer = image_preview::markdown_image_renderer(
+                cx.entity().downgrade(),
+                image_preview::ImageCacheSurface::Transcript,
+            );
+            let side_chat_markdown_image_renderer = image_preview::markdown_image_renderer(
+                cx.entity().downgrade(),
+                image_preview::ImageCacheSurface::RightPanel,
+            );
 
             Self {
                 daemon,
@@ -3028,6 +3035,7 @@ impl Raku {
                 activity_diff_viewports: RefCell::new(HashMap::new()),
                 markdown_link_handler,
                 markdown_image_renderer,
+                side_chat_markdown_image_renderer,
                 transcript_selection: TranscriptSelection::default(),
                 side_chat: side_chat::SideChatState::new(side_chat_composer),
                 subagents,

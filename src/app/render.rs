@@ -202,6 +202,13 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Each cached island owns its own image-cache epoch so replaying a
+        // sibling from cache cannot unpin that sibling's visible images.
+        if !self.panels_sliding() {
+            self.remote_images
+                .borrow_mut()
+                .begin_frame(image_preview::ImageCacheSurface::Transcript);
+        }
         let chat_viewport_width = self.chat_viewport_width(window);
         // The transcript's own element sizes itself with `flex_1`, which only
         // stretches inside a flex parent. A cached pane lays its content out
@@ -240,12 +247,24 @@ impl Render for Raku {
             menu.close(window, cx);
         }
         let panels = self.settle_panel_slides(window, cx);
+        let empty = should_render_empty_state(self.selected_session());
         if panels.sliding {
             // The manual drive for the width tweens — the same scheduling
             // `with_animation` would do, minus its element-id keying.
             window.request_animation_frame();
         } else {
-            self.remote_images.borrow_mut().begin_frame();
+            let mut remote_images = self.remote_images.borrow_mut();
+            remote_images.begin_frame(image_preview::ImageCacheSurface::Root);
+            if empty {
+                // No transcript pane is mounted; advance its epoch so images
+                // from a previous session do not stay pinned indefinitely.
+                remote_images.begin_frame(image_preview::ImageCacheSurface::Transcript);
+            }
+            if panels.right_panel <= 0.0 {
+                // Right panel is hidden; advance its epoch so side-chat images
+                // do not stay pinned while the panel is closed.
+                remote_images.begin_frame(image_preview::ImageCacheSurface::RightPanel);
+            }
         }
         // Settle native browser visibility before rendering the workspace
         // and its overlays.
@@ -260,7 +279,6 @@ impl Render for Raku {
         self.schedule_time_label_wake(cx);
 
         let theme = Theme::current(cx);
-        let empty = should_render_empty_state(self.selected_session());
         let permission = self.render_permission(cx);
         let command_palette = self.render_command_palette(window, cx);
         let commit_dialog = self.render_commit_dialog(cx);

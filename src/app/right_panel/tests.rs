@@ -2245,3 +2245,41 @@ fn root_streaming_notify_skips_cached_right_panel_until_snapshot_or_root_hosted_
     cx.run_until_parked();
     assert_eq!(right_panel.read_with(cx, |p, _| p.renders.get()), 4);
 }
+
+#[test]
+fn tab_strip_keys_navigate_close_and_consume_boundaries() {
+    assert_eq!(
+        tab_strip_key_action("left", 0, 3),
+        Some(TabStripKeyAction::Consume)
+    );
+    assert_eq!(
+        tab_strip_key_action("left", 2, 3),
+        Some(TabStripKeyAction::Focus(1))
+    );
+    assert_eq!(
+        tab_strip_key_action("right", 2, 3),
+        Some(TabStripKeyAction::Consume)
+    );
+    assert_eq!(
+        tab_strip_key_action("right", 0, 3),
+        Some(TabStripKeyAction::Focus(1))
+    );
+    assert_eq!(
+        tab_strip_key_action("home", 2, 3),
+        Some(TabStripKeyAction::Focus(0))
+    );
+    assert_eq!(
+        tab_strip_key_action("end", 0, 3),
+        Some(TabStripKeyAction::Focus(2))
+    );
+    assert_eq!(
+        tab_strip_key_action("backspace", 1, 3),
+        Some(TabStripKeyAction::Close(1))
+    );
+    assert_eq!(
+        tab_strip_key_action("delete", 1, 3),
+        Some(TabStripKeyAction::Close(1))
+    );
+    assert_eq!(tab_strip_key_action("enter", 1, 3), None);
+    assert_eq!(tab_strip_key_action("left", 0, 0), None);
+}

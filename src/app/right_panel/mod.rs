@@ -332,6 +332,35 @@ pub(super) fn should_notify_from_root_change(
     last_snapshot != Some(next_snapshot)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabStripKeyAction {
+    Focus(usize),
+    Close(usize),
+    Consume,
+}
+
+fn tab_strip_key_action(key: &str, index: usize, tab_count: usize) -> Option<TabStripKeyAction> {
+    if tab_count == 0 {
+        return None;
+    }
+    match key {
+        "left" => Some(if index > 0 {
+            TabStripKeyAction::Focus(index - 1)
+        } else {
+            TabStripKeyAction::Consume
+        }),
+        "right" => Some(if index + 1 < tab_count {
+            TabStripKeyAction::Focus(index + 1)
+        } else {
+            TabStripKeyAction::Consume
+        }),
+        "home" => Some(TabStripKeyAction::Focus(0)),
+        "end" => Some(TabStripKeyAction::Focus(tab_count - 1)),
+        "backspace" | "delete" => Some(TabStripKeyAction::Close(index)),
+        _ => None,
+    }
+}
+
 fn right_panel_tab_label(surface: &RightPanelSurface, files_selected_path: Option<&str>) -> String {
     let label = match surface {
         RightPanelSurface::Files => files_selected_path
@@ -1015,6 +1044,69 @@ impl RightPanel {
         self.tabs_scroll_handle.scroll_to_item(index);
     }
 
+    /// Focus handles for the header's tab strip are keyed by position, so
+    /// after a close the handle at an index belongs to whichever tab slid
+    /// into that slot — exactly where keyboard focus should land.
+    fn tab_focus(&self, index: usize, cx: &mut App) -> FocusHandle {
+        self.control_focus(format!("right-panel-tab-{index}"), cx)
+    }
+
+    fn tab_close_focus(&self, index: usize, cx: &mut App) -> FocusHandle {
+        self.control_focus(format!("close-right-panel-tab-{index}"), cx)
+    }
+
+    /// Shared by a tab's click and its enter/space key.
+    fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.surfaces.len() {
+            return;
+        }
+        let was_files_active = self.files_are_active();
+        self.active_surface = Some(index);
+        self.reveal_tab(index);
+        self.request_active_terminal_focus();
+        if was_files_active != self.files_are_active() {
+            self.emit_effects(
+                RightPanelEffects {
+                    notify_transcript_pane: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Moves keyboard focus along the tab strip without activating, the way
+    /// arrow keys walk a native tab bar; enter or space then commits.
+    fn focus_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.surfaces.len() {
+            return;
+        }
+        self.reveal_tab(index);
+        let focus = self.tab_focus(index, cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Closes a tab from the keyboard and keeps focus on the strip, landing
+    /// on the tab that took its place (or the new last tab).
+    fn close_tab_from_keyboard(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let effects = self.close_surface(index, cx);
+        self.emit_effects(effects, cx);
+        if let Some(last) = self.surfaces.len().checked_sub(1) {
+            // `close_surface` queues focus for an active terminal or browser;
+            // drop those requests so the next render keeps focus on the strip.
+            self.pending_terminal_focus = None;
+            self.pending_browser_focus = None;
+            self.focus_tab(index.min(last), window, cx);
+        }
+    }
+
     pub(super) fn active_surface(&self) -> Option<&RightPanelSurface> {
         self.active_surface
             .and_then(|index| self.surfaces.get(index))
@@ -1514,7 +1606,11 @@ impl RightPanel {
             .items_center()
             .gap(px(4.0))
             .overflow_x_scroll()
-            .track_scroll(&self.tabs_scroll_handle);
+            .track_scroll(&self.tabs_scroll_handle)
+            .tab_index(0)
+            .tab_group()
+            .tab_stop(false);
+        let tab_count = self.surfaces.len();
         for (index, surface) in self.surfaces.iter().cloned().enumerate() {
             let active = active_surface == Some(index);
             let dirty = self.surface_is_dirty(&surface);
@@ -1550,22 +1646,56 @@ impl RightPanel {
                 && self.files_selected_path.is_some();
             let activate_weak = cx.entity().downgrade();
             let close_weak = cx.entity().downgrade();
+            let tab_focus = self.tab_focus(index, cx);
+            let close_focus = self.tab_close_focus(index, cx);
+            let close_label =
+                SharedString::from(tr!("right_panel.close_tab", title = label.clone()));
             tabs = tabs.child(
                 div()
                     .id(SharedString::from(format!("right-panel-tab-{index}")))
+                    .track_focus(&tab_focus)
+                    .tab_index(0)
+                    .tab_stop(true)
                     .h(px(28.0))
                     .min_w(px(100.0))
                     .max_w(px(176.0))
-                    .px(px(8.0))
+                    // 7px + the 1px focus-ring border keeps the old 8px inset.
+                    .px(px(7.0))
                     .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.accent.opacity(0.0))
+                    .focus_visible(|element| element.border_color(theme.accent))
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .cursor_default()
+                    // Stopping here also runs ahead of the tab's own
+                    // focus-on-mouse-down listener, so a click activates the
+                    // tab without pulling focus off the composer or editor.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        let keystroke = &event.keystroke;
+                        if keystroke.modifiers.modified() {
+                            return;
+                        }
+                        // Enter/space arrive as a keyboard click via `on_click`.
+                        let Some(action) =
+                            tab_strip_key_action(keystroke.key.as_str(), index, tab_count)
+                        else {
+                            return;
+                        };
+                        match action {
+                            TabStripKeyAction::Focus(target) => this.focus_tab(target, window, cx),
+                            TabStripKeyAction::Close(target) => {
+                                this.close_tab_from_keyboard(target, window, cx)
+                            }
+                            TabStripKeyAction::Consume => {}
+                        }
+                        cx.stop_propagation();
+                    }))
                     .when(active, |element| element.bg(theme.overlay_strong))
                     .when(!active, |element| {
                         element.hover(|element| element.bg(theme.overlay))
@@ -1614,39 +1744,43 @@ impl RightPanel {
                     .child(
                         div()
                             .id(SharedString::from(format!("close-right-panel-tab-{index}")))
+                            .track_focus(&close_focus)
+                            .tab_index(0)
+                            .tab_stop(true)
                             .size(px(16.0))
                             .flex_none()
                             .rounded(px(4.0))
+                            .border_1()
+                            .border_color(theme.accent.opacity(0.0))
+                            .focus_visible(|element| element.border_color(theme.accent))
                             .flex()
                             .items_center()
                             .justify_center()
                             .hover(|element| element.bg(theme.overlay_strong))
                             .child(icon("icons/x.svg", 10.0, theme.text_tertiary))
-                            .on_click(move |_, _, cx| {
+                            .tooltip(Tooltip::text(close_label))
+                            // Suppress this button's focus-on-mouse-down (it
+                            // runs after this listener) so a click closes the
+                            // tab without moving focus onto a vanishing control.
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default();
+                            })
+                            .on_click(move |event, window, cx| {
                                 cx.stop_propagation();
                                 let _ = close_weak.update(cx, |this, cx| {
-                                    let effects = this.close_surface(index, cx);
-                                    this.emit_effects(effects, cx);
+                                    // Enter/space on the focused button: keep
+                                    // focus on the strip instead of dropping it.
+                                    if event.is_keyboard() {
+                                        this.close_tab_from_keyboard(index, window, cx);
+                                    } else {
+                                        let effects = this.close_surface(index, cx);
+                                        this.emit_effects(effects, cx);
+                                    }
                                 });
                             }),
                     )
                     .on_click(move |_, _, cx| {
-                        let _ = activate_weak.update(cx, |this, cx| {
-                            let was_files_active = this.files_are_active();
-                            this.active_surface = Some(index);
-                            this.reveal_tab(index);
-                            this.request_active_terminal_focus();
-                            if was_files_active != this.files_are_active() {
-                                this.emit_effects(
-                                    RightPanelEffects {
-                                        notify_transcript_pane: true,
-                                        ..Default::default()
-                                    },
-                                    cx,
-                                );
-                            }
-                            cx.notify();
-                        });
+                        let _ = activate_weak.update(cx, |this, cx| this.activate_tab(index, cx));
                     }),
             );
         }
@@ -1701,6 +1835,12 @@ impl Render for RightPanel {
         };
         let (width, right_titlebar_controls_width, host_ctx, snapshot, side_chat_tab_meta) = {
             let raku_ref = raku.read(cx);
+            if !raku_ref.panels_sliding() {
+                raku_ref
+                    .remote_images
+                    .borrow_mut()
+                    .begin_frame(image_preview::ImageCacheSurface::RightPanel);
+            }
             let (_, width) = raku_ref.effective_panel_widths(window);
             let right_titlebar_controls_width = raku_ref.right_titlebar_controls_width(window, cx);
             let host_ctx = raku_ref.right_panel_context();

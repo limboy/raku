@@ -15,6 +15,8 @@ const ACTIVITY_DIFF_MAX_HEIGHT: f32 = 400.0;
 const ACTIVITY_FIELD_LABEL_WIDTH: f32 = 120.0;
 /// Aligns a hunk separator with the line numbers in the rows below it; see
 /// `DiffRowStyle::ACTIVITY`.
+const ACTIVITY_DIFF_GUTTER_WIDTH: f32 = 52.0;
+
 pub(super) fn shared_menu_handle_with(
     menus: &RefCell<HashMap<SharedString, ContextMenuHandle>>,
     composer: &Entity<ComposerInput>,
@@ -40,8 +42,6 @@ pub(super) fn shared_menu_handle_with(
     menus.borrow_mut().insert(id, handle.clone());
     handle
 }
-
-const ACTIVITY_DIFF_GUTTER_WIDTH: f32 = 52.0;
 
 #[derive(Clone, Debug)]
 struct ConversationNavigationRailSnapshot {
@@ -1596,6 +1596,7 @@ impl Raku {
                                 return None;
                             };
                             self.image_for_reference(
+                                image_preview::ImageCacheSurface::Transcript,
                                 reference,
                                 Some(&attachment.path),
                                 Some(&attachment.name),

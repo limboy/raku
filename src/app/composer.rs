@@ -2069,9 +2069,11 @@ impl Raku {
                 attachment.blob_reference.as_ref(),
                 attachment.client_preview_image.as_ref(),
             ) {
-                self.remote_images
-                    .borrow_mut()
-                    .insert_ready(reference.clone(), image.clone());
+                self.remote_images.borrow_mut().insert_ready(
+                    image_preview::ImageCacheSurface::Transcript,
+                    reference.clone(),
+                    image.clone(),
+                );
             }
         }
         let attachments = self
@@ -2473,6 +2475,7 @@ impl Raku {
                     .then(|| {
                         attachment.blob_reference.as_deref().and_then(|reference| {
                             self.image_for_reference(
+                                image_preview::ImageCacheSurface::Root,
                                 reference,
                                 Some(&attachment.path),
                                 Some(attachment.name.as_ref()),

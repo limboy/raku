@@ -18,6 +18,18 @@ const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_CACHE_ENTRIES: usize = 64;
 const MAX_REMOTE_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
+/// Rendering islands that cache subtrees independently of one another.
+/// Each island advances its own epoch when it rebuilds, so replaying a
+/// sibling from cache never unpins the images that island still displays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImageCacheSurface {
+    Root = 0,
+    Transcript = 1,
+    RightPanel = 2,
+}
+
+const IMAGE_CACHE_SURFACE_COUNT: usize = 3;
+
 #[derive(Clone, Debug)]
 pub(super) enum RemoteImageState {
     Loading,
@@ -29,13 +41,13 @@ pub(super) enum RemoteImageState {
 struct RemoteImageEntry {
     state: RemoteImageState,
     last_used: u64,
-    last_frame: u64,
+    last_frame: [u64; IMAGE_CACHE_SURFACE_COUNT],
 }
 
 pub(super) struct RemoteImageCache {
     entries: HashMap<String, RemoteImageEntry>,
     clock: u64,
-    render_epoch: u64,
+    epochs: [u64; IMAGE_CACHE_SURFACE_COUNT],
 }
 
 impl Default for RemoteImageCache {
@@ -43,7 +55,7 @@ impl Default for RemoteImageCache {
         Self {
             entries: HashMap::new(),
             clock: 0,
-            render_epoch: 1,
+            epochs: [1; IMAGE_CACHE_SURFACE_COUNT],
         }
     }
 }
@@ -54,52 +66,93 @@ impl RemoteImageCache {
         self.clock
     }
 
-    pub(super) fn begin_frame(&mut self) {
-        self.prune(None);
-        self.render_epoch = self.render_epoch.saturating_add(1);
+    fn is_pinned(&self, entry: &RemoteImageEntry) -> bool {
+        entry
+            .last_frame
+            .iter()
+            .zip(self.epochs.iter())
+            .any(|(&last, &epoch)| last >= epoch)
     }
 
-    pub(super) fn touch_and_get(&mut self, key: &str) -> Option<RemoteImageState> {
+    fn updated_stamps(
+        &self,
+        existing: Option<&RemoteImageEntry>,
+        surface: ImageCacheSurface,
+    ) -> [u64; IMAGE_CACHE_SURFACE_COUNT] {
+        let mut stamps = existing.map_or([0; IMAGE_CACHE_SURFACE_COUNT], |entry| entry.last_frame);
+        stamps[surface as usize] = self.epochs[surface as usize];
+        stamps
+    }
+
+    /// Closes `surface`'s current epoch: entries no longer touched by any
+    /// active island become evictable. Call this when `surface` rebuilds (or
+    /// when it is unmounted), so replaying a cached sibling keeps its visible
+    /// images pinned.
+    pub(super) fn begin_frame(&mut self, surface: ImageCacheSurface) {
+        self.prune(None);
+        let slot = &mut self.epochs[surface as usize];
+        *slot = slot.saturating_add(1);
+    }
+
+    pub(super) fn touch_and_get(
+        &mut self,
+        surface: ImageCacheSurface,
+        key: &str,
+    ) -> Option<RemoteImageState> {
         let clock = self.next_clock();
+        let epoch = self.epochs[surface as usize];
         let entry = self.entries.get_mut(key)?;
         entry.last_used = clock;
-        entry.last_frame = self.render_epoch;
+        entry.last_frame[surface as usize] = epoch;
         Some(entry.state.clone())
     }
 
-    pub(super) fn insert_loading(&mut self, key: String) {
+    pub(super) fn insert_loading(&mut self, surface: ImageCacheSurface, key: String) {
         let clock = self.next_clock();
+        let last_frame = self.updated_stamps(self.entries.get(&key), surface);
         self.entries.insert(
             key,
             RemoteImageEntry {
                 state: RemoteImageState::Loading,
                 last_used: clock,
-                last_frame: self.render_epoch,
+                last_frame,
             },
         );
     }
 
-    pub(super) fn insert_ready(&mut self, key: String, image: Arc<gpui::Image>) {
+    pub(super) fn insert_ready(
+        &mut self,
+        surface: ImageCacheSurface,
+        key: String,
+        image: Arc<gpui::Image>,
+    ) {
         let clock = self.next_clock();
+        let last_frame = self.updated_stamps(self.entries.get(&key), surface);
         self.entries.insert(
             key.clone(),
             RemoteImageEntry {
                 state: RemoteImageState::Ready(image),
                 last_used: clock,
-                last_frame: self.render_epoch,
+                last_frame,
             },
         );
         self.prune(Some(&key));
     }
 
-    pub(super) fn finish_load(&mut self, key: String, image: Option<Arc<gpui::Image>>) {
+    pub(super) fn finish_load(
+        &mut self,
+        surface: ImageCacheSurface,
+        key: String,
+        image: Option<Arc<gpui::Image>>,
+    ) {
         let clock = self.next_clock();
+        let last_frame = self.updated_stamps(self.entries.get(&key), surface);
         self.entries.insert(
             key.clone(),
             RemoteImageEntry {
                 state: image.map_or(RemoteImageState::Unavailable, RemoteImageState::Ready),
                 last_used: clock,
-                last_frame: self.render_epoch,
+                last_frame,
             },
         );
         self.prune(Some(&key));
@@ -130,7 +183,7 @@ impl RemoteImageCache {
             .entries
             .iter()
             .filter_map(|(key, entry)| {
-                if keep_key == Some(key.as_str()) || entry.last_frame >= self.render_epoch {
+                if keep_key == Some(key.as_str()) || self.is_pinned(entry) {
                     return None;
                 }
                 match &entry.state {
@@ -178,6 +231,7 @@ pub(super) struct ImagePreviewState {
 #[derive(IntoElement)]
 struct TranscriptImage {
     raku: gpui::WeakEntity<Raku>,
+    surface: ImageCacheSurface,
     id: SharedString,
     reference: String,
     name: SharedString,
@@ -197,7 +251,10 @@ impl gpui::RenderOnce for TranscriptImage {
     }
 }
 
-pub(super) fn markdown_image_renderer(raku: gpui::WeakEntity<Raku>) -> md::render::ImageRenderer {
+pub(super) fn markdown_image_renderer(
+    raku: gpui::WeakEntity<Raku>,
+    surface: ImageCacheSurface,
+) -> md::render::ImageRenderer {
     Rc::new(move |id, reference, alt| {
         let source_path = markdown_image_path(reference);
         let max_size = gpui::size(
@@ -215,6 +272,7 @@ pub(super) fn markdown_image_renderer(raku: gpui::WeakEntity<Raku>) -> md::rende
         };
         TranscriptImage {
             raku: raku.clone(),
+            surface,
             id: SharedString::from(format!("{id}-control")),
             reference: reference.to_owned(),
             name: name.into(),
@@ -320,23 +378,29 @@ impl Raku {
     /// a later notification lets GPUI render the returned bytes from memory.
     pub(super) fn image_for_reference(
         &self,
+        surface: ImageCacheSurface,
         reference: &str,
         daemon_path: Option<&Path>,
         name: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Option<Arc<gpui::Image>> {
-        self.load_image(reference, daemon_path, name, None, cx)
+        self.load_image(surface, reference, daemon_path, name, None, cx)
     }
 
     fn load_image(
         &self,
+        surface: ImageCacheSurface,
         reference: &str,
         daemon_path: Option<&Path>,
         name: Option<&str>,
         workspace_file: Option<(&Path, &Path)>,
         cx: &mut Context<Self>,
     ) -> Option<Arc<gpui::Image>> {
-        if let Some(state) = self.remote_images.borrow_mut().touch_and_get(reference) {
+        if let Some(state) = self
+            .remote_images
+            .borrow_mut()
+            .touch_and_get(surface, reference)
+        {
             return match state {
                 RemoteImageState::Ready(image) => Some(image),
                 RemoteImageState::Loading | RemoteImageState::Unavailable => None,
@@ -369,7 +433,7 @@ impl Raku {
 
         self.remote_images
             .borrow_mut()
-            .insert_loading(reference.to_owned());
+            .insert_loading(surface, reference.to_owned());
         let cache_key = reference.to_owned();
         let fetch_reference = cache_key.clone();
         let daemon_path = daemon_path.map(Path::to_path_buf);
@@ -444,7 +508,7 @@ impl Raku {
             let _ = raku.update(cx, |raku, cx| {
                 raku.remote_images
                     .borrow_mut()
-                    .finish_load(cache_key.clone(), image);
+                    .finish_load(surface, cache_key.clone(), image);
                 cx.notify();
             });
         })
@@ -573,6 +637,7 @@ impl Raku {
     ) -> AnyElement {
         TranscriptImage {
             raku: cx.entity().downgrade(),
+            surface: ImageCacheSurface::Transcript,
             id: format!("activity-image-{activity_id}-{index}").into(),
             reference: reference.to_owned(),
             name: tr!("activity.image_output").into(),
@@ -591,6 +656,7 @@ impl Raku {
     ) -> AnyElement {
         let TranscriptImage {
             raku,
+            surface,
             id,
             reference,
             name,
@@ -606,10 +672,11 @@ impl Raku {
         {
             let path = root.join(relative);
             let key = path.to_string_lossy().into_owned();
-            let image = self.load_image(&key, None, None, Some((root, relative)), cx);
+            let image = self.load_image(surface, &key, None, None, Some((root, relative)), cx);
             (key, Some(path), image)
         } else {
-            let image = self.image_for_reference(&reference, source_path.as_deref(), None, cx);
+            let image =
+                self.image_for_reference(surface, &reference, source_path.as_deref(), None, cx);
             (reference, source_path, image)
         };
         let mut tile = div()
@@ -1071,16 +1138,24 @@ mod tests {
             vec![7u8; 4096],
         ));
 
-        cache.insert_ready("small".into(), small);
+        cache.insert_ready(ImageCacheSurface::Transcript, "small".into(), small);
         for index in 0..MAX_REMOTE_IMAGE_CACHE_ENTRIES {
-            cache.insert_ready(format!("large-{index}"), larger.clone());
+            cache.insert_ready(
+                ImageCacheSurface::Transcript,
+                format!("large-{index}"),
+                larger.clone(),
+            );
         }
         // Promote "small" so "large-0" becomes the least recently used entry
         // even though "small" has fewer bytes.
-        assert!(cache.touch_and_get("small").is_some());
+        assert!(
+            cache
+                .touch_and_get(ImageCacheSurface::Transcript, "small")
+                .is_some()
+        );
 
-        cache.begin_frame();
-        cache.insert_ready("newest".into(), larger);
+        cache.begin_frame(ImageCacheSurface::Transcript);
+        cache.insert_ready(ImageCacheSurface::Transcript, "newest".into(), larger);
 
         assert_eq!(cache.entries.len(), MAX_REMOTE_IMAGE_CACHE_ENTRIES);
         assert!(cache.entries.contains_key("small"));
@@ -1095,18 +1170,26 @@ mod tests {
         let total = MAX_REMOTE_IMAGE_CACHE_ENTRIES + 5;
 
         for index in 0..total {
-            cache.insert_ready(format!("img-{index}"), image.clone());
+            cache.insert_ready(
+                ImageCacheSurface::Transcript,
+                format!("img-{index}"),
+                image.clone(),
+            );
         }
         assert_eq!(cache.entries.len(), total);
 
-        cache.begin_frame();
+        cache.begin_frame(ImageCacheSurface::Transcript);
         for index in 10..total {
-            assert!(cache.touch_and_get(&format!("img-{index}")).is_some());
+            assert!(
+                cache
+                    .touch_and_get(ImageCacheSurface::Transcript, &format!("img-{index}"))
+                    .is_some()
+            );
         }
 
         // Next frame prunes entries not touched in the prior frame (0..10),
         // keeping every visible image pinned.
-        cache.begin_frame();
+        cache.begin_frame(ImageCacheSurface::Transcript);
         assert_eq!(cache.entries.len(), MAX_REMOTE_IMAGE_CACHE_ENTRIES);
         for index in 0..5 {
             assert!(!cache.entries.contains_key(&format!("img-{index}")));
@@ -1114,5 +1197,58 @@ mod tests {
         for index in 5..total {
             assert!(cache.entries.contains_key(&format!("img-{index}")));
         }
+    }
+
+    #[test]
+    fn remote_image_cache_isolates_epochs_across_cached_islands() {
+        let mut cache = RemoteImageCache::default();
+        let image = sample_image();
+
+        // Root renders a composer attachment, then Transcript and RightPanel
+        // each rebuild in the same frame.
+        cache.begin_frame(ImageCacheSurface::Root);
+        cache.insert_ready(ImageCacheSurface::Root, "composer".into(), image.clone());
+        cache.begin_frame(ImageCacheSurface::Transcript);
+        cache.insert_ready(
+            ImageCacheSurface::Transcript,
+            "transcript".into(),
+            image.clone(),
+        );
+        cache.begin_frame(ImageCacheSurface::RightPanel);
+        cache.insert_ready(
+            ImageCacheSurface::RightPanel,
+            "side-chat".into(),
+            image.clone(),
+        );
+
+        // Fill past the cap in Transcript and advance Transcript twice (e.g.
+        // independent wheel scrolls) without Root or RightPanel re-rendering.
+        for index in 0..MAX_REMOTE_IMAGE_CACHE_ENTRIES {
+            cache.insert_ready(
+                ImageCacheSurface::Transcript,
+                format!("fill-{index}"),
+                image.clone(),
+            );
+        }
+        cache.begin_frame(ImageCacheSurface::Transcript);
+        assert!(
+            cache
+                .touch_and_get(ImageCacheSurface::Transcript, "transcript")
+                .is_some()
+        );
+        cache.begin_frame(ImageCacheSurface::Transcript);
+
+        // Composer (Root) and side-chat (RightPanel) stay pinned even though
+        // they did not rebuild during Transcript's scroll frames.
+        assert!(cache.entries.contains_key("composer"));
+        assert!(cache.entries.contains_key("side-chat"));
+        assert!(cache.entries.contains_key("transcript"));
+
+        // Once RightPanel advances without touching "side-chat" (e.g. panel
+        // closed or switched away from SideChat), it becomes evictable.
+        cache.begin_frame(ImageCacheSurface::RightPanel);
+        cache.insert_ready(ImageCacheSurface::Transcript, "newer".into(), image);
+        assert!(cache.entries.contains_key("composer"));
+        assert!(!cache.entries.contains_key("side-chat"));
     }
 }
