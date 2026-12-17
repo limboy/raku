@@ -70,6 +70,9 @@ struct MemberRetry {
     /// `None` when it never received one; it is then brought up to date as
     /// in any round.
     resend: Option<ComposerSubmission>,
+    /// Whether the retried member produced a reply (`Some(true)`), failed
+    /// (`Some(false)`), or left before settling (`None`).
+    outcome: Option<bool>,
 }
 
 impl ActiveRound {
@@ -293,6 +296,31 @@ impl GroupChatState {
     /// Group sessions currently running an in-memory round.
     pub(super) fn active_round_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.rounds.keys().copied()
+    }
+}
+
+/// Notification body for a settled group round, or `None` when no turn-end
+/// banner should be shown.
+///
+/// For a member retry, the retried member's own outcome decides the banner
+/// instead of the turn's aggregate `status`, which still includes replies
+/// from before the retry.
+fn group_round_notification_body(status: TurnStatus, round: &ActiveRound) -> Option<String> {
+    if round.routine_trigger.is_some() || round.stopped {
+        return None;
+    }
+    let effective = match round.retry.as_ref() {
+        Some(retry) => match retry.outcome {
+            Some(true) => TurnStatus::Completed,
+            Some(false) => TurnStatus::Failed,
+            None => TurnStatus::Interrupted,
+        },
+        None => status,
+    };
+    match effective {
+        TurnStatus::Completed => Some(tr!("session.turn_completed")),
+        TurnStatus::Failed => Some(tr!("session.stopped")),
+        TurnStatus::Interrupted | TurnStatus::Running => None,
     }
 }
 
@@ -1134,6 +1162,15 @@ impl Raku {
             }
             Some(session) => member_reply(session),
         };
+        let succeeded = reply.is_ok();
+        if let Some(retry) = self
+            .group_chat
+            .rounds
+            .get_mut(&group_id)
+            .and_then(|round| round.retry.as_mut())
+        {
+            retry.outcome = Some(succeeded);
+        }
         let mut message = match reply {
             Ok(text) => Message::new_for_turn(MessageRole::Assistant, text, turn_id),
             Err((headline, detail)) => {
@@ -1187,6 +1224,10 @@ impl Raku {
         } else {
             TurnStatus::Interrupted
         };
+        let task_notification = group_round_notification_body(status, &round).and_then(|body| {
+            self.turn_end_notification_title(group_id, cx)
+                .map(|title| (title, body))
+        });
         if let Some(group) = self.state.session_mut(group_id) {
             group.status = if status == TurnStatus::Failed {
                 SessionStatus::Failed
@@ -1224,6 +1265,13 @@ impl Raku {
             } else {
                 self.drain_queued_message(group_id, cx);
             }
+        }
+        if let Some((title, body)) = task_notification {
+            crate::platform::show_task_notification(
+                &task_notification_tag(group_id),
+                &title,
+                &body,
+            );
         }
         self.save();
         cx.notify();
@@ -1873,7 +1921,10 @@ impl Raku {
                 baseline_pending: false,
                 serialize_writers: !projectless,
                 routine_trigger: None,
-                retry: Some(MemberRetry { resend }),
+                retry: Some(MemberRetry {
+                    resend,
+                    outcome: None,
+                }),
             },
         );
         if let Some(previous_kinds) = previous_kinds.as_deref() {
@@ -2696,5 +2747,88 @@ mod tests {
         assert_eq!(member.agent.name, "perf-reviewer");
         assert_eq!(member.agent.provider, Some(ProviderKind::Antigravity));
         assert_eq!(member.agent.model.as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn group_round_notification_body_skips_interrupted_and_routine_rounds() {
+        let normal = round(GroupReplyOrder::InTurn, &[]);
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Completed, &normal),
+            Some(tr!("session.turn_completed"))
+        );
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Failed, &normal),
+            Some(tr!("session.stopped"))
+        );
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Interrupted, &normal),
+            None
+        );
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Running, &normal),
+            None
+        );
+
+        let mut stopped = round(GroupReplyOrder::InTurn, &[]);
+        stopped.stopped = true;
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Completed, &stopped),
+            None
+        );
+
+        let mut routine = round(GroupReplyOrder::InTurn, &[]);
+        routine.routine_trigger = Some(("Every 1h".into(), "check".into()));
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Completed, &routine),
+            None
+        );
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Failed, &routine),
+            None
+        );
+
+        // Retrying a failed member when another member already replied keeps
+        // aggregate turn status as Completed, so the retried member's own
+        // outcome must govern the notification.
+        let mut retry_failed = round(GroupReplyOrder::InTurn, &[]);
+        retry_failed.retry = Some(MemberRetry {
+            resend: None,
+            outcome: Some(false),
+        });
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Completed, &retry_failed),
+            Some(tr!("session.stopped"))
+        );
+
+        let mut retry_succeeded = round(GroupReplyOrder::InTurn, &[]);
+        retry_succeeded.retry = Some(MemberRetry {
+            resend: None,
+            outcome: Some(true),
+        });
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Completed, &retry_succeeded),
+            Some(tr!("session.turn_completed"))
+        );
+
+        let mut retry_removed = round(GroupReplyOrder::InTurn, &[]);
+        retry_removed.retry = Some(MemberRetry {
+            resend: None,
+            outcome: None,
+        });
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Completed, &retry_removed),
+            None
+        );
+
+        let mut retry_stopped = round(GroupReplyOrder::InTurn, &[]);
+        retry_stopped.stopped = true;
+        retry_stopped.retry = Some(MemberRetry {
+            resend: None,
+            outcome: Some(false),
+        });
+        assert_eq!(
+            group_round_notification_body(TurnStatus::Completed, &retry_stopped),
+            None
+        );
     }
 }

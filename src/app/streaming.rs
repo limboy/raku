@@ -5,14 +5,14 @@ impl Raku {
     /// looking at the task's project. A banner is due when Raku is in the
     /// background, or when the task belongs to a project other than the
     /// selected one — the sidebar dot alone is easy to miss there.
-    fn turn_end_notification_title(&self, session_id: Uuid, cx: &App) -> Option<String> {
+    pub(super) fn turn_end_notification_title(&self, session_id: Uuid, cx: &App) -> Option<String> {
         let session = self
             .state
             .sessions
             .iter()
             .find(|session| session.id == session_id)?;
-        // Side chats answer quick questions in a visible panel; they never
-        // announce themselves as finished tasks.
+        // Child sessions (side chats, subagents, group members) never announce
+        // themselves as finished tasks; a group notifies once its round settles.
         if session.is_child() {
             return None;
         }
