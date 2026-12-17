@@ -810,7 +810,7 @@ impl Raku {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("icons/ant/panel-right.svg", 22.0, theme.text)),
+                    .child(icon("icons/ant/panel-right.svg", 23.0, theme.text)),
             )
             .when(show_replying_dot, |el| {
                 el.child(
@@ -849,6 +849,7 @@ impl Raku {
             .w(px(right_panel::RIGHT_WINDOW_NAVIGATION_WIDTH))
             .h(px(TITLEBAR_HEIGHT))
             .pr(px(14.0))
+            .pb(px(1.0))
             .flex()
             .items_center()
             .justify_end()
