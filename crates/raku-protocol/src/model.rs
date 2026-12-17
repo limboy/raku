@@ -4015,14 +4015,7 @@ fn strip_leading_absolute_directory_change(command: &str) -> &str {
             (&after_cd[..end], &after_cd[end..])
         }
     };
-    let absolute = directory.starts_with('/')
-        || directory.starts_with('~')
-        || directory.starts_with('$')
-        || directory
-            .as_bytes()
-            .get(1..3)
-            .is_some_and(|drive| drive == b":\\" || drive == b":/");
-    if !absolute {
+    if !directory.starts_with(['/', '~', '$']) {
         return command;
     }
     let rest = rest.trim_start();
@@ -4235,7 +4228,7 @@ fn fallback_activity_display_target(kind: ActivityKind, title: &str) -> Option<S
         return None;
     }
     (matches!(kind, ActivityKind::FileRead | ActivityKind::FileList)
-        && (title.contains('/') || title.contains('\\') || Path::new(title).extension().is_some()))
+        && (title.contains('/') || Path::new(title).extension().is_some()))
     .then(|| compact_activity_target(title))
 }
 
@@ -5768,7 +5761,6 @@ mod tests {
             ("cd \"/Users/me/My Project\" && git status", "git status"),
             ("cd ~/src; make", "make"),
             ("cd $HOME && ls", "ls"),
-            ("cd C:\\work && dir", "dir"),
             // A relative cd says where in the project the command runs.
             (
                 "cd crates/raku-core && cargo test",

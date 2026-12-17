@@ -3453,7 +3453,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn driver_handles_handshake_cancel_apply_options_and_eof_teardown() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3599,7 +3598,6 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn early_exit_during_handshake_unblocks_immediately_without_waiting_for_timeout() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3652,7 +3650,6 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn read_only_subagent_passes_sandbox_forces_default_mode_and_auto_declines() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4495,7 +4492,6 @@ for line in sys.stdin:
         assert!(detail.contains("@@\n-const X: i32 = 3;\n+const X: i32 = 4;"), "{detail}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn modern_acp_uses_eager_mcp_short_circuits_32002_forks_and_closes_on_drop() {
         use std::os::unix::fs::PermissionsExt as _;

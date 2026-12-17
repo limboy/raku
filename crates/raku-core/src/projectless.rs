@@ -433,7 +433,6 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
-    #[cfg(unix)]
     #[test]
     fn refuses_a_symlinked_workspace_root() {
         use std::os::unix::fs::symlink;
@@ -470,7 +469,6 @@ mod tests {
         assert_eq!(migrated.cwd, moved);
 
         // The old path resolves through a leftover link to the same place.
-        #[cfg(unix)]
         {
             std::os::unix::fs::symlink(home.join(".raku"), home.join(".waku")).unwrap();
             let migrated = migrate_workspace_in(&root, &recorded).unwrap();
@@ -500,7 +498,6 @@ mod tests {
         fs::remove_dir_all(&home).ok();
     }
 
-    #[cfg(unix)]
     #[test]
     fn removes_the_pre_rename_link_only_when_nothing_recorded_uses_it() {
         let home = test_root();

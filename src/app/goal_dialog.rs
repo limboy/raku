@@ -484,7 +484,7 @@ impl Raku {
             "icons/check.svg",
             save_label,
             can_save,
-            Some(crate::platform::primary_shortcut("⌘↩", "Ctrl+Enter")),
+            Some("⌘↩"),
             theme.text,
             weak.clone(),
             &theme,

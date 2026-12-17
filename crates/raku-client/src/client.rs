@@ -722,7 +722,6 @@ fn retryable_error(error: &(dyn std::error::Error + 'static)) -> bool {
         ) {
             return true;
         }
-        #[cfg(unix)]
         if error.raw_os_error() == Some(libc::EAGAIN)
             || error.raw_os_error() == Some(libc::EWOULDBLOCK)
         {

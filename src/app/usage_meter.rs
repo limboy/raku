@@ -390,12 +390,9 @@ impl Raku {
                     (None, Some(percent)) => SharedString::from(tr!(
                         "usage.context_used",
                         percent = format!("{percent:.0}"),
-                        shortcut = crate::platform::primary_shortcut("⌘U", "Ctrl+U"),
+                        shortcut = "⌘U",
                     )),
-                    (None, None) => SharedString::from(tr!(
-                        "usage.shortcut",
-                        shortcut = crate::platform::primary_shortcut("⌘U", "Ctrl+U"),
-                    )),
+                    (None, None) => SharedString::from(tr!("usage.shortcut", shortcut = "⌘U")),
                 };
                 element.tooltip(Tooltip::text(tooltip))
             })

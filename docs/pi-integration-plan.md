@@ -99,9 +99,8 @@ Taken from the installed package's `docs/rpc-commands.md`, `docs/json.md`,
   `PROTOCOL_VERSION` in `crates/raku-protocol/src/protocol.rs`, and define
   reconnect/attach replay behavior.
 - **Bundled extension packaging:** Any new file in `resources/pi/` must be added
-  to the hardcoded lists in `scripts/bundle-windows.ts` and
-  `scripts/release.ts` (`scripts/bundle.sh` and `scripts/bundle-linux.sh` glob
-  `resources/pi/*.ts`).
+  to the verification list in `scripts/release.ts`. The bundle script
+  includes all files matching `resources/pi/*.ts`.
 
 ---
 
@@ -378,8 +377,7 @@ routines). Full access keeps its current path with zero hook overhead.
    - Never run headless routines under a blocking `permission.ts` prompt.
    - Keep or drop `--approve` in non-FullAccess modes only after Phase 0.5
      verifies `.pi/` trust behavior in an untrusted project directory.
-6. **Packaging:** Add `permission.ts` to `scripts/bundle-windows.ts` and
-   `scripts/release.ts`.
+6. **Packaging:** Add `permission.ts` to `scripts/release.ts`.
 
 ---
 

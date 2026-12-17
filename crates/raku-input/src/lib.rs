@@ -97,9 +97,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", Down, Some("TextInput")),
         KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
         KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
-        // Home and End are platform-split below: macOS points them at the
-        // document, Windows and the Linux desktops at the line.
-        //
         // Shift extends by one rendered row, and past the first or last row it
         // reaches the field's own start or end the way a native field does.
         KeyBinding::new("shift-up", SelectUp, Some("TextInput")),
@@ -128,10 +125,6 @@ pub fn init(cx: &mut App) {
         // and the keystroke falls through to the surface's own escape —
         // dismiss a popover, close the palette, cancel the turn.
         KeyBinding::new("escape", Clear, Some("TextInput")),
-    ]);
-
-    #[cfg(target_os = "macos")]
-    cx.bind_keys([
         // Home and End reach the document ends on macOS; the line ends live on
         // the cmd and emacs chords below.
         KeyBinding::new("home", Home, Some("TextInput")),
@@ -197,32 +190,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-shift-up", SelectParagraphBackward, Some("TextInput")),
         KeyBinding::new("alt-shift-down", SelectParagraphForward, Some("TextInput")),
         // AppKit's ctrl-shift-left/right select to the row ends
-        // (`moveToLeftEndOfLineAndModifySelection:`); word-wise selection on
-        // ctrl-shift is the Windows and Linux convention, bound below.
+        // (`moveToLeftEndOfLineAndModifySelection:`).
         KeyBinding::new("ctrl-shift-left", SelectToLineStart, Some("TextInput")),
         KeyBinding::new("ctrl-shift-right", SelectToLineEnd, Some("TextInput")),
-    ]);
-
-    // The chords Windows and the Linux desktops share: word motion on ctrl,
-    // the line ends on Home/End, and the document ends one modifier up.
-    #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([
-        KeyBinding::new("home", LineStart, Some("TextInput")),
-        KeyBinding::new("end", LineEnd, Some("TextInput")),
-        KeyBinding::new("shift-home", SelectToLineStart, Some("TextInput")),
-        KeyBinding::new("shift-end", SelectToLineEnd, Some("TextInput")),
-        KeyBinding::new("ctrl-home", Home, Some("TextInput")),
-        KeyBinding::new("ctrl-end", End, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-home", SelectToStart, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-end", SelectToEnd, Some("TextInput")),
-        KeyBinding::new("ctrl-backspace", DeleteToPreviousWord, Some("TextInput")),
-        KeyBinding::new("ctrl-delete", DeleteToNextWord, Some("TextInput")),
-        KeyBinding::new("ctrl-left", MoveToPreviousWord, Some("TextInput")),
-        KeyBinding::new("ctrl-right", MoveToNextWord, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-left", SelectToPreviousWord, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-right", SelectToNextWord, Some("TextInput")),
-        // The redo chord those platforms carry alongside ctrl-shift-z.
-        KeyBinding::new("ctrl-y", Redo, Some("TextInput")),
     ]);
 }
 
@@ -4513,7 +4483,6 @@ mod tests {
         });
     }
 
-    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn ctrl_a_stops_at_the_paragraph_start_while_alt_up_keeps_stepping(cx: &mut TestAppContext) {
         // "first" 0..5, break at 5, "second" 6..12.
@@ -4537,7 +4506,6 @@ mod tests {
         cx.read_entity(&input, |input, _| assert_eq!(input.cursor(), 18));
     }
 
-    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn the_emacs_line_chords_reach_the_paragraph_ends_across_a_soft_wrap(cx: &mut TestAppContext) {
         let text = "one two three four five six seven eight nine ten\nlast";

@@ -49,7 +49,7 @@ transcript persistence.
 
 | Phase | Deliverable | Key Risk / Dependency | Size |
 |---|---|---|---|
-| 0 | `crates/raku-cli` scaffold, `raku open` / `raku .`, `raku://open`, shared `session_link`, bundle packaging & "Install CLI" | Safe URL validation; `raku` name clash with Rakudo (macOS) and with Desktop's own `raku` binary (Linux/Windows); version alignment across Sparkle updates | M |
+| 0 | `crates/raku-cli` scaffold, `raku open` / `raku .`, `raku://open`, shared `session_link`, bundle packaging & "Install CLI" | Safe URL validation; `raku` name clash with Rakudo; version alignment across Sparkle updates | M |
 | 1 | Shared daemon discovery (`service.json` + sibling `.lock`), idle-exit lifecycle, `Hello` event opt-out & version-independent status/shutdown | Correct idle accounting (turns, not runtimes); `⌘Q` clean shutdown; `raku-debug-daemon` hot-swap; `StageRestore` swap locking; Debug Pi resource lookup | M |
 | 2 | Read-only/admin commands, shared `session_export`, cascade `RemoveSession` | Filtering child sessions (`!is_child()`); per-provider `FetchPlanUsage` requirements | S |
 | 3 | Daemon-owned transcript reducer (single writer for turn content) | Extracting the reducer out of `src/app/runtime.rs` (~3.9k lines, entangled with UI state) + daemon-triggered checkpoints without regressing streaming performance | XL |
@@ -125,13 +125,6 @@ worked around:
    CLI spawns the daemon first, `current_exe()` resolves a nonexistent
    `target/Resources/pi/` path and silently breaks Pi extensions for all
    clients.
-8. **Cross-platform Desktop packaging & single-instance gaps**
-   ([scripts/bundle-linux.sh](../scripts/bundle-linux.sh),
-   [scripts/bundle-windows.ts](../scripts/bundle-windows.ts),
-   [src/lib.rs](../src/lib.rs)):
-   On Linux (`bin/raku`) and Windows (`raku.exe`), the Desktop GUI binary
-   already owns the `raku` executable name, and deep links are only read from
-   cold-start `std::env::args()` with no single-instance forwarder.
 
 ---
 
@@ -157,13 +150,9 @@ Use `clap` (derive) plus `clap_complete` for `raku-cli`; avoid `tokio` and
 `gpui`. `raku-client` is already synchronous/thread-based with `tungstenite` +
 `crossbeam-channel`, so `raku-cli` needs no async runtime.
 
-**Cross-platform binary naming:** on macOS the GUI binary inside the bundle is
-`Raku.app/Contents/MacOS/Raku`, so `Raku.app/Contents/MacOS/raku-cli` can be
-symlinked as `/usr/local/bin/raku` without colliding with Desktop. On Linux
-(`bin/raku`) and Windows (`raku.exe`), the Desktop GUI binary currently owns
-the `raku` name; package the CLI binary as `raku-cli` alongside it until the
-naming decision in §7 (either keeping `raku-cli` on Linux/Windows or renaming
-the GUI binary to `raku-desktop`) is settled.
+**Binary naming** — The app executable lives at `Raku.app/Contents/MacOS/Raku`.
+The CLI can link `/usr/local/bin/raku` to `Raku.app/Contents/MacOS/raku-cli`
+without colliding with Desktop.
 
 ### 3.2 File Locations
 
@@ -180,15 +169,14 @@ from the same checkout resolves the same `temp/` directory.
 | Desktop settings | `~/.raku/app.json` | `<repo>/temp/app.json` |
 | Desktop UI state | `<data_local_dir>/Raku/state.json` | `<repo>/temp/state.json` |
 
-`<data_local_dir>` is `dirs::data_local_dir()`: `~/.local/share` on Linux,
-`%LOCALAPPDATA%` on Windows.
+`dirs::data_local_dir()` resolves `<data_local_dir>` to `~/Library/Application Support`.
 
 The lock file lives as a **sibling** of `<data>` (matching `.restore`,
 `.previous`, and `.trash-*` in `crates/raku-protocol/src/backup.rs`) rather
 than inside `<data>`. `restore::apply_staged()` renames the entire `<data>`
 directory to `.previous` and moves `.restore` into place; a sibling lock lets
 `apply_staged()` hold the exclusive lock across the swap without racing a
-concurrent CLI startup and without failing on Windows with a sharing violation.
+concurrent CLI startup.
 
 **Data-dir override (`RAKU_DATA_DIR`, tests / CI)** does not exist today. When
 set, all daemon and desktop state files resolve directly under
@@ -210,15 +198,14 @@ them must delegate to one shared resolver in `raku-protocol` (alongside
   explicitly (never relying on env inheritance alone)
 - `raku_client::service::service_paths()`
 
-Desktop-only browser profiles (`src/browser.rs`) and updater staging
-(`src/updater.rs`, `src/updater/linux.rs`) remain outside `RAKU_DATA_DIR`.
+WebKit browser data and Sparkle updates remain outside `RAKU_DATA_DIR`.
 
 ### 3.3 Shared Single-Daemon Lifecycle (`service.json` + sibling `.lock`)
 
 Adopt OpenCode's `service.json` discovery pattern, adapted so **macOS `⌘Q` does
 not leak idle daemons and provider subprocesses** when no CLI is active.
 
-#### Registration Schema (`service.json`, mode `0600` on Unix / owner-only ACL on Windows)
+#### Registration Schema (`service.json`, mode `0600`)
 
 `ServiceRegistration` uses `#[serde(rename_all = "camelCase")]` (matching
 `DaemonReady`):
@@ -337,7 +324,7 @@ Replace `--parent-pid`-only ownership with three explicit modes:
 Mirror OpenCode's `discover` / `ensure` split:
 
 - **`discover()`** (read-only, never spawns):
-  1. Read `service.json` (refusing it on Unix unless owned by the current user
+  1. Read `service.json` (refusing it unless owned by the current user
      with mode `0600`).
   2. Send a fast token-authenticated `Control::Status` probe (timeout `1.5s`,
      no event subscription / journal replay) to verify liveness, authentication,
@@ -527,14 +514,10 @@ permission changes.
     - Build `<URL_SCHEME>://open?path=<percent-encoded-abs-path>` or
       `<URL_SCHEME>://session/<uuid>` via `raku_protocol::session_link`.
     - macOS: `open -b <bundle id> <url>` so the exact build focuses or launches.
-    - Linux: `xdg-open <url>`. Windows: `ShellExecuteW` with the URL. *(Note:
-      in Phase 0, Linux/Windows only handle URLs on cold start; focusing an
-      already-running Desktop window on Linux/Windows is added in Phase 1 via
-      daemon-routed `OpenDeepLink`.)*
   - `src/commands/completions.rs`.
-- [src/lib.rs](../src/lib.rs) & [src/app/](../src/app/)
-  - Route `AppDeepLink::OpenPath(path)` through `on_open_urls` and cold-start
-    args: activate the window, select the matching project if registered (or
+- [src/main.rs](../src/main.rs) & [src/app/](../src/app/)
+  - Route `AppDeepLink::OpenPath(path)` through `on_open_urls`. Activate the
+    window, select the matching project if registered (or
     offer to add the folder), and focus the composer. Canonicalization and
     project lookup are one-shot user actions, not frame work.
 - [scripts/bundle.sh](../scripts/bundle.sh)
@@ -542,12 +525,8 @@ permission changes.
   - Place it at `Raku.app/Contents/MacOS/raku-cli`, `chmod 755`, and sign it
     with the same Developer ID identity and hardened runtime before signing the
     `.app` bundle.
-- [scripts/bundle-linux.sh](../scripts/bundle-linux.sh),
-  [scripts/bundle-windows.ts](../scripts/bundle-windows.ts),
-  [scripts/release.ts](../scripts/release.ts)
-  - Include `raku-cli` (or `raku-cli.exe`) in release archives and
-    notarization/verification checks without colliding with Desktop's `bin/raku`
-    / `raku.exe` (see §7).
+- [scripts/release.ts](../scripts/release.ts)
+  - Include `raku-cli` in notarization and verification checks.
 - Desktop menu action `Install Command Line Tool…` (macOS app menu):
   - **Name clash check**: Rakudo (the Raku programming language, formerly
     Perl 6) installs its own `raku` executable, including via Homebrew. Before
@@ -587,10 +566,8 @@ permission changes.
   - Add `subscribe_events` / `EventSubscription` to `ClientMessage::Hello`,
     version-independent `ClientMessage::Control { token, action }` +
     `ServerMessage::ControlStatus` (wire-stable from v26 onward),
-    `Command::DaemonStatus` + `ResponsePayload::DaemonStatus`, and
-    `Command::OpenDeepLink` + `ServerMessage::OpenDeepLink` (for cross-platform
-    single-instance `raku open` focus on Linux/Windows), bumping
-    `PROTOCOL_VERSION` 25 → 26.
+    and `Command::DaemonStatus` + `ResponsePayload::DaemonStatus`. Bump
+    `PROTOCOL_VERSION` from 25 to 26.
 - [crates/raku-core/src/resources.rs](../crates/raku-core/src/resources.rs)
   - Add `#[cfg(debug_assertions)]` fallback to `<CARGO_MANIFEST_DIR>/../../resources`
     when `RAKU_APP_EXECUTABLE` is unset so Debug CLI-spawned daemons find
@@ -616,9 +593,8 @@ permission changes.
     `ShutdownSignal`).
 - [crates/raku-daemon/src/main.rs](../crates/raku-daemon/src/main.rs)
   - Add flags: `--on-demand`, `--service`, `--private`, `--data-dir <PATH>`.
-  - Take the sibling `.lock` with `std::fs::File::try_lock()` (stable since Rust
-    1.89; works on Unix and Windows; released automatically on process death,
-    which handles crashed daemons without stale-lock cleanup).
+  - Take the sibling `.lock` with `std::fs::File::try_lock()`. The OS releases
+    the lock automatically if the daemon crashes.
   - Write `service.json` atomically with `0600` after bind; remove it on
     shutdown if still owned by this PID + token.
   - In `--on-demand` / `--service`, generate the token inside the daemon when
@@ -648,8 +624,6 @@ permission changes.
     pending, call `service::stop()` and hold the sibling `.lock` across
     `apply_staged()` so `app.db` and `<data>` are never swapped under a live
     daemon.
-  - Subscribe Desktop to `ServerMessage::OpenDeepLink` so `raku open` focuses
-    the running window on Linux and Windows as well as macOS.
 
 **Phase 4a can ship here**: `raku run --no-save` streams events to stdout,
 never calls `SaveTaskState`, and so does not depend on Phase 3.
@@ -702,9 +676,7 @@ never calls `SaveTaskState`, and so does not depend on Phase 3.
     graceful skip for providers without a usage fetcher).
   - `src/output.rs`: TTY-aware table formatter (no ANSI when piped or
     `NO_COLOR` is set) + `--json` emitter.
-  - `raku open` gains session-prefix resolution and routes through
-    `Command::OpenDeepLink` when a Desktop subscriber is connected, falling back
-    to OS app launch otherwise.
+  - Resolve session prefixes for `raku open` before opening the session URL.
 
 **Verification gate:**
 - `raku tasks list`, `raku tasks search <q>`, `raku tasks export <id>`,
@@ -848,7 +820,7 @@ Every phase verifies the rows that apply to it before merging:
 | Debug build running alongside installed Release `Raku.app` | Full isolation: Release uses `<data_local_dir>/Raku/` + `~/.raku/` + `raku://`; Debug uses `<repo>/temp/` + `raku-debug://` |
 | `RAKU_DATA_DIR` set for a test | Daemon, Desktop, and CLI all resolve every file under it (with sibling `.lock`); nothing touches `~/.raku/` or `<data_local_dir>/Raku/` |
 | `raku tasks delete` on a task with side chats or subagents | `Command::RemoveSession` cascades to child sessions; no orphan rows remain in SQLite |
-| `raku open` while Desktop is already running on Linux / Windows | Phase 1+ routes through `Command::OpenDeepLink` to focus the existing window instead of launching a second Desktop instance |
+| `raku open` while Desktop is already running | The URL handler focuses the existing window |
 | Malicious webpage triggers `raku://open?path=/etc` or `raku://run?...` | Unknown actions ignored; `open` at most focuses the UI, never executes prompts or tools |
 | Rakudo's `raku` already on `PATH` | "Install Command Line Tool" never overwrites it and offers the fallback name |
 | `raku tasks list \| head -n 5` | Clean exit on `BrokenPipe`, no panic stack trace |
@@ -862,10 +834,5 @@ Every phase verifies the rows that apply to it before merging:
   `raku` as the default on macOS and, on a clash, let the install dialog suggest
   `raku-app` with an editable field. Needs a product decision before Phase 0
   ships.
-- **Linux & Windows CLI vs. Desktop executable naming**: Desktop currently ships
-  as `bin/raku` on Linux and `raku.exe` on Windows. Decide before cross-platform
-  CLI install ships whether to keep the CLI as `raku-cli` on those platforms or
-  rename the GUI executable to `raku-desktop` (updating `.desktop` / Inno Setup
-  shortcuts) so `raku` is consistently the CLI everywhere.
 - **`orphan_input_timeout` default** (`5 min` proposed): long enough to survive
   a Desktop relaunch, short enough not to hold provider processes overnight.

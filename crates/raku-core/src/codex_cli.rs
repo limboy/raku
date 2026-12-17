@@ -149,7 +149,6 @@ pub(crate) fn isolate_app_server(command: &mut Command, features: CodexAppServer
 mod tests {
     use super::*;
     use std::fs;
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -212,7 +211,6 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--ignore-user-config"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn exec_features_does_not_cache_failed_probes_and_refreshes_after_binary_changes() {
         let dir = std::env::temp_dir().join(format!("raku-codex-cli-test-{}", std::process::id()));

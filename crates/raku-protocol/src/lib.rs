@@ -6,6 +6,9 @@
 //! database, workspace, Git, attachment, or transport I/O, so native and web
 //! clients can depend on it without pulling in the daemon implementation.
 
+#[cfg(not(target_os = "macos"))]
+compile_error!("Raku supports macOS only.");
+
 rust_i18n::i18n!("../../locales", fallback = "en");
 
 // `i18n!` reads these files in a proc macro. Explicit includes make them

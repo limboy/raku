@@ -286,7 +286,7 @@ impl Render for Raku {
         let routine_dialog = self.render_routine_dialog(window, cx);
         let group_dialog = self.render_group_dialog(window, cx);
         let toast = self.render_active_toast(cx);
-        let content = div()
+        div()
             .key_context("Raku")
             .on_action(cx.listener(Self::close_window_or_right_panel_tab_action))
             .on_action(cx.listener(Self::new_session_action))
@@ -381,7 +381,7 @@ impl Render for Raku {
                     .when(panels.sidebar > 0.0, |element| {
                         element.border_l_1().border_color(theme.sidebar_border)
                     })
-                    .child(self.render_header(window, cx))
+                    .child(self.render_header(cx))
                     .children(self.render_save_failure_banner(cx))
                     .child(if empty {
                         self.render_empty_state(cx)
@@ -435,7 +435,6 @@ impl Render for Raku {
                 )
             })
             .child(self.render_window_navigation(window, cx))
-            .children(self.render_right_titlebar_controls(window, cx))
             .when(self.settings_page.is_some(), |root| {
                 root.child(
                     self.settings_pane
@@ -450,9 +449,7 @@ impl Render for Raku {
             .children(group_dialog)
             .children(image_preview)
             .children(task_switcher)
-            .into_any_element();
-
-        self.render_window_frame(content, window, cx)
+            .into_any_element()
     }
 }
 

@@ -1174,12 +1174,7 @@ impl Raku {
             .when(!can_save, |button| button.opacity(0.45))
             .focus_visible(|style| style.border_color(theme.accent))
             .child(tr!("routine.save"))
-            .child(
-                div()
-                    .text_size(sp(11.0))
-                    .opacity(0.6)
-                    .child(crate::platform::primary_shortcut("⌘↩", "Ctrl+Enter")),
-            )
+            .child(div().text_size(sp(11.0)).opacity(0.6).child("⌘↩"))
             .when(can_save, |button| {
                 button
                     .hover(|style| style.opacity(0.9))

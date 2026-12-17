@@ -17,8 +17,6 @@ similar = "3"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["emoji"] }
 unicode-segmentation = "1.12"
 uuid = { version = "1.18", features = ["v4", "serde"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "NSArray",

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 
 use anyhow::{Context as _, anyhow, bail};
 
@@ -425,7 +425,7 @@ fn branch_base(cwd: &Path) -> anyhow::Result<String> {
 }
 
 fn index_tree(cwd: &Path) -> anyhow::Result<String> {
-    let output = crate::command_env::plain_command("git")
+    let output = Command::new("git")
         .args(["write-tree"])
         .current_dir(cwd)
         .output()
@@ -444,7 +444,7 @@ fn index_tree(cwd: &Path) -> anyhow::Result<String> {
 }
 
 pub(crate) fn diff_output(cwd: &Path, range: &DiffRange, modes: &[&str]) -> anyhow::Result<String> {
-    let output = crate::command_env::plain_command("git")
+    let output = Command::new("git")
         .args([
             "-c",
             "core.quotePath=false",
@@ -468,7 +468,7 @@ pub(crate) fn diff_output(cwd: &Path, range: &DiffRange, modes: &[&str]) -> anyh
 }
 
 pub(crate) fn ensure_repository(cwd: &Path) -> anyhow::Result<()> {
-    let output = crate::command_env::plain_command("git")
+    let output = Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(cwd)
         .output()
@@ -481,7 +481,7 @@ pub(crate) fn ensure_repository(cwd: &Path) -> anyhow::Result<()> {
 }
 
 fn resolve(cwd: &Path, revision: &str) -> Option<String> {
-    let output = crate::command_env::plain_command("git")
+    let output = Command::new("git")
         .args(["rev-parse", "--verify", &format!("{revision}^{{commit}}")])
         .current_dir(cwd)
         .output()
@@ -498,7 +498,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let output = crate::command_env::plain_command("git")
+    let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .output()
@@ -527,7 +527,7 @@ mod tests {
     use uuid::Uuid;
 
     fn git_ok(cwd: &Path, args: &[&str]) {
-        let output = crate::command_env::plain_command("git")
+        let output = Command::new("git")
             .args(args)
             .current_dir(cwd)
             .output()

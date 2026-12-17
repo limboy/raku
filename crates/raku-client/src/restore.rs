@@ -69,10 +69,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
     fs::File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 
@@ -458,7 +455,6 @@ mod tests {
                 "blobs",
                 "attachments",
                 "context",
-                "WebView2",
                 "Computer Use",
                 "model-cache",
             ] {
@@ -467,7 +463,6 @@ mod tests {
             }
             for name in [
                 "daemon-connection.log",
-                "updater.json",
                 "usage-model-rates.json",
                 "settings.json",
                 "old.db",
@@ -551,11 +546,9 @@ mod tests {
                 assert!(self.previous().join(name).exists());
             }
             for name in [
-                "WebView2",
                 "Computer Use",
                 "model-cache",
                 "daemon-connection.log",
-                "updater.json",
                 "usage-model-rates.json",
                 "settings.json",
                 "old.db",
@@ -683,7 +676,6 @@ mod tests {
         assert!(!f.previous().exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn unrecoverable_rename_aborts_and_leaves_original_previous_intact() {
         let f = Fixture::new();

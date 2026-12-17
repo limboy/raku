@@ -78,10 +78,7 @@ use crate::{
     ToggleFpsCounter, ToggleModelPicker, ToggleProjects, ToggleRightPanel, ToggleUsagePanel,
 };
 
-#[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_CLEARANCE: f32 = 86.0;
-#[cfg(not(target_os = "macos"))]
-const TRAFFIC_LIGHT_CLEARANCE: f32 = 8.0;
 const CONTENT_MAX_WIDTH: f32 = 720.0;
 /// Menu-registry id of the composer's model picker, shared by its render site
 /// and the primary-modifier `/` toggle action.
@@ -1715,7 +1712,6 @@ mod transcript;
 mod transcript_search;
 mod transcript_view;
 mod usage_meter;
-mod window_chrome;
 
 pub use autocomplete::init as init_composer_autocomplete;
 use background_work::{
@@ -1815,13 +1811,6 @@ impl Raku {
             }
             crate::updater::UpdaterEvent::Failed(error) => {
                 self.show_toast(tr!("updater.failed", error = error));
-            }
-            #[cfg(target_os = "linux")]
-            crate::updater::UpdaterEvent::QuitAndInstall => {
-                // The helper has already validated both prefixes and now
-                // waits for GPUI's normal asynchronous quit hooks to finish
-                // saving drafts and window state before it swaps them.
-                cx.quit();
             }
         }
         cx.notify();
@@ -2276,12 +2265,8 @@ impl Raku {
         // tooltips, popovers) composite above native content — without it the
         // browser surface would cover them.
         //
-        // Both backends of the pinned fork implement it, and both browser
-        // hosts render somewhere it can reach: a sibling NSView below GPUI's
-        // overlay layer on macOS, a DirectComposition visual between GPUI's
-        // base and overlay planes on Windows. When it is unavailable the
-        // surface falls back to freezing the page to a bitmap while an
-        // overlay is open.
+        // The webview sits below GPUI's overlay layer. If that layer is
+        // unavailable, freeze the page to a bitmap while an overlay is open.
         let scene_overlay_enabled = window.enable_scene_overlay().is_ok();
         let updater = cx
             .try_global::<crate::updater::UpdaterState>()

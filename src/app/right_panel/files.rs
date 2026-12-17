@@ -119,7 +119,7 @@ pub(super) fn filtered_working_tree_entries(
     filter: &str,
     collapsed_paths: &HashSet<PathBuf>,
 ) -> Vec<WorkingTreeEntry> {
-    let filter = filter.trim().replace('\\', "/").to_lowercase();
+    let filter = filter.trim().to_lowercase();
     let mut paths = HashMap::new();
     for file in files {
         let path = file.path.trim_end_matches('/');
@@ -216,7 +216,7 @@ fn percent_decode_file_path(path: &str) -> String {
 /// be in the mention index yet. Never treat a URI or an anchor as a filename.
 pub(in crate::app) fn markdown_workspace_file(target: &str) -> Option<PathBuf> {
     // Stop at the first path separator before scanning a potentially large data URL.
-    if target.split(['/', '\\']).next()?.contains(':') {
+    if target.split('/').next()?.contains(':') {
         return None;
     }
     let decoded = percent_decode_file_path(target.split(['?', '#']).next()?);

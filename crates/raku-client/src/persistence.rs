@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
 use parking_lot::Mutex;
@@ -2148,13 +2147,11 @@ fn write_bytes_atomically(path: &Path, data: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension("json.tmp");
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
     options.mode(0o600);
     let mut file = options.open(&temporary)?;
     file.write_all(data)?;
     file.sync_all()?;
     fs::rename(&temporary, path)?;
-    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }

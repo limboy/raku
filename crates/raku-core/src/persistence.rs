@@ -167,7 +167,6 @@ pub(crate) fn write_bytes_atomically(
     restrict_permissions: bool,
 ) -> io::Result<()> {
     use std::io::Write as _;
-    #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
@@ -187,7 +186,6 @@ pub(crate) fn write_bytes_atomically(
     };
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
     if restrict_permissions {
         options.mode(0o600);
     }
@@ -197,7 +195,6 @@ pub(crate) fn write_bytes_atomically(
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)?;
-        #[cfg(unix)]
         if restrict_permissions {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         }

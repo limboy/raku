@@ -909,19 +909,19 @@ impl Raku {
                 "sidebar-search",
                 "icons/search.svg",
                 tr!("sidebar.search"),
-                crate::platform::primary_shortcut("⌘K", "Ctrl+K"),
+                "⌘K",
             ),
             SidebarAction::AddProject => (
                 "project-add",
                 "icons/ant/folder-plus.svg",
                 tr!("project.new_project"),
-                crate::platform::primary_shortcut("⌘O", "Ctrl+O"),
+                "⌘O",
             ),
             SidebarAction::Settings => (
                 "project-settings",
                 "icons/ant/settings.svg",
                 tr!("menu.settings"),
-                crate::platform::primary_shortcut("⌘,", "Ctrl+,"),
+                "⌘,",
             ),
         };
         let run = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| match action {
@@ -952,7 +952,7 @@ impl Raku {
             .child(
                 div()
                     .flex_none()
-                    .w(sp(if cfg!(target_os = "macos") { 22. } else { 40. }))
+                    .w(sp(22.))
                     .text_left()
                     .text_size(sp(11.5))
                     .child(shortcut),

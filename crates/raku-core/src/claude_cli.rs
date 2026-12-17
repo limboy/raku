@@ -119,7 +119,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn failed_help_probe_is_not_cached() {
         use std::os::unix::fs::PermissionsExt as _;

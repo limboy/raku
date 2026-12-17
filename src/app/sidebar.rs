@@ -17,12 +17,6 @@ pub(super) fn bind_window_drag_region<T: 'static>(
     cx: &mut Context<T>,
     armed: impl Fn(&mut T) -> &mut bool + Copy + 'static,
 ) -> Stateful<Div> {
-    // Windows drags from the hit test, not from a mouse-move handler:
-    // `DefWindowProc` moves the window once the region reports itself as
-    // caption, and performs the user's configured double-click action.
-    #[cfg(target_os = "windows")]
-    let region = region.window_control_area(gpui::WindowControlArea::Drag);
-
     region
         .on_click(|event, window, _| {
             if event.click_count() == 2 {
@@ -98,6 +92,7 @@ const SIDEBAR_SESSION_ROW_GAP: f32 = 1.0;
 const SIDEBAR_SESSION_ROW_HEIGHT: f32 = SIDEBAR_SESSION_CARD_HEIGHT + SIDEBAR_SESSION_ROW_GAP;
 const TITLEBAR_HEIGHT: f32 = 48.0;
 const TITLEBAR_BUTTON_SIZE: f32 = 26.0;
+const WINDOW_NAVIGATION_WIDTH: f32 = TRAFFIC_LIGHT_CLEARANCE + TITLEBAR_BUTTON_SIZE;
 const TITLEBAR_NAVIGATION_GAP: f32 = 6.0;
 
 /// Follow the session column until the title reaches the fixed window controls.
@@ -721,7 +716,6 @@ impl Raku {
         } else {
             tr!("sidebar.show_projects")
         };
-        let shortcut = crate::platform::primary_shortcut("⌘B", "Ctrl+B");
         div()
             .id("toggle-projects")
             .track_focus(&self.navigation.projects_toggle)
@@ -736,7 +730,7 @@ impl Raku {
             .focus_visible(|style| style.border_1().border_color(theme.accent))
             .hover(|style| style.bg(theme.overlay))
             .active(|style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(format!("{label} ({shortcut})")))
+            .tooltip(Tooltip::text(format!("{label} (⌘B)")))
             .child(icon("icons/ant/panel-left.svg", 20., theme.text))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_projects_action(&ToggleProjects, window, cx)
@@ -747,12 +741,6 @@ impl Raku {
                     cx.stop_propagation();
                 }
             }))
-    }
-
-    fn window_navigation_width(&self, window: &Window, cx: &App) -> f32 {
-        self.client_window_controls_width(super::window_chrome::WindowControlSide::Left, window, cx)
-            + TRAFFIC_LIGHT_CLEARANCE
-            + TITLEBAR_BUTTON_SIZE
     }
 
     /// Keep navigation outside both panel trees so the sidebar's clip and
@@ -767,15 +755,10 @@ impl Raku {
             .absolute()
             .top_0()
             .left_0()
-            .w(px(self.window_navigation_width(window, cx)))
+            .w(px(WINDOW_NAVIGATION_WIDTH))
             .h(px(TITLEBAR_HEIGHT))
             .flex()
             .items_center()
-            .children(self.render_client_window_controls(
-                super::window_chrome::WindowControlSide::Left,
-                window,
-                cx,
-            ))
             .child(
                 self.window_drag_region(
                     div()
@@ -926,10 +909,7 @@ impl Raku {
             .focus_visible(|style| style.border_1().border_color(theme.accent))
             .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!(
-                "sidebar.new_task",
-                shortcut = crate::platform::primary_shortcut("⌘N", "Ctrl+N")
-            )))
+            .tooltip(Tooltip::text(tr!("sidebar.new_task", shortcut = "⌘N")))
             .child(icon("icons/compose.svg", 20.0, theme.text))
             // The titlebar drags the window from a mouse-down; a press here
             // must stay a click.
@@ -965,7 +945,7 @@ impl Raku {
     ) -> Div {
         let theme = Theme::current(cx);
         let projects = self.navigation.slide.width;
-        let title_inset = session_title_inset(self.window_navigation_width(window, cx), projects);
+        let title_inset = session_title_inset(WINDOW_NAVIGATION_WIDTH, projects);
         let empty = rows.is_empty();
         self.sync_sidebar_rows(&rows);
         // Restored selection exists before ListState knows the viewport size.
@@ -1834,11 +1814,7 @@ impl Raku {
 
     // ── Header ─────────────────────────────────────────────────────────────
 
-    pub(super) fn render_header(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
         let session = self.selected_session();
         let title = session
@@ -1855,12 +1831,10 @@ impl Raku {
             .gap(px(8.0))
             // Navigation stays pinned to the window while this header follows
             // the sidebar edge. Reserve only the part still over the header.
-            .pl(px((self.window_navigation_width(window, cx) + 8.0
+            .pl(px((WINDOW_NAVIGATION_WIDTH + 8.0
                 - self.sidebar_rendered_width)
                 .max(14.0)))
-            .pr(px((self.right_titlebar_controls_width(window, cx) + 8.0
-                - self.right_panel_rendered_width)
-                .max(14.0)))
+            .pr(px(14.0))
             .child(
                 self.window_drag_region(
                     div()

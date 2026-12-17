@@ -1714,7 +1714,6 @@ impl Raku {
                 &task_notification_tag(session_id),
                 &title,
                 &notification_body,
-                cx,
             );
         }
         if let Some(previous_kinds) = previous_kinds.as_deref() {

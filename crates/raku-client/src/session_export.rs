@@ -427,12 +427,7 @@ mod tests {
         session.messages[0].content = "Provider prompt with private attachment mention".into();
         session.messages[0].display_content = Some("User prompt".into());
         session.messages[0].attachments.push(MessageAttachment {
-            path: if cfg!(windows) {
-                "C:/tmp/a [b].png"
-            } else {
-                "/tmp/a [b].png"
-            }
-            .into(),
+            path: "/tmp/a [b].png".into(),
             mention: "@a [b].png".into(),
             name: "a [b].png".into(),
             is_dir: false,
@@ -446,11 +441,7 @@ mod tests {
             "User prompt",
             "Interim reply",
             "Final answer",
-            if cfg!(windows) {
-                "![a \\[b\\].png](<file:///C:/tmp/a%20[b].png>)"
-            } else {
-                "![a \\[b\\].png](<file:///tmp/a%20[b].png>)"
-            },
+            "![a \\[b\\].png](<file:///tmp/a%20[b].png>)",
         ] {
             assert!(out.contains(included), "missing {included}: {out}");
         }

@@ -31,7 +31,6 @@ fn append_record(path: &Path, message: impl Display) -> io::Result<()> {
     }
     let mut options = OpenOptions::new();
     options.create(true).append(true);
-    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
@@ -72,7 +71,6 @@ mod tests {
         let current = std::fs::read_to_string(&path).unwrap();
         assert!(current.contains("reconnected to live daemon"));
         assert!(current.len() < 256);
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             assert_eq!(

@@ -736,10 +736,7 @@ impl RightPanel {
         let toggle_case = find_toggle(
             "find-toggle-case",
             "icons/case-sensitive.svg",
-            tr!(
-                "find.match_case",
-                shortcut = crate::platform::primary_shortcut("⌥⌘C", "Ctrl+Alt+C")
-            ),
+            tr!("find.match_case", shortcut = "⌥⌘C"),
             search.case_sensitive,
             theme,
             cx,
@@ -748,10 +745,7 @@ impl RightPanel {
         let toggle_word = find_toggle(
             "find-toggle-word",
             "icons/whole-word.svg",
-            tr!(
-                "find.match_whole_word",
-                shortcut = crate::platform::primary_shortcut("⌥⌘W", "Ctrl+Alt+W")
-            ),
+            tr!("find.match_whole_word", shortcut = "⌥⌘W"),
             search.whole_word,
             theme,
             cx,
@@ -760,10 +754,7 @@ impl RightPanel {
         let toggle_regex = find_toggle(
             "find-toggle-regex",
             "icons/regex.svg",
-            tr!(
-                "find.use_regex",
-                shortcut = crate::platform::primary_shortcut("⌥⌘R", "Ctrl+Alt+R")
-            ),
+            tr!("find.use_regex", shortcut = "⌥⌘R"),
             search.use_regex,
             theme,
             cx,
@@ -863,10 +854,7 @@ impl RightPanel {
             let replace_all = find_bar_button(
                 "replace-all",
                 "icons/replace-all.svg",
-                tr!(
-                    "find.replace_all",
-                    shortcut = crate::platform::primary_shortcut("⌥⌘Enter", "Ctrl+Alt+Enter")
-                ),
+                tr!("find.replace_all", shortcut = "⌥⌘Enter"),
                 has_matches,
                 theme,
                 cx,

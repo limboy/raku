@@ -2354,7 +2354,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn cold_pi_history_fork_does_not_require_or_change_the_interactive_mode() {
         use crate::model::RuntimeMode;
         use std::os::unix::fs::PermissionsExt as _;

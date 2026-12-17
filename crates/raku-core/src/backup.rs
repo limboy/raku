@@ -27,7 +27,6 @@ struct Header {
 
 fn private_directory(path: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(path)?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
@@ -38,7 +37,6 @@ fn private_directory(path: &Path) -> anyhow::Result<()> {
 fn private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
@@ -56,10 +54,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<u64> {
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
     File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 
@@ -284,7 +279,6 @@ fn create_at(
             [database.to_str().context("backup path is not UTF-8")?],
         )?;
         drop(source);
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
@@ -493,7 +487,6 @@ mod tests {
         for sidecar in ["app.db-wal", "app.db-shm", "app.db-journal"] {
             assert!(!f.backup().join(sidecar).exists());
         }
-        #[cfg(unix)]
         fn check_permissions(path: &Path) {
             use std::os::unix::fs::PermissionsExt as _;
             let metadata = fs::metadata(path).unwrap();
@@ -509,7 +502,6 @@ mod tests {
                 }
             }
         }
-        #[cfg(unix)]
         check_permissions(&f.backup());
     }
 
@@ -580,7 +572,6 @@ mod tests {
         assert!(f.backup().join("attachments/id/nested/keep").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn skips_symlinks_and_special_files_instead_of_following_them() {
         use std::os::unix::fs::symlink;
@@ -677,7 +668,6 @@ mod tests {
         let missing = f.root.join("missing/external/drive");
         assert!(read(&missing).unwrap().is_none());
         assert!(!missing.exists());
-        #[cfg(unix)]
         {
             let alias = f.root.join("alias");
             std::os::unix::fs::symlink(&f.data, &alias).unwrap();

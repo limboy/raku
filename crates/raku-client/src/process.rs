@@ -33,21 +33,11 @@ impl DaemonProcess {
     pub fn spawn(executable: &Path) -> anyhow::Result<Self> {
         let token = Uuid::new_v4().simple().to_string();
         let app_executable = std::env::current_exe().context("could not locate Raku executable")?;
-        let mut command = ProcessCommand::new(executable);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        command
+        let mut child = ProcessCommand::new(executable)
             .arg("--bind")
             .arg("127.0.0.1:0")
             .arg("--parent-pid")
-            .arg(std::process::id().to_string());
-
-        let mut child = command
+            .arg(std::process::id().to_string())
             .env(DAEMON_TOKEN_ENV, &token)
             .env(APP_EXECUTABLE_ENV, app_executable)
             .stdin(Stdio::null())
@@ -487,7 +477,6 @@ fn persist_settings(
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn disconnected_transport_reconnects_to_the_live_daemon_and_resumes_events() {
         use raku_protocol::{
@@ -720,7 +709,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[test]
     fn failed_restart_recovers_without_watching_for_rebuilds() {
         use raku_protocol::{ClientMessage, ResponseOutcome, ServerMessage};
@@ -825,7 +813,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn restore_relaunch_stops_the_old_process_without_blocking_ui_readers() {
         use crossbeam_channel::bounded;

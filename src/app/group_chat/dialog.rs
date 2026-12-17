@@ -750,21 +750,21 @@ impl Raku {
             .child(tr!("group.cancel"))
             .on_activation(cx, |raku, window, cx| raku.close_group_dialog(window, cx));
         let editing = dialog.editing.is_some();
-        let create = button("group-dialog-create", &dialog.create_focus, true, can_create)
-            .child(if editing {
-                tr!("group.save")
-            } else {
-                tr!("group.create")
-            })
-            .child(
-                div()
-                    .text_size(sp(11.0))
-                    .opacity(0.6)
-                    .child(crate::platform::primary_shortcut("⌘↩", "Ctrl+Enter")),
-            )
-            .when(can_create, |button| {
-                button.on_activation(cx, |raku, window, cx| raku.confirm_group_dialog(window, cx))
-            });
+        let create = button(
+            "group-dialog-create",
+            &dialog.create_focus,
+            true,
+            can_create,
+        )
+        .child(if editing {
+            tr!("group.save")
+        } else {
+            tr!("group.create")
+        })
+        .child(div().text_size(sp(11.0)).opacity(0.6).child("⌘↩"))
+        .when(can_create, |button| {
+            button.on_activation(cx, |raku, window, cx| raku.confirm_group_dialog(window, cx))
+        });
 
         let card = div()
             .id("group-dialog-card")

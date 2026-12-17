@@ -12,17 +12,13 @@
 
 use std::io::Write as _;
 use std::path::Path;
-use std::process::Stdio;
-
-#[cfg(target_os = "macos")]
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, anyhow};
 use serde_json::Value;
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
-#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 /// The usage endpoint rejects requests without this beta header.
 const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
@@ -30,11 +26,8 @@ const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 const FALLBACK_CLI_VERSION: &str = "2.1.0";
 
 /// The absolute path keeps a shadowed `curl` on `PATH` out of the credential
-/// exchange. Windows 10 build 17063 and later ship the same tool in System32.
-#[cfg(not(windows))]
+/// exchange.
 const CURL_PATH: &str = "/usr/bin/curl";
-#[cfg(windows)]
-const CURL_PATH: &str = r"C:\Windows\System32\curl.exe";
 
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
@@ -850,22 +843,16 @@ pub fn openai_plan_label(plan: Option<&str>) -> Option<String> {
     )
 }
 
-/// The Claude Code OAuth blob: keychain on macOS, with the credentials file as
-/// the cross-platform fallback. Claude Code stores the macOS item via
-/// `security`, so `security` is on its ACL and this read does not prompt.
+/// Read Claude Code's OAuth credentials from Keychain, falling back to the
+/// credentials file. Claude Code grants `security` access when storing the item.
 fn read_credentials() -> anyhow::Result<OauthCredentials> {
-    #[cfg(target_os = "macos")]
     let payload = keychain_payload().or_else(|keychain_error| {
         credentials_file_payload()
             .map_err(|_| keychain_error.context(tr!("usage_error.claude_credentials_missing")))
     })?;
-    #[cfg(not(target_os = "macos"))]
-    let payload =
-        credentials_file_payload().context(tr!("usage_error.claude_credentials_missing"))?;
     parse_credentials(&payload)
 }
 
-#[cfg(target_os = "macos")]
 fn keychain_payload() -> anyhow::Result<String> {
     let output = Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"])
@@ -920,7 +907,7 @@ fn parse_credentials(payload: &str) -> anyhow::Result<OauthCredentials> {
 /// on stdin, never on argv, so bearer tokens cannot show up in the process
 /// table. Shared with the usage-history rate-table fetch.
 pub fn http_get(url: &str, headers: &[String]) -> anyhow::Result<(u16, String)> {
-    let mut child = crate::command_env::plain_command(CURL_PATH)
+    let mut child = Command::new(CURL_PATH)
         .args(["-sS", "--max-time", "15", "-D", "-", "-K", "-", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

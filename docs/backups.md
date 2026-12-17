@@ -103,7 +103,7 @@ app-settings path), and not the debug daemon settings file
 ([Debug builds](#debug-builds)). No loader can pick up a half-applied restore.
 
 Everything else in the data directory belongs to the machine, not the backup:
-`daemon-connection.log`, `Computer Use/`, `WebView2/`, `updater.json`,
+`daemon-connection.log`, `Computer Use/`,
 `model-cache/` (debug builds), `usage-model-rates.json`, legacy `*.db` stubs,
 legacy `settings.json`, and anything added later. A restore moves those into
 the restored data directory ([Applying at launch](#applying-at-launch)).
@@ -372,7 +372,7 @@ match finalize_restored_data(data, previous) {
   - A crash *before* the commit leaves `data` missing and `previous` present;
     step 1 restores `data` on the next launch.
   - A crash *after* the commit leaves `data/.complete` in place. Step 3
-    finishes moving machine-local items (including `WebView2/` on Windows)
+    finishes moving machine-local items
     and writing whichever preference files were not yet written, so
     preferences are never left stale. Because each preference file is
     removed right after it is applied, a rerun never applies one twice and

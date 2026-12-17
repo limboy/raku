@@ -9,9 +9,7 @@ disable-model-invocation: true
 
 [RELEASING.md](../../../RELEASING.md) is the full reference (secrets, signing,
 notarization). This skill is the procedure. Where they disagree, trust
-[`.github/workflows/release.yml`](../../../.github/workflows/release.yml): it
-currently builds **macOS only**, so the Linux/Windows artifacts described in
-RELEASING.md are not produced.
+[`.github/workflows/release.yml`](../../../.github/workflows/release.yml).
 
 Always pass `-R limboy/raku` to `gh`. This checkout has no default repo, so
 bare `gh run …` / `gh release …` fail with "No default remote repository".

@@ -170,7 +170,6 @@ fn write_export(path: &Path, markdown: &str) -> std::io::Result<()> {
     let result = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);

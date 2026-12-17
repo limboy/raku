@@ -26,4 +26,4 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-gpui = { git = "https://github.com/limboy/zed", branch = "waku-webview", features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }

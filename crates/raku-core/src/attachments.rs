@@ -377,7 +377,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn daemon_path_import_follows_symbolic_links() {
         use std::os::unix::fs::symlink;

@@ -710,7 +710,7 @@ fn file_filter_matches_paths_and_allows_result_folders_to_collapse() {
         is_dir: false,
     });
     let collapsed = HashSet::from([root.join("src/tools")]);
-    let rows = filtered_working_tree_entries(root, &files, " SRC\\ ", &collapsed);
+    let rows = filtered_working_tree_entries(root, &files, " SRC/ ", &collapsed);
     assert_eq!(
         rows.iter()
             .map(|entry| (entry.relative_path.as_str(), entry.expanded))

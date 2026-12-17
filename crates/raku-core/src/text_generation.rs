@@ -323,7 +323,6 @@ mod tests {
         assert!(long.chars().count() <= MAX_LABEL_CHARS + 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn workspace_generates_a_session_title_with_the_configured_model() {
         use crate::workspace::{WorkspaceOperation, WorkspaceResult, execute};

@@ -42,7 +42,7 @@ async function releaseFixture() {
   return { directory, publicKey: publicKeyBase64 };
 }
 
-test("the signed macOS update feed verifies without other platform assets", async () => {
+test("verifies the signed Sparkle archive using its public version", async () => {
   const fixture = await releaseFixture();
   await verifyUpdateFeeds(
     fixture.directory,

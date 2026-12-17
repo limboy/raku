@@ -465,7 +465,6 @@ fn stale_background_snapshots_cannot_settle_a_resumed_task() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn live_options_reach_the_same_process_before_its_next_prompt() {
     use std::os::unix::fs::PermissionsExt as _;

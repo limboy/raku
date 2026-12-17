@@ -520,7 +520,7 @@ pub fn list_project_files(root: &Path, cap: usize) -> Vec<FileEntry> {
 }
 
 fn git_listed_files(root: &Path, cap: usize) -> Option<Vec<String>> {
-    let output = crate::command_env::plain_command("git")
+    let output = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
         .args([
@@ -1202,8 +1202,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // Windows gates symlink creation behind Developer Mode.
-    #[cfg(unix)]
     #[test]
     fn symlinked_skills_and_command_dirs_are_discovered() {
         let root = std::env::temp_dir().join(format!("raku-symlink-{}", std::process::id()));
@@ -1243,8 +1241,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // Windows gates symlink creation behind Developer Mode.
-    #[cfg(unix)]
     #[test]
     fn codex_plugin_skill_uses_qualified_catalog_key() {
         let root =

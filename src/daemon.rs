@@ -21,7 +21,6 @@ fn daemon_executable_path() -> anyhow::Result<PathBuf> {
     } else {
         "raku-daemon"
     };
-    let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let current = std::env::current_exe().context("could not locate the Raku executable")?;
 
     // Development keeps the daemon beside Cargo's debug artifacts rather than
@@ -32,7 +31,7 @@ fn daemon_executable_path() -> anyhow::Result<PathBuf> {
         .ancestors()
         .find(|candidate| candidate.file_name().is_some_and(|name| name == "debug"))
     {
-        let external = debug_directory.join(&executable);
+        let external = debug_directory.join(name);
         if external.is_file() {
             return Ok(external);
         }
@@ -40,7 +39,7 @@ fn daemon_executable_path() -> anyhow::Result<PathBuf> {
 
     let sibling = current
         .parent()
-        .map(|directory| directory.join(&executable))
+        .map(|directory| directory.join(name))
         .ok_or_else(|| anyhow!("Raku executable has no parent directory"))?;
     if sibling.is_file() {
         return Ok(sibling);

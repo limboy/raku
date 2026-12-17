@@ -4823,7 +4823,6 @@ mod tests {
         assert_eq!(revert_before_turn(&[], &hidden, 1), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn context_records_subagent_definitions_from_the_actual_transport() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4934,7 +4933,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn manual_compaction_uses_native_rpc_and_waits_for_the_item_lifecycle() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5006,7 +5004,6 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn fork_releases_its_writer_before_a_new_driver_sends_a_message() {
         use std::os::unix::fs::PermissionsExt as _;

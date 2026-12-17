@@ -1358,7 +1358,6 @@ fn retryable_error(error: &(dyn std::error::Error + 'static)) -> bool {
         ) {
             return true;
         }
-        #[cfg(unix)]
         if error.raw_os_error() == Some(libc::EAGAIN)
             || error.raw_os_error() == Some(libc::EWOULDBLOCK)
         {
@@ -1390,14 +1389,10 @@ fn write_json<S: io::Read + io::Write, T: serde::Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use crate::daemon::RakuBackend;
-    #[cfg(unix)]
     use crate::model::Project;
     use crate::model::{AgentSession, ProviderKind};
-    #[cfg(unix)]
     use crate::persistence::StateStore;
-    #[cfg(unix)]
     use crate::settings::DaemonSettingsStore;
     use crate::{DaemonSettings, WireDriverStartOptions};
     use crossbeam_channel::{RecvTimeoutError, bounded};
@@ -1619,7 +1614,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn stale_projection_cannot_resurrect_a_removed_session() {
         let root = std::env::temp_dir().join(format!("raku-remove-race-{}", Uuid::new_v4()));

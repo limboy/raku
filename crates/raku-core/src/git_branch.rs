@@ -4,15 +4,12 @@
 //! from the background executor; render paths consume only the cached
 //! [`BranchSnapshot`] values they return.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
-use std::process::Output;
-
-#[cfg(unix)]
-use std::ffi::OsString;
-#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use anyhow::{Context as _, anyhow, bail};
 const MAX_UNTRACKED_FILES: usize = 2_048;
@@ -72,7 +69,7 @@ pub(crate) fn comparison_branch(snapshot: &BranchSnapshot) -> Option<String> {
 
 /// [`inspect`] without the line counts, for callers that only need refs.
 pub(crate) fn inspect_refs(cwd: &Path) -> anyhow::Result<Option<BranchSnapshot>> {
-    let repository_output = crate::command_env::plain_command("git")
+    let repository_output = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(cwd)
         .output()
@@ -165,7 +162,7 @@ pub(crate) fn inspect_refs(cwd: &Path) -> anyhow::Result<Option<BranchSnapshot>>
 
 /// Tracked lines changed between `base` and the worktree.
 fn tracked_line_counts(cwd: &Path, base: &str) -> (u64, u64) {
-    crate::command_env::plain_command("git")
+    Command::new("git")
         .args(["diff", "--numstat", base, "--"])
         .current_dir(cwd)
         .output()
@@ -197,7 +194,7 @@ fn numstat_line_counts(output: &[u8]) -> (u64, u64) {
 /// review sources, which both include them. Bounds keep generated trees from
 /// turning a background metadata refresh into unbounded work.
 fn untracked_line_additions(repository: &Path) -> u64 {
-    let Ok(output) = crate::command_env::plain_command("git")
+    let Ok(output) = Command::new("git")
         .args([
             "ls-files",
             "--others",
@@ -269,18 +266,12 @@ fn untracked_text_line_count(path: &Path, maximum_bytes: u64) -> (u64, u64) {
     (newline_count.saturating_add(trailing_line), bytes_read)
 }
 
-#[cfg(unix)]
 fn path_from_git_bytes(path: &[u8]) -> PathBuf {
     PathBuf::from(OsString::from_vec(path.to_vec()))
 }
 
-#[cfg(not(unix))]
-fn path_from_git_bytes(path: &[u8]) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(path).into_owned())
-}
-
 pub fn checkout(cwd: &Path, branch: &str) -> anyhow::Result<BranchSnapshot> {
-    let output = crate::command_env::plain_command("git")
+    let output = Command::new("git")
         .args(["switch", "--"])
         .arg(branch)
         .current_dir(cwd)
@@ -297,7 +288,7 @@ pub fn create_and_checkout(cwd: &Path, branch: &str) -> anyhow::Result<BranchSna
     if branch.is_empty() {
         bail!("enter a branch name");
     }
-    let validation = crate::command_env::plain_command("git")
+    let validation = Command::new("git")
         .args(["check-ref-format", "--branch"])
         .arg(branch)
         .current_dir(cwd)
@@ -306,7 +297,7 @@ pub fn create_and_checkout(cwd: &Path, branch: &str) -> anyhow::Result<BranchSna
     if !validation.status.success() {
         bail!("{}", command_error(&validation));
     }
-    let output = crate::command_env::plain_command("git")
+    let output = Command::new("git")
         .args(["switch", "-c"])
         .arg(branch)
         .current_dir(cwd)
@@ -319,7 +310,7 @@ pub fn create_and_checkout(cwd: &Path, branch: &str) -> anyhow::Result<BranchSna
 }
 
 fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let output = crate::command_env::plain_command("git")
+    let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .output()
@@ -331,7 +322,7 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 fn optional_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<Option<String>> {
-    let output = crate::command_env::plain_command("git")
+    let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .output()
@@ -362,7 +353,7 @@ mod tests {
     use uuid::Uuid;
 
     fn run_git(cwd: &Path, args: &[&str]) {
-        let output = crate::command_env::plain_command("git")
+        let output = Command::new("git")
             .args(args)
             .current_dir(cwd)
             .output()

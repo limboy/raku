@@ -847,7 +847,6 @@ mod tests {
         assert_eq!(ids, ["t1", "t2", "t3", "compaction", "t4"]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn app_server_client_places_disable_after_subcommand_and_falls_back_on_error() {
         use std::os::unix::fs::PermissionsExt;

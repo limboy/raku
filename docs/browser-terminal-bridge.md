@@ -1,6 +1,6 @@
 # Browser & Terminal Bridge
 
-**Status: design specification (not yet implemented)** — Sections marked *Unverified* must be probed against the real provider CLIs and platform webviews before code that depends on them is written.
+**Status: design specification (not yet implemented)** — Sections marked *Unverified* must be probed against the real provider CLIs and WebKit before code that depends on them is written.
 
 This document specifies bidirectional communication between Raku's right-panel builtin browser ([crates/raku-browser](../crates/raku-browser/src/lib.rs)) and builtin terminal ([crates/raku-terminal](../crates/raku-terminal/src/lib.rs)) and all four agent providers (`Claude`, `Codex`, `Pi`, and `Antigravity`).
 
@@ -14,7 +14,7 @@ This document specifies bidirectional communication between Raku's right-panel b
 
 ### Non-Goals
 
-- **No CDP / Playwright / external Chromium:** macOS hosts `WKWebView` via `wry`, Windows hosts composition-rendered `ICoreWebView2` via `webview2-com`, and Linux currently has no embedded webview host (`host_error`). `WKWebView` has no Chrome DevTools Protocol; the bridge targets the common native capabilities of `WKWebView` + `WebView2` and omits browser tools on Linux.
+- **Browser integration** — Raku hosts `WKWebView` via `wry`. The bridge uses WebKit’s native APIs because `WKWebView` lacks the Chrome DevTools Protocol.
 - **No external CLI or localhost HTTP API exposed to workspace shells:** Agent-to-surface calls must not go through a bash-invoked CLI or `RAKU_API_TOKEN` in shell env (that fails in sandboxed/read-only runtimes, lets untrusted workspace scripts hijack the user's browser or terminal, breaks per-session scoping, and cannot return multimodal screenshots inline).
 - **No daemon-owned PTY migration in Phase 1:** `TerminalView` currently owns the PTY inside GPUI, and `raku-daemon` exits with Desktop. Keep PTYs in Desktop for Phase 1 while keeping the wire protocol decoupled from GPUI so `TerminalSession` can move into `raku-core` when [docs/cli-implementation-plan.md](cli-implementation-plan.md) Phase 3+ decouples daemon lifetime.
 - **No unsolicited automatic agent turns:** Console errors, failed requests, or background terminal output never start an agent turn on their own. Automatic continuation remains restricted to explicit user actions (like `sh run` in [src/app/shell_runs.rs](../src/app/shell_runs.rs)) or bounded blocking tool calls (`wait`).
@@ -59,14 +59,14 @@ raku-daemon Hub → DriverControl::respond_host_tool → Provider tool result
 | --- | --- | --- | --- | --- | --- |
 | **In-band Host Tool Bridge (chosen)** | Works in every sandboxed and read-only mode | No tokens in child env; bound to driver's authoritative `session_id` | Native MCP/extension image blocks (with blob fallback) | First-class activity rows linked by `call_id` | **Use** |
 | **External CLI / Localhost HTTP via Bash** | Blocked by sandboxed shells without loopback networking | Env vars leak to untrusted tests/`postinstall` scripts; trivial privilege escalation | Requires temp files + second tool call to read | Collapses into generic Bash command rows | Reject |
-| **CDP / Playwright sidecar** | Requires external browser or WebView2 debug flags | Separate browser profile; disconnected from `WKWebView` user sees | Yes, via extra socket | External to Raku UI | Reject (`WKWebView` lacks CDP) |
+| **CDP / Playwright sidecar** | Requires external browser | Separate browser profile; disconnected from `WKWebView` user sees | Yes, via extra socket | External to Raku UI | Reject (`WKWebView` lacks CDP) |
 
 ### Desktop vs. Daemon Ownership Seam
 
 Today, `raku-daemon` dies with Desktop (`--parent-pid`), and Desktop owns `RightPanel` ([src/app/right_panel/mod.rs](../src/app/right_panel/mod.rs)), `BrowserView`, and `TerminalView`. Defining `HostToolRequest` and `HostToolResponse` purely in `raku-protocol` without GPUI types creates a clean seam:
 
 1. **Phase 1 (Desktop-hosted surfaces):** `raku-daemon` routes `HostToolRequested` to the Desktop Surface Owner subscriber; `raku-cli` and secondary viewers set `owner = false` and never receive requests.
-2. **Phase 2 (Daemon-hosted terminals, optional after [cli-implementation-plan.md](cli-implementation-plan.md) Phase 3):** Once `TerminalSession` (PTY + headless `alacritty_terminal::Term`) moves into `raku-core` and `TerminalView` becomes a thin subscriber, `raku-daemon` can handle `TerminalRead` / `TerminalWrite` locally when no Desktop Surface Owner is attached (enabling headless `raku run` terminal workflows without touching any provider driver). `BrowserView` always remains Desktop-owned because `WKWebView` and composition-hosted `WebView2` require a native GUI window.
+2. **Phase 2 (Daemon-hosted terminals, optional after [cli-implementation-plan.md](cli-implementation-plan.md) Phase 3):** Once `TerminalSession` (PTY + headless `alacritty_terminal::Term`) moves into `raku-core` and `TerminalView` becomes a thin subscriber, `raku-daemon` can handle `TerminalRead` / `TerminalWrite` locally when no Desktop Surface Owner is attached (enabling headless `raku run` terminal workflows without touching any provider driver). `BrowserView` always remains Desktop-owned because `WKWebView` requires a native GUI window.
 
 ---
 
@@ -109,8 +109,7 @@ pub struct HostToolCapabilities {
     /// True only for the GUI Desktop client that owns RightPanel surfaces.
     /// CLI and secondary read-only viewers pass false.
     pub owner: bool,
-    /// Platform- and config-filtered tools this owner can execute (e.g.
-    /// Linux omits BrowserInspect and BrowserAct).
+    /// Tools this owner can execute with its current settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<HostToolKind>,
 }
@@ -178,7 +177,7 @@ Keep encoded `HostToolContent::Image` payloads **≤ 1.5 MiB** (`data_base64` �
 | `raku-core` | [driver/mod.rs](../crates/raku-core/src/driver/mod.rs) | Add `DriverStartOptions.host_tools: HostToolLaunch`; add `DriverHandle::respond_host_tool` and `DriverControl::respond_host_tool(&self, request_id: String, response: HostToolResponse)` |
 | `raku-core` | [daemon.rs](../crates/raku-core/src/daemon.rs) | Forward `Command::RespondHostTool { request_id, response }` to `driver.respond_host_tool(request_id, response)` |
 | `raku-core` | [server.rs](../crates/raku-core/src/server.rs) | Add `Command::RespondHostTool { .. }` to `command_targets_runtime`; implement Surface Owner registration and unicast routing in `Hub` |
-| `raku-client` | [process.rs](../crates/raku-client/src/process.rs) | Send `HostToolCapabilities` in `ClientMessage::Hello` (set `owner: true` only for Desktop GUI client; omit `Browser*` on `#[cfg(not(any(target_os = "macos", target_os = "windows")))]`) |
+| `raku-client` | [process.rs](../crates/raku-client/src/process.rs) | Send `HostToolCapabilities` in `ClientMessage::Hello` (set `owner: true` only for the Desktop GUI client) |
 | `raku-client` | [driver.rs](../crates/raku-client/src/driver.rs) | Add `respond_host_tool(&self, request_id: String, response: HostToolResponse)` sending `Command::RespondHostTool` |
 
 ### Mandatory `Hub` Routing Invariants ([crates/raku-core/src/server.rs](../crates/raku-core/src/server.rs))
@@ -320,8 +319,7 @@ All errors return `HostToolResponse { is_error: true, content: [Text { text: jso
 | `awaiting_secret_input` | PTY `ECHO` is disabled (password/passphrase prompt); hand off to user via `sh run` or prompt |
 | `user_input_active` | User typed into the terminal within the collision window (2 s) |
 | `command_in_progress` | `run_command` refused because a foreground command is already running |
-| `webview_not_ready` | Windows WebView2 composition controller not yet initialized or failed to load |
-| `unsupported_platform` | Browser surface unavailable on this OS (Linux) |
+| `webview_not_ready` | The webview has yet to initialize or failed to load |
 
 ---
 
@@ -355,9 +353,9 @@ Centralize schema and description builders in `crates/raku-protocol/src/model.rs
 
 1. **Tool naming:** Prefix Codex dynamic tools as `raku_browser_inspect`, `raku_browser_act`, `raku_terminal_read`, `raku_terminal_write` to avoid collisions with Codex's built-in code-mode tool names (per [docs/subagents.md](subagents.md#L406-L409)).
 2. **Thread-start freeze workaround:** Codex stores `dynamicTools` on `thread/start` and ignores updates on `thread/resume`. Therefore:
-   - On every non-read-only task thread, declare all 4 tools (`raku_browser_*` only if platform supports it, or declare all 4 and return `unsupported_platform` on Linux if a thread migrates).
+   - On every non-read-only task thread, declare all four tools.
    - On `read_only` threads (side chat / read-only subagent), declare only `raku_browser_inspect` and `raku_terminal_read`.
-   - Enforce live enable/disable flags and platform checks inside Desktop's dispatcher as well.
+   - Enforce live enable/disable flags inside Desktop's dispatcher as well.
 3. **Dispatch & reply:** `item/tool/call` for any `raku_*` name emits `DriverEvent::HostToolRequested`; `CommandMessage::RespondHostTool` replies with `{ id, result: { contentItems, success: !response.is_error } }`.
 4. **Unverified — Codex `inputImage` support in `item/tool/call`:** Probe `codex app-server` to verify whether `contentItems` accepts `{"type": "inputImage", "imageUrl": "data:image/png;base64,..."}` (or similar schema). If rejected, fall back to storing the screenshot as a workspace-readable temp PNG / `BlobStore` path and returning `{"type": "inputText", "text": "<path + dimensions>"}`.
 
@@ -386,18 +384,15 @@ Centralize schema and description builders in `crates/raku-protocol/src/model.rs
 
 ### 5.1 JS World & IPC Isolation
 
-**Never expose a privileged page-to-host message channel (`window.webkit.messageHandlers.*` / `window.chrome.webview.postMessage`) to arbitrary web origins.** Any loaded page could call it to spoof logs or trigger host actions.
+**Never expose a privileged page-to-host message channel (`window.webkit.messageHandlers.*`) to arbitrary web origins.** Any loaded page could call it to spoof logs or trigger host actions.
 
 - **macOS (`WKWebView`):**
   - Run inspector, DOM snapshot, click, type, scroll, and wait scripts inside **`WKContentWorld::defaultClientWorld`** via `callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:`. Scripts in `defaultClientWorld` see the live DOM without colliding with page globals or being tampered with by page scripts.
   - Run `browser_act(eval)` in **`WKContentWorld::pageWorld`** only when explicitly authorized by the user/origin policy.
   - **Console & network capture:** Install a minimal `DocumentStart` `WKUserScript` in `pageWorld` via `WKUserContentController` that wraps `console.{log,info,warn,error,debug}`, `window.onerror`, `unhandledrejection`, and `fetch`/`XMLHttpRequest` failures, writing into a **strictly bounded ring buffer** (`200` entries, `64 KiB` text cap) stored via a closure / non-writable symbol or per-navigation random nonce. `defaultClientWorld` drains the buffer when `browser_inspect(console | network | snapshot)` runs — eliminating untrusted page-to-native IPC altogether.
-  - **`Cargo.toml` note:** Enable `WKContentWorld`, `WKUserContentController`, `WKUserScript`, `WKScriptMessageHandler`, `WKWebsiteDataStore`, and `WKWebViewConfiguration` features on `objc2-web-kit` in [Cargo.toml](../Cargo.toml#L112-L120).
-- **Windows (`ICoreWebView2`):**
-  - Install the same bounded ring-buffer log shim via `AddScriptToExecuteOnDocumentCreated`.
-  - Replace the current fire-and-forget `evaluate_script` ([crates/raku-browser/src/lib.rs](../crates/raku-browser/src/lib.rs#L683-L685)) with `ExecuteScriptWithResult` using an async completion handler routed through `Deferred` ([crates/raku-browser/src/lib.rs](../crates/raku-browser/src/lib.rs#L1235-L1252)) so structured JSON return values and JS exceptions return cleanly without re-entering GPUI borrows.
+  - **`Cargo.toml` note:** Enable `WKContentWorld`, `WKUserContentController`, `WKUserScript`, `WKScriptMessageHandler`, `WKWebsiteDataStore`, and `WKWebViewConfiguration` features on `objc2-web-kit` in [Cargo.toml](../Cargo.toml).
 - **Native input limitation (`event.isTrusted`):**
-  - Isolated-world JS `click()` / `dispatchEvent()` / native value setter handles ~95% of dev/QA flows, but pages checking `event.isTrusted` (native file pickers, certain OAuth/payment widgets, clipboard writes) reject synthetic DOM events. Document this clearly in tool results when a click has no effect; if native trusted clicks are needed later, Windows already forwards mouse events via `SendMouseInput` ([crates/raku-browser/src/lib.rs](../crates/raku-browser/src/lib.rs#L944-L965)), while macOS would require AppKit `NSEvent` synthesis or user handoff.
+  - Pages checking `event.isTrusted` can reject synthetic clicks or typing. Report when an action has no effect. Trusted clicks would require AppKit event synthesis or user handoff.
 
 ### 5.2 Compact DOM / Accessibility Snapshot (`crates/raku-browser/src/inspector.js` *(new)*)
 
@@ -419,11 +414,11 @@ Returning raw `document.body.outerHTML` overwhelms context windows with SVG path
 
 ### 5.3 Navigation, Focus & Off-UI-Thread Screenshots
 
-- **Agent navigation must not steal keyboard focus:** `BrowserView::navigate_to_url` calls `self.focus_page(cx)` ([crates/raku-browser/src/lib.rs](../crates/raku-browser/src/lib.rs#L1830)), which steals focus from the chat composer. Add `navigate_for_agent(&mut self, url, wait_until, timeout, cx)` following `load_local_file`'s non-focusing pattern.
+- **Agent navigation must not steal keyboard focus:** `BrowserView::navigate_to_url` calls `self.focus_page(cx)` ([crates/raku-browser/src/lib.rs](../crates/raku-browser/src/lib.rs)), which steals focus from the chat composer. Add `navigate_for_agent(&mut self, url, wait_until, timeout, cx)` following `load_local_file`'s non-focusing pattern.
 - **Navigation waiter state:** Add `navigation_epoch: u64` and `pending_nav_waiters: Vec<NavWaiter>` to `BrowserView`. `page_load_changed` (`PageLoad::Finished`), `source_changed`, and `navigation_failed` resolve waiters matching the active epoch, returning provisional navigation errors immediately instead of waiting for timeout.
 - **Off-UI-thread screenshot encoding (performance invariant):**
-  - Capture raw pixels on the main thread (macOS: `WKWebView::takeSnapshotWithConfiguration_completionHandler`, reusing the pattern in `request_snapshot` at [crates/raku-browser/src/lib.rs](../crates/raku-browser/src/lib.rs#L2046-L2081); Windows: `ICoreWebView2::CapturePreview` to an in-memory `IStream` — currently unimplemented at line 2084).
-  - Copy raw RGBA bytes off the native object and send them to **`cx.background_executor().spawn(...)`** to crop (if `selector` bounding box given), downscale to `max_edge` (default `1280 px`), and PNG-encode (`image` crate already enables `"png"` in [Cargo.toml](../Cargo.toml#L59)) before invoking the `RespondHostTool` callback. Never encode PNGs on the UI thread.
+  - Capture raw pixels on the main thread using `WKWebView::takeSnapshotWithConfiguration_completionHandler`, following `request_snapshot` in [raku-browser](../crates/raku-browser/src/lib.rs).
+  - Copy raw RGBA bytes off the native object and send them to **`cx.background_executor().spawn(...)`** to crop (if `selector` bounding box given), downscale to `max_edge` (default `1280 px`), and PNG-encode (`image` crate already enables `"png"` in [Cargo.toml](../Cargo.toml)) before invoking the `RespondHostTool` callback. Never encode PNGs on the UI thread.
 
 ### 5.4 Surface Enumeration & Background/Offscreen Lifecycle ([src/app/right_panel/mod.rs](../src/app/right_panel/mod.rs))
 
@@ -431,13 +426,12 @@ Returning raw `document.body.outerHTML` overwhelms context windows with SVG path
    `RightPanel::browsers` holds **both** user browser tabs (`RightPanelSurface::Browser(id)`) **and** file editor HTML/PDF preview webviews (`RightPanelFileEditor.webview_id`) ([src/app/right_panel/mod.rs](../src/app/right_panel/mod.rs#L152-L153), [L1427-L1452](../src/app/right_panel/mod.rs#L1427-L1452)).
    - **Invariant:** The dispatcher must discover and validate browser tabs **exclusively** by iterating the calling `session_id`'s `RightPanelSessionState.surfaces` (active session's `self.surfaces` or background session's `self.session_states.get(&session_id)`), matching only `RightPanelSurface::Browser(id)`. Never iterate `RightPanel::browsers` directly, or an agent could navigate a PDF preview or read another task's tab.
 2. **Offscreen / Background-Session Creation & Sizing:**
-   - Creating a `BrowserView` requires `&mut Window` (`wry::WebViewBuilder::build_as_child(window)` on macOS; `window_hwnd` + `window.create_native_surface()` on Windows). Pass `window` from `Raku`'s drain / dispatcher context.
+   - Pass `&mut Window` from the dispatcher to `wry::WebViewBuilder::build_as_child(window)` when creating a `BrowserView`.
    - Currently a newly built `WKWebView` starts at `0×0` until painted in a visible tab (`sync_bounds` in `render_page_area`). Layout, `getBoundingClientRect()`, and `takeSnapshotWithConfiguration` fail or return empty on a `0×0` view. When a `BrowserView` is created or driven offscreen (background session or panel collapsed), apply a fallback offscreen layout size (e.g., `1280×800`, keeping `set_visible(false)`) until a visible frame paints real bounds.
-   - On Windows, `WebviewHost::create` completes asynchronously (`webview_ready` at [crates/raku-browser/src/lib.rs](../crates/raku-browser/src/lib.rs#L1677-L1699)). Queue incoming agent JS/screenshot requests in a `PendingAgentOp` queue behind `webview_ready` (alongside `pending_load`) with cancellation/timeout support so early calls against a freshly opened tab never silently drop.
 3. **Ephemeral vs. Persistent Profile:**
-   - Today both `WKWebView` (default `WKWebsiteDataStore`) and `WebView2` ([user_data_folder](../crates/raku-browser/src/lib.rs#L550-L556)) share persistent cookies/auth with the user.
+   - Today `WKWebView` uses the default `WKWebsiteDataStore`, which persists cookies and logins.
    - Default `browser_act(open)` to `ephemeral: true` (isolated non-persistent store) so automated browsing does not inherit personal logins unless the user explicitly opens/attaches a persistent tab or passes `ephemeral: false` with approval.
-   - **Unverified — Ephemeral WebView profiles under pinned `wry` 0.56 & `webview2-com` 0.38:** Verify how to attach `WKWebsiteDataStore::nonPersistentDataStore` via `wry::WebViewBuilder` (or direct `objc2-web-kit` `WKWebViewConfiguration` if `wry` doesn't expose it) on macOS and `ICoreWebView2EnvironmentOptions` / `ICoreWebView2ControllerOptions::SetIsInPrivateModeEnabled(true)` on Windows alongside `CreateCoreWebView2CompositionControllerWithOptions`.
+   - **Unverified** — Check how to attach `WKWebsiteDataStore::nonPersistentDataStore` via `wry::WebViewBuilder` or directly through `WKWebViewConfiguration` with `objc2-web-kit`.
 
 ---
 
@@ -468,7 +462,7 @@ pub enum CommandState {
 }
 ```
 
-- **Unverified — `alacritty_terminal` 0.26 VTE / PTY hook point:** Verify whether `alacritty_terminal::event::EventListener` surfaces unknown OSC sequences (`133`/`7`) or whether `raku-terminal` must wrap/tee the PTY reader or `vte::Perform` before feeding `Term` ([Cargo.toml](../Cargo.toml#L38), [crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs#L157-L200)).
+- **Unverified — `alacritty_terminal` 0.26 VTE / PTY hook point:** Verify whether `alacritty_terminal::event::EventListener` surfaces unknown OSC sequences (`133`/`7`) or whether `raku-terminal` must wrap/tee the PTY reader or `vte::Perform` before feeding `Term` ([Cargo.toml](../Cargo.toml), [crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs)).
 
 #### Tier 2: Deterministic Fallback (Non-Integrated Shells, SSH, REPLs, TUIs)
 
@@ -480,13 +474,13 @@ When `CommandState == Unknown` (SSH session, nested `python` REPL, `nix develop`
 - Query **live terminal state** (`terminal_read(status)`):
   - `alt_screen`: `term.mode().contains(TermMode::ALT_SCREEN)`
   - `bracketed_paste`: `term.mode().contains(TermMode::BRACKETED_PASTE)`
-  - `fg_process`: Unix `tcgetpgrp(pty_fd)` + `proc_pidinfo` / `/proc/<pgid>` on `cx.background_executor()` (never in `render`)
+  - `fg_process`: Unix `tcgetpgrp(pty_fd)` + `proc_pidinfo` on `cx.background_executor()` (never in `render`)
   - `echo_enabled`: Unix `termios` `ECHO` bit check on the PTY master/slave fd
-  - `exited` / `exit_code`: from `TerminalUiEvent::ChildExited` ([crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs#L128)).
+  - `exited` / `exit_code`: from `TerminalUiEvent::ChildExited` ([crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs)).
 
 ### 6.2 Non-Blocking Extraction & Safety Guards
 
-1. **Off-UI-thread reads:** `TerminalSession::full_text()` ([crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs#L363-L375)) locks `FairMutex<Term>` across up to `10_000` scrollback lines. Clone `Arc<FairMutex<Term>>` and extract/strip-ANSI/truncate (default `16 KiB` tail, matching `REPORT_TAIL_CHARS` in [src/app/shell_runs.rs](../src/app/shell_runs.rs#L17)) on `cx.background_executor()`.
+1. **Off-UI-thread reads:** `TerminalSession::full_text()` ([crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs)) locks `FairMutex<Term>` across up to `10_000` scrollback lines. Clone `Arc<FairMutex<Term>>` and extract/strip-ANSI/truncate (default `16 KiB` tail, matching `REPORT_TAIL_CHARS` in [src/app/shell_runs.rs](../src/app/shell_runs.rs#L17)) on `cx.background_executor()`.
 2. **Password / `ECHO`-off guard:** Before executing `terminal_write(run_command | send_keys)`, check PTY `ECHO` (Unix `tcgetattr`). If `ECHO` is cleared (e.g., `sudo`, `ssh` passphrase, `npm login`), **refuse the write** with `awaiting_secret_input` and do not capture or return secret prompt echoes.
 3. **Human-typing & TUI collision guards:**
    - Record `last_user_input_at: Instant` whenever `TerminalView` forwards keyboard input from the user.
@@ -495,7 +489,7 @@ When `CommandState == Unknown` (SSH session, nested `python` REPL, `nix develop`
      - If `CommandState::Running` or foreground process is not the shell → return `command_in_progress`.
      - If `last_user_input_at` was < 2 seconds ago → return `user_input_active`.
    - When `TermMode::BRACKETED_PASTE` is set and `command` contains newlines (or non-trivial shell text), wrap with `\x1b[200~` + `command` + `\x1b[201~` before `\r` so multi-line commands do not execute line-by-line prematurely.
-4. **Preserve OSC 52 security:** Keep `Event::ClipboardLoad` ignored ([crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs#L175-L178)) so untrusted PTY output cannot read the user's clipboard.
+4. **Preserve OSC 52 security:** Keep `Event::ClipboardLoad` ignored ([crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs)) so untrusted PTY output cannot read the user's clipboard.
 5. **Relationship to `sh run` ([src/app/shell_runs.rs](../src/app/shell_runs.rs)):**
    `sh run` stays the user-initiated, one-shot inline terminal for private data, `sudo`/password prompts, and explicit user-approved commands. Right-panel terminals are persistent workspace shells (dev servers, test watchers, REPLs) shared cleanly between user and agent.
 
@@ -537,7 +531,7 @@ Because `browser_inspect` reads untrusted web pages and `terminal_read` reads ar
      - **Element Picker** button in `BrowserView` toolbar: enters isolated-world hover highlight overlay; clicking an element captures `{ url, selector, tag, text, bounding_box, computed_styles_subset }` plus a cropped PNG screenshot and attaches a compact chip to the composer.
      - **Send Console Errors** action when `error_count > 0` attaches recent error entries as an attachment chip.
    - **Terminal → Composer:**
-     - Right-click context menu action **"Send to Agent"** on terminal selection ([crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs#L12)) attaches `{ terminal_id, cwd, selected_text }`.
+     - Right-click context menu action **"Send to Agent"** on terminal selection ([crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs)) attaches `{ terminal_id, cwd, selected_text }`.
      - Optional quick-attach affordance on OSC 133 non-zero command failures (`D;<nonzero>`).
    - **Composer `@` mentions ([src/app/autocomplete.rs](../src/app/autocomplete.rs)):** Offer `@browser` (active tab snapshot/URL) and `@terminal` (active terminal tail/cwd) in `@` autocomplete whenever the active task has open browser/terminal surfaces, inserting structured attachment chips or tokens.
 2. **Ambient Awareness Without Prompt-Cache Busting:**
@@ -566,7 +560,7 @@ Because `browser_inspect` reads untrusted web pages and `terminal_read` reads ar
 | 2 | Antigravity MCP images & size | Whether `agy acp` forwards MCP `{"type":"image","data":...,"mimeType":"image/png"}` from `tools/call` and its max HTTP response size | [driver/agy_mcp.rs](../crates/raku-core/src/driver/agy_mcp.rs) |
 | 3 | Pi extension image blocks | Exact return shape (`{ type: "image", data, mimeType }`) supported by the bundled Pi SDK | [driver/pi.rs](../crates/raku-core/src/driver/pi.rs) |
 | 4 | `alacritty_terminal` 0.26 OSC tap | Whether `EventListener` exposes OSC 133/7 or if `raku-terminal` must tee PTY bytes before `Term` | [crates/raku-terminal/src/lib.rs](../crates/raku-terminal/src/lib.rs) |
-| 5 | Ephemeral WebView stores | How `WKWebsiteDataStore::nonPersistentDataStore` hooks into `wry` 0.56 and `SetIsInPrivateModeEnabled` into `webview2-com` 0.38 composition controllers | [crates/raku-browser/src/lib.rs](../crates/raku-browser/src/lib.rs) |
+| 5 | Ephemeral WebView stores | How `WKWebsiteDataStore::nonPersistentDataStore` hooks into `wry` 0.56 | [crates/raku-browser/src/lib.rs](../crates/raku-browser/src/lib.rs) |
 | 6 | macOS `WKContentWorld` flags | Exact `objc2-web-kit` 0.3.2 Cargo features (`WKContentWorld`, `WKUserContentController`, `WKUserScript`) and `callAsyncJavaScript` block signature | [Cargo.toml](../Cargo.toml) |
 
 ### Implementation Phases
@@ -604,10 +598,10 @@ Because `browser_inspect` reads untrusted web pages and `terminal_read` reads ar
   - [crates/raku-browser/src/lib.rs](../crates/raku-browser/src/lib.rs), `crates/raku-browser/src/inspector.js` *(new)*
   - [src/app/right_panel/mod.rs](../src/app/right_panel/mod.rs), [src/app/approvals.rs](../src/app/approvals.rs), `src/app/host_tools.rs` *(new)*
 - **Deliverables:**
-  - `WKContentWorld::defaultClientWorld` + `DocumentStart` bounded log ring buffer (macOS); `AddScriptToExecuteOnDocumentCreated` + `ExecuteScriptWithResult` + `CapturePreview` + `PendingAgentOp` queue (Windows).
+  - `WKContentWorld::defaultClientWorld` and a bounded log ring buffer installed at `DocumentStart`.
   - Non-focusing `navigate_for_agent`, monotonic `navigation_epoch` waiters, offscreen `1280×800` fallback sizing, off-UI-thread screenshot downscale + PNG encoding.
   - Session-scoped `RightPanelSurface::Browser` lookup (excluding `RightPanelFileEditor.webview_id`), origin policy + approval cards, dynamic untrusted-output delimiters.
-- **Exit criteria:** Real `WKWebView` / `WebView2` tests verify `snapshot` ref generation, `click`/`type`/`wait`, console error capture, off-UI-thread `screenshot`, and cross-session / `file://` rejection.
+- **Exit criteria:** Real `WKWebView` tests verify `snapshot` ref generation, `click`/`type`/`wait`, console error capture, off-UI-thread `screenshot`, and cross-session / `file://` rejection.
 
 #### Phase 4 — Surface → Agent UX & Entry Points
 - **Files:**

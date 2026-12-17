@@ -42,26 +42,9 @@ const TERMINAL_CELL_WIDTH: f32 = 7.8;
 const TERMINAL_CELL_HEIGHT: f32 = 18.0;
 const TERMINAL_FONT_SIZE: f32 = 12.5;
 
-#[cfg(unix)]
-fn command_shell_args(_shell: &Path, command: &str) -> Vec<String> {
+fn command_shell_args(command: &str) -> Vec<String> {
     // A login shell picks up the same profile an interactive terminal does.
     vec!["-l".into(), "-c".into(), command.into()]
-}
-
-#[cfg(windows)]
-fn command_shell_args(shell: &Path, command: &str) -> Vec<String> {
-    windows_command_shell_args(shell, command)
-}
-
-#[cfg(any(windows, test))]
-fn windows_command_shell_args(shell: &Path, command: &str) -> Vec<String> {
-    let raw = shell.to_string_lossy();
-    let name = raw.rsplit(['/', '\\']).next().unwrap_or_default();
-    if name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd") {
-        vec!["/C".into(), command.into()]
-    } else {
-        vec!["-NoLogo".into(), "-Command".into(), command.into()]
-    }
 }
 
 /// Rows an inline command terminal shows; scrollback holds the rest.
@@ -82,13 +65,9 @@ fn primary_modifier_pressed(modifiers: &Modifiers) -> bool {
 
 #[inline]
 fn terminal_clipboard_modifier_pressed(modifiers: &Modifiers) -> bool {
-    if cfg!(target_os = "macos") {
-        modifiers.secondary() && !modifiers.control && !modifiers.alt
-    } else {
-        // Preserve Ctrl+C for SIGINT and follow Linux terminal convention.
-        modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform
-    }
+    modifiers.secondary() && !modifiers.control && !modifiers.alt
 }
+
 const TERMINAL_PADDING_X: f32 = 10.0;
 const TERMINAL_PADDING_Y: f32 = 8.0;
 const TERMINAL_TOOLBAR_HEIGHT: f32 = 34.0;
@@ -277,8 +256,8 @@ impl TerminalSession {
 
         let shell = raku_client::command_env::default_terminal_shell();
         let shell_args = match command {
-            Some(command) => command_shell_args(&shell, command),
-            None => raku_client::command_env::default_terminal_shell_args(&shell),
+            Some(command) => command_shell_args(command),
+            None => vec!["-l".into()],
         };
         let mut options = tty::Options {
             shell: Some(Shell::new(shell.to_string_lossy().into_owned(), shell_args)),
@@ -1803,16 +1782,12 @@ fn terminal_key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> 
     let key = keystroke.key.as_str();
 
     if modifiers.platform {
-        #[cfg(target_os = "macos")]
         return match key {
             "left" => Some(vec![0x01]),
             "right" => Some(vec![0x05]),
             "backspace" => Some(vec![0x15]),
             _ => None,
         };
-
-        #[cfg(not(target_os = "macos"))]
-        return None;
     }
 
     let modifier = 1
@@ -2152,22 +2127,18 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_terminal_clipboard_shortcuts_preserve_ctrl_c_for_sigint() {
+    fn clipboard_uses_command_and_leaves_control_c_for_the_shell() {
+        let command = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
         let control = Modifiers {
             control: true,
             ..Default::default()
         };
-        let control_shift = Modifiers {
-            control: true,
-            shift: true,
-            ..Default::default()
-        };
-
-        assert!(primary_modifier_pressed(&control));
+        assert!(terminal_clipboard_modifier_pressed(&command));
         assert!(!terminal_clipboard_modifier_pressed(&control));
-        assert!(terminal_clipboard_modifier_pressed(&control_shift));
     }
 
     #[test]
@@ -2187,23 +2158,8 @@ mod tests {
     }
 
     #[test]
-    fn windows_command_shell_args_handles_cmd_and_powershell() {
-        assert_eq!(
-            windows_command_shell_args(Path::new(r"C:\Windows\System32\cmd.exe"), "echo hi"),
-            vec!["/C", "echo hi"]
-        );
-        assert_eq!(
-            windows_command_shell_args(Path::new("CMD"), "dir"),
-            vec!["/C", "dir"]
-        );
-        assert_eq!(
-            windows_command_shell_args(Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe"), "ls"),
-            vec!["-NoLogo", "-Command", "ls"]
-        );
-        assert_eq!(
-            windows_command_shell_args(Path::new("powershell.exe"), "ls"),
-            vec!["-NoLogo", "-Command", "ls"]
-        );
+    fn command_runs_in_a_login_shell() {
+        assert_eq!(command_shell_args("echo hi"), ["-l", "-c", "echo hi"]);
     }
 
     #[test]

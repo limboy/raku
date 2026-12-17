@@ -17,7 +17,6 @@ members = [
   "crates/raku-terminal",
   "crates/raku-ui",
   "crates/raku-updater",
-  "crates/raku-updater-helper",
 ]
 default-members = [
   ".",
@@ -47,12 +46,8 @@ futures-lite = "2"
 # rendering), which lets GPUI composite menus and tooltips above native child
 # views — the browser surface's WKWebView. Drop back to upstream once the PR
 # merges.
-gpui = { git = "https://github.com/limboy/zed", branch = "waku-webview" }
-gpui_platform = { git = "https://github.com/limboy/zed", branch = "waku-webview", features = [
-  "font-kit",
-  "wayland",
-  "x11",
-] }
+gpui = { git = "https://github.com/limboy/zed", branch = "waku-webview", default-features = false, features = ["font-kit"] }
+gpui_platform = { git = "https://github.com/limboy/zed", branch = "waku-webview", features = ["font-kit"] }
 # Matches the version GPUI itself renders with, so RenderImage frames are the
 # same `image` types. Keep default features off so macOS does not pull in the
 # unused `ravif`/`rav1e` AVIF encoder; GPUI already enables the raster formats.
@@ -136,28 +131,7 @@ unicode-linebreak = "0.1.5"
 unicode-segmentation = "1.12"
 url = "2"
 uuid = { version = "1.18", features = ["v4", "serde"] }
-# The browser surface. WebView2 is evergreen on Windows 10 and in-box on 11.
-# Raku drives it through `webview2-com` rather than wry because it needs the
-# *composition* controller, which renders into a DirectComposition visual
-# instead of a child HWND — see `raku-browser` for why, and note that only
-# the environment can create one, so it cannot be reached from wry's
-# `WebViewExtWindows` after the fact.
-webview2-com = "0.38"
-# Same version GPUI is built against, so the portal's `IDCompositionVisual`
-# hands straight to `SetRootVisualTarget` with no ABI bridging. `windows-sys`
-# stays for the plain Win32 calls that do not need COM.
-windows = { version = "0.61", features = [
-  "Win32_Foundation",
-  "Win32_Graphics_DirectComposition",
-  "Win32_System_Com",
-  "Win32_UI_WindowsAndMessaging",
-] }
-windows-sys = { version = "0.61", features = [
-  "Win32_Foundation",
-  "Win32_UI_Input_KeyboardAndMouse",
-  "Win32_UI_WindowsAndMessaging",
-] }
-wry = { version = "0.56", features = ["devtools"] }
+wry = { version = "0.56", default-features = false, features = ["devtools"] }
 
 [dependencies]
 anyhow = { workspace = true }
@@ -193,12 +167,7 @@ uuid = { workspace = true }
 # happens instead of coalescing into the display link's next one — a panel
 # resize drew once per mouse-move event rather than once per displayed frame.
 [dev-dependencies]
-gpui = { git = "https://github.com/limboy/zed", branch = "waku-webview", features = [
-  "test-support",
-] }
-
-[target.'cfg(target_os = "windows")'.build-dependencies]
-embed-resource = "3.0"
+gpui = { workspace = true, features = ["test-support"] }
 
 [profile.release]
 lto = "thin"

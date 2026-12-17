@@ -17,7 +17,6 @@ pub(super) use editor::{FileImageSource, is_image_file, is_svg_file, read_worksp
 pub(super) use files::{AttachmentFile, WorkingTreeEntry, file_icon_for_path, markdown_workspace_file};
 
 const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
-const RIGHT_TITLEBAR_INSET: f32 = 14.0;
 const RIGHT_TITLEBAR_GAP: f32 = 6.0;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1591,7 +1590,6 @@ impl RightPanel {
 
     fn render_right_panel_header(
         &self,
-        right_titlebar_controls_width: f32,
         side_chat_tab_meta: &HashMap<Uuid, (Option<String>, bool)>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1732,12 +1730,8 @@ impl RightPanel {
                                 .rounded_full()
                                 .bg(theme.warning)
                                 .tooltip(|window, cx| {
-                                    Tooltip::new(tr!(
-                                        "files.unsaved_changes",
-                                        shortcut =
-                                            crate::platform::primary_shortcut("⌘S", "Ctrl+S")
-                                    ))
-                                    .build(window, cx)
+                                    Tooltip::new(tr!("files.unsaved_changes", shortcut = "⌘S"))
+                                        .build(window, cx)
                                 }),
                         )
                     })
@@ -1796,7 +1790,7 @@ impl RightPanel {
             .items_center()
             .gap(px(RIGHT_TITLEBAR_GAP))
             .pl(px(10.0))
-            .pr(px(right_titlebar_controls_width + RIGHT_TITLEBAR_GAP))
+            .pr(px(RIGHT_TITLEBAR_GAP))
             .child(
                 div()
                     .relative()
@@ -1833,7 +1827,7 @@ impl Render for RightPanel {
         let Some(raku) = self.raku.upgrade() else {
             return div().into_any_element();
         };
-        let (width, right_titlebar_controls_width, host_ctx, snapshot, side_chat_tab_meta) = {
+        let (width, host_ctx, snapshot, side_chat_tab_meta) = {
             let raku_ref = raku.read(cx);
             if !raku_ref.panels_sliding() {
                 raku_ref
@@ -1842,7 +1836,6 @@ impl Render for RightPanel {
                     .begin_frame(image_preview::ImageCacheSurface::RightPanel);
             }
             let (_, width) = raku_ref.effective_panel_widths(window);
-            let right_titlebar_controls_width = raku_ref.right_titlebar_controls_width(window, cx);
             let host_ctx = raku_ref.right_panel_context();
             let snapshot = self.compute_root_snapshot(raku_ref, cx);
             let side_chat_tab_meta = self
@@ -1862,13 +1855,7 @@ impl Render for RightPanel {
                     }
                 })
                 .collect::<HashMap<_, _>>();
-            (
-                width,
-                right_titlebar_controls_width,
-                host_ctx,
-                snapshot,
-                side_chat_tab_meta,
-            )
+            (width, host_ctx, snapshot, side_chat_tab_meta)
         };
         self.last_root_snapshot = Some(snapshot);
 
@@ -1966,11 +1953,7 @@ impl Render for RightPanel {
             .border_color(theme.border_strong)
             .bg(theme.surface)
             .relative()
-            .child(self.render_right_panel_header(
-                right_titlebar_controls_width,
-                &side_chat_tab_meta,
-                cx,
-            ))
+            .child(self.render_right_panel_header(&side_chat_tab_meta, cx))
             .child(body)
             .child(self.render_resize_handle(
                 "right-panel-resize-handle",
@@ -2361,46 +2344,6 @@ impl Raku {
         self.right_panel.update(cx, |panel, cx| {
             panel.sync_browser_webviews(right_panel_visible, sliding, overlay_open, cx);
         });
-    }
-
-    pub(super) fn right_titlebar_controls_width(&self, window: &Window, cx: &App) -> f32 {
-        let window_controls = self.client_window_controls_width(
-            super::window_chrome::WindowControlSide::Right,
-            window,
-            cx,
-        );
-        if window_controls > 0.0 {
-            RIGHT_TITLEBAR_INSET + window_controls
-        } else {
-            0.0
-        }
-    }
-
-    /// Native window controls stay anchored to the window; workspace controls
-    /// live in the main header, outside the right panel.
-    pub(super) fn render_right_titlebar_controls(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let width = self.right_titlebar_controls_width(window, cx);
-        (width > 0.0).then(|| {
-            div()
-                .id("right-titlebar-controls")
-                .absolute()
-                .top_0()
-                .right_0()
-                .w(px(width))
-                .h(px(48.0))
-                .pr(px(RIGHT_TITLEBAR_INSET))
-                .flex()
-                .items_center()
-                .children(self.render_client_window_controls(
-                    super::window_chrome::WindowControlSide::Right,
-                    window,
-                    cx,
-                ))
-        })
     }
 
     pub(super) fn render_right_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {

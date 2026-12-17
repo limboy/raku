@@ -1,10 +1,3 @@
-// A GUI build must not open a console window behind the app. Debug builds
-// keep the console subsystem so `cargo run` and the dev watcher still see
-// stdout and panics.
-#![cfg_attr(
-    all(target_os = "windows", not(debug_assertions)),
-    windows_subsystem = "windows"
-)]
 #![recursion_limit = "256"]
 
 #[macro_use]
@@ -207,15 +200,8 @@ fn run() {
     let daemon = crate::daemon::start_process()
         .unwrap_or_else(|error| panic!("failed to start Raku daemon: {error:#}"));
     // Install the handler before launching so a cold-open URL survives while
-    // the main window loads. Other platforms deliver desktop URL launches as
-    // command-line arguments instead of macOS open-url events.
+    // the main window loads.
     let (session_links_tx, session_links_rx) = smol::channel::unbounded();
-    for session_id in std::env::args()
-        .skip(1)
-        .filter_map(|arg| session_link::destination(&arg))
-    {
-        let _ = session_links_tx.try_send(session_id);
-    }
     let platform = gpui_platform::current_platform(false);
     let font_source = crate::theme::FontSource(platform.text_system());
     let application = gpui::Application::with_platform(platform);
@@ -228,9 +214,6 @@ fn run() {
         .with_assets(crate::assets::Assets)
         .with_main_window_reopen()
         .run(move |cx: &mut App| {
-            // Linux uses this for Wayland app_id/X11 WM_CLASS and notification
-            // attribution. Other platforms also benefit from one stable
-            // process identity.
             cx.set_app_identity(APP_ID, APP_NAME);
             cx.set_global(font_source);
             crate::assets::register_fonts(cx).expect("failed to register bundled fonts");
@@ -250,9 +233,7 @@ fn run() {
             crate::theme::init(cx);
             crate::platform::init_reduce_motion(cx);
 
-            // Platform updaters only run from a supported release layout (or
-            // when explicitly forced for development); everywhere else the
-            // menu item is omitted along with the updater itself.
+            // Only show the update menu item when Sparkle is available.
             let updater = crate::updater::Updater::init(env!("CARGO_PKG_VERSION"));
             let updater_available = updater.is_some();
             cx.set_global(crate::updater::UpdaterState(updater));
@@ -264,7 +245,6 @@ fn run() {
             cx.on_action(|_: &About, _| crate::platform::show_about_panel());
 
             cx.bind_keys([
-                // `secondary` is Command on macOS and Control elsewhere.
                 KeyBinding::new("secondary-q", Quit, None),
                 KeyBinding::new("secondary-w", CloseWindow, None),
                 KeyBinding::new("secondary-n", NewSession, None),
@@ -300,12 +280,6 @@ fn run() {
                 // conventional VS Code bindings. The primary shortcut + G cycles matches from
                 // the editor without moving focus to the bar.
                 KeyBinding::new("secondary-f", OpenFind, Some("Raku")),
-                // The text input's macOS-style Ctrl-F caret binding is more
-                // specific than Raku's root context. Reassert the platform
-                // primary shortcut for inputs inside this window so Ctrl-F
-                // remains find-in-page on Linux/Windows while Cmd-F keeps the
-                // native behavior on macOS.
-                KeyBinding::new("secondary-f", OpenFind, Some("Raku > TextInput")),
                 KeyBinding::new("secondary-alt-f", OpenFindReplace, Some("Raku")),
                 KeyBinding::new("secondary-g", FindNext, Some("Raku")),
                 KeyBinding::new("secondary-shift-g", FindPrevious, Some("Raku")),
@@ -346,55 +320,28 @@ fn run() {
                 KeyBinding::new("escape", BrowserAddressCancel, Some("BrowserAddress")),
             ]);
 
-            // Unlike AppKit, Linux has no Dock activation path that can
-            // restore a hidden last window. Follow Zed's GPUI precedent and
-            // terminate when the final window closes.
-            #[cfg(not(target_os = "macos"))]
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-
             let (window_bounds, display_id) = restored_window_placement(cx);
             let window = cx
                 .open_window(
                     WindowOptions {
                         titlebar: Some(TitlebarOptions {
                             title: Some(APP_NAME.into()),
-                            // Windows creates the window without `WS_CAPTION`
-                            // either way; asking for the transparent titlebar
-                            // is what extends the client area over the frame
-                            // so Raku's own header can host the caption
-                            // buttons and drag region.
-                            appears_transparent: cfg!(any(
-                                target_os = "macos",
-                                target_os = "windows"
-                            )),
+                            appears_transparent: true,
                             // AppKit's buttons are 14pt tall and sit with their
                             // top at this y, so 17 centers them on the glyph
                             // line of the 48pt navigation row (toggle and
                             // search icons), not 1.5pt above it.
-                            traffic_light_position: cfg!(target_os = "macos")
-                                .then(|| point(px(16.0), px(17.0))),
+                            traffic_light_position: Some(point(px(16.0), px(17.0))),
                         }),
                         // Raku moves its custom macOS titlebar explicitly. Keep
                         // the NSWindow movable so native controls and Window-menu
                         // tiling remain enabled.
                         is_movable: true,
-                        app_owns_titlebar_drag: cfg!(target_os = "macos"),
-                        // Opaque on every platform: a translucent window makes
-                        // the compositor re-blur and blend the whole window on
-                        // every frame Raku presents, which saturated the GPU
-                        // while scrolling.
+                        app_owns_titlebar_drag: true,
+                        // Keep the window opaque to avoid compositing a blur
+                        // on every frame while scrolling.
                         window_background: WindowBackgroundAppearance::Opaque,
                         app_id: Some(APP_ID.to_owned()),
-                        // GPUI defaults to compositor/server decorations. If a
-                        // Wayland compositor declines them, it reports the
-                        // client fallback and Raku renders that frame itself.
-                        #[cfg(target_os = "linux")]
-                        icon: crate::platform::linux_app_icon(),
                         window_bounds: Some(window_bounds),
                         display_id,
                         window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
@@ -461,9 +408,6 @@ fn run() {
             window.update(cx, |_, _, cx| cx.activate(true)).ok();
 
             set_app_menus(cx, updater_available);
-            // A Linux handoff retains the previous prefix until this freshly
-            // relaunched build has successfully opened its main window.
-            crate::updater::signal_relaunch_ready();
         });
 }
 

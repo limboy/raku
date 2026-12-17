@@ -49,9 +49,6 @@ menu.toggle_usage_panel: 使用状況パネルの表示を切り替える
 menu.window: ウインドウ
 menu.toggle_fps_counter: FPS カウンターの表示を切り替える
 menu.close_window: ウインドウを閉じる
-window.minimize: 最小化
-window.maximize: 最大化
-window.restore: 元に戻す
 
 updater.update: アップデートをインストール
 updater.updating: アップデート中…
@@ -998,7 +995,6 @@ browser.start_hint: 上に URL または検索語句を入力してください 
 browser.unavailable: ブラウザを利用できません
 browser.load_failed: このページを開けません
 browser.retry_tooltip: "再試行（%{shortcut}）"
-browser.unavailable_on_platform: ブラウザパネルはこのプラットフォームではまだ利用できません
 
 find.bad_pattern: 無効なパターン
 find.no_results: 結果なし
@@ -1015,7 +1011,6 @@ find.toggle_replace: 置換欄の表示を切り替える
 
 common.dismiss_notification: 通知を閉じる
 common.reveal_in_finder: Finder で表示
-common.show_in_file_manager: ファイルマネージャーで表示
 
 attachments.close_preview: 画像プレビューを閉じる
 attachments.open_preview: "%{name} を開く"

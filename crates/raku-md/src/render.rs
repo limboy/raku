@@ -2068,11 +2068,7 @@ fn render_image(url: &str, alt: &str, ctx: &Ctx) -> AnyElement {
                         .and_then(|url| url.to_file_path().ok())
                         .unwrap_or_else(|| std::path::PathBuf::from(path_str))
                         .into()
-                } else if url.starts_with('/')
-                    || (url.len() >= 3
-                        && url.as_bytes()[1] == b':'
-                        && (url.as_bytes()[2] == b'/' || url.as_bytes()[2] == b'\\'))
-                {
+                } else if url.starts_with('/') {
                     std::path::PathBuf::from(url).into()
                 } else {
                     url.to_owned().into()

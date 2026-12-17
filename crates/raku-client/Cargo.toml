@@ -26,6 +26,4 @@ tungstenite = { version = "0.30", default-features = false, features = [
 url = "2"
 uuid = { version = "1.18", features = ["v4", "serde"] }
 raku-protocol = { path = "../raku-protocol" }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }

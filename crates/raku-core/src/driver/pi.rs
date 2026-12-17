@@ -340,12 +340,9 @@ pub(crate) fn pi_command_description_extension_path() -> anyhow::Result<PathBuf>
 }
 
 fn pi_extension_path(file: &str, name: &str) -> anyhow::Result<PathBuf> {
-    let path = crate::resources::resources_directory(
-        &crate::resources::host_executable_path()?,
-        std::env::consts::OS,
-    )?
-    .join("pi")
-    .join(file);
+    let path = crate::resources::resources_directory(&crate::resources::host_executable_path()?)?
+        .join("pi")
+        .join(file);
     crate::resources::packaged_file(&path, name)
 }
 
@@ -4098,7 +4095,6 @@ mod tests {
         assert_eq!(state.steers.lock().waiting.len(), 1, "survives reset_turn");
     }
 
-    #[cfg(unix)]
     #[test]
     fn stop_clears_pi_steering_queue_before_aborting() {
         use std::os::unix::fs::PermissionsExt as _;

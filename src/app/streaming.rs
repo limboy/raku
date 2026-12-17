@@ -42,12 +42,7 @@ impl Raku {
             })
             .unwrap_or(session);
         if let Some(title) = self.task_notification_title(task, cx) {
-            crate::platform::show_task_notification(
-                &task_notification_tag(task.id),
-                &title,
-                &body,
-                cx,
-            );
+            crate::platform::show_task_notification(&task_notification_tag(task.id), &title, &body);
         }
     }
 
@@ -423,7 +418,6 @@ impl Raku {
                         &task_notification_tag(session_id),
                         &title,
                         &tr!("session.turn_waiting_background"),
-                        cx,
                     );
                 }
             }
@@ -1034,7 +1028,6 @@ impl Raku {
                         &task_notification_tag(session_id),
                         &title,
                         &body,
-                        cx,
                     );
                 }
             }
