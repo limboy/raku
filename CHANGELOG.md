@@ -16,6 +16,14 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.7.0] - 2026-12-17
+
+- Add a built-in browser powered by native WKWebView, with host tools agents can use
+- Redesign the right panel launcher and simplify sharing surfaces with agents
+- Notify when a group round completes, with retry-aware outcomes
+- Adjust sidebar icon size and titlebar padding
+- Drop Linux and Windows support; Raku is now macOS-only
+
 ## [3.6.0] - 2026-12-16
 
 - Preview matching messages alongside search results, filter by project, date, or saved status, and jump to highlighted text in the conversation
