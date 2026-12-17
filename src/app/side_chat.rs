@@ -13,7 +13,6 @@ use super::*;
 use crate::md::render::{InlineAnchor, InlineAnchors};
 use crate::model::{SideChatAnchor, SideChatAnchorSpan, SideChatOrigin};
 
-pub(super) const SIDE_CHAT_MENU_ID: &str = "side-chats";
 /// Private link scheme the transcript's quote anchors route through.
 const SIDE_CHAT_LINK_PREFIX: &str = "raku-side-chat:";
 /// Bound on the parent transcript a first side-chat prompt carries.
@@ -471,6 +470,21 @@ impl Raku {
     pub(super) fn side_chat_parent_session(&self) -> Option<&AgentSession> {
         self.selected_session()
             .filter(|session| !session.is_child())
+    }
+
+    pub(super) fn selected_side_chat_is_replying(&self) -> bool {
+        let Some(parent) = self.side_chat_parent_session() else {
+            return false;
+        };
+        let parent_id = parent.id;
+        let index = self.side_chat_index();
+        index.by_parent.get(&parent_id).is_some_and(|ids| {
+            ids.iter().any(|&id| {
+                self.side_chat_session(id)
+                    .is_some_and(|session| session.is_busy())
+                    || self.submission_preparations.contains(&id)
+            })
+        })
     }
 
     pub(super) fn side_chat_target(&self) -> Option<(ProviderKind, Option<String>)> {
@@ -1810,173 +1824,21 @@ impl Raku {
         )
     }
 
-    // ── Header popover ────────────────────────────────────────────────────
+    // ── Right-panel menu entries ──────────────────────────────────────────
 
-    pub(super) fn render_side_chat_trigger(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let parent = self.side_chat_parent_session()?;
-        let parent_id = parent.id;
-        let theme = Theme::current(cx);
-        let replying = self.side_chat_ids_for(parent_id).into_iter().any(|id| {
-            self.side_chat_session(id)
-                .is_some_and(|session| session.is_busy())
-                || self.submission_preparations.contains(&id)
-        });
-        let handle = self.menu_handle(SIDE_CHAT_MENU_ID, cx);
-        let open = handle.is_open();
-        let trigger = div()
-            .id("side-chats-trigger")
-            .size(px(28.0))
-            .relative()
-            .rounded(px(7.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .when(!open, |style| style.hover(|style| style.bg(theme.overlay)))
-            .when(open, |style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(if replying {
-                tr!("side_chat.popover_tooltip_replying")
-            } else {
-                tr!("side_chat.popover_tooltip")
-            }))
-            .child(icon("icons/ant/messages.svg", 19.0, theme.text))
-            .when(replying, |trigger| {
-                trigger.child(
-                    div()
-                        .absolute()
-                        .top(px(4.0))
-                        .right(px(4.0))
-                        .child(pulse_dot(5.0, theme.accent)),
-                )
-            });
-        let weak = cx.entity().downgrade();
-        Some(popover(
-            trigger,
-            &handle,
-            MenuAlign::BelowRight,
-            move |handle, window, cx| {
-                weak.update(cx, |this, cx| {
-                    this.render_side_chat_card(handle, window, cx)
-                })
-                .unwrap_or_else(|_| div().into_any_element())
-            },
-        ))
-    }
-
-    fn render_side_chat_card(
-        &mut self,
-        handle: &ContextMenuHandle,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = Theme::current(cx);
-        let Some(parent_id) = self.side_chat_parent_session().map(|session| session.id) else {
-            return div().into_any_element();
-        };
+    pub(super) fn side_chat_menu_entries(&self) -> Option<(Option<Uuid>, Vec<(Uuid, String)>)> {
+        let parent_id = self.side_chat_parent_session()?.id;
         let standard = self.standard_side_chat_id(parent_id);
         let anchored = self
             .side_chat_ids_for(parent_id)
             .into_iter()
             .filter(|id| Some(*id) != standard)
-            .filter_map(|id| self.side_chat_session(id))
-            .map(|session| SideChatCardEntry::from_session(session, self))
-            .collect::<Vec<_>>();
-        let standard_entry = standard
-            .and_then(|id| self.side_chat_session(id))
-            .map(|session| SideChatCardEntry::from_session(session, self))
-            .unwrap_or_else(|| SideChatCardEntry {
-                id: None,
-                title: tr!("side_chat.title"),
-                replying: false,
-            });
-        let mut entries = vec![standard_entry];
-        let has_anchored = !anchored.is_empty();
-        entries.extend(anchored);
-        let focuses = entries
-            .iter()
-            .map(|entry| {
-                let key = entry
-                    .id
-                    .map_or_else(|| "standard".to_owned(), |id| id.to_string());
-                self.transcript_control_focus(format!("side-chat-card-row-{key}"), cx)
+            .filter_map(|id| {
+                let session = self.side_chat_session(id)?;
+                Some((id, single_line_label(&side_chat_display_title(session))))
             })
-            .collect::<Vec<_>>();
-        let weak = cx.entity().downgrade();
-        let mut rows = Vec::new();
-        for (index, entry) in entries.into_iter().enumerate() {
-            if index == 1 {
-                rows.push(
-                    div()
-                        .h(px(26.0))
-                        .px(px(8.0))
-                        .flex()
-                        .items_end()
-                        .pb(px(4.0))
-                        .text_size(sp(12.0))
-                        .text_color(theme.text_tertiary)
-                        .child(tr!("side_chat.from_selections"))
-                        .into_any_element(),
-                );
-            }
-            rows.push(render_side_chat_card_row(
-                entry,
-                index == 0,
-                focuses[index].clone(),
-                handle.clone(),
-                weak.clone(),
-                &theme,
-            ));
-        }
-        if !has_anchored {
-            rows.push(
-                div()
-                    .px(px(8.0))
-                    .pt(px(6.0))
-                    .pb(px(2.0))
-                    .text_size(sp(12.0))
-                    .line_height(sp(16.0))
-                    .text_color(theme.text_tertiary)
-                    .child(tr!("side_chat.selection_hint"))
-                    .into_any_element(),
-            );
-        }
-        div()
-            .id("side-chat-card")
-            .track_focus(handle.focus_handle())
-            .w(px(320.0))
-            .max_h(px(420.0))
-            .p(px(6.0))
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .overflow_y_scroll()
-            .bg(theme.menu)
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .children(rows)
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                let current = focuses.iter().position(|focus| focus.is_focused(window));
-                let last = focuses.len().saturating_sub(1);
-                let next = match event.keystroke.key.as_str() {
-                    "down" => current.map_or(0, |index| (index + 1).min(last)),
-                    "up" => current.map_or(last, |index| index.saturating_sub(1)),
-                    "home" => 0,
-                    "end" => last,
-                    _ => return,
-                };
-                if let Some(focus) = focuses.get(next) {
-                    window.focus(focus, cx);
-                }
-                cx.stop_propagation();
-            })
-            .into_any_element()
+            .collect();
+        Some((standard, anchored))
     }
 }
 
@@ -2208,141 +2070,6 @@ impl Raku {
         self.save();
         cx.notify();
     }
-}
-
-struct SideChatCardEntry {
-    /// `None` for a standard side chat that has not been created yet.
-    id: Option<Uuid>,
-    title: String,
-    replying: bool,
-}
-
-impl SideChatCardEntry {
-    fn from_session(session: &AgentSession, raku: &Raku) -> Self {
-        Self {
-            id: Some(session.id),
-            title: side_chat_display_title(session),
-            replying: session.is_busy() || raku.submission_preparations.contains(&session.id),
-        }
-    }
-}
-
-fn render_side_chat_card_row(
-    entry: SideChatCardEntry,
-    standard: bool,
-    focus: FocusHandle,
-    handle: ContextMenuHandle,
-    weak: WeakEntity<Raku>,
-    theme: &Theme,
-) -> AnyElement {
-    let key = entry
-        .id
-        .map_or_else(|| "standard".to_owned(), |id| id.to_string());
-    let group = SharedString::from(format!("side-chat-card-group-{key}"));
-    let id = entry.id;
-    let open = {
-        let weak = weak.clone();
-        let handle = handle.clone();
-        move |window: &mut Window, cx: &mut App| {
-            handle.close(window, cx);
-            let _ = weak.update(cx, |this, cx| match id {
-                Some(id) => this.open_side_chat(id, window, cx),
-                None => this.open_standard_side_chat(window, cx),
-            });
-        }
-    };
-    let open = Rc::new(open);
-    let delete = entry.id.map(|chat_id| {
-        let weak = weak.clone();
-        div()
-            .id(SharedString::from(format!("side-chat-card-delete-{key}")))
-            .size(px(24.0))
-            .flex_none()
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .opacity(0.0)
-            .group_hover(group.clone(), |style| style.opacity(1.0))
-            .hover(|style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!("side_chat.delete")))
-            .child(icon("icons/x.svg", 12.0, theme.text_tertiary))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                let _ = weak.update(cx, |this, cx| this.remove_side_chat(chat_id, cx));
-            })
-    });
-    let click_open = open.clone();
-    let key_open = open;
-    let key_weak = weak;
-    div()
-        .id(SharedString::from(format!("side-chat-card-row-{key}")))
-        .group(group)
-        .track_focus(&focus)
-        .tab_index(0)
-        .w_full()
-        .h(px(32.0))
-        .px(px(8.0))
-        .rounded(px(8.0))
-        .flex()
-        .items_center()
-        .gap(px(9.0))
-        .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
-        .hover(|style| style.bg(theme.overlay_strong))
-        .child(icon(
-            if standard {
-                "icons/ant/messages.svg"
-            } else {
-                "icons/ant/blockquote.svg"
-            },
-            15.0,
-            theme.text_secondary,
-        ))
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .truncate()
-                .text_size(sp(13.0))
-                .text_color(theme.text)
-                .child(single_line_label(&entry.title)),
-        )
-        // Replying: a pulse dot with the status spelled out on hover, so the
-        // row stays one line without leaning on motion alone.
-        .when(entry.replying, |row| {
-            row.child(
-                div()
-                    .id(SharedString::from(format!("side-chat-card-replying-{key}")))
-                    .flex_none()
-                    .px(px(4.0))
-                    .tooltip(Tooltip::text(tr!("side_chat.replying")))
-                    .child(pulse_dot(5.0, theme.accent)),
-            )
-        })
-        .children(delete)
-        .on_click(move |_, window, cx| click_open(window, cx))
-        .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            if event.keystroke.modifiers.modified() {
-                return;
-            }
-            match event.keystroke.key.as_str() {
-                "enter" | "space" => {
-                    key_open(window, cx);
-                    cx.stop_propagation();
-                }
-                "delete" | "backspace" => {
-                    if let Some(chat_id) = id {
-                        let _ = key_weak.update(cx, |this, cx| this.remove_side_chat(chat_id, cx));
-                        cx.stop_propagation();
-                    }
-                }
-                _ => {}
-            }
-        })
-        .into_any_element()
 }
 
 #[cfg(test)]

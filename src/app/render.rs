@@ -435,6 +435,7 @@ impl Render for Raku {
                 )
             })
             .child(self.render_window_navigation(window, cx))
+            .child(self.render_right_panel_navigation(cx))
             .when(self.settings_page.is_some(), |root| {
                 root.child(
                     self.settings_pane

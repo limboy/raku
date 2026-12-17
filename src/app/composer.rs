@@ -3132,7 +3132,6 @@ impl Raku {
                                         surface_id,
                                         is_browser,
                                         &all_ids,
-                                        super::host_tools::ShareDuration::Session,
                                         all_label,
                                         all_origin,
                                         cx,
@@ -3158,7 +3157,6 @@ impl Raku {
                                         surface_id,
                                         is_browser,
                                         &[m_id],
-                                        super::host_tools::ShareDuration::Session,
                                         m_label,
                                         m_origin,
                                         cx,
@@ -3168,44 +3166,28 @@ impl Raku {
                         }));
                     }
                 } else {
-                    for (duration, label) in [
-                        (
-                            super::host_tools::ShareDuration::Session,
-                            tr!("right_panel.share_scope_session"),
-                        ),
-                        (
-                            super::host_tools::ShareDuration::Minutes15,
-                            tr!("right_panel.share_scope_15m"),
-                        ),
-                        (
-                            super::host_tools::ShareDuration::Hours1,
-                            tr!("right_panel.share_scope_1h"),
-                        ),
-                    ] {
-                        let d_weak = weak.clone();
-                        let d_label = surface_label.clone();
-                        let d_origin = current_origin.clone();
-                        sub.push(
-                            MenuItem::new(label, move |_, cx| {
-                                let d_label = d_label.clone();
-                                let d_origin = d_origin.clone();
-                                let _ = d_weak.update(cx, |this, cx| {
-                                    this.right_panel.update(cx, |panel, cx| {
-                                        panel.grant_surface_read(
-                                            surface_id,
-                                            is_browser,
-                                            &[session_id],
-                                            duration,
-                                            d_label,
-                                            d_origin,
-                                            cx,
-                                        );
-                                    });
+                    let d_weak = weak.clone();
+                    let d_label = surface_label.clone();
+                    let d_origin = current_origin.clone();
+                    sub.push(
+                        MenuItem::new(tr!("right_panel.share_with_task"), move |_, cx| {
+                            let d_label = d_label.clone();
+                            let d_origin = d_origin.clone();
+                            let _ = d_weak.update(cx, |this, cx| {
+                                this.right_panel.update(cx, |panel, cx| {
+                                    panel.grant_surface_read(
+                                        surface_id,
+                                        is_browser,
+                                        &[session_id],
+                                        d_label,
+                                        d_origin,
+                                        cx,
+                                    );
                                 });
-                            })
-                            .icon("icons/eye.svg"),
-                        );
-                    }
+                            });
+                        })
+                        .icon("icons/eye.svg"),
+                    );
                 }
                 sub
             })

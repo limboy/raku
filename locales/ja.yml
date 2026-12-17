@@ -796,13 +796,18 @@ right_panel.terminal: ターミナル
 right_panel.files: ファイル
 right_panel.diff: レビュー
 right_panel.toggle: 右パネルの表示を切り替える
+right_panel.open_surface: パネルを開く
+right_panel.choose_surface: 右パネルに表示する内容を選択します
 right_panel.browser_description: ローカルアプリまたは URL を開きます
 right_panel.terminal_description: このワークスペースでシェルを起動します
+right_panel.files_description: ワークスペースのファイルを閲覧します
+right_panel.side_chat_description: タスクを中断せずに横から質問します
 right_panel.terminal_unavailable: ターミナルを利用できません
 right_panel.terminal_unavailable_description: ターミナルパネルをもう一度開くとシェルが起動します
 right_panel.resize: 右パネルの幅を変更
 right_panel.tabs: 右パネルのタブ
 right_panel.add_tab: パネルタブを追加
+right_panel.show: 右パネルを表示
 right_panel.hide: 右パネルを隠す
 right_panel.close_tab: "%{title} を閉じる"
 
@@ -1480,10 +1485,6 @@ right_panel.share_with_task: "このタスクと読み取り共有"
 right_panel.share_stop: "共有を停止"
 right_panel.share_revoke_all: "すべてのエージェントアクセスを取り消す"
 right_panel.share_all_current_members: "現在のすべてのメンバー"
-right_panel.share_scope_label: "期間"
-right_panel.share_scope_session: "閉じるまで"
-right_panel.share_scope_15m: "15 分"
-right_panel.share_scope_1h: "1 時間"
 right_panel.share_origin_label: "オリジン: %{origin}"
 right_panel.share_suspended_notice: "オリジン変更により停止 — 再有効化するには再共有してください"
 right_panel.share_granted_toast: "%{surface} の読み取りアクセスを共有しました"

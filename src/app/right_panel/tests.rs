@@ -1939,6 +1939,7 @@ fn baseline_root_snapshot() -> RightPanelRootSnapshot {
         workspace_path_hash: 0,
         latest_review_turn: None,
         side_chat_tabs_hash: 0,
+        can_side_chat: false,
     }
 }
 
@@ -2031,7 +2032,7 @@ fn should_notify_from_root_change_gates_streaming_and_allows_relevant_updates() 
     ));
 
     // Any field change in RightPanelRootSnapshot invalidates self-contained panels.
-    let mutations: [fn(&mut RightPanelRootSnapshot); 12] = [
+    let mutations: [fn(&mut RightPanelRootSnapshot); 13] = [
         |s| s.theme_is_dark = false,
         |s| s.fonts_generation = 1,
         |s| s.language = raku_protocol::i18n::AppLanguage::SimplifiedChinese,
@@ -2044,6 +2045,7 @@ fn should_notify_from_root_change_gates_streaming_and_allows_relevant_updates() 
         |s| s.workspace_path_hash = 42,
         |s| s.latest_review_turn = Some(ReviewDiffSource::Uncommitted),
         |s| s.side_chat_tabs_hash = 99,
+        |s| s.can_side_chat = true,
     ];
     for mutate in mutations {
         let mut next = base.clone();
@@ -2335,4 +2337,357 @@ fn detach_agent_terminals_leaves_tabs_intact_under_user_control() {
     assert!(meta[&browser_removed].is_agent_owned());
     // Second pass is a no-op.
     assert!(!detach_agent_terminals_in(&surfaces, &mut meta, removed_caller));
+}
+
+#[test]
+fn is_right_panel_menu_id_matches_only_right_panel_menus() {
+    assert!(is_right_panel_menu_id("add-right-panel-surface"));
+    assert!(is_right_panel_menu_id("right-panel-tab-share-123"));
+
+    assert!(!is_right_panel_menu_id("share-right-panel-surface"));
+    assert!(!is_right_panel_menu_id("side-chats"));
+    assert!(!is_right_panel_menu_id("environment-summary"));
+    assert!(!is_right_panel_menu_id("model-picker"));
+    assert!(!is_right_panel_menu_id("project-123"));
+}
+
+#[test]
+fn vertical_focus_step_handles_boundaries_and_empty_groups() {
+    assert_eq!(vertical_focus_step("down", Some(0), 4), Some(1));
+    assert_eq!(vertical_focus_step("down", Some(3), 4), Some(3));
+    assert_eq!(vertical_focus_step("up", Some(2), 4), Some(1));
+    assert_eq!(vertical_focus_step("up", Some(0), 4), Some(0));
+    assert_eq!(vertical_focus_step("home", Some(2), 4), Some(0));
+    assert_eq!(vertical_focus_step("end", Some(1), 4), Some(3));
+    assert_eq!(vertical_focus_step("down", None, 4), Some(0));
+    assert_eq!(vertical_focus_step("up", None, 4), Some(3));
+    assert_eq!(vertical_focus_step("enter", Some(1), 4), None);
+    assert_eq!(vertical_focus_step("down", Some(0), 0), None);
+}
+
+#[test]
+fn focus_existing_surface_target_preserves_active_matching_tab() {
+    let b1 = RightPanelSurface::new_browser();
+    let b2 = RightPanelSurface::new_browser();
+    let t1 = RightPanelSurface::new_terminal();
+    let t2 = RightPanelSurface::new_terminal();
+    let surfaces = vec![b1, b2, t1, t2];
+
+    assert_eq!(
+        focus_existing_surface_target(&surfaces, Some(1), |s| s.browser_id().is_some()),
+        FocusSurfaceTarget::KeepActive
+    );
+    assert_eq!(
+        focus_existing_surface_target(&surfaces, Some(2), |s| s.browser_id().is_some()),
+        FocusSurfaceTarget::ActivateTab(0)
+    );
+    assert_eq!(
+        focus_existing_surface_target(&surfaces, Some(3), |s| s.terminal_id().is_some()),
+        FocusSurfaceTarget::KeepActive
+    );
+    assert_eq!(
+        focus_existing_surface_target(&surfaces, Some(0), |s| s.terminal_id().is_some()),
+        FocusSurfaceTarget::ActivateTab(2)
+    );
+    assert_eq!(
+        focus_existing_surface_target(&[], None, |s| s.browser_id().is_some()),
+        FocusSurfaceTarget::OpenNew
+    );
+}
+
+#[gpui::test]
+fn add_tab_button_sits_next_to_tabs_and_stays_visible_on_overflow(cx: &mut gpui::TestAppContext) {
+    struct TabHeaderHarness {
+        header_width: f32,
+        tab_count: usize,
+        scroll_handle: ScrollHandle,
+    }
+
+    impl Render for TabHeaderHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut tabs = div()
+                .id("test-right-panel-tabs")
+                .h_full()
+                .min_w_0()
+                .flex_shrink(1.0)
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .overflow_x_scroll()
+                .track_scroll(&self.scroll_handle);
+            for index in 0..self.tab_count {
+                tabs = tabs.child(
+                    div()
+                        .id(SharedString::from(format!("test-right-panel-tab-{index}")))
+                        .debug_selector(move || format!("test-right-panel-tab-{index}"))
+                        .h(px(28.0))
+                        .min_w(px(100.0))
+                        .max_w(px(176.0))
+                        .flex_none()
+                        .child(format!("Tab {index}")),
+                );
+            }
+            let tabs_viewport = div()
+                .relative()
+                .h_full()
+                .min_w_0()
+                .flex_shrink(1.0)
+                .overflow_hidden()
+                .flex()
+                .child(tabs);
+            let add_button = div()
+                .id("test-add-tab-button")
+                .debug_selector(|| "test-add-tab-button".to_owned())
+                .size(px(28.0))
+                .flex_none();
+
+            div()
+                .w(px(self.header_width))
+                .h(px(48.0))
+                .debug_selector(|| "test-right-panel-header".to_owned())
+                .flex()
+                .items_center()
+                .pl(px(10.0))
+                .pr(px(RIGHT_WINDOW_NAVIGATION_WIDTH + RIGHT_TITLEBAR_GAP))
+                .child(
+                    div()
+                        .h_full()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(tabs_viewport)
+                        .child(add_button),
+                )
+        }
+    }
+
+    let scroll_handle = ScrollHandle::new();
+    let (harness, cx) = cx.add_window_view(|_, _| TabHeaderHarness {
+        header_width: 460.0,
+        tab_count: 1,
+        scroll_handle: scroll_handle.clone(),
+    });
+    cx.run_until_parked();
+
+    let tab_0 = cx
+        .debug_bounds("test-right-panel-tab-0")
+        .expect("single tab bounds");
+    let add_button = cx
+        .debug_bounds("test-add-tab-button")
+        .expect("add button bounds with single tab");
+    assert!(
+        tab_0.size.width >= px(100.0),
+        "single tab should keep its min width: {tab_0:?}"
+    );
+    assert!(
+        add_button.left() - tab_0.right() <= px(8.0),
+        "plus button should sit right next to tab: tab={tab_0:?}, add={add_button:?}"
+    );
+
+    harness.update(cx, |view, cx| {
+        view.header_width = 300.0;
+        view.tab_count = 6;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let header_bounds = cx
+        .debug_bounds("test-right-panel-header")
+        .expect("overflow header bounds");
+    let overflow_add_button = cx
+        .debug_bounds("test-add-tab-button")
+        .expect("add button bounds on overflow");
+    let max_offset = cx.read_entity(&harness, |view, _| view.scroll_handle.max_offset().x);
+    assert!(
+        max_offset > px(0.0),
+        "overflowing tabs should scroll horizontally: max_offset={max_offset:?}"
+    );
+    assert!(
+        overflow_add_button.right() <= header_bounds.right(),
+        "plus button should stay inside header on overflow: header={header_bounds:?}, add={overflow_add_button:?}"
+    );
+}
+
+#[test]
+fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
+    let surface_id = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    let caller_id = Uuid::new_v4();
+    let now = std::time::Instant::now();
+
+    let ineligible_ctx = ShareContextSnapshot::default();
+    assert!(
+        RightPanel::build_surface_share_menu_items(
+            WeakEntity::new_invalid(),
+            surface_id,
+            false,
+            None,
+            "Terminal".into(),
+            None,
+            false,
+            &ineligible_ctx,
+            now,
+        )
+        .is_empty(),
+        "ineligible user-owned surface should not produce menu items"
+    );
+
+    let eligible_ctx = ShareContextSnapshot {
+        session_id: Some(session_id),
+        is_eligible: true,
+        is_group: false,
+        group_members: Vec::new(),
+        caller_names: HashMap::new(),
+    };
+
+    let unshared = RightPanel::build_surface_share_menu_items(
+        WeakEntity::new_invalid(),
+        surface_id,
+        false,
+        None,
+        "Terminal".into(),
+        None,
+        false,
+        &eligible_ctx,
+        now,
+    );
+    assert_eq!(unshared.len(), 3);
+    assert!(matches!(&unshared[0], MenuItem::Header(text) if text.as_ref() == tr!("right_panel.share_menu_title")));
+    assert!(matches!(
+        &unshared[1],
+        MenuItem::Entry {
+            label,
+            selected: false,
+            disabled: false,
+            destructive: false,
+            ..
+        } if label.as_ref() == tr!("right_panel.share_with_task")
+    ));
+    assert!(matches!(
+        &unshared[2],
+        MenuItem::Entry {
+            label,
+            selected: false,
+            disabled: false,
+            destructive: false,
+            ..
+        } if label.as_ref() == tr!("right_panel.share_allow_control")
+    ));
+
+    let mut read_meta = host_tools::SurfaceMetadata::user();
+    read_meta.grant_for_caller(session_id, host_tools::AttachGrant::Read, None, None);
+    let read_shared = RightPanel::build_surface_share_menu_items(
+        WeakEntity::new_invalid(),
+        surface_id,
+        false,
+        Some(&read_meta),
+        "Terminal".into(),
+        None,
+        false,
+        &eligible_ctx,
+        now,
+    );
+    assert_eq!(read_shared.len(), 5);
+    assert!(matches!(
+        &read_shared[1],
+        MenuItem::Entry {
+            label,
+            selected: true,
+            ..
+        } if label.as_ref() == tr!("right_panel.share_with_task")
+    ));
+    assert!(matches!(
+        &read_shared[2],
+        MenuItem::Entry {
+            label,
+            selected: false,
+            ..
+        } if label.as_ref() == tr!("right_panel.share_allow_control")
+    ));
+    assert!(matches!(read_shared[3], MenuItem::Separator));
+    assert!(matches!(
+        &read_shared[4],
+        MenuItem::Entry {
+            label,
+            destructive: true,
+            ..
+        } if label.as_ref() == tr!("right_panel.share_stop")
+    ));
+
+    let mut control_meta = host_tools::SurfaceMetadata::user();
+    control_meta.grant_for_caller(
+        session_id,
+        host_tools::AttachGrant::Control,
+        Some("https://example.com".into()),
+        None,
+    );
+    let control_shared = RightPanel::build_surface_share_menu_items(
+        WeakEntity::new_invalid(),
+        surface_id,
+        true,
+        Some(&control_meta),
+        "Example".into(),
+        Some("https://example.com".into()),
+        false,
+        &eligible_ctx,
+        now,
+    );
+    assert_eq!(control_shared.len(), 6);
+    assert!(matches!(&control_shared[0], MenuItem::Header(text) if text.as_ref() == tr!("right_panel.share_menu_title")));
+    assert!(matches!(
+        &control_shared[1],
+        MenuItem::Header(text)
+            if text.as_ref() == tr!("right_panel.share_control_origin", origin = "https://example.com")
+    ));
+    assert!(matches!(
+        &control_shared[2],
+        MenuItem::Entry {
+            label,
+            selected: false,
+            ..
+        } if label.as_ref() == tr!("right_panel.share_with_task")
+    ));
+    assert!(matches!(
+        &control_shared[3],
+        MenuItem::Entry {
+            label,
+            selected: true,
+            ..
+        } if label.as_ref() == tr!("right_panel.share_allow_control")
+    ));
+    assert!(matches!(control_shared[4], MenuItem::Separator));
+    assert!(matches!(
+        &control_shared[5],
+        MenuItem::Entry {
+            label,
+            destructive: true,
+            ..
+        } if label.as_ref() == tr!("right_panel.share_stop")
+    ));
+
+    let agent_meta = host_tools::SurfaceMetadata::agent(caller_id);
+    let agent_items = RightPanel::build_surface_share_menu_items(
+        WeakEntity::new_invalid(),
+        surface_id,
+        false,
+        Some(&agent_meta),
+        "Agent terminal".into(),
+        None,
+        false,
+        &ineligible_ctx,
+        now,
+    );
+    assert_eq!(agent_items.len(), 2);
+    assert!(matches!(&agent_items[0], MenuItem::Header(text) if text.as_ref() == tr!("right_panel.share_menu_title")));
+    assert!(matches!(
+        &agent_items[1],
+        MenuItem::Entry {
+            label,
+            icon: Some("icons/bot.svg"),
+            disabled: true,
+            ..
+        } if label.as_ref() == tr!("right_panel.badge_agent")
+    ));
 }

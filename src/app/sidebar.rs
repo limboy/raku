@@ -772,6 +772,89 @@ impl Raku {
             .child(self.render_projects_toggle(self.projects_target_width(window) > 0., cx))
     }
 
+    fn render_right_panel_visibility_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        let label = if self.right_panel_visible {
+            tr!("right_panel.hide")
+        } else {
+            tr!("right_panel.show")
+        };
+        let show_replying_dot = !self.right_panel_visible && self.selected_side_chat_is_replying();
+        let tooltip = if show_replying_dot {
+            format!("{label} (⌘⇧B) · {}", tr!("side_chat.popover_tooltip_replying"))
+        } else {
+            format!("{label} (⌘⇧B)")
+        };
+        div()
+            .id("toggle-right-panel")
+            .role(gpui::Role::Button)
+            .aria_label(tooltip.clone())
+            .track_focus(&self.right_panel_toggle_focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .size(px(28.0))
+            .relative()
+            .flex_none()
+            .rounded(px(7.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .hover(|style| style.bg(theme.overlay))
+            .active(|style| style.bg(theme.overlay_strong))
+            .tooltip(Tooltip::text(tooltip))
+            .child(
+                div()
+                    .mb(px(1.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("icons/ant/panel-right.svg", 22.0, theme.text)),
+            )
+            .when(show_replying_dot, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .child(pulse_dot(5.0, theme.accent)),
+                )
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.toggle_right_panel_action(&ToggleRightPanel, window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    this.toggle_right_panel_action(&ToggleRightPanel, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+    }
+
+    /// Keep the right-panel toggler outside both panel trees so the right
+    /// panel's clip and header moves never hide or shift it.
+    pub(super) fn render_right_panel_navigation(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("right-window-navigation")
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(px(right_panel::RIGHT_WINDOW_NAVIGATION_WIDTH))
+            .h(px(TITLEBAR_HEIGHT))
+            .pr(px(14.0))
+            .flex()
+            .items_center()
+            .justify_end()
+            .child(self.render_right_panel_visibility_toggle(cx))
+    }
+
     fn install_sidebar_update(&mut self, cx: &mut Context<Self>) {
         if self.update_status != crate::updater::UpdateStatus::Available {
             return;
@@ -1834,7 +1917,12 @@ impl Raku {
             .pl(px((WINDOW_NAVIGATION_WIDTH + 8.0
                 - self.sidebar_rendered_width)
                 .max(14.0)))
-            .pr(px(14.0))
+            // Right panel toggler stays pinned to the window's right edge while this
+            // header follows the right panel edge. Reserve only the part still over
+            // the main header.
+            .pr(px((right_panel::RIGHT_WINDOW_NAVIGATION_WIDTH + 8.0
+                - self.right_panel_rendered_width)
+                .max(14.0)))
             .child(
                 self.window_drag_region(
                     div()

@@ -400,25 +400,6 @@ impl AttachGrant {
     }
 }
 
-/// How long a user-shared live grant remains active before expiring.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum ShareDuration {
-    #[default]
-    Session,
-    Minutes15,
-    Hours1,
-}
-
-impl ShareDuration {
-    pub(super) fn expires_at_from(self, now: Instant) -> Option<Instant> {
-        match self {
-            Self::Session => None,
-            Self::Minutes15 => Some(now + Duration::from_secs(15 * 60)),
-            Self::Hours1 => Some(now + Duration::from_secs(60 * 60)),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SurfaceGrantRecord {
     pub(super) grant: AttachGrant,

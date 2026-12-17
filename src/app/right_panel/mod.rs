@@ -19,6 +19,67 @@ pub(super) use files::{AttachmentFile, WorkingTreeEntry, file_icon_for_path, mar
 
 const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
 const RIGHT_TITLEBAR_GAP: f32 = 6.0;
+pub(super) const RIGHT_WINDOW_NAVIGATION_WIDTH: f32 = 14.0 + files::RIGHT_PANEL_TOGGLE_SIZE;
+
+fn is_right_panel_menu_id(id: &str) -> bool {
+    id == "add-right-panel-surface" || id.starts_with("right-panel-tab-share-")
+}
+
+fn vertical_focus_step(key: &str, current: Option<usize>, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let last = len - 1;
+    match key {
+        "down" => Some(current.map_or(0, |index| (index + 1).min(last))),
+        "up" => Some(current.map_or(last, |index| index.saturating_sub(1))),
+        "home" => Some(0),
+        "end" => Some(last),
+        _ => None,
+    }
+}
+
+fn move_vertical_focus(
+    key: &str,
+    focuses: &[FocusHandle],
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some(current) = focuses.iter().position(|focus| focus.is_focused(window)) else {
+        return false;
+    };
+    let Some(next) = vertical_focus_step(key, Some(current), focuses.len()) else {
+        return false;
+    };
+    if let Some(target) = focuses.get(next) {
+        window.focus(target, cx);
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusSurfaceTarget {
+    KeepActive,
+    ActivateTab(usize),
+    OpenNew,
+}
+
+fn focus_existing_surface_target(
+    surfaces: &[RightPanelSurface],
+    active_surface: Option<usize>,
+    matches_kind: fn(&RightPanelSurface) -> bool,
+) -> FocusSurfaceTarget {
+    if active_surface
+        .and_then(|index| surfaces.get(index))
+        .is_some_and(matches_kind)
+    {
+        return FocusSurfaceTarget::KeepActive;
+    }
+    match surfaces.iter().position(matches_kind) {
+        Some(index) => FocusSurfaceTarget::ActivateTab(index),
+        None => FocusSurfaceTarget::OpenNew,
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum RightPanelSurface {
@@ -357,6 +418,7 @@ pub(super) struct RightPanelRootSnapshot {
     pub(super) workspace_path_hash: u64,
     pub(super) latest_review_turn: Option<ReviewDiffSource>,
     pub(super) side_chat_tabs_hash: u64,
+    pub(super) can_side_chat: bool,
 }
 
 /// Decides whether an incoming root change should invalidate [`RightPanel`].
@@ -601,6 +663,7 @@ pub(super) struct RightPanel {
     composer: Entity<ComposerInput>,
     menus: Rc<RefCell<HashMap<SharedString, ContextMenuHandle>>>,
     header_drag_armed: bool,
+    panel_focus: FocusHandle,
     control_focuses: RefCell<HashMap<String, FocusHandle>>,
     last_root_snapshot: Option<RightPanelRootSnapshot>,
 
@@ -722,6 +785,7 @@ impl RightPanel {
             composer,
             menus,
             header_drag_armed: false,
+            panel_focus: cx.focus_handle(),
             control_focuses: RefCell::new(HashMap::new()),
             last_root_snapshot: None,
             session_states: HashMap::new(),
@@ -839,6 +903,7 @@ impl RightPanel {
             workspace_path_hash: hash_workspace_path(raku.selected_workspace_path()),
             latest_review_turn,
             side_chat_tabs_hash,
+            can_side_chat: raku.side_chat_parent_session().is_some(),
         }
     }
 
@@ -853,6 +918,26 @@ impl RightPanel {
     pub(super) fn emit_effects(&mut self, effects: RightPanelEffects, cx: &mut Context<Self>) {
         if !effects.is_empty() {
             cx.emit(RightPanelEvent::ApplyEffects(effects));
+        }
+    }
+
+    pub(super) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        self.panel_focus.contains_focused(window, cx)
+    }
+
+    pub(super) fn take_open_menus(&self) -> Vec<ContextMenuHandle> {
+        self.menus
+            .borrow()
+            .iter()
+            .filter(|(id, menu)| is_right_panel_menu_id(id.as_ref()) && menu.is_open())
+            .map(|(_, menu)| menu.clone())
+            .collect()
+    }
+
+    pub(super) fn close_open_menus(&self, window: &mut Window, cx: &mut App) {
+        let open = self.take_open_menus();
+        for menu in open {
+            menu.close(window, cx);
         }
     }
 
@@ -1200,14 +1285,6 @@ impl RightPanel {
         )
     }
 
-    pub(super) fn browser_is_active(&self) -> bool {
-        matches!(self.active_surface(), Some(RightPanelSurface::Browser(_)))
-    }
-
-    pub(super) fn terminal_is_active(&self) -> bool {
-        matches!(self.active_surface(), Some(RightPanelSurface::Terminal(_)))
-    }
-
     pub(super) fn has_open_browser(&self) -> bool {
         self.surfaces
             .iter()
@@ -1251,18 +1328,29 @@ impl RightPanel {
         host: &RightPanelHostContext,
         cx: &mut Context<Self>,
     ) -> RightPanelEffects {
-        if let Some(index) = self
-            .surfaces
-            .iter()
-            .position(|surface| surface.browser_id().is_some())
-        {
-            self.activate_tab(index, cx);
-            return RightPanelEffects {
-                visible: Some(true),
-                ..Default::default()
-            };
+        match focus_existing_surface_target(&self.surfaces, self.active_surface, |surface| {
+            surface.browser_id().is_some()
+        }) {
+            FocusSurfaceTarget::KeepActive => {
+                self.request_active_browser_focus();
+                cx.notify();
+                RightPanelEffects {
+                    visible: Some(true),
+                    ..Default::default()
+                }
+            }
+            FocusSurfaceTarget::ActivateTab(index) => {
+                self.activate_tab(index, cx);
+                self.request_active_browser_focus();
+                RightPanelEffects {
+                    visible: Some(true),
+                    ..Default::default()
+                }
+            }
+            FocusSurfaceTarget::OpenNew => {
+                self.open_surface(RightPanelSurface::new_browser(), host, cx)
+            }
         }
-        self.open_surface(RightPanelSurface::new_browser(), host, cx)
     }
 
     pub(super) fn open_or_focus_terminal(
@@ -1270,18 +1358,28 @@ impl RightPanel {
         host: &RightPanelHostContext,
         cx: &mut Context<Self>,
     ) -> RightPanelEffects {
-        if let Some(index) = self
-            .surfaces
-            .iter()
-            .position(|surface| surface.terminal_id().is_some())
-        {
-            self.activate_tab(index, cx);
-            return RightPanelEffects {
-                visible: Some(true),
-                ..Default::default()
-            };
+        match focus_existing_surface_target(&self.surfaces, self.active_surface, |surface| {
+            surface.terminal_id().is_some()
+        }) {
+            FocusSurfaceTarget::KeepActive => {
+                self.request_active_terminal_focus();
+                cx.notify();
+                RightPanelEffects {
+                    visible: Some(true),
+                    ..Default::default()
+                }
+            }
+            FocusSurfaceTarget::ActivateTab(index) => {
+                self.activate_tab(index, cx);
+                RightPanelEffects {
+                    visible: Some(true),
+                    ..Default::default()
+                }
+            }
+            FocusSurfaceTarget::OpenNew => {
+                self.open_surface(RightPanelSurface::new_terminal(), host, cx)
+            }
         }
-        self.open_surface(RightPanelSurface::new_terminal(), host, cx)
     }
 
     pub(super) fn is_side_chat_active(&self, session_id: Uuid) -> bool {
@@ -1325,8 +1423,9 @@ impl RightPanel {
             .and_then(RightPanelSurface::terminal_id);
     }
 
-    pub(super) fn clear_pending_terminal_focus(&mut self) {
+    pub(super) fn clear_pending_focus(&mut self) {
         self.pending_terminal_focus = None;
+        self.pending_browser_focus = None;
     }
 
     pub(super) fn request_active_browser_focus(&mut self) {
@@ -2237,7 +2336,6 @@ impl RightPanel {
         surface_id: Uuid,
         is_browser: bool,
         callers: &[Uuid],
-        duration: host_tools::ShareDuration,
         surface_label: String,
         expected_origin: Option<String>,
         cx: &mut Context<Self>,
@@ -2247,7 +2345,6 @@ impl RightPanel {
             is_browser,
             callers,
             host_tools::AttachGrant::Read,
-            duration,
             surface_label,
             expected_origin,
             cx,
@@ -2260,7 +2357,6 @@ impl RightPanel {
         is_browser: bool,
         callers: &[Uuid],
         grant: host_tools::AttachGrant,
-        duration: host_tools::ShareDuration,
         surface_label: String,
         expected_origin: Option<String>,
         cx: &mut Context<Self>,
@@ -2289,8 +2385,6 @@ impl RightPanel {
         } else {
             None
         };
-        let now = std::time::Instant::now();
-        let expires_at = duration.expires_at_from(now);
         let meta = self
             .surface_meta
             .entry(surface_id)
@@ -2299,7 +2393,7 @@ impl RightPanel {
             return;
         }
         for &caller in callers {
-            meta.grant_for_caller(caller, grant, bound_origin.clone(), expires_at);
+            meta.grant_for_caller(caller, grant, bound_origin.clone(), None);
         }
         if is_browser {
             self.sync_browser_download_policy(surface_id);
@@ -2455,6 +2549,298 @@ impl RightPanel {
         }
     }
 
+    fn can_open_surface_share_menu(
+        meta: Option<&host_tools::SurfaceMetadata>,
+        share_ctx: &ShareContextSnapshot,
+    ) -> bool {
+        share_ctx.is_eligible || meta.is_some_and(host_tools::SurfaceMetadata::is_agent_owned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_surface_share_menu_items(
+        weak: WeakEntity<Self>,
+        surface_id: Uuid,
+        is_browser: bool,
+        meta: Option<&host_tools::SurfaceMetadata>,
+        surface_label: String,
+        origin: Option<String>,
+        browser_share_blocked: bool,
+        share_ctx: &ShareContextSnapshot,
+        now: std::time::Instant,
+    ) -> Vec<MenuItem> {
+        if !Self::can_open_surface_share_menu(meta, share_ctx) {
+            return Vec::new();
+        }
+
+        let mut items = vec![MenuItem::Header(tr!("right_panel.share_menu_title").into())];
+
+        if let Some(meta) = meta
+            && let host_tools::SurfaceOwner::Agent { caller_session_id } = &meta.owner
+        {
+            if let Some(ref origin_str) = origin {
+                items.push(MenuItem::Header(
+                    tr!("right_panel.share_origin_label", origin = origin_str).into(),
+                ));
+            }
+            let text = match share_ctx.caller_names.get(caller_session_id) {
+                Some(name) => tr!("right_panel.badge_agent_named", name = name),
+                None => tr!("right_panel.badge_agent"),
+            };
+            items.push(MenuItem::new(text, |_, _| {}).icon("icons/bot.svg").disabled(true));
+            return items;
+        }
+
+        if share_ctx.is_group {
+            if let Some(ref origin_str) = origin {
+                items.push(MenuItem::Header(
+                    tr!("right_panel.share_origin_label", origin = origin_str).into(),
+                ));
+            }
+            if meta.is_some_and(|m| {
+                m.active_grants_count(now) == 0 && m.suspended_origin_note.is_some()
+            }) {
+                items.push(MenuItem::Header(
+                    tr!("right_panel.share_suspended_notice").into(),
+                ));
+            }
+
+            let active_members = share_ctx.group_members.clone();
+            let member_ids: Vec<Uuid> = active_members.iter().map(|(id, _)| *id).collect();
+            let grant_label = surface_label.clone();
+            let grant_weak = weak.clone();
+            let grant_origin = origin.clone();
+            let all_ids = member_ids.clone();
+            items.push(
+                MenuItem::new(tr!("right_panel.share_all_current_members"), move |_, cx| {
+                    let _ = grant_weak.update(cx, |panel, cx| {
+                        panel.grant_surface_read(
+                            surface_id,
+                            is_browser,
+                            &all_ids,
+                            grant_label.clone(),
+                            grant_origin.clone(),
+                            cx,
+                        );
+                    });
+                })
+                .icon("icons/eye.svg")
+                .disabled(member_ids.is_empty() || browser_share_blocked),
+            );
+            items.push(MenuItem::Separator);
+
+            for (member_id, member_name) in &active_members {
+                let member_id = *member_id;
+                let is_granted = meta
+                    .and_then(|m| m.active_grant_for(member_id, now))
+                    .is_some();
+                let member_weak = weak.clone();
+                let member_label = surface_label.clone();
+                let member_origin = origin.clone();
+                items.push(
+                    MenuItem::new(member_name.clone(), move |_, cx| {
+                        let _ = member_weak.update(cx, |panel, cx| {
+                            if is_granted {
+                                panel.revoke_surface_caller_grant(surface_id, member_id, cx);
+                            } else {
+                                panel.grant_surface_read(
+                                    surface_id,
+                                    is_browser,
+                                    &[member_id],
+                                    member_label.clone(),
+                                    member_origin.clone(),
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .selected(is_granted)
+                    .disabled(!is_granted && browser_share_blocked),
+                );
+            }
+
+            items.push(MenuItem::Separator);
+            let ctrl_rows: Vec<(Uuid, String, bool)> = active_members
+                .iter()
+                .map(|(member_id, member_name)| {
+                    let has_ctrl = meta
+                        .and_then(|m| m.active_grant_for(*member_id, now))
+                        .is_some_and(|g| g.grant == host_tools::AttachGrant::Control);
+                    (*member_id, member_name.clone(), has_ctrl)
+                })
+                .collect();
+            let any_control = ctrl_rows.iter().any(|(_, _, has_ctrl)| *has_ctrl);
+            let ctrl_weak = weak.clone();
+            let ctrl_label = surface_label;
+            let ctrl_origin = origin;
+            items.push(
+                MenuItem::submenu(tr!("right_panel.share_allow_control"), move |_| {
+                    let mut sub = Vec::new();
+                    if any_control
+                        && let Some(ref origin_str) = ctrl_origin
+                    {
+                        sub.push(MenuItem::Header(
+                            tr!("right_panel.share_control_origin", origin = origin_str).into(),
+                        ));
+                    }
+                    let all_ctrl_weak = ctrl_weak.clone();
+                    let all_ctrl_ids: Vec<Uuid> =
+                        ctrl_rows.iter().map(|(id, _, _)| *id).collect();
+                    let all_ctrl_disabled = all_ctrl_ids.is_empty() || browser_share_blocked;
+                    let all_ctrl_label = ctrl_label.clone();
+                    let all_ctrl_origin = ctrl_origin.clone();
+                    sub.push(
+                        MenuItem::new(tr!("right_panel.share_all_current_members"), move |_, cx| {
+                            let _ = all_ctrl_weak.update(cx, |panel, cx| {
+                                panel.grant_surface_access(
+                                    surface_id,
+                                    is_browser,
+                                    &all_ctrl_ids,
+                                    host_tools::AttachGrant::Control,
+                                    all_ctrl_label.clone(),
+                                    all_ctrl_origin.clone(),
+                                    cx,
+                                );
+                            });
+                        })
+                        .icon("icons/lock-open.svg")
+                        .disabled(all_ctrl_disabled),
+                    );
+                    sub.push(MenuItem::Separator);
+                    for (member_id, member_name, has_ctrl) in &ctrl_rows {
+                        let member_id = *member_id;
+                        let has_ctrl = *has_ctrl;
+                        let m_weak = ctrl_weak.clone();
+                        let m_label = ctrl_label.clone();
+                        let m_origin = ctrl_origin.clone();
+                        sub.push(
+                            MenuItem::new(member_name.clone(), move |_, cx| {
+                                let _ = m_weak.update(cx, |panel, cx| {
+                                    if has_ctrl {
+                                        panel.revoke_surface_caller_grant(
+                                            surface_id, member_id, cx,
+                                        );
+                                    } else {
+                                        panel.grant_surface_access(
+                                            surface_id,
+                                            is_browser,
+                                            &[member_id],
+                                            host_tools::AttachGrant::Control,
+                                            m_label.clone(),
+                                            m_origin.clone(),
+                                            cx,
+                                        );
+                                    }
+                                });
+                            })
+                            .selected(has_ctrl)
+                            .disabled(!has_ctrl && browser_share_blocked),
+                        );
+                    }
+                    sub
+                })
+                .icon("icons/lock-open.svg"),
+            );
+
+            if meta.is_some_and(|m| m.active_grants_count(now) > 0) {
+                items.push(MenuItem::Separator);
+                let revoke_weak = weak;
+                items.push(
+                    MenuItem::new(tr!("right_panel.share_revoke_all"), move |_, cx| {
+                        let _ = revoke_weak.update(cx, |panel, cx| {
+                            panel.revoke_all_surface_grants(surface_id, true, cx);
+                        });
+                    })
+                    .icon("icons/x.svg")
+                    .destructive(),
+                );
+            }
+        } else if let Some(session_id) = share_ctx.session_id {
+            let active_grant = meta
+                .and_then(|m| m.active_grant_for(session_id, now))
+                .map(|g| g.grant);
+            let has_read = active_grant == Some(host_tools::AttachGrant::Read);
+            let has_control = active_grant == Some(host_tools::AttachGrant::Control);
+            if let Some(ref origin_str) = origin {
+                let header = if has_control {
+                    tr!("right_panel.share_control_origin", origin = origin_str)
+                } else {
+                    tr!("right_panel.share_origin_label", origin = origin_str)
+                };
+                items.push(MenuItem::Header(header.into()));
+            }
+            if meta.is_some_and(|m| {
+                m.active_grants_count(now) == 0 && m.suspended_origin_note.is_some()
+            }) {
+                items.push(MenuItem::Header(
+                    tr!("right_panel.share_suspended_notice").into(),
+                ));
+            }
+            let read_weak = weak.clone();
+            let read_label = surface_label.clone();
+            let read_origin = origin.clone();
+            items.push(
+                MenuItem::new(tr!("right_panel.share_with_task"), move |_, cx| {
+                    let _ = read_weak.update(cx, |panel, cx| {
+                        if has_read {
+                            panel.revoke_surface_caller_grant(surface_id, session_id, cx);
+                        } else {
+                            panel.grant_surface_read(
+                                surface_id,
+                                is_browser,
+                                &[session_id],
+                                read_label.clone(),
+                                read_origin.clone(),
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .icon("icons/eye.svg")
+                .selected(has_read)
+                .disabled(!has_read && browser_share_blocked),
+            );
+            let ctrl_weak = weak.clone();
+            let ctrl_label = surface_label;
+            let ctrl_origin = origin;
+            items.push(
+                MenuItem::new(tr!("right_panel.share_allow_control"), move |_, cx| {
+                    let _ = ctrl_weak.update(cx, |panel, cx| {
+                        if has_control {
+                            panel.revoke_surface_caller_grant(surface_id, session_id, cx);
+                        } else {
+                            panel.grant_surface_access(
+                                surface_id,
+                                is_browser,
+                                &[session_id],
+                                host_tools::AttachGrant::Control,
+                                ctrl_label.clone(),
+                                ctrl_origin.clone(),
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .icon("icons/lock-open.svg")
+                .selected(has_control)
+                .disabled(!has_control && browser_share_blocked),
+            );
+            if active_grant.is_some() {
+                items.push(MenuItem::Separator);
+                let stop_weak = weak;
+                items.push(
+                    MenuItem::new(tr!("right_panel.share_stop"), move |_, cx| {
+                        let _ = stop_weak.update(cx, |panel, cx| {
+                            panel.revoke_surface_caller_grant(surface_id, session_id, cx);
+                        });
+                    })
+                    .icon("icons/x.svg")
+                    .destructive(),
+                );
+            }
+        }
+        items
+    }
+
     fn surface_share_menu_items(
         &self,
         weak: WeakEntity<Self>,
@@ -2492,280 +2878,17 @@ impl RightPanel {
         } else {
             (None, false)
         };
-
-        let mut items = vec![MenuItem::Header(tr!("right_panel.share_menu_title").into())];
-        if let Some(ref origin_str) = origin {
-            items.push(MenuItem::Header(
-                tr!("right_panel.share_origin_label", origin = origin_str).into(),
-            ));
-        }
-
-        if let Some(meta) = meta {
-            if let host_tools::SurfaceOwner::Agent { caller_session_id } = &meta.owner {
-                let text = match share_ctx.caller_names.get(caller_session_id) {
-                    Some(name) => tr!("right_panel.badge_agent_named", name = name),
-                    None => tr!("right_panel.badge_agent"),
-                };
-                items.push(MenuItem::new(text, |_, _| {}).icon("icons/bot.svg").disabled(true));
-                return items;
-            }
-            if meta.active_grants_count(now) == 0 && meta.suspended_origin_note.is_some() {
-                items.push(MenuItem::Header(
-                    tr!("right_panel.share_suspended_notice").into(),
-                ));
-            }
-        }
-
-        if !share_ctx.is_eligible {
-            return items;
-        }
-
-        if share_ctx.is_group {
-            let active_members = share_ctx.group_members.clone();
-            let member_ids: Vec<Uuid> = active_members.iter().map(|(id, _)| *id).collect();
-            let grant_label = surface_label.clone();
-            let grant_weak = weak.clone();
-            let grant_origin = origin.clone();
-            let all_ids = member_ids.clone();
-            items.push(
-                MenuItem::new(tr!("right_panel.share_all_current_members"), move |_, cx| {
-                    let _ = grant_weak.update(cx, |panel, cx| {
-                        panel.grant_surface_read(
-                            surface_id,
-                            is_browser,
-                            &all_ids,
-                            host_tools::ShareDuration::Session,
-                            grant_label.clone(),
-                            grant_origin.clone(),
-                            cx,
-                        );
-                    });
-                })
-                .icon("icons/eye.svg")
-                .disabled(member_ids.is_empty() || browser_share_blocked),
-            );
-            items.push(MenuItem::Separator);
-
-            for (member_id, member_name) in &active_members {
-                let member_id = *member_id;
-                let is_granted = meta
-                    .and_then(|m| m.active_grant_for(member_id, now))
-                    .is_some();
-                let member_weak = weak.clone();
-                let member_label = surface_label.clone();
-                let member_origin = origin.clone();
-                items.push(
-                    MenuItem::new(member_name.clone(), move |_, cx| {
-                        let _ = member_weak.update(cx, |panel, cx| {
-                            if is_granted {
-                                panel.revoke_surface_caller_grant(surface_id, member_id, cx);
-                            } else {
-                                panel.grant_surface_read(
-                                    surface_id,
-                                    is_browser,
-                                    &[member_id],
-                                    host_tools::ShareDuration::Session,
-                                    member_label.clone(),
-                                    member_origin.clone(),
-                                    cx,
-                                );
-                            }
-                        });
-                    })
-                    .selected(is_granted)
-                    .disabled(!is_granted && browser_share_blocked),
-                );
-            }
-
-            items.push(MenuItem::Separator);
-            let ctrl_rows: Vec<(Uuid, String, bool)> = active_members
-                .iter()
-                .map(|(member_id, member_name)| {
-                    let has_ctrl = meta
-                        .and_then(|m| m.active_grant_for(*member_id, now))
-                        .is_some_and(|g| g.grant == host_tools::AttachGrant::Control);
-                    (*member_id, member_name.clone(), has_ctrl)
-                })
-                .collect();
-            let any_control = ctrl_rows.iter().any(|(_, _, has_ctrl)| *has_ctrl);
-            let ctrl_weak = weak.clone();
-            let ctrl_label = surface_label.clone();
-            let ctrl_origin = origin.clone();
-            items.push(
-                MenuItem::submenu(tr!("right_panel.share_allow_control"), move |_| {
-                    let mut sub = Vec::new();
-                    if any_control
-                        && let Some(ref origin_str) = ctrl_origin
-                    {
-                        sub.push(MenuItem::Header(
-                            tr!("right_panel.share_control_origin", origin = origin_str).into(),
-                        ));
-                    }
-                    let all_ctrl_weak = ctrl_weak.clone();
-                    let all_ctrl_ids: Vec<Uuid> =
-                        ctrl_rows.iter().map(|(id, _, _)| *id).collect();
-                    let all_ctrl_disabled = all_ctrl_ids.is_empty() || browser_share_blocked;
-                    let all_ctrl_label = ctrl_label.clone();
-                    let all_ctrl_origin = ctrl_origin.clone();
-                    sub.push(
-                        MenuItem::new(tr!("right_panel.share_all_current_members"), move |_, cx| {
-                            let _ = all_ctrl_weak.update(cx, |panel, cx| {
-                                panel.grant_surface_access(
-                                    surface_id,
-                                    is_browser,
-                                    &all_ctrl_ids,
-                                    host_tools::AttachGrant::Control,
-                                    host_tools::ShareDuration::Session,
-                                    all_ctrl_label.clone(),
-                                    all_ctrl_origin.clone(),
-                                    cx,
-                                );
-                            });
-                        })
-                        .icon("icons/lock-open.svg")
-                        .disabled(all_ctrl_disabled),
-                    );
-                    sub.push(MenuItem::Separator);
-                    for (member_id, member_name, has_ctrl) in &ctrl_rows {
-                        let member_id = *member_id;
-                        let has_ctrl = *has_ctrl;
-                        let m_weak = ctrl_weak.clone();
-                        let m_label = ctrl_label.clone();
-                        let m_origin = ctrl_origin.clone();
-                        sub.push(
-                            MenuItem::new(member_name.clone(), move |_, cx| {
-                                let _ = m_weak.update(cx, |panel, cx| {
-                                    if has_ctrl {
-                                        panel.revoke_surface_caller_grant(
-                                            surface_id, member_id, cx,
-                                        );
-                                    } else {
-                                        panel.grant_surface_access(
-                                            surface_id,
-                                            is_browser,
-                                            &[member_id],
-                                            host_tools::AttachGrant::Control,
-                                            host_tools::ShareDuration::Session,
-                                            m_label.clone(),
-                                            m_origin.clone(),
-                                            cx,
-                                        );
-                                    }
-                                });
-                            })
-                            .selected(has_ctrl)
-                            .disabled(!has_ctrl && browser_share_blocked),
-                        );
-                    }
-                    sub
-                })
-                .icon("icons/lock-open.svg"),
-            );
-
-            if meta.is_some_and(|m| m.active_grants_count(now) > 0) {
-                items.push(MenuItem::Separator);
-                let revoke_weak = weak;
-                items.push(
-                    MenuItem::new(tr!("right_panel.share_revoke_all"), move |_, cx| {
-                        let _ = revoke_weak.update(cx, |panel, cx| {
-                            panel.revoke_all_surface_grants(surface_id, true, cx);
-                        });
-                    })
-                    .icon("icons/x.svg")
-                    .destructive(),
-                );
-            }
-        } else if let Some(session_id) = share_ctx.session_id {
-            let active_grant = meta
-                .and_then(|m| m.active_grant_for(session_id, now))
-                .map(|g| g.grant);
-            if active_grant.is_none() {
-                for (duration, label) in [
-                    (
-                        host_tools::ShareDuration::Session,
-                        tr!("right_panel.share_with_task"),
-                    ),
-                    (
-                        host_tools::ShareDuration::Minutes15,
-                        tr!("right_panel.share_scope_15m"),
-                    ),
-                    (
-                        host_tools::ShareDuration::Hours1,
-                        tr!("right_panel.share_scope_1h"),
-                    ),
-                ] {
-                    let grant_weak = weak.clone();
-                    let grant_label = surface_label.clone();
-                    let grant_origin = origin.clone();
-                    items.push(
-                        MenuItem::new(label, move |_, cx| {
-                            let _ = grant_weak.update(cx, |panel, cx| {
-                                panel.grant_surface_read(
-                                    surface_id,
-                                    is_browser,
-                                    &[session_id],
-                                    duration,
-                                    grant_label.clone(),
-                                    grant_origin.clone(),
-                                    cx,
-                                );
-                            });
-                        })
-                        .icon("icons/eye.svg")
-                        .disabled(browser_share_blocked),
-                    );
-                }
-            }
-            let has_control = active_grant == Some(host_tools::AttachGrant::Control);
-            if active_grant.is_none() {
-                items.push(MenuItem::Separator);
-            }
-            if has_control && let Some(ref origin_str) = origin {
-                items.push(MenuItem::Header(
-                    tr!("right_panel.share_control_origin", origin = origin_str).into(),
-                ));
-            }
-            let ctrl_weak = weak.clone();
-            let ctrl_label = surface_label;
-            let ctrl_origin = origin;
-            items.push(
-                MenuItem::new(tr!("right_panel.share_allow_control"), move |_, cx| {
-                    let _ = ctrl_weak.update(cx, |panel, cx| {
-                        if has_control {
-                            panel.revoke_surface_caller_grant(surface_id, session_id, cx);
-                        } else {
-                            panel.grant_surface_access(
-                                surface_id,
-                                is_browser,
-                                &[session_id],
-                                host_tools::AttachGrant::Control,
-                                host_tools::ShareDuration::Session,
-                                ctrl_label.clone(),
-                                ctrl_origin.clone(),
-                                cx,
-                            );
-                        }
-                    });
-                })
-                .icon("icons/lock-open.svg")
-                .selected(has_control)
-                .disabled(!has_control && browser_share_blocked),
-            );
-            if active_grant.is_some() {
-                items.push(MenuItem::Separator);
-                let stop_weak = weak;
-                items.push(
-                    MenuItem::new(tr!("right_panel.share_stop"), move |_, cx| {
-                        let _ = stop_weak.update(cx, |panel, cx| {
-                            panel.revoke_surface_caller_grant(surface_id, session_id, cx);
-                        });
-                    })
-                    .icon("icons/x.svg")
-                    .destructive(),
-                );
-            }
-        }
-        items
+        Self::build_surface_share_menu_items(
+            weak,
+            surface_id,
+            is_browser,
+            meta,
+            surface_label,
+            origin,
+            browser_share_blocked,
+            share_ctx,
+            now,
+        )
     }
 
     pub(super) fn remeasure_font_sized_surfaces(&self) {
@@ -2794,6 +2917,263 @@ impl RightPanel {
         }
     }
 
+    fn launcher_row_shell(
+        id: &'static str,
+        icon_path: &'static str,
+        title: String,
+        description: String,
+        focus: &FocusHandle,
+        theme: Theme,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(title.clone())
+            .track_focus(focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.composer)
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .cursor_default()
+            .hover(|element| element.bg(theme.raised).border_color(theme.text_ghost))
+            .active(|element| element.bg(theme.overlay_strong))
+            .focus_visible(|style| style.border_color(theme.accent))
+            .child(icon(icon_path, 18.0, theme.text_secondary))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(sp(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .text_color(theme.text_tertiary)
+                            .child(description),
+                    ),
+            )
+    }
+
+    fn render_right_panel_launcher_surface_row(
+        &self,
+        id: &'static str,
+        icon_path: &'static str,
+        title: String,
+        description: String,
+        focus: &FocusHandle,
+        on_activate: fn(&mut Self, &RightPanelHostContext, &mut Context<Self>) -> RightPanelEffects,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        Self::launcher_row_shell(id, icon_path, title, description, focus, theme)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(host) = this.host_context(cx) {
+                    let effects = on_activate(this, &host, cx);
+                    this.emit_effects(effects, cx);
+                }
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    if let Some(host) = this.host_context(cx) {
+                        let effects = on_activate(this, &host, cx);
+                        this.emit_effects(effects, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+    }
+
+    fn render_right_panel_launcher(
+        &self,
+        host: &RightPanelHostContext,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        let browser_focus = self.control_focus("right-panel-launcher-browser", cx);
+        let terminal_focus = self.control_focus("right-panel-launcher-terminal", cx);
+        let files_focus = self.control_focus("right-panel-launcher-files", cx);
+        let side_chat_focus = self.control_focus("right-panel-launcher-side-chat", cx);
+        let mut focuses = vec![
+            browser_focus.clone(),
+            terminal_focus.clone(),
+            files_focus.clone(),
+        ];
+
+        let side_chat_row = host.can_side_chat.then(|| {
+            focuses.push(side_chat_focus.clone());
+            let click_raku = self.raku.clone();
+            let key_raku = self.raku.clone();
+            Self::launcher_row_shell(
+                "right-panel-launcher-side-chat",
+                "icons/ant/messages.svg",
+                tr!("side_chat.title"),
+                tr!("right_panel.side_chat_description"),
+                &side_chat_focus,
+                theme,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = click_raku.update(cx, |raku, cx| raku.open_standard_side_chat(window, cx));
+            })
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    let _ =
+                        key_raku.update(cx, |raku, cx| raku.open_standard_side_chat(window, cx));
+                    cx.stop_propagation();
+                }
+            })
+        });
+
+        div()
+            .id("right-panel-launcher")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(20.0))
+            .pb(px(32.0))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(300.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(sp(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(tr!("right_panel.open_surface")),
+                    )
+                    .child(
+                        div()
+                            .mt(px(5.0))
+                            .text_center()
+                            .text_size(sp(12.5))
+                            .text_color(theme.text_tertiary)
+                            .child(tr!("right_panel.choose_surface")),
+                    )
+                    .child(
+                        div()
+                            .mt(px(16.0))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .tab_index(0)
+                            .tab_group()
+                            .tab_stop(false)
+                            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                                if !event.keystroke.modifiers.modified()
+                                    && move_vertical_focus(
+                                        event.keystroke.key.as_str(),
+                                        &focuses,
+                                        window,
+                                        cx,
+                                    )
+                                {
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .child(self.render_right_panel_launcher_surface_row(
+                                "right-panel-launcher-browser",
+                                "icons/globe.svg",
+                                tr!("right_panel.browser"),
+                                tr!("right_panel.browser_description"),
+                                &browser_focus,
+                                |this, host, cx| this.open_or_focus_browser(host, cx),
+                                cx,
+                            ))
+                            .child(self.render_right_panel_launcher_surface_row(
+                                "right-panel-launcher-terminal",
+                                "icons/terminal.svg",
+                                tr!("right_panel.terminal"),
+                                tr!("right_panel.terminal_description"),
+                                &terminal_focus,
+                                |this, host, cx| this.open_or_focus_terminal(host, cx),
+                                cx,
+                            ))
+                            .child(self.render_right_panel_launcher_surface_row(
+                                "right-panel-launcher-files",
+                                "icons/folder.svg",
+                                tr!("right_panel.files"),
+                                tr!("right_panel.files_description"),
+                                &files_focus,
+                                |this, host, cx| {
+                                    this.open_surface(RightPanelSurface::Files, host, cx)
+                                },
+                                cx,
+                            ))
+                            .children(side_chat_row),
+                    ),
+            )
+    }
+
+    fn share_context_snapshot(raku_ref: &Raku) -> ShareContextSnapshot {
+        let selected_session = raku_ref
+            .state
+            .selected_session
+            .and_then(|sid| raku_ref.state.sessions.iter().find(|s| s.id == sid));
+        if let Some(session) = selected_session {
+            let is_group = session.group_chat.is_some();
+            let is_eligible = session.side_chat.is_none() && session.subagent.is_none();
+            let mut group_members = Vec::new();
+            let mut caller_names = HashMap::new();
+            if let Some(spec) = &session.group_chat {
+                for member in spec.active_members() {
+                    group_members.push((member.session_id, member.name().to_owned()));
+                }
+                for member in &spec.members {
+                    caller_names.insert(member.session_id, member.name().to_owned());
+                }
+            }
+            ShareContextSnapshot {
+                session_id: Some(session.id),
+                is_eligible,
+                is_group,
+                group_members,
+                caller_names,
+            }
+        } else {
+            ShareContextSnapshot::default()
+        }
+    }
+
     fn render_right_panel_header(
         &self,
         side_chat_tab_meta: &HashMap<Uuid, (Option<String>, bool)>,
@@ -2806,7 +3186,7 @@ impl RightPanel {
             .id("right-panel-tabs")
             .h_full()
             .min_w_0()
-            .flex_1()
+            .flex_shrink(1.0)
             .flex()
             .items_center()
             .gap(px(4.0))
@@ -2858,8 +3238,10 @@ impl RightPanel {
             };
             let badge = tab_surface_info.and_then(|(id, _)| self.surface_badge(id, share_ctx));
             let has_badge = badge.is_some();
-            let tab_menu = tab_surface_info
-                .map(|(id, _)| self.menu_handle(format!("right-panel-tab-share-{id}"), cx));
+            let tab_menu = tab_surface_info.and_then(|(id, _)| {
+                Self::can_open_surface_share_menu(self.surface_meta.get(&id), share_ctx)
+                    .then(|| self.menu_handle(format!("right-panel-tab-share-{id}"), cx))
+            });
             let tab_focus = self.tab_focus(index, cx);
             let close_focus = self.tab_close_focus(index, cx);
             let close_label =
@@ -3047,17 +3429,32 @@ impl RightPanel {
                 tabs = tabs.child(tab_element);
             }
         }
-        tabs = tabs.child(div().w(px(TAB_SCROLL_FADE_WIDTH)).h(px(1.0)).flex_none());
+        let tabs_viewport = div()
+            .relative()
+            .h_full()
+            .min_w_0()
+            .flex_shrink(1.0)
+            .overflow_hidden()
+            .flex()
+            .child(tabs)
+            .when_some(self.pending_tab_reveal, |element, tab_index| {
+                element.child(tab_scroll_reveal_guard(
+                    self.tabs_scroll_handle.clone(),
+                    tab_index,
+                    cx.entity().downgrade(),
+                ))
+            })
+            .child(tab_scroll_fade(
+                self.tabs_scroll_handle.clone(),
+                TabScrollFadeSide::Left,
+                theme.surface,
+            ))
+            .child(tab_scroll_fade(
+                self.tabs_scroll_handle.clone(),
+                TabScrollFadeSide::Right,
+                theme.surface,
+            ));
 
-        let active_share_surface = if share_ctx.is_eligible {
-            match self.active_surface() {
-                Some(RightPanelSurface::Browser(id)) => Some((*id, true)),
-                Some(RightPanelSurface::Terminal(id)) => Some((*id, false)),
-                _ => None,
-            }
-        } else {
-            None
-        };
         let header = div()
             .id("right-panel-header")
             .h(px(48.0))
@@ -3068,164 +3465,167 @@ impl RightPanel {
             .items_center()
             .gap(px(RIGHT_TITLEBAR_GAP))
             .pl(px(10.0))
-            .pr(px(RIGHT_TITLEBAR_GAP))
+            .pr(px(RIGHT_WINDOW_NAVIGATION_WIDTH + RIGHT_TITLEBAR_GAP))
             .child(
                 div()
-                    .relative()
                     .h_full()
                     .min_w_0()
                     .flex_1()
-                    .overflow_hidden()
-                    .child(tabs)
-                    .when_some(self.pending_tab_reveal, |element, tab_index| {
-                        element.child(tab_scroll_reveal_guard(
-                            self.tabs_scroll_handle.clone(),
-                            tab_index,
-                            cx.entity().downgrade(),
-                        ))
-                    })
-                    .child(tab_scroll_fade(
-                        self.tabs_scroll_handle.clone(),
-                        TabScrollFadeSide::Left,
-                        theme.surface,
-                    ))
-                    .child(tab_scroll_fade(
-                        self.tabs_scroll_handle.clone(),
-                        TabScrollFadeSide::Right,
-                        theme.surface,
-                    )),
-            )
-            .when_some(active_share_surface, |header, (surface_id, is_browser)| {
-                let share_weak = cx.entity().downgrade();
-                let share_handle = self.menu_handle("share-right-panel-surface", cx);
-                let share_focus = self.control_focus("share-right-panel-surface", cx);
-                let share_ctx_clone = share_ctx.clone();
-                let badge = self.surface_badge(surface_id, share_ctx);
-                let (btn_icon, btn_text, btn_bg, btn_fg) = match badge {
-                    Some((ic, txt, true)) => {
-                        (ic, txt, theme.warning.opacity(0.14), theme.warning)
-                    }
-                    Some((ic, txt, false)) => (ic, txt, theme.accent.opacity(0.14), theme.accent),
-                    None => (
-                        "icons/eye.svg",
-                        tr!("right_panel.share_menu_title"),
-                        theme.overlay.opacity(0.0),
-                        theme.text_secondary,
-                    ),
-                };
-                let share_button = div()
-                    .id("share-right-panel-surface")
-                    .track_focus(&share_focus)
-                    .tab_index(0)
-                    .tab_stop(true)
-                    .h(px(26.0))
-                    .px(px(7.0))
-                    .rounded(px(6.0))
-                    .bg(btn_bg)
-                    .border_1()
-                    .border_color(theme.accent.opacity(0.0))
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .hover(|style| style.bg(theme.overlay))
-                    .active(|style| style.bg(theme.overlay_strong))
-                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .cursor_default()
-                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                    .text_color(btn_fg)
-                    .child(icon(btn_icon, 12.0, btn_fg))
-                    .child(SharedString::from(btn_text))
-                    .tooltip(Tooltip::text(tr!("right_panel.share_menu_title")));
-                header.child(
-                    div()
-                        .flex_none()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(dropdown_menu(
-                            share_button,
-                            "share-right-panel-surface-menu",
-                            &share_handle,
-                            MenuAlign::BelowRight,
-                            move |cx| {
-                                share_weak
-                                    .read_with(cx, |panel, cx| {
-                                        panel.surface_share_menu_items(
-                                            share_weak.clone(),
-                                            surface_id,
-                                            is_browser,
-                                            &share_ctx_clone,
-                                            cx,
-                                        )
-                                    })
-                                    .unwrap_or_default()
+                    .when(!self.surfaces.is_empty(), |strip| {
+                        let weak = cx.entity().downgrade();
+                        let panel_weak = weak.clone();
+                        let raku_weak = self.raku.clone();
+                        let existing_surfaces = self.surfaces.clone();
+                        let handle = self.menu_handle_with(
+                            "add-right-panel-surface",
+                            cx,
+                            move |_, window, cx| {
+                                let panel_weak = panel_weak.clone();
+                                window.defer(cx, move |_, cx| {
+                                    let _ = panel_weak.update(cx, |_, cx| cx.notify());
+                                });
                             },
-                        )),
-                )
-            })
-            .when(!self.surfaces.is_empty(), |header| {
-                let weak = cx.entity().downgrade();
-                let existing_surfaces = self.surfaces.clone();
-                let handle = self.menu_handle("add-right-panel-surface", cx);
-                let add_button = div()
-                    .id("add-right-panel-surface")
-                    .size(px(26.0))
-                    .rounded(px(6.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_default()
-                    .border_1()
-                    .border_color(theme.accent.opacity(0.0))
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .hover(|style| style.bg(theme.overlay))
-                    .active(|style| style.bg(theme.overlay_strong))
-                    .child(icon("icons/plus.svg", 14.0, theme.text_secondary))
-                    .tooltip(Tooltip::text(tr!("right_panel.add_tab")));
-                header.child(
-                    div()
-                        .flex_none()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(dropdown_menu(
-                            add_button,
-                            "add-right-panel-surface-menu",
-                            &handle,
-                            MenuAlign::BelowRight,
-                            move |_| {
-                                [
-                                    RightPanelSurface::new_browser(),
-                                    RightPanelSurface::new_terminal(),
-                                    RightPanelSurface::Files,
-                                    RightPanelSurface::Diff,
-                                ]
-                                .into_iter()
-                                .map(|surface| {
-                                    let weak = weak.clone();
-                                    let open_surface = surface.clone();
-                                    let already_open =
-                                        reusable_surface_index(&existing_surfaces, &surface)
-                                            .is_some();
-                                    MenuItem::new(surface.label(), move |_, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            if let Some(host) = this.host_context(cx) {
-                                                let effects =
-                                                    this.open_surface(open_surface.clone(), &host, cx);
-                                                this.emit_effects(effects, cx);
-                                            }
+                        );
+                        let add_open = handle.is_open();
+                        let add_button = div()
+                            .id("add-right-panel-surface")
+                            .size(px(28.0))
+                            .rounded(px(6.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_default()
+                            .border_1()
+                            .border_color(theme.accent.opacity(0.0))
+                            .focus_visible(|style| style.border_color(theme.accent))
+                            .when(add_open, |style| style.bg(theme.overlay_strong))
+                            .when(!add_open, |style| {
+                                style.hover(|style| style.bg(theme.overlay))
+                            })
+                            .active(|style| style.bg(theme.overlay_strong))
+                            .child(icon("icons/plus.svg", 14.0, theme.text_secondary))
+                            .tooltip(Tooltip::text(tr!("right_panel.add_tab")));
+                        let add_tab_control = div()
+                            .flex_none()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(dropdown_menu(
+                                add_button,
+                                "add-right-panel-surface-menu",
+                                &handle,
+                                MenuAlign::BelowLeft,
+                                move |cx| {
+                                    let mut items: Vec<MenuItem> = [
+                                        RightPanelSurface::new_browser(),
+                                        RightPanelSurface::new_terminal(),
+                                        RightPanelSurface::Files,
+                                        RightPanelSurface::Diff,
+                                    ]
+                                    .into_iter()
+                                    .map(|surface| {
+                                        let weak = weak.clone();
+                                        let open_surface = surface.clone();
+                                        let already_open =
+                                            reusable_surface_index(&existing_surfaces, &surface)
+                                                .is_some();
+                                        MenuItem::new(surface.label(), move |_, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                if let Some(host) = this.host_context(cx) {
+                                                    let effects = this.open_surface(
+                                                        open_surface.clone(),
+                                                        &host,
+                                                        cx,
+                                                    );
+                                                    this.emit_effects(effects, cx);
+                                                }
+                                            });
+                                        })
+                                        .icon(surface.icon_path())
+                                        .selected(already_open)
+                                    })
+                                    .collect();
+                                    if let Some((standard_id, anchored)) = raku_weak
+                                        .read_with(cx, |raku, _| raku.side_chat_menu_entries())
+                                        .ok()
+                                        .flatten()
+                                    {
+                                        items.push(MenuItem::Separator);
+                                        let standard_open = standard_id.is_some_and(|id| {
+                                            existing_surfaces.iter().any(|surface| {
+                                                matches!(
+                                                    surface,
+                                                    RightPanelSurface::SideChat { id: tab_id, .. }
+                                                        if *tab_id == id
+                                                )
+                                            })
                                         });
-                                    })
-                                    .icon(surface.icon_path())
-                                    .selected(already_open)
-                                })
-                                .collect()
-                            },
-                        )),
-                )
-            });
+                                        let std_raku = raku_weak.clone();
+                                        items.push(
+                                            MenuItem::new(tr!("side_chat.title"), move |window, cx| {
+                                                let _ = std_raku.update(cx, |raku, cx| {
+                                                    raku.open_standard_side_chat(window, cx);
+                                                });
+                                            })
+                                            .icon("icons/ant/messages.svg")
+                                            .selected(standard_open),
+                                        );
+                                        if !anchored.is_empty() {
+                                            let sub_raku = raku_weak.clone();
+                                            let sub_surfaces = existing_surfaces.clone();
+                                            items.push(
+                                                MenuItem::submenu(
+                                                    tr!("side_chat.from_selections"),
+                                                    move |_| {
+                                                        anchored
+                                                            .iter()
+                                                            .map(|(id, title)| {
+                                                                let id = *id;
+                                                                let item_raku = sub_raku.clone();
+                                                                let is_open = sub_surfaces
+                                                                    .iter()
+                                                                    .any(|surface| {
+                                                                        matches!(
+                                                                            surface,
+                                                                            RightPanelSurface::SideChat {
+                                                                                id: tab_id,
+                                                                                ..
+                                                                            } if *tab_id == id
+                                                                        )
+                                                                    });
+                                                                MenuItem::new(
+                                                                    title.clone(),
+                                                                    move |window, cx| {
+                                                                        let _ = item_raku.update(
+                                                                            cx,
+                                                                            |raku, cx| {
+                                                                                raku.open_side_chat(
+                                                                                    id, window, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                )
+                                                                .icon("icons/ant/blockquote.svg")
+                                                                .selected(is_open)
+                                                            })
+                                                            .collect()
+                                                    },
+                                                )
+                                                .icon("icons/ant/blockquote.svg"),
+                                            );
+                                        }
+                                    }
+                                    items
+                                },
+                            ));
+                        strip.child(tabs_viewport).child(add_tab_control)
+                    }),
+            );
 
         self.window_drag_region(header, cx)
     }
@@ -3264,34 +3664,14 @@ impl Render for RightPanel {
                     }
                 })
                 .collect::<HashMap<_, _>>();
-            let selected_session = raku_ref
-                .state
-                .selected_session
-                .and_then(|sid| raku_ref.state.sessions.iter().find(|s| s.id == sid));
-            let share_ctx = if let Some(session) = selected_session {
-                let is_group = session.group_chat.is_some();
-                let is_eligible = session.side_chat.is_none() && session.subagent.is_none();
-                let mut group_members = Vec::new();
-                let mut caller_names = HashMap::new();
-                if let Some(spec) = &session.group_chat {
-                    for member in spec.active_members() {
-                        group_members.push((member.session_id, member.name().to_owned()));
-                    }
-                    for member in &spec.members {
-                        caller_names.insert(member.session_id, member.name().to_owned());
-                    }
-                }
-                ShareContextSnapshot {
-                    session_id: Some(session.id),
-                    is_eligible,
-                    is_group,
-                    group_members,
-                    caller_names,
-                }
-            } else {
-                ShareContextSnapshot::default()
-            };
-            (width, host_ctx, snapshot, side_chat_tab_meta, share_ctx)
+            let share_ctx = Self::share_context_snapshot(raku_ref);
+            (
+                width,
+                host_ctx,
+                snapshot,
+                side_chat_tab_meta,
+                share_ctx,
+            )
         };
         self.last_root_snapshot = Some(snapshot);
 
@@ -3309,7 +3689,9 @@ impl Render for RightPanel {
         }
 
         let body = match self.active_surface().cloned() {
-            None => div().into_any_element(),
+            None => self
+                .render_right_panel_launcher(&host_ctx, cx)
+                .into_any_element(),
             Some(RightPanelSurface::BackgroundWork { key, .. }) => raku.update(cx, |raku, cx| {
                 raku.render_background_work_surface(&key, cx)
                     .into_any_element()
@@ -3379,6 +3761,8 @@ impl Render for RightPanel {
 
         div()
             .id("right-panel")
+            .track_focus(&self.panel_focus)
+            .tab_stop(false)
             .w(px(width))
             .h_full()
             .flex_none()
@@ -3684,40 +4068,6 @@ impl Raku {
         self.apply_right_panel_effects(effects, cx);
     }
 
-    pub(super) fn toggle_right_panel_files(&mut self, cx: &mut Context<Self>) {
-        if self.right_panel_visible && self.right_panel.read(cx).files_are_active() {
-            self.set_right_panel_visible(false, cx);
-        } else {
-            self.open_right_panel_surface(RightPanelSurface::Files, cx);
-        }
-    }
-
-    pub(super) fn toggle_right_panel_browser(&mut self, cx: &mut Context<Self>) {
-        let active = self.right_panel_visible && self.right_panel.read(cx).browser_is_active();
-        if active {
-            self.set_right_panel_visible(false, cx);
-            return;
-        }
-        let host = self.right_panel_context();
-        let effects = self
-            .right_panel
-            .update(cx, |panel, cx| panel.open_or_focus_browser(&host, cx));
-        self.apply_right_panel_effects(effects, cx);
-    }
-
-    pub(super) fn toggle_right_panel_terminal(&mut self, cx: &mut Context<Self>) {
-        let active = self.right_panel_visible && self.right_panel.read(cx).terminal_is_active();
-        if active {
-            self.set_right_panel_visible(false, cx);
-            return;
-        }
-        let host = self.right_panel_context();
-        let effects = self
-            .right_panel
-            .update(cx, |panel, cx| panel.open_or_focus_terminal(&host, cx));
-        self.apply_right_panel_effects(effects, cx);
-    }
-
     pub(super) fn open_right_panel_surface(
         &mut self,
         surface: RightPanelSurface,
@@ -3804,7 +4154,9 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(active) = self.right_panel.read(cx).active_surface_index() {
+        if self.right_panel_visible
+            && let Some(active) = self.right_panel.read(cx).active_surface_index()
+        {
             self.close_right_panel_surface(active, cx);
             if self.right_panel.read(cx).is_empty() {
                 let focus_handle = self.composer_focus(cx);
@@ -3903,93 +4255,6 @@ impl Raku {
         self.right_panel.update(cx, |panel, cx| {
             panel.sync_browser_webviews(right_panel_visible, sliding, overlay_open, cx);
         });
-    }
-
-    pub(super) fn render_right_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let selected = self.right_panel_visible && self.right_panel.read(cx).files_are_active();
-        self.render_header_surface_toggle(
-            "toggle-right-panel",
-            "icons/folder.svg",
-            tr!("right_panel.files"),
-            selected,
-            |this, cx| this.toggle_right_panel_files(cx),
-            cx,
-        )
-    }
-
-    pub(super) fn render_right_panel_browser_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let selected = self.right_panel_visible && self.right_panel.read(cx).browser_is_active();
-        self.render_header_surface_toggle(
-            "toggle-right-panel-browser",
-            "icons/globe.svg",
-            tr!("right_panel.browser"),
-            selected,
-            |this, cx| this.toggle_right_panel_browser(cx),
-            cx,
-        )
-    }
-
-    pub(super) fn render_right_panel_terminal_toggle(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let selected = self.right_panel_visible && self.right_panel.read(cx).terminal_is_active();
-        self.render_header_surface_toggle(
-            "toggle-right-panel-terminal",
-            "icons/terminal.svg",
-            tr!("right_panel.terminal"),
-            selected,
-            |this, cx| this.toggle_right_panel_terminal(cx),
-            cx,
-        )
-    }
-
-    fn render_header_surface_toggle(
-        &self,
-        id: &'static str,
-        icon_path: &'static str,
-        tooltip: String,
-        selected: bool,
-        on_activate: fn(&mut Self, &mut Context<Self>),
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let theme = Theme::current(cx);
-        let focus = self.transcript_control_focus(id, cx);
-        div()
-            .id(id)
-            .track_focus(&focus)
-            .tab_index(0)
-            .tab_stop(true)
-            .size(px(files::RIGHT_PANEL_TOGGLE_SIZE))
-            .flex_none()
-            .rounded(px(7.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .when(selected, |element| element.bg(theme.overlay_strong))
-            .when(!selected, |element| {
-                element.hover(|element| element.bg(theme.overlay))
-            })
-            .active(|element| element.bg(theme.overlay_strong))
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .child(icon(icon_path, files::RIGHT_PANEL_ICON_SIZE, theme.text))
-            .tooltip(Tooltip::text(tooltip))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                on_activate(this, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if !event.keystroke.modifiers.modified()
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                {
-                    on_activate(this, cx);
-                    cx.stop_propagation();
-                }
-            }))
     }
 }
 

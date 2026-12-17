@@ -603,13 +603,18 @@ impl Raku {
     pub(super) fn toggle_right_panel_action(
         &mut self,
         _: &ToggleRightPanel,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.right_panel_visible {
+            if self.right_panel.read(cx).contains_focused(window, cx) {
+                window.focus(&self.right_panel_toggle_focus, cx);
+            }
+            self.right_panel
+                .update(cx, |panel, cx| panel.close_open_menus(window, cx));
             self.set_right_panel_visible(false, cx);
         } else {
-            self.open_right_panel_surface(RightPanelSurface::Files, cx);
+            self.set_right_panel_visible(true, cx);
         }
     }
 
@@ -638,8 +643,11 @@ impl Raku {
                 cx.notify();
             });
         } else {
-            self.right_panel
-                .update(cx, |panel, _| panel.clear_pending_terminal_focus());
+            let orphaned = self.right_panel.update(cx, |panel, _| {
+                panel.clear_pending_focus();
+                panel.take_open_menus()
+            });
+            self.orphaned_menus.borrow_mut().extend(orphaned);
         }
         if self.right_panel_visible == visible {
             return;

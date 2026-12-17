@@ -1199,10 +1199,6 @@ impl Raku {
             .items_center()
             .gap(px(8.0))
             .child(info)
-            .child(self.render_right_panel_browser_toggle(cx))
-            .child(self.render_right_panel_terminal_toggle(cx))
-            .child(self.render_right_panel_toggle(cx))
-            .children(self.render_side_chat_trigger(cx))
             .into_any_element()
     }
 

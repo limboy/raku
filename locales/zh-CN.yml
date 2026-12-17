@@ -762,13 +762,18 @@ right_panel.terminal: 终端
 right_panel.files: 文件
 right_panel.diff: 审阅
 right_panel.toggle: 显示或隐藏右侧面板
+right_panel.open_surface: 打开一个面板
+right_panel.choose_surface: 选择要在右侧面板中显示的内容
 right_panel.browser_description: 打开本地应用或网址
 right_panel.terminal_description: 在此工作区中启动 Shell
+right_panel.files_description: 浏览并阅读工作区文件
+right_panel.side_chat_description: 在不打断当前任务的情况下发起侧聊
 right_panel.terminal_unavailable: 终端不可用
 right_panel.terminal_unavailable_description: 请重新打开终端面板以启动 Shell
 right_panel.resize: 调整右侧面板宽度
 right_panel.tabs: 右侧面板标签页
 right_panel.add_tab: 添加面板标签页
+right_panel.show: 显示右侧面板
 right_panel.hide: 隐藏右侧面板
 right_panel.close_tab: 关闭%{title}
 environment.title: Git
@@ -1432,10 +1437,6 @@ right_panel.share_with_task: "向当前任务共享只读权限"
 right_panel.share_stop: "停止共享"
 right_panel.share_revoke_all: "撤销所有智能体访问权限"
 right_panel.share_all_current_members: "所有当前成员"
-right_panel.share_scope_label: "时长"
-right_panel.share_scope_session: "直到关闭"
-right_panel.share_scope_15m: "15 分钟"
-right_panel.share_scope_1h: "1 小时"
 right_panel.share_origin_label: "源站: %{origin}"
 right_panel.share_suspended_notice: "跨源导航已暂停共享，需重新共享以恢复"
 right_panel.share_granted_toast: "已共享 %{surface} 的只读访问权限"

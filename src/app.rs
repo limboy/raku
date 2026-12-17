@@ -1186,6 +1186,7 @@ pub struct Raku {
     settings_previous_focus: Option<FocusHandle>,
     settings_focus_generation: u64,
     sidebar_update_focus: FocusHandle,
+    right_panel_toggle_focus: FocusHandle,
     /// Updater events maintain this snapshot; frames never take its locks.
     update_status: crate::updater::UpdateStatus,
     onboarding_add_project_focus: FocusHandle,
@@ -2838,6 +2839,7 @@ impl Raku {
                 settings_previous_focus: None,
                 settings_focus_generation: 0,
                 sidebar_update_focus: cx.focus_handle(),
+                right_panel_toggle_focus: cx.focus_handle(),
                 update_status,
                 onboarding_add_project_focus,
                 onboarding_projectless_focus,
