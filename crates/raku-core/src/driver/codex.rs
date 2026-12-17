@@ -52,6 +52,11 @@ enum CommandMessage {
         request_id: String,
         result: String,
     },
+    /// Answer an `item/tool/call` for a Raku `raku_*` host tool.
+    RespondHostTool {
+        request_id: String,
+        response: crate::model::HostToolResponse,
+    },
     Rollback {
         turns: usize,
         response: Sender<Result<(), String>>,
@@ -141,6 +146,7 @@ struct BackgroundRpcState {
     quiet_rpcs: HashSet<u64>,
     pending_approvals: HashMap<String, PendingCodexApproval>,
     pending_elicitations: HashMap<String, Value>,
+    enabled_host_tools: Vec<crate::model::HostToolKind>,
 }
 
 struct ContextToolsRequest {
@@ -254,13 +260,20 @@ impl CodexDriver {
             provider_cursor,
             read_only,
             subagent,
+            host_tools,
             custom_instructions,
         } = options;
         // A subagent cannot delegate further, and a read-only launch has no
         // tools beyond reading. Codex fixes a thread's tools at
         // `thread/start`, so a task's thread declares the tool even before
-        // any agent is enabled.
+        // any agent is enabled. Panel-owning Codex threads also declare all
+        // implemented host tools upfront regardless of initial `read_only`
+        // state, with Desktop enforcing Read-only/Plan mode structurally.
         let delegates = !read_only && !subagent.child && subagent.delegates;
+        let enabled_host_tools = host_tools.enabled_tools;
+        let host_tools_for_instructions = crate::model::HostToolLaunch {
+            enabled_tools: enabled_host_tools.clone(),
+        };
         let provider_session_id = match provider_cursor {
             Some(ProviderResumeCursor::Codex { thread_id }) => Some(thread_id),
             Some(cursor) => {
@@ -277,14 +290,22 @@ impl CodexDriver {
         // Codex leaves `update_plan` out unless config turns it on, and that
         // tool is what feeds the pinned task list.
         command.args(["app-server", "--stdio", "-c", UPDATE_PLAN_CONFIG]);
+        let mut raku_tool_names = Vec::new();
+        if delegates {
+            raku_tool_names.push(crate::model::SUBAGENT_TOOL.to_owned());
+        }
+        for tool in &enabled_host_tools {
+            raku_tool_names.push(tool.codex_tool_name().to_owned());
+        }
         let manifest = super::context_inspection::launch_manifest(
             &command,
-            &super::system_instructions(read_only, &subagent, custom_instructions.as_deref()),
-            if delegates {
-                vec![crate::model::SUBAGENT_TOOL.to_owned()]
-            } else {
-                Vec::new()
-            },
+            &super::system_instructions(
+                read_only,
+                &subagent,
+                &host_tools_for_instructions,
+                custom_instructions.as_deref(),
+            ),
+            raku_tool_names,
             Vec::new(),
         );
         let command = command
@@ -321,6 +342,7 @@ impl CodexDriver {
         let pending_steers = Arc::new(Mutex::new(HashMap::<u64, String>::new()));
         let background_rpcs = Arc::new(Mutex::new(BackgroundRpcState {
             cwd: cwd.clone(),
+            enabled_host_tools: enabled_host_tools.clone(),
             ..Default::default()
         }));
         let goal_rpcs = Arc::new(Mutex::new(GoalRpcState::default()));
@@ -388,7 +410,12 @@ impl CodexDriver {
                 } else {
                     codex_permissions(mode)
                 };
-                let developer_instructions = super::system_instructions(read_only, &subagent, custom_instructions.as_deref());
+                let developer_instructions = super::system_instructions(
+                    read_only,
+                    &subagent,
+                    &host_tools_for_instructions,
+                    custom_instructions.as_deref(),
+                );
                 let mut model = model;
                 let mut reasoning_effort = reasoning_effort;
                 let mut service_tier = service_tier;
@@ -447,13 +474,26 @@ impl CodexDriver {
                     // thread, so a resumed thread keeps it. Its description is
                     // the agent list as of this start; Raku validates the
                     // agent on every call either way.
+                    let mut dynamic_tools = Vec::new();
                     if delegates {
-                        params["dynamicTools"] = json!([{
+                        dynamic_tools.push(json!({
                             "type": "function",
                             "name": crate::model::SUBAGENT_TOOL,
                             "description": crate::model::subagent_tool_description(&subagent.agents),
                             "inputSchema": crate::model::subagent_tool_input_schema(&subagent.agents),
-                        }]);
+                        }));
+                    }
+                    for tool in &enabled_host_tools {
+                        let def = crate::model::host_tool_definition(*tool);
+                        dynamic_tools.push(json!({
+                            "type": "function",
+                            "name": tool.codex_tool_name(),
+                            "description": def.description,
+                            "inputSchema": def.input_schema,
+                        }));
+                    }
+                    if !dynamic_tools.is_empty() {
+                        params["dynamicTools"] = Value::Array(dynamic_tools);
                     }
                     if let Some(model) = model.as_deref() {
                         params["model"] = json!(model);
@@ -738,6 +778,52 @@ impl CodexDriver {
                                 "success": crate::model::subagent_result_succeeded(&result),
                             }
                         }),
+                        CommandMessage::RespondHostTool {
+                            request_id,
+                            response,
+                        } => {
+                            let content_items = response
+                                .content
+                                .into_iter()
+                                .map(|item| match item {
+                                    crate::model::HostToolContent::Text { text } => {
+                                        json!({ "type": "inputText", "text": text })
+                                    }
+                                    crate::model::HostToolContent::Image {
+                                        mime_type,
+                                        data_base64,
+                                        ..
+                                    } => {
+                                        json!({
+                                            "type": "inputImage",
+                                            "imageUrl": format!("data:{mime_type};base64,{data_base64}")
+                                        })
+                                    }
+                                    crate::model::HostToolContent::BlobImage {
+                                        blob_ref,
+                                        path_hint,
+                                        width,
+                                        height,
+                                        ..
+                                    } => {
+                                        let target = path_hint
+                                            .map(|path| path.display().to_string())
+                                            .unwrap_or(blob_ref);
+                                        json!({
+                                            "type": "inputText",
+                                            "text": format!("Screenshot image ({width}x{height}) saved at {target}")
+                                        })
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            json!({
+                                "id": parse_rpc_id(&request_id),
+                                "result": {
+                                    "contentItems": content_items,
+                                    "success": !response.is_error,
+                                }
+                            })
+                        }
                         CommandMessage::Rollback { turns, response } => {
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
                                 let _ = response
@@ -1582,6 +1668,17 @@ impl DriverControl for CodexDriver {
         let _ = self
             .commands
             .send(CommandMessage::RespondSubagent { request_id, result });
+    }
+
+    fn respond_host_tool(
+        &self,
+        request_id: String,
+        response: crate::model::HostToolResponse,
+    ) {
+        let _ = self.commands.send(CommandMessage::RespondHostTool {
+            request_id,
+            response,
+        });
     }
 
     fn respond_user_input(&self, request_id: String, answers: Vec<UserInputAnswer>) {
@@ -3412,21 +3509,48 @@ fn handle_codex_message(
                 });
             }
         }
-        "item/tool/call"
-            if value.get("id").is_some()
-                && params.get("tool").and_then(Value::as_str)
-                    == Some(crate::model::SUBAGENT_TOOL) =>
-        {
-            let _ = events.send(DriverEvent::SubagentRequested(
-                crate::model::subagent_request_from_arguments(
-                    rpc_id_string(value.get("id").unwrap()),
-                    params
-                        .get("callId")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    params.get("arguments").unwrap_or(&Value::Null),
-                ),
-            ));
+        "item/tool/call" if value.get("id").is_some() => {
+            let rpc_id = rpc_id_string(value.get("id").unwrap());
+            let call_id = params
+                .get("callId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let tool_name = params.get("tool").and_then(Value::as_str).unwrap_or_default();
+            let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+            if tool_name == crate::model::SUBAGENT_TOOL {
+                let _ = events.send(DriverEvent::SubagentRequested(
+                    crate::model::subagent_request_from_arguments(
+                        rpc_id,
+                        call_id,
+                        &arguments,
+                    ),
+                ));
+            } else if let Some(host_tool) = crate::model::HostToolKind::from_tool_name(tool_name)
+                && background_rpcs
+                    .lock()
+                    .enabled_host_tools
+                    .contains(&host_tool)
+            {
+                let _ = events.send(DriverEvent::HostToolRequested(
+                    crate::model::host_tool_request_from_arguments(
+                        rpc_id,
+                        call_id,
+                        host_tool,
+                        arguments,
+                    ),
+                ));
+            } else {
+                let _ = commands.send(CommandMessage::Raw(json!({
+                    "id": parse_rpc_id(&rpc_id),
+                    "result": {
+                        "contentItems": [{
+                            "type": "inputText",
+                            "text": format!("Unsupported or disabled dynamic tool `{tool_name}`.")
+                        }],
+                        "success": false
+                    }
+                })));
+            }
         }
         "item/tool/requestUserInput" if value.get("id").is_some() => {
             let request_id = rpc_id_string(value.get("id").unwrap());
@@ -4435,6 +4559,7 @@ fn codex_item_output(item: &Value) -> Option<String> {
 fn codex_item_image_urls(item: &Value) -> Vec<String> {
     let content = match item.get("type").and_then(Value::as_str) {
         Some("mcpToolCall") => item.pointer("/result/content"),
+        Some("dynamicToolCall") => item.get("contentItems"),
         _ => None,
     };
     content
@@ -4858,6 +4983,7 @@ mod tests {
                         delegates: true,
                         ..Default::default()
                     },
+                    host_tools: Default::default(),
                     custom_instructions: None,
                 },
                 events,
@@ -4958,6 +5084,7 @@ mod tests {
                 }),
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -5029,6 +5156,7 @@ mod tests {
                     provider_cursor: Some(cursor),
                     read_only: false,
                     subagent: Default::default(),
+                    host_tools: Default::default(),
                     custom_instructions: None,
                 },
                 events,
@@ -5121,6 +5249,7 @@ mod tests {
                     provider_cursor: cursor,
                     read_only: false,
                     subagent: Default::default(),
+                    host_tools: Default::default(),
                     custom_instructions: None,
                 },
                 events,
@@ -5569,6 +5698,7 @@ mod tests {
                         delegates: true,
                         ..Default::default()
                     },
+                    host_tools: Default::default(),
                     custom_instructions: None,
                 },
                 events,
@@ -5671,6 +5801,7 @@ mod tests {
                     delegates: true,
                     ..Default::default()
                 },
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -7687,5 +7818,94 @@ mod tests {
             }
             _ => panic!("expected TurnSteer retry without audio"),
         }
+    }
+
+    #[test]
+    #[ignore = "requires an installed, authenticated codex"]
+    fn live_probe_host_tools_images() {
+        let local_bin = dirs::home_dir()
+            .map(|h| h.join(".local/bin/codex"))
+            .filter(|p| p.exists());
+        let binary = local_bin
+            .or_else(|| crate::command_env::find_executable("codex"))
+            .expect("codex is not installed");
+        let cwd = std::env::temp_dir().join(format!("raku-codex-host-probe-{}", Uuid::new_v4()));
+        fs::create_dir_all(&cwd).unwrap();
+        let (events, event_rx) = crate::driver::test_event_channel();
+        let driver = CodexDriver::start(
+            DriverStartOptions {
+                binary,
+                cwd: cwd.clone(),
+                mode: RuntimeMode::Ask,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: Some("low".to_owned()),
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: false,
+                subagent: Default::default(),
+                host_tools: crate::model::HostToolLaunch {
+                    enabled_tools: vec![
+                        crate::model::HostToolKind::BrowserInspect,
+                        crate::model::HostToolKind::TerminalRead,
+                    ],
+                },
+                custom_instructions: None,
+            },
+            events,
+        )
+        .unwrap();
+
+        driver.prompt(
+            "Call `raku_browser_inspect` with {\"action\": \"list\"}, then report both the color of the attached image and the text returned."
+                .into(),
+        );
+        let mut saw_host_tool = false;
+        let mut reply = String::new();
+        let mut finished = false;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while let Ok(event) = event_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            match event {
+                DriverEvent::HostToolRequested(req) => {
+                    assert_eq!(req.tool, crate::model::HostToolKind::BrowserInspect);
+                    saw_host_tool = true;
+                    driver.respond_host_tool(
+                        req.request_id,
+                        crate::model::HostToolResponse {
+                            content: vec![
+                                crate::model::HostToolContent::Text {
+                                    text: "token: CODEX-HOST-OK".into(),
+                                },
+                                crate::model::HostToolContent::Image {
+                                    mime_type: "image/png".into(),
+                                    data_base64: crate::driver::test_solid_red_png_base64(),
+                                    width: 16,
+                                    height: 16,
+                                },
+                            ],
+                            is_error: false,
+                        },
+                    );
+                }
+                DriverEvent::TextDelta(delta) => reply.push_str(&delta),
+                DriverEvent::TurnFinished { success, summary } => {
+                    assert!(success, "Codex probe failed: {summary:?}");
+                    finished = true;
+                    break;
+                }
+                DriverEvent::Error(error) => panic!("Codex probe error: {error}"),
+                _ => {}
+            }
+        }
+        assert!(saw_host_tool, "Codex did not call raku_browser_inspect");
+        assert!(finished);
+        assert!(
+            reply.contains("CODEX-HOST-OK") && reply.to_ascii_lowercase().contains("red"),
+            "unexpected Codex reply: {reply}"
+        );
+        drop(driver);
+        let _ = fs::remove_dir_all(&cwd);
     }
 }

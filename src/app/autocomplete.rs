@@ -71,6 +71,9 @@ pub fn init(cx: &mut App) {
 }
 
 pub(super) enum AutocompleteRow {
+    /// An open browser or terminal surface in the active task's right panel,
+    /// offered by `@` for one-time snapshot capture.
+    Surface(Scored<SurfaceMention>),
     /// A subagent the task's agent can delegate to, offered by `@` ahead of
     /// files.
     Agent(Scored<crate::model::SubagentToolAgent>),
@@ -78,22 +81,98 @@ pub(super) enum AutocompleteRow {
     File(Scored<FileEntry>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SurfaceMentionKind {
+    Browser,
+    Terminal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SurfaceMention {
+    pub(super) kind: SurfaceMentionKind,
+    pub(super) name: String,
+    pub(super) description: String,
+}
+
 impl AutocompleteRow {
     fn group(&self) -> u8 {
         match self {
             Self::Command(scored) => scored.item.composer_group(),
-            Self::Agent(_) => 3,
-            Self::File(_) => 4,
+            Self::Surface(_) => 3,
+            Self::Agent(_) => 4,
+            Self::File(_) => 5,
         }
     }
 
     fn group_label(&self) -> String {
         match self {
             Self::Command(scored) => scored.item.composer_group_label(),
+            Self::Surface(_) => tr!("composer.surfaces"),
             Self::Agent(_) => tr!("composer.agents"),
             Self::File(_) => tr!("composer.files"),
         }
     }
+}
+
+fn filter_surface_mentions(
+    has_browser: bool,
+    has_terminal: bool,
+    query: &str,
+    matcher: &mut Matcher,
+) -> Vec<Scored<SurfaceMention>> {
+    use nucleo_matcher::Utf32Str;
+    use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+
+    let mut candidates = Vec::new();
+    if has_browser {
+        candidates.push(SurfaceMention {
+            kind: SurfaceMentionKind::Browser,
+            name: "browser".to_owned(),
+            description: tr!("composer.browser_snapshot_description"),
+        });
+    }
+    if has_terminal {
+        candidates.push(SurfaceMention {
+            kind: SurfaceMentionKind::Terminal,
+            name: "terminal".to_owned(),
+            description: tr!("composer.terminal_snapshot_description"),
+        });
+    }
+    let query = query.trim();
+    if query.is_empty() {
+        return candidates
+            .into_iter()
+            .map(|item| Scored {
+                item,
+                positions: Vec::new(),
+            })
+            .collect();
+    }
+    let pattern = Pattern::new(
+        query,
+        CaseMatching::Ignore,
+        Normalization::Smart,
+        AtomKind::Fuzzy,
+    );
+    let mut utf32 = Vec::new();
+    let mut matches = Vec::new();
+    for item in candidates {
+        let mut indices = Vec::new();
+        let hay = Utf32Str::new(&item.name, &mut utf32);
+        if let Some(score) = pattern.indices(hay, matcher, &mut indices) {
+            indices.sort_unstable();
+            indices.dedup();
+            matches.push((
+                score,
+                Scored {
+                    item,
+                    positions: indices,
+                },
+            ));
+        }
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0));
+    matches.into_iter().map(|(_, s)| s).collect()
 }
 
 fn autocomplete_scroll_index(rows: &[AutocompleteRow], index: usize) -> usize {
@@ -441,22 +520,25 @@ impl Raku {
         self.composer_autocomplete.results.borrow_mut().take();
     }
 
-    fn autocomplete_rows(&self, trigger: &Trigger) -> Rc<Vec<AutocompleteRow>> {
+    fn autocomplete_rows(&self, trigger: &Trigger, cx: &App) -> Rc<Vec<AutocompleteRow>> {
+        let panel = self.right_panel.read(cx);
+        let has_browser = panel.has_open_browser();
+        let has_terminal = panel.has_open_terminal();
         let source = match trigger.kind {
             TriggerKind::Command => Rc::as_ptr(&self.slash_command_index) as usize,
-            // Whether the task can delegate rides in the pointer's free low
-            // bit, so switching to a task that cannot drops the agent rows.
-            // Agent edits clear the memo; see `invalidate_agent_completions`.
             TriggerKind::File => {
-                // A group offers its own members, so its rows differ from a
-                // task's with the same file index.
+                use std::hash::{Hash as _, Hasher as _};
                 let group = self
                     .selected_session()
                     .filter(|session| session.is_group())
-                    .map_or(0, |session| session.id.as_u128() as usize);
-                (Arc::as_ptr(&self.mention_file_index) as usize
-                    | usize::from(self.composer_offers_subagents()))
-                    ^ group.rotate_left(1)
+                    .map_or(Uuid::nil(), |session| session.id);
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                (Arc::as_ptr(&self.mention_file_index) as usize).hash(&mut hasher);
+                self.composer_offers_subagents().hash(&mut hasher);
+                has_browser.hash(&mut hasher);
+                has_terminal.hash(&mut hasher);
+                group.hash(&mut hasher);
+                hasher.finish() as usize
             }
         };
         // A group has no provider of its own, so no provider commands.
@@ -485,12 +567,19 @@ impl Raku {
             .collect::<Vec<_>>(),
             TriggerKind::File => {
                 // Reached on a keystroke, not a frame: the rows are memoized.
+                let surfaces =
+                    filter_surface_mentions(has_browser, has_terminal, &trigger.query, &mut matcher);
                 let agents = self.composer_agents();
                 let skills =
                     composer_complete::filter_skills(&self.slash_command_index, &trigger.query);
-                composer_complete::filter_subagents(&agents, &trigger.query, &mut matcher)
+                surfaces
                     .into_iter()
-                    .map(AutocompleteRow::Agent)
+                    .map(AutocompleteRow::Surface)
+                    .chain(
+                        composer_complete::filter_subagents(&agents, &trigger.query, &mut matcher)
+                            .into_iter()
+                            .map(AutocompleteRow::Agent),
+                    )
                     .chain(
                         skills
                             .into_iter()
@@ -528,7 +617,7 @@ impl Raku {
         let Some(trigger) = self.composer_trigger(window, cx) else {
             return;
         };
-        let rows = self.autocomplete_rows(&trigger);
+        let rows = self.autocomplete_rows(&trigger, cx);
         let ui = &self.composer_autocomplete;
         let current = ui.highlight.get().min(rows.len().saturating_sub(1));
         let Some(next) = next_picker_highlight(Some(current), rows.len(), key) else {
@@ -552,7 +641,7 @@ impl Raku {
         let Some(trigger) = self.composer_trigger(window, cx) else {
             return;
         };
-        let rows = self.autocomplete_rows(&trigger);
+        let rows = self.autocomplete_rows(&trigger, cx);
         let index = index.unwrap_or_else(|| {
             self.composer_autocomplete
                 .highlight
@@ -562,6 +651,15 @@ impl Raku {
         let Some(row) = rows.get(index) else {
             return;
         };
+        if let AutocompleteRow::Surface(scored) = row {
+            let kind = scored.item.kind;
+            self.composer.update(cx, |input, cx| {
+                input.replace_range(trigger.range.clone(), "", cx);
+            });
+            self.attach_surface_snapshot_from_mention(kind, cx);
+            cx.notify();
+            return;
+        }
         // `/compact` runs immediately when the provider takes no focus text:
         // the typed trigger token is removed so the popup and its text
         // disappear with the command. A provider that accepts a `[focus]`
@@ -583,6 +681,7 @@ impl Raku {
         // The row goes in as an atomic token that remembers what was picked,
         // spelled with the sigil it was picked under.
         let (text, kind, name) = match row {
+            AutocompleteRow::Surface(_) => unreachable!("handled above"),
             AutocompleteRow::Command(scored) => (
                 composer_complete::command_composer_text(&scored.item, trigger_sigil(trigger.kind)),
                 composer_complete::command_token_kind(&scored.item),
@@ -619,6 +718,75 @@ impl Raku {
         cx.notify();
     }
 
+    fn attach_surface_snapshot_from_mention(
+        &mut self,
+        kind: SurfaceMentionKind,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            SurfaceMentionKind::Browser => {
+                let Some((tab_id, browser)) = self.right_panel.read(cx).preferred_browser() else {
+                    return;
+                };
+                let draft_owner = self.selected_composer_draft_key();
+                let task = browser.update(cx, |view, cx| view.capture_dom_snapshot(400, cx));
+                cx.spawn(async move |raku, cx| {
+                    let result = task.await;
+                    let _ = raku.update(cx, |raku, cx| match result {
+                        Ok(snap) => {
+                            let label = if snap.title.trim().is_empty() {
+                                snap.url.clone()
+                            } else {
+                                snap.title.clone()
+                            };
+                            let header = format!("Browser snapshot (tab_id={tab_id}, url={})", snap.url);
+                            let body = crate::model::format_untrusted_surface_block(&header, &snap.tree);
+                            let origin = super::composer::surface_origin_from_url(&snap.url);
+                            raku.stage_named_text_snippet_for_draft(
+                                draft_owner,
+                                format!("browser: {label}"),
+                                body,
+                                Some(ComposerSurfaceSource::Browser { tab_id, origin }),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            raku.show_toast(err);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            SurfaceMentionKind::Terminal => {
+                let Some((terminal_id, terminal)) = self.right_panel.read(cx).preferred_terminal()
+                else {
+                    return;
+                };
+                let Some((cwd, text)) = terminal
+                    .read(cx)
+                    .read_bounded_screen_tail(200, crate::model::SURFACE_REPORT_TAIL_CHARS)
+                else {
+                    self.show_toast(tr!("terminal.starting"));
+                    cx.notify();
+                    return;
+                };
+                let header = format!(
+                    "Terminal snapshot (terminal_id={}, cwd={})",
+                    terminal_id,
+                    cwd.display()
+                );
+                let body = crate::model::format_untrusted_surface_block(&header, &text);
+                self.stage_named_text_snippet_with_surface(
+                    "terminal snapshot".to_owned(),
+                    body,
+                    Some(ComposerSurfaceSource::Terminal { terminal_id }),
+                    cx,
+                );
+            }
+        }
+    }
+
     pub(super) fn dismiss_autocomplete(&mut self, cx: &mut Context<Self>) {
         self.composer_autocomplete.dismissed.set(true);
         cx.notify();
@@ -633,7 +801,7 @@ impl Raku {
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, bool)> {
         let trigger = self.composer_trigger(window, cx)?;
-        let rows = self.autocomplete_rows(&trigger);
+        let rows = self.autocomplete_rows(&trigger, cx);
         let loading = match trigger.kind {
             TriggerKind::Command => self.slash_command_index_loading,
             TriggerKind::File => self.mention_file_index_loading,
@@ -758,6 +926,45 @@ impl Raku {
                 this.accept_autocomplete(Some(index), window, cx);
             }));
         match row {
+            AutocompleteRow::Surface(scored) => {
+                let surface = &scored.item;
+                let icon_path = match surface.kind {
+                    SurfaceMentionKind::Browser => "icons/globe.svg",
+                    SurfaceMentionKind::Terminal => "icons/terminal.svg",
+                };
+                let label = format!("@{}", surface.name);
+                let name_ranges = highlight_byte_ranges(&surface.name, &scored.positions, 0)
+                    .into_iter()
+                    .map(|range| range.start + 1..range.end + 1)
+                    .collect();
+                let mut name_font = font.clone();
+                name_font.weight = FontWeight::MEDIUM;
+                base.child(icon(icon_path, 13.0, theme.text_tertiary))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(220.0))
+                            .truncate()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .child(matched_text(
+                                label,
+                                name_ranges,
+                                theme.text,
+                                theme.accent,
+                                name_font,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .text_color(theme.text_tertiary)
+                            .child(SharedString::from(surface.description.clone())),
+                    )
+                    .into_any_element()
+            }
             AutocompleteRow::Command(scored) => {
                 let command = &scored.item;
                 let composer_text = composer_complete::command_composer_text(command, sigil);
@@ -994,6 +1201,21 @@ mod tests {
     /// The popup renders on every keystroke frame; discovery walks the
     /// filesystem and forks subprocesses. The two must never meet: everything
     /// the render path shows comes from the prefetched indexes.
+    #[test]
+    fn surface_mentions_depend_on_open_tabs_and_fuzzy_match() {
+        let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
+        assert!(filter_surface_mentions(false, false, "", &mut matcher).is_empty());
+
+        let both = filter_surface_mentions(true, true, "", &mut matcher);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].item.name, "browser");
+        assert_eq!(both[1].item.name, "terminal");
+
+        let filtered = filter_surface_mentions(true, true, "term", &mut matcher);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].item.kind, SurfaceMentionKind::Terminal);
+    }
+
     #[test]
     fn the_autocomplete_render_path_does_no_filesystem_work() {
         let source = include_str!("./autocomplete.rs");

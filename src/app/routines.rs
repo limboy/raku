@@ -1318,6 +1318,7 @@ impl Raku {
                     ..Default::default()
                 }
             },
+            host_tools: Default::default(),
         };
         let timeout = if read_only {
             ROUTINE_CHECK_TIMEOUT

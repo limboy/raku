@@ -8,11 +8,10 @@ use uuid::Uuid;
 use crate::attachments::{AttachmentUpload, StoredAttachment};
 use crate::backup::{BackupInfo, DesktopBackup};
 use crate::capabilities::RuntimeCapabilities;
-use crate::model::PlanDecision;
 use crate::model::{
-    AgentSession, GoalOperation, Message, Project, ProviderKind, ProviderProbe,
-    ProviderResumeCursor, ProviderSessionHistory, ProviderSessionSummary, TranscriptBlock,
-    UserInputAnswer,
+    AgentSession, GoalOperation, HostToolLaunch, HostToolResponse, Message, OwnerCapabilities,
+    OwnerRequest, PlanDecision, Project, ProviderKind, ProviderProbe, ProviderResumeCursor,
+    ProviderSessionHistory, ProviderSessionSummary, TranscriptBlock, UserInputAnswer,
 };
 use crate::persistence::{ComposerDraftChange, ComposerDrafts, SessionMessageMatch};
 use crate::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
@@ -21,8 +20,8 @@ use crate::skills::SkillsCatalog;
 use crate::usage::PlanUsage;
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-// v27 adds incremental SaveTaskState session deltas and optimistic sync revisions.
-pub const PROTOCOL_VERSION: u32 = 27;
+// v28 adds owner-routed host tool calls, OwnerCapabilities, and ServerMessage::OwnerRequest.
+pub const PROTOCOL_VERSION: u32 = 28;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 /// Limit on messages before the daemon has authenticated the client,
 /// including the hello and its replay cursors.
@@ -51,6 +50,8 @@ pub enum ClientMessage {
         token: String,
         #[serde(default)]
         resume_from: Vec<ReplayCursor>,
+        #[serde(default)]
+        owner: OwnerCapabilities,
     },
     Request(Request),
     Shutdown,
@@ -147,6 +148,11 @@ pub enum Command {
     RespondSubagent {
         request_id: String,
         result: String,
+    },
+    /// Answer an owner-routed host tool call (`ServerMessage::OwnerRequest`).
+    RespondHostTool {
+        request_id: String,
+        response: HostToolResponse,
     },
     /// Answer a plan the provider is blocked on (`planProposed` with a
     /// request id).
@@ -330,6 +336,9 @@ pub struct WireDriverStartOptions {
         skip_serializing_if = "crate::model::SubagentLaunch::is_default"
     )]
     pub subagent: crate::model::SubagentLaunch,
+    /// Host tools exposed to this runtime when owned by Desktop. Protocol 28.
+    #[serde(default, skip_serializing_if = "HostToolLaunch::is_default")]
+    pub host_tools: HostToolLaunch,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -392,6 +401,15 @@ pub enum ServerMessage {
         outcome: ResponseOutcome,
     },
     Event(SequencedEvent),
+    /// Unicast request to the single registered Surface Owner (never journaled
+    /// or broadcast).
+    OwnerRequest {
+        session_id: Uuid,
+        runtime_id: Uuid,
+        request: OwnerRequest,
+        #[serde(default)]
+        cancel_generation: u64,
+    },
     /// The daemon-owned project/task catalog changed through another client.
     /// Clients should invalidate their lightweight task-state snapshot; live
     /// runtime events continue through [`Self::Event`].
@@ -651,6 +669,7 @@ mod tests {
                 epoch: Uuid::from_u128(3),
                 sequence: 9,
             }],
+            owner: OwnerCapabilities::default(),
         };
         let json = serde_json::to_value(message).unwrap();
 

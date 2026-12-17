@@ -742,6 +742,123 @@ impl Raku {
             .ok();
     }
 
+    pub(super) fn restart_owner_request_sync(&self) {
+        let clients = self.daemon.subscribe_clients();
+        let out = self.owner_request_tx.clone();
+        let event_wake = self.event_wake_tx.clone();
+        std::thread::Builder::new()
+            .name("raku-owner-requests".into())
+            .spawn(move || {
+                let Ok(mut client) = clients.recv() else {
+                    return;
+                };
+                loop {
+                    while let Ok(newer) = clients.try_recv() {
+                        client = newer;
+                    }
+                    let conn_id = client.connection_id();
+                    if out.send(OwnerSyncEvent::Connected(conn_id)).is_err() {
+                        return;
+                    }
+                    let owner_requests = client.subscribe_owner_requests();
+                    signal_event_pump(&event_wake);
+                    client = loop {
+                        crossbeam_channel::select! {
+                            recv(clients) -> replacement => {
+                                let Ok(mut replacement) = replacement else {
+                                    return;
+                                };
+                                while let Ok(newer) = clients.try_recv() {
+                                    replacement = newer;
+                                }
+                                break replacement;
+                            }
+                            recv(owner_requests) -> envelope => {
+                                match envelope {
+                                    Ok(envelope) => {
+                                        if out.send(OwnerSyncEvent::Request(envelope)).is_err() {
+                                            return;
+                                        }
+                                        signal_event_pump(&event_wake);
+                                    }
+                                    Err(_) => {
+                                        if out.send(OwnerSyncEvent::Disconnected(conn_id)).is_err() {
+                                            return;
+                                        }
+                                        signal_event_pump(&event_wake);
+                                        let Ok(replacement) = clients.recv() else {
+                                            return;
+                                        };
+                                        break replacement;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                }
+            })
+            .ok();
+    }
+
+    pub(super) fn drain_owner_request_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.owner_request_events.try_recv() {
+            changed = true;
+            match event {
+                OwnerSyncEvent::Connected(conn_id) => {
+                    if let Some(old_conn) = self.active_owner_connection_id
+                        && old_conn != conn_id
+                    {
+                        self.cancel_host_tools_for_connection(
+                            old_conn,
+                            host_tools::CancelDisposition::SuppressReply,
+                        );
+                    }
+                    self.active_owner_connection_id = Some(conn_id);
+                }
+                OwnerSyncEvent::Disconnected(conn_id) => {
+                    if self.active_owner_connection_id == Some(conn_id) {
+                        self.active_owner_connection_id = None;
+                    }
+                    self.cancel_host_tools_for_connection(
+                        conn_id,
+                        host_tools::CancelDisposition::SuppressReply,
+                    );
+                }
+                OwnerSyncEvent::Request(envelope) => match envelope.request {
+                    crate::model::OwnerRequest::HostTool(request) => {
+                        if self.active_owner_connection_id == Some(envelope.connection_id) {
+                            self.host_tools.queue_request(
+                                envelope.session_id,
+                                envelope.runtime_id,
+                                envelope.connection_id,
+                                envelope.cancel_generation,
+                                request,
+                            );
+                        }
+                    }
+                    crate::model::OwnerRequest::Subagent(request) => {
+                        let req_id = request.request_id.clone();
+                        if let Some(cached) = self.subagents.queue_owner_request(
+                            envelope.session_id,
+                            Some(envelope.runtime_id),
+                            request,
+                        ) {
+                            let _ = self.daemon.client().respond_subagent(
+                                envelope.session_id,
+                                envelope.runtime_id,
+                                req_id,
+                                cached,
+                            );
+                        }
+                    }
+                },
+            }
+        }
+        let _ = cx;
+        changed
+    }
+
     fn drain_task_state_sync_events(&mut self, cx: &mut Context<Self>) -> bool {
         let mut latest = None;
         while let Ok(result) = self.task_state_sync_events.try_recv() {
@@ -792,7 +909,15 @@ impl Raku {
             self.state.pinned_session_ids.remove(session_id);
             self.runtime_attach_pending.remove(session_id);
             self.runtime_attach_misses.remove(session_id);
-            self.runtimes.remove(session_id);
+            if let Some(runtime) = self.runtimes.remove(session_id)
+                && let Some(rt_id) = runtime.runtime_id
+            {
+                self.cancel_host_tools_for_runtime(
+                    *session_id,
+                    rt_id,
+                    host_tools::CancelDisposition::SuppressReply,
+                );
+            }
             self.background_work.remove(session_id);
             self.task_lists.remove(session_id);
             self.remove_right_panel_session_state(*session_id, cx);
@@ -1785,6 +1910,13 @@ impl Raku {
                     // leave the resident RPC process on that fork. Recreate it
                     // lazily from the source cursor on its next prompt.
                     if let Some(runtime) = self.runtimes.remove(&session_id) {
+                        if let Some(rt_id) = runtime.runtime_id {
+                            self.cancel_host_tools_for_runtime(
+                                session_id,
+                                rt_id,
+                                host_tools::CancelDisposition::SuppressReply,
+                            );
+                        }
                         runtime.driver.close();
                     }
                 }
@@ -2392,6 +2524,13 @@ impl Raku {
             // Headless drivers retain their original native session ID. Recreate
             // them lazily so the next prompt resumes the fork instead.
             if let Some(runtime) = self.runtimes.remove(&session_id) {
+                if let Some(rt_id) = runtime.runtime_id {
+                    self.cancel_host_tools_for_runtime(
+                        session_id,
+                        rt_id,
+                        host_tools::CancelDisposition::SuppressReply,
+                    );
+                }
                 runtime.driver.close();
             }
             self.mark_background_work_lost(session_id);
@@ -2401,7 +2540,7 @@ impl Raku {
                 .retain(|event| matches!(event, DriverEvent::BackgroundWork(_)));
             runtime.stream_remeasure_pending = false;
             runtime.stream_phase = None;
-            runtime.pending_permission = None;
+            runtime.pending_approvals.clear();
             runtime.pending_user_input = None;
         }
         self.clear_blocking_plan(session_id);
@@ -2527,6 +2666,13 @@ impl Raku {
             // dropping a client attachment must not stop work observed by a
             // second desktop or browser client.
             if let Some(runtime) = self.runtimes.remove(&session_id) {
+                if let Some(rt_id) = runtime.runtime_id {
+                    self.cancel_host_tools_for_runtime(
+                        session_id,
+                        rt_id,
+                        host_tools::CancelDisposition::SuppressReply,
+                    );
+                }
                 runtime.driver.close();
             }
         }
@@ -2646,6 +2792,7 @@ impl Raku {
                         .as_ref()
                         .is_some_and(|origin| origin.read_only),
                 subagent: self.subagent_launch_for(session),
+                host_tools: self.host_tools_launch_for(session),
             },
             event_wake: self.event_wake_tx.clone(),
             daemon: self.daemon.clone(),
@@ -2835,10 +2982,13 @@ impl Raku {
         prepared: PreparedDriver,
     ) -> DriverHandle {
         let handle = prepared.handle.clone();
-        self.runtimes.insert(
+        let runtime_id = handle.runtime_id();
+        if let Some(previous) = self.runtimes.insert(
             session_id,
             SessionRuntime {
                 driver: prepared.handle,
+                runtime_id,
+                cancel_generation: 0,
                 options_generation: 0,
                 events: prepared.events,
                 pending_events: VecDeque::new(),
@@ -2847,8 +2997,7 @@ impl Raku {
                 stream_phase: None,
                 park_announced: false,
                 stream_remeasure_pending: false,
-                pending_permission: None,
-                permission_at: Instant::now(),
+                pending_approvals: VecDeque::new(),
                 pending_user_input: None,
                 last_driver_error: None,
                 last_active_at: Instant::now(),
@@ -2856,7 +3005,15 @@ impl Raku {
                     .checked_sub(BACKGROUND_WORK_REFRESH_INTERVAL)
                     .unwrap_or_else(Instant::now),
             },
-        );
+        ) && let Some(prev_rt_id) = previous.runtime_id
+            && Some(prev_rt_id) != runtime_id
+        {
+            self.cancel_host_tools_for_runtime(
+                session_id,
+                prev_rt_id,
+                host_tools::CancelDisposition::SuppressReply,
+            );
+        }
         // Startup can emit before the background task hands this receiver to
         // the runtime map. Wake once after installation so those buffered
         // events cannot be stranded behind an already-consumed edge.
@@ -3570,7 +3727,7 @@ impl Raku {
             runtime.pending_steers.clear();
             runtime.stream_remeasure_pending = false;
             runtime.stream_phase = None;
-            runtime.pending_permission = None;
+            runtime.pending_approvals.clear();
             runtime.pending_user_input = None;
             runtime.last_active_at = Instant::now();
         }
@@ -3592,11 +3749,17 @@ impl Raku {
         // and the transport. The user message keeps the typed slash form,
         // while templates expand and skills adopt provider-native syntax.
         // Claude's commands pass through untouched; its CLI owns expansion.
-        let driver_prompt = self.resolve_provider_submission(
+        let mut driver_prompt = self.resolve_provider_submission(
             provider,
             &submission.prompt,
             &submission.transport_tokens(),
         );
+        if let Some(surfaces_note) = self.ambient_surfaces_suffix(session_id, cx) {
+            if !driver_prompt.is_empty() {
+                driver_prompt.push_str("\n\n");
+            }
+            driver_prompt.push_str(&surfaces_note);
+        }
         let mut failed_to_start = false;
         match driver {
             Ok(driver) => driver.prompt(driver_prompt),
@@ -3643,7 +3806,19 @@ impl Raku {
         // queues just because its own drain reported a change first.
         let probes_changed = self.drain_provider_probe_events();
         let detection_changed = self.drain_provider_detection_events();
-        if self.drain_driver_events(cx)
+        let driver_changed = self.drain_driver_events(cx);
+        let owner_changed = self.drain_owner_request_events(cx);
+        let host_tools_changed = self.drain_host_tool_requests(cx);
+        let subagents_changed = if self.subagents.has_work() {
+            self.reconcile_subagents(cx);
+            true
+        } else {
+            false
+        };
+        if driver_changed
+            | owner_changed
+            | host_tools_changed
+            | subagents_changed
             | probes_changed
             | detection_changed
             | self.drain_provider_version_events()

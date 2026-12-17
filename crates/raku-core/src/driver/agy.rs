@@ -17,14 +17,15 @@ use raku_protocol::capabilities::RuntimeCapabilities;
 use raku_protocol::context_inspection::ContextDetail;
 use serde_json::{Value, json};
 
-use super::agy_mcp::SubagentBridge;
+use super::agy_mcp::RakuMcpBridge;
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
 use crate::model::{
-    ActivityItem, ActivityKind, DriverEvent, PermissionOption, PlanStep, PlanStepStatus,
-    ProviderKind, ProviderResumeCursor, ReportedCommand, RuntimeMode, SUBAGENT_MCP_SERVER,
-    SUBAGENT_TOOL, SubagentToolAgent, unix_time_millis,
+    ActivityItem, ActivityKind, DriverEvent, HostToolKind, HostToolResponse, PermissionOption,
+    PlanStep, PlanStepStatus, ProviderKind, ProviderResumeCursor, RAKU_MCP_SERVER,
+    ReportedCommand, RuntimeMode, SUBAGENT_MCP_SERVER, SUBAGENT_TOOL, SubagentToolAgent,
+    unix_time_millis,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -166,9 +167,9 @@ struct AgyStreamState {
     /// Tools Read-only access declined this turn. agy ends its whole turn on
     /// a declined tool, often without a word, so an empty turn names them.
     declined_tools: Vec<String>,
-    /// Loopback MCP server carrying Raku's `subagent` tool, when this session
-    /// may delegate.
-    subagent_bridge: Option<Arc<SubagentBridge>>,
+    /// Loopback MCP server carrying Raku's `subagent` and desktop-hosted
+    /// browser/terminal tools, when enabled.
+    raku_mcp_bridge: Option<Arc<RakuMcpBridge>>,
 }
 
 impl AgyStreamState {
@@ -242,6 +243,22 @@ fn agy_subagent_instructions(agents: &[SubagentToolAgent]) -> String {
     )
 }
 
+fn agy_host_tools_instructions(enabled: &[HostToolKind]) -> String {
+    let mut lines = Vec::with_capacity(enabled.len() + 1);
+    lines.push(format!(
+        "Raku also exposes host tools on the `{RAKU_MCP_SERVER}` MCP server \
+         (`call_mcp_tool` with `ServerName: \"{RAKU_MCP_SERVER}\"`):"
+    ));
+    for kind in enabled {
+        let def = crate::model::host_tool_definition(*kind);
+        lines.push(format!(
+            "- `{}`: {} Input schema: {}",
+            def.name, def.description, def.input_schema
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Matches Raku's loopback MCP server name (`raku`), including any numeric
 /// disambiguation suffix (`raku-1`, `raku_1`) that `agy` 1.5.26+ adds if the
 /// user's `mcp_config.json` already defines a server named `raku`.
@@ -258,44 +275,63 @@ fn is_raku_mcp_server_name(server: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Matches an eager direct ACP tool name for Raku's `subagent` MCP tool
-/// (`mcp_raku_subagent`, or collision-disambiguated `mcp_raku-1_subagent` /
-/// `mcp_raku_1_subagent`).
-fn is_raku_subagent_tool_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("mcp_") else {
-        return false;
-    };
-    let Some(server) = rest.strip_suffix(&format!("_{SUBAGENT_TOOL}")) else {
-        return false;
-    };
-    is_raku_mcp_server_name(server)
+/// Extracts the tool name from an eager direct ACP tool call (`mcp_raku_<tool>`,
+/// or collision-disambiguated `mcp_raku-1_<tool>` / `mcp_raku_1_<tool>`).
+fn parse_eager_raku_mcp_tool(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("mcp_")?;
+    let after_prefix = rest.strip_prefix(RAKU_MCP_SERVER)?;
+    if let Some(tool) = after_prefix.strip_prefix('_') {
+        if let Some((maybe_digits, rest_tool)) = tool.split_once('_')
+            && !maybe_digits.is_empty()
+            && maybe_digits.bytes().all(|byte| byte.is_ascii_digit())
+            && !rest_tool.is_empty()
+        {
+            return Some(rest_tool);
+        }
+        return (!tool.is_empty()).then_some(tool);
+    }
+    if let Some(after_dash) = after_prefix.strip_prefix('-')
+        && let Some((digits, tool)) = after_dash.split_once('_')
+        && !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && !tool.is_empty()
+    {
+        return Some(tool);
+    }
+    None
 }
 
-/// Returns the inner arguments object when an ACP tool call invokes Raku's
-/// `subagent` MCP tool — either eagerly (`mcp_raku_subagent` on `agy` 1.5.26+)
-/// or lazily through `call_mcp_tool`.
-fn raku_subagent_arguments<'a>(
-    name: &str,
+fn is_known_raku_tool_name(tool: &str) -> bool {
+    tool == SUBAGENT_TOOL || HostToolKind::from_tool_name(tool).is_some()
+}
+
+/// Returns `(tool_name, arguments)` when an ACP tool call invokes one of
+/// Raku's MCP tools (`subagent`, `browser_*`, `terminal_*`) — either eagerly
+/// (`mcp_raku_<tool>` on `agy` 1.5.26+) or lazily through `call_mcp_tool`.
+fn raku_mcp_call<'a>(
+    name: &'a str,
     raw_input: Option<&'a Value>,
     args: Option<&'a Value>,
-) -> Option<&'a Value> {
+) -> Option<(&'a str, &'a Value)> {
     if name == "call_mcp_tool" {
         let input = raw_input.or(args)?;
         let server = input.get("ServerName").and_then(Value::as_str)?;
         let tool = input.get("ToolName").and_then(Value::as_str)?;
-        if is_raku_mcp_server_name(server) && tool == SUBAGENT_TOOL {
-            Some(input.get("Arguments").unwrap_or(&Value::Null))
+        if is_raku_mcp_server_name(server) && is_known_raku_tool_name(tool) {
+            Some((tool, input.get("Arguments").unwrap_or(&Value::Null)))
         } else {
             None
         }
-    } else if is_raku_subagent_tool_name(name) {
-        Some(raw_input.or(args).unwrap_or(&Value::Null))
+    } else if let Some(tool) = parse_eager_raku_mcp_tool(name)
+        && is_known_raku_tool_name(tool)
+    {
+        Some((tool, raw_input.or(args).unwrap_or(&Value::Null)))
     } else {
         None
     }
 }
 
-fn is_raku_subagent_permission(params: &Value) -> bool {
+fn is_raku_mcp_permission(bridge: &RakuMcpBridge, params: &Value) -> bool {
     let Some(tool_call) = params.get("toolCall") else {
         return false;
     };
@@ -303,14 +339,15 @@ fn is_raku_subagent_permission(params: &Value) -> bool {
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    raku_subagent_arguments(name, tool_call.get("rawInput"), tool_call.get("args")).is_some()
+    raku_mcp_call(name, tool_call.get("rawInput"), tool_call.get("args"))
+        .is_some_and(|(tool, _)| bridge.hosts_tool(tool))
 }
 
 pub struct AgyDriver {
     commands: Sender<CommandMessage>,
     shutdown: Sender<()>,
     mode: RuntimeMode,
-    subagent_bridge: Option<Arc<SubagentBridge>>,
+    raku_mcp_bridge: Option<Arc<RakuMcpBridge>>,
 }
 
 impl AgyDriver {
@@ -328,6 +365,7 @@ impl AgyDriver {
             provider_cursor,
             read_only,
             subagent,
+            host_tools,
             custom_instructions,
         } = options;
 
@@ -359,25 +397,51 @@ impl AgyDriver {
         let effective_mode = if read_only { RuntimeMode::Ask } else { mode };
         let effective_plan_mode = !read_only && plan_mode;
         let delegates = !read_only && !subagent.child && !subagent.agents.is_empty();
+        let enabled_host_tools: Vec<HostToolKind> = host_tools
+            .enabled_tools
+            .iter()
+            .copied()
+            .filter(|tool| !read_only || tool.is_read_only())
+            .collect();
+        let has_raku_mcp = delegates || !enabled_host_tools.is_empty();
 
-        let subagent_bridge = delegates
-            .then(|| {
-                SubagentBridge::start(subagent.agents.clone(), events.clone())
-                    .context("failed to start Antigravity subagent MCP bridge")
-            })
-            .transpose()?;
-        let mcp_servers = subagent_bridge
-            .as_ref()
-            .map(|bridge| vec![bridge.mcp_server_entry()])
-            .unwrap_or_default();
-
-        let base_instructions =
-            super::system_instructions(read_only, &subagent, custom_instructions.as_deref());
         let subagent_agents = if delegates {
             subagent.agents.clone()
         } else {
             Vec::new()
         };
+        let raku_mcp_bridge = has_raku_mcp
+            .then(|| {
+                RakuMcpBridge::start(
+                    subagent_agents.clone(),
+                    enabled_host_tools.clone(),
+                    events.clone(),
+                )
+                .context("failed to start Antigravity Raku MCP bridge")
+            })
+            .transpose()?;
+        let mcp_servers = raku_mcp_bridge
+            .as_ref()
+            .map(|bridge| vec![bridge.mcp_server_entry()])
+            .unwrap_or_default();
+
+        let base_instructions = super::system_instructions(
+            read_only,
+            &subagent,
+            &crate::model::HostToolLaunch {
+                enabled_tools: enabled_host_tools.clone(),
+            },
+            custom_instructions.as_deref(),
+        );
+        let mut raku_tools = Vec::new();
+        if delegates {
+            raku_tools.push(SUBAGENT_TOOL.to_owned());
+        }
+        raku_tools.extend(
+            enabled_host_tools
+                .iter()
+                .map(|tool| tool.tool_name().to_owned()),
+        );
         let mut command = crate::command_env::command(&binary);
         command.arg("acp");
         if read_only {
@@ -386,11 +450,7 @@ impl AgyDriver {
         let manifest = super::context_inspection::launch_manifest(
             &command,
             &base_instructions,
-            if delegates {
-                vec![SUBAGENT_TOOL.to_owned()]
-            } else {
-                Vec::new()
-            },
+            raku_tools,
             Vec::new(),
         );
         let command = command
@@ -432,13 +492,13 @@ impl AgyDriver {
         let reader_state = state.clone();
         let reader_suppress_replay = suppress_replay.clone();
         let reader_events = events.clone();
-        let reader_bridge = subagent_bridge.clone();
+        let reader_bridge = raku_mcp_bridge.clone();
         let subagent_child = subagent.child;
         let reader_thread = thread::Builder::new()
             .name("raku-agy-reader".into())
             .spawn(move || {
                 let mut stream = AgyStreamState {
-                    subagent_bridge: reader_bridge,
+                    raku_mcp_bridge: reader_bridge,
                     ..Default::default()
                 };
                 for line in BufReader::new(stdout).lines() {
@@ -486,7 +546,7 @@ impl AgyDriver {
         let writer_state = state.clone();
         let writer_suppress_replay = suppress_replay;
         let writer_events = events.clone();
-        let writer_bridge = subagent_bridge.clone();
+        let writer_bridge = raku_mcp_bridge.clone();
         let cwd_string = cwd.display().to_string();
         let instructions_owned = base_instructions;
         thread::Builder::new()
@@ -510,6 +570,7 @@ impl AgyDriver {
                     &cwd_string,
                     &instructions_owned,
                     &subagent_agents,
+                    &enabled_host_tools,
                     &mcp_servers,
                     resume_session_id.as_deref(),
                     model.as_deref(),
@@ -784,14 +845,14 @@ impl AgyDriver {
             commands,
             shutdown,
             mode,
-            subagent_bridge,
+            raku_mcp_bridge,
         })
     }
 }
 
 impl Drop for AgyDriver {
     fn drop(&mut self) {
-        if let Some(bridge) = &self.subagent_bridge {
+        if let Some(bridge) = &self.raku_mcp_bridge {
             bridge.stop();
         }
         let _ = self.shutdown.try_send(());
@@ -824,8 +885,14 @@ impl DriverControl for AgyDriver {
     }
 
     fn respond_subagent(&self, request_id: String, result: String) {
-        if let Some(bridge) = &self.subagent_bridge {
+        if let Some(bridge) = &self.raku_mcp_bridge {
             bridge.respond(&request_id, result);
+        }
+    }
+
+    fn respond_host_tool(&self, request_id: String, response: HostToolResponse) {
+        if let Some(bridge) = &self.raku_mcp_bridge {
+            bridge.respond_host_tool(&request_id, response);
         }
     }
 
@@ -922,6 +989,7 @@ fn run_handshake(
     cwd: &str,
     base_instructions: &str,
     subagent_agents: &[SubagentToolAgent],
+    host_tools_enabled: &[HostToolKind],
     mcp_servers: &[Value],
     resume_session_id: Option<&str>,
     requested_model: Option<&str>,
@@ -979,13 +1047,17 @@ fn run_handshake(
         append_instructions.push_str("\n\n");
         append_instructions.push_str(&agy_subagent_instructions(subagent_agents));
     }
+    if !host_tools_enabled.is_empty() && !agent_caps.mcp_http {
+        append_instructions.push_str("\n\n");
+        append_instructions.push_str(&agy_host_tools_instructions(host_tools_enabled));
+    }
     let mut antigravity_meta = json!({
         "systemPrompt": {
             "append": append_instructions,
         }
     });
     if !mcp_servers.is_empty() {
-        antigravity_meta["eagerMcpServers"] = json!([SUBAGENT_MCP_SERVER]);
+        antigravity_meta["eagerMcpServers"] = json!([RAKU_MCP_SERVER]);
     }
     let meta = json!({ "antigravity": antigravity_meta });
     let session_resp = if let Some(session_id) = resume_session_id {
@@ -1628,6 +1700,38 @@ fn handle_permission_request(
         })
         .collect();
 
+    // Raku's own `subagent` and host-tool MCP calls enforce their own policy
+    // in Raku itself (never prompting or bypassing host grants), even when
+    // this runtime is `read_only`: the server only registers read-only host
+    // tools for read-only launches, and non-Raku tools still hit `if read_only`.
+    if stream
+        .raku_mcp_bridge
+        .as_deref()
+        .is_some_and(|bridge| is_raku_mcp_permission(bridge, params))
+    {
+        let allow_id = if mode == RuntimeMode::FullAccess {
+            options
+                .iter()
+                .find(|opt| opt.kind == "allow_always")
+                .or_else(|| options.iter().find(|opt| opt.kind == "allow_once"))
+        } else {
+            options
+                .iter()
+                .find(|opt| opt.kind == "allow_once")
+                .or_else(|| options.iter().find(|opt| opt.kind == "allow_always"))
+        }
+        .or_else(|| options.first())
+        .map(|opt| opt.option_id.as_str());
+        let result = match allow_id {
+            Some(option_id) => {
+                json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
+            }
+            None => json!({ "outcome": { "outcome": "cancelled" } }),
+        };
+        let _ = commands.send(CommandMessage::RespondPermissionRaw { raw_id, result });
+        return;
+    }
+
     if read_only {
         stream.declined_tools.push(permission_title(params));
         let reject_id = options
@@ -1644,12 +1748,7 @@ fn handle_permission_request(
         return;
     }
 
-    // Raku's own `subagent` MCP call only spawns a child session whose own
-    // access mode is capped at the task's, so it never prompts the user —
-    // matching Claude Code's `--allowedTools mcp__raku__subagent`.
-    if mode == RuntimeMode::FullAccess
-        || (stream.subagent_bridge.is_some() && is_raku_subagent_permission(params))
-    {
+    if mode == RuntimeMode::FullAccess {
         let allow_id = if mode == RuntimeMode::FullAccess {
             options
                 .iter()
@@ -2057,12 +2156,13 @@ fn handle_session_update(
             {
                 entry.content = Some(content.clone());
             }
-            if let Some(bridge) = &stream.subagent_bridge
-                && let Some(inner_args) = raku_subagent_arguments(
+            if let Some(bridge) = &stream.raku_mcp_bridge
+                && let Some((raku_tool, inner_args)) = raku_mcp_call(
                     &entry.name,
                     entry.raw_input.as_ref(),
                     entry.args.as_ref(),
                 )
+                && bridge.hosts_tool(raku_tool)
             {
                 let terminal = matches!(
                     entry.status.as_deref(),
@@ -2072,7 +2172,7 @@ fn handle_session_update(
                     bridge.retire(&entry.tool_call_id);
                 } else if !entry.subagent_announced {
                     entry.subagent_announced = true;
-                    bridge.announce(&entry.tool_call_id, inner_args.clone());
+                    bridge.announce(&entry.tool_call_id, raku_tool, inner_args.clone());
                 }
             }
             let item = normalize_tool_call(entry);
@@ -2109,14 +2209,13 @@ fn extract_chunk_text(update: &Value) -> Option<&str> {
 }
 
 fn normalize_tool_call(state: &AcpToolCallState) -> ActivityItem {
-    let subagent_args =
-        raku_subagent_arguments(&state.name, state.raw_input.as_ref(), state.args.as_ref());
-    let (kind, raw_args, title, tool_name) = if let Some(inner_args) = subagent_args {
+    let raku_call = raku_mcp_call(&state.name, state.raw_input.as_ref(), state.args.as_ref());
+    let (kind, raw_args, title, tool_name) = if let Some((raku_tool, inner_args)) = raku_call {
         (
             ActivityKind::Tool,
             Some(inner_args),
-            SUBAGENT_TOOL.to_owned(),
-            Some(format!("mcp__{SUBAGENT_MCP_SERVER}__{SUBAGENT_TOOL}")),
+            raku_tool.to_owned(),
+            Some(format!("mcp__{RAKU_MCP_SERVER}__{raku_tool}")),
         )
     } else {
         let by_name = if state.name.is_empty() {
@@ -3520,6 +3619,7 @@ done
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -3631,6 +3731,7 @@ done
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -3714,6 +3815,7 @@ done
                     child: true,
                     ..Default::default()
                 },
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -3784,6 +3886,7 @@ done
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -3831,11 +3934,12 @@ done
     #[test]
     fn raku_subagent_tool_calls_normalize_and_auto_approve_in_ask_mode() {
         let (tx, rx) = unbounded();
-        let bridge = SubagentBridge::start(
+        let bridge = RakuMcpBridge::start(
             vec![SubagentToolAgent {
                 name: "reviewer".into(),
                 description: "Reviews diffs.".into(),
             }],
+            Vec::new(),
             tx.clone(),
         )
         .unwrap();
@@ -3843,7 +3947,7 @@ done
         let suppress = AtomicBool::new(false);
         let (cmd_tx, cmd_rx) = unbounded();
         let mut stream = AgyStreamState {
-            subagent_bridge: Some(bridge.clone()),
+            raku_mcp_bridge: Some(bridge.clone()),
             ..Default::default()
         };
 
@@ -4122,6 +4226,7 @@ for line in sys.stdin:
                     delegates: true,
                     group_member: false,
                 },
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -4226,6 +4331,7 @@ for line in sys.stdin:
                     delegates: true,
                     group_member: false,
                 },
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -4329,18 +4435,19 @@ for line in sys.stdin:
     fn eager_mcp_subagent_tool_normalizes_and_auto_approves_in_ask_mode() {
         let (tx, rx) = test_event_channel();
         let (cmd_tx, cmd_rx) = unbounded();
-        let bridge = SubagentBridge::start(
+        let bridge = RakuMcpBridge::start(
             vec![SubagentToolAgent {
                 name: "reviewer".into(),
                 description: "Reviews changes.".into(),
             }],
+            Vec::new(),
             tx.clone(),
         )
         .unwrap();
         let state = Mutex::new(AgyRuntimeState::default());
         let suppress = AtomicBool::new(false);
         let mut stream = AgyStreamState {
-            subagent_bridge: Some(bridge.clone()),
+            raku_mcp_bridge: Some(bridge.clone()),
             ..Default::default()
         };
 
@@ -4440,8 +4547,8 @@ for line in sys.stdin:
         }
 
         // Unrelated eager MCP tools still prompt the user.
-        assert!(!is_raku_subagent_tool_name("mcp_raku_docs_subagent"));
-        assert!(!is_raku_subagent_tool_name("mcp_other_subagent"));
+        assert!(raku_mcp_call("mcp_raku_docs_subagent", None, None).is_none());
+        assert!(raku_mcp_call("mcp_other_subagent", None, None).is_none());
         bridge.stop();
     }
 
@@ -4618,6 +4725,7 @@ for line in sys.stdin:
                 }),
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -4666,6 +4774,7 @@ for line in sys.stdin:
                     delegates: true,
                     group_member: false,
                 },
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -4740,5 +4849,306 @@ for line in sys.stdin:
         assert!(log_contents.contains("close:fork-sess-2"), "{log_contents}");
         assert!(log_contents.contains("close:main-sess-1"), "{log_contents}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_driver_exposes_read_only_host_tools_auto_allows_them_and_declines_other_tools() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("raku-agy-host-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-agy-host-ro");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, urllib.request
+
+mcp_url = None
+mcp_auth = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rpc_id, "result": {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}}})
+    elif method == "session/new":
+        servers = msg.get("params", {}).get("mcpServers", [])
+        if servers:
+            mcp_url = servers[0]["url"]
+            mcp_auth = servers[0]["headers"][0]["value"]
+        send({"jsonrpc": "2.0", "id": rpc_id, "result": {"sessionId": "ro-sess-1", "modes": {"availableModes": [{"id": "default", "name": "Ask"}], "currentModeId": "default"}}})
+    elif method == "session/prompt":
+        req = urllib.request.Request(
+            mcp_url,
+            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode(),
+            headers={"Content-Type": "application/json", "Authorization": mcp_auth},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            tools_resp = json.loads(resp.read().decode())
+        tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
+
+        # Announce eager host tool + ask permission (must auto-allow even under read_only)
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ro-sess-1", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "call_ro_inspect_1", "name": "mcp_raku_browser_inspect",
+            "status": "in_progress", "rawInput": {"action": "list_tabs"}
+        }}})
+        send({"jsonrpc": "2.0", "id": "perm-raku-1", "method": "session/request_permission", "params": {
+            "sessionId": "ro-sess-1",
+            "toolCall": {"toolCallId": "call_ro_inspect_1", "name": "mcp_raku_browser_inspect", "rawInput": {"action": "list_tabs"}},
+            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]
+        }})
+        perm1 = json.loads(sys.stdin.readline())
+
+        # Non-Raku tool permission must still be rejected under read_only
+        send({"jsonrpc": "2.0", "id": "perm-bash-1", "method": "session/request_permission", "params": {
+            "sessionId": "ro-sess-1",
+            "toolCall": {"toolCallId": "call_bash_1", "name": "bash", "rawInput": {"command": "touch x"}},
+            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]
+        }})
+        perm2 = json.loads(sys.stdin.readline())
+
+        # Call host tool over MCP HTTP
+        call_req = urllib.request.Request(
+            mcp_url,
+            data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "browser_inspect", "arguments": {"action": "list_tabs"}
+            }}).encode(),
+            headers={"Content-Type": "application/json", "Authorization": mcp_auth},
+        )
+        with urllib.request.urlopen(call_req, timeout=5) as resp:
+            call_resp = json.loads(resp.read().decode())
+
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ro-sess-1", "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": json.dumps({
+                "tools": tool_names,
+                "perm1": perm1["result"]["outcome"]["optionId"],
+                "perm2": perm2["result"]["outcome"]["optionId"],
+                "call_text": call_resp["result"]["content"][0]["text"],
+            })}
+        }}})
+        send({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let (events, rx) = test_event_channel();
+        let driver = AgyDriver::start(
+            DriverStartOptions {
+                binary: script,
+                cwd: dir.clone(),
+                mode: RuntimeMode::Auto,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: true,
+                subagent: crate::model::SubagentLaunch {
+                    child: true,
+                    group_member: true,
+                    ..Default::default()
+                },
+                host_tools: crate::model::HostToolLaunch {
+                    enabled_tools: vec![
+                        HostToolKind::BrowserInspect,
+                        HostToolKind::BrowserAct,
+                        HostToolKind::TerminalRead,
+                        HostToolKind::TerminalWrite,
+                    ],
+                },
+                custom_instructions: None,
+            },
+            events,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut connected = false;
+        while std::time::Instant::now() < deadline && !connected {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    DriverEvent::Connected { .. } => connected = true,
+                    DriverEvent::Error(err) => panic!("unexpected error: {err}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(connected);
+
+        driver.prompt("inspect".into());
+        let mut saw_activity = false;
+        let mut saw_host_req = false;
+        let mut reply = String::new();
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !finished {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    DriverEvent::Permission { .. } => panic!("must not prompt under read_only"),
+                    DriverEvent::RichActivity(item)
+                        if item.host_tool_kind() == Some(HostToolKind::BrowserInspect) =>
+                    {
+                        saw_activity = true;
+                    }
+                    DriverEvent::HostToolRequested(req) => {
+                        assert_eq!(req.call_id.as_deref(), Some("call_ro_inspect_1"));
+                        assert_eq!(req.tool, HostToolKind::BrowserInspect);
+                        saw_host_req = true;
+                        driver.respond_host_tool(
+                            req.request_id,
+                            HostToolResponse {
+                                content: vec![crate::model::HostToolContent::Text {
+                                    text: "tab-ok".into(),
+                                }],
+                                is_error: false,
+                            },
+                        );
+                    }
+                    DriverEvent::TextDelta(delta) => reply.push_str(&delta),
+                    DriverEvent::TurnFinished { success, .. } => {
+                        assert!(success);
+                        finished = true;
+                    }
+                    DriverEvent::Error(err) => panic!("unexpected error: {err}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_activity && saw_host_req && finished);
+        let parsed: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(parsed["tools"], json!(["browser_inspect", "terminal_read"]));
+        assert_eq!(parsed["perm1"], "allow");
+        assert_eq!(parsed["perm2"], "deny");
+        assert_eq!(parsed["call_text"], "tab-ok");
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires an installed, authenticated agy"]
+    fn live_probe_host_tools_images_and_sandbox_loopback() {
+        let local_bin = dirs::home_dir()
+            .map(|h| h.join(".local/bin/agy"))
+            .filter(|p| p.exists());
+        let binary = local_bin
+            .or_else(which_agy)
+            .unwrap_or_else(|| "agy".into());
+        let cwd = std::env::temp_dir().join(format!("raku-agy-host-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let (events, rx) = test_event_channel();
+        let driver = AgyDriver::start(
+            DriverStartOptions {
+                binary,
+                cwd: cwd.clone(),
+                mode: RuntimeMode::Ask,
+                plan_mode: false,
+                model: Some("gemini-3.8-flash".into()),
+                reasoning_effort: Some("low".into()),
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                // Exercises `--sandbox` + loopback `RakuMcpBridge` + read-only host tool auto-allow.
+                read_only: true,
+                subagent: crate::model::SubagentLaunch {
+                    child: false,
+                    group_member: false,
+                    ..Default::default()
+                },
+                host_tools: crate::model::HostToolLaunch {
+                    enabled_tools: vec![HostToolKind::BrowserInspect, HostToolKind::TerminalRead],
+                },
+                custom_instructions: None,
+            },
+            events,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut connected = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    DriverEvent::Connected { .. } => {
+                        connected = true;
+                        break;
+                    }
+                    DriverEvent::Error(err) => panic!("connect error: {err}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(connected);
+
+        driver.prompt(
+            "Call `browser_inspect` with action \"screenshot\", then reply with the token returned and the dominant color of the image."
+                .into(),
+        );
+        let mut saw_request = false;
+        let mut reply = String::new();
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        while std::time::Instant::now() < deadline && !finished {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    DriverEvent::Permission { title, .. } => {
+                        panic!("host tool must auto-allow in sandbox read_only mode, got permission: {title}");
+                    }
+                    DriverEvent::HostToolRequested(req) => {
+                        assert_eq!(req.tool, HostToolKind::BrowserInspect);
+                        saw_request = true;
+                        driver.respond_host_tool(
+                            req.request_id,
+                            HostToolResponse {
+                                content: vec![
+                                    crate::model::HostToolContent::Text {
+                                        text: "token: AGY-HOST-OK".into(),
+                                    },
+                                    crate::model::HostToolContent::Image {
+                                        mime_type: "image/png".into(),
+                                        data_base64: crate::driver::test_solid_red_png_base64(),
+                                        width: 16,
+                                        height: 16,
+                                    },
+                                ],
+                                is_error: false,
+                            },
+                        );
+                    }
+                    DriverEvent::TextDelta(delta) => reply.push_str(&delta),
+                    DriverEvent::TurnFinished { success, summary } => {
+                        assert!(success, "agy probe failed: {summary:?}");
+                        finished = true;
+                    }
+                    DriverEvent::Error(err) => panic!("agy probe error: {err}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_request, "agy did not call browser_inspect in --sandbox mode");
+        assert!(finished);
+        assert!(
+            reply.contains("AGY-HOST-OK") && reply.to_ascii_lowercase().contains("red"),
+            "unexpected agy reply: {reply}"
+        );
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

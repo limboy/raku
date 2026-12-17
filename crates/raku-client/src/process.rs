@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::DaemonClient;
 use crate::diagnostics::log_daemon_event;
 use raku_protocol::{
-    APP_EXECUTABLE_ENV, Command, DAEMON_TOKEN_ENV, DaemonReady, DaemonSettings, PROTOCOL_VERSION,
-    ResponsePayload,
+    APP_EXECUTABLE_ENV, Command, DAEMON_TOKEN_ENV, DaemonReady, DaemonSettings, OwnerCapabilities,
+    PROTOCOL_VERSION, ResponsePayload,
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -31,6 +31,10 @@ pub struct DaemonProcess {
 
 impl DaemonProcess {
     pub fn spawn(executable: &Path) -> anyhow::Result<Self> {
+        Self::spawn_with_owner(executable, OwnerCapabilities::default())
+    }
+
+    pub fn spawn_with_owner(executable: &Path, owner: OwnerCapabilities) -> anyhow::Result<Self> {
         let token = Uuid::new_v4().simple().to_string();
         let app_executable = std::env::current_exe().context("could not locate Raku executable")?;
         let mut child = ProcessCommand::new(executable)
@@ -98,7 +102,7 @@ impl DaemonProcess {
                 return Err(error);
             }
         };
-        let client = match DaemonClient::connect(&client_address, token.clone()) {
+        let client = match DaemonClient::connect_with_owner(&client_address, token.clone(), owner) {
             Ok(client) => client,
             Err(error) => {
                 let _ = child.kill();
@@ -178,6 +182,7 @@ impl ExecutableStamp {
 
 struct SupervisorInner {
     executable: PathBuf,
+    owner: OwnerCapabilities,
     target: Mutex<DaemonTarget>,
     restart: Mutex<()>,
     settings: Mutex<DaemonSettings>,
@@ -208,12 +213,21 @@ pub struct DaemonSupervisor {
 
 impl DaemonSupervisor {
     pub fn spawn(executable: &Path, watch_for_rebuilds: bool) -> anyhow::Result<Self> {
-        let process = DaemonProcess::spawn(executable)?;
+        Self::spawn_with_owner(executable, watch_for_rebuilds, OwnerCapabilities::default())
+    }
+
+    pub fn spawn_with_owner(
+        executable: &Path,
+        watch_for_rebuilds: bool,
+        owner: OwnerCapabilities,
+    ) -> anyhow::Result<Self> {
+        let process = DaemonProcess::spawn_with_owner(executable, owner.clone())?;
         let settings = read_settings(&process.client())?;
         let initial_stamp = ExecutableStamp::read(executable)?;
         let (settings_updates, settings_update_rx) = unbounded();
         let inner = Arc::new(SupervisorInner {
             executable: executable.to_owned(),
+            owner,
             target: Mutex::new(DaemonTarget::Local(process)),
             restart: Mutex::new(()),
             settings: Mutex::new(settings),
@@ -400,7 +414,7 @@ fn replace_local_daemon(inner: &SupervisorInner, executable: &Path) -> anyhow::R
         }
     };
     drop(previous);
-    let replacement = DaemonProcess::spawn(executable)?;
+    let replacement = DaemonProcess::spawn_with_owner(executable, inner.owner.clone())?;
     let client = replacement.client();
     let pid = replacement.child.id();
     {
@@ -861,6 +875,7 @@ mod tests {
         let supervisor = DaemonSupervisor {
             inner: Arc::new(SupervisorInner {
                 executable: PathBuf::from("/bin/cat"),
+                owner: OwnerCapabilities::default(),
                 target: Mutex::new(DaemonTarget::Local(DaemonProcess {
                     client,
                     child,

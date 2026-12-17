@@ -103,6 +103,8 @@ command_palette.show_sidebar: 显示侧边栏
 command_palette.hide_sidebar: 隐藏侧边栏
 command_palette.show_right_panel: 显示右侧面板
 command_palette.hide_right_panel: 隐藏右侧面板
+command_palette.new_browser: 新建浏览器标签页
+command_palette.new_terminal: 新建终端标签页
 command_palette.current: 当前
 command_palette.you: 你
 command_palette.agent: 智能体
@@ -945,11 +947,18 @@ diff.rows_hidden: "还有 %{count} 行 · 打开审阅查看完整更改"
 terminal.transport_failed: 终端传输失败
 terminal.no_workspace_description: 请先选择一个任务，再打开终端。
 terminal.process_exited: 进程已退出
+terminal.send_to_agent: 发送给智能体
+terminal.command_failed: 命令执行失败（退出码 %{code}）
+terminal.send_failed_command: 发送输出
+terminal.dismiss: 关闭
 browser.back: 后退（%{shortcut}）
 browser.forward: 前进（%{shortcut}）
 browser.stop_loading: 停止加载（Esc）
 browser.reload: 重新加载（%{shortcut}）
 browser.open_external: 在默认浏览器中打开
+browser.pick_element: 选择页面元素发送给智能体
+browser.cancel_pick_element: 取消选择元素（Esc）
+browser.send_console_errors: 发送控制台错误给智能体（%{count}）
 browser.browse_web: 浏览网页
 browser.start_hint: 在上方输入网址或搜索内容 — 按 %{shortcut} 聚焦地址栏
 browser.unavailable: 浏览器不可用
@@ -1162,7 +1171,11 @@ composer.commands: 命令
 composer.prompts: 提示词
 composer.skills: 技能
 composer.agents: 智能体
+composer.surfaces: 面板视图
 composer.files: 文件
+composer.surface: 面板视图
+composer.browser_snapshot_description: 捕获当前浏览器标签页快照
+composer.terminal_snapshot_description: 捕获当前终端最新输出
 composer.command: 命令
 composer.prompt: 提示词
 composer.skill: 技能
@@ -1408,3 +1421,35 @@ notice.codex_auth_recovery_completed: "已恢复 %{provider} 认证。"
 notice.codex_safety_buffering: "安全检查正在缓冲 %{model} 的输出。"
 notice.codex_safety_buffering_with_faster: "安全检查正在缓冲 %{model} 的输出；可使用 %{faster}。"
 notice.codex_mcp_reauth_required: "MCP 服务器 %{name} 需要重新认证"
+right_panel.badge_shared: "已共享"
+right_panel.badge_shared_count: "已共享 (%{count})"
+right_panel.badge_agent: "智能体"
+right_panel.badge_agent_named: "智能体 · %{name}"
+right_panel.badge_control: "智能体控制"
+right_panel.badge_suspended: "已暂停"
+right_panel.share_menu_title: "智能体访问权限"
+right_panel.share_with_task: "向当前任务共享只读权限"
+right_panel.share_stop: "停止共享"
+right_panel.share_revoke_all: "撤销所有智能体访问权限"
+right_panel.share_all_current_members: "所有当前成员"
+right_panel.share_scope_label: "时长"
+right_panel.share_scope_session: "直到关闭"
+right_panel.share_scope_15m: "15 分钟"
+right_panel.share_scope_1h: "1 小时"
+right_panel.share_origin_label: "源站: %{origin}"
+right_panel.share_suspended_notice: "跨源导航已暂停共享，需重新共享以恢复"
+right_panel.share_granted_toast: "已共享 %{surface} 的只读访问权限"
+right_panel.share_revoked_toast: "已撤销智能体访问权限"
+right_panel.open_tab: "打开标签页"
+composer.share_live: "实时共享"
+composer.share_live_unavailable: "原面板已不可用"
+composer.share_live_origin_changed: "来源站已变更，无法从快照实时共享"
+composer.share_live_group_note: "仅授予实时只读权限，不限制已附带的快照内容"
+composer.share_live_surface: "来源: %{surface}"
+activity.action_browser: "浏览器"
+activity.action_terminal: "终端"
+activity.status_timed_out: "已超时"
+permission.allow_origin_for_task: "在此任务中允许此来源站"
+permission.deny: "拒绝"
+right_panel.share_allow_control: "允许 Agent 控制"
+right_panel.share_control_origin: "已在 %{origin} 上允许 Agent 控制"

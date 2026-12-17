@@ -98,6 +98,9 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::SubagentRequested(request) => {
             ("subagentRequested", serde_json::to_value(request)?)
         }
+        DriverEvent::HostToolRequested(request) => {
+            ("hostToolRequested", serde_json::to_value(request)?)
+        }
         DriverEvent::PlanProposed { request_id } => {
             ("planProposed", json!({ "requestId": request_id }))
         }
@@ -235,6 +238,7 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
             }
         }
         "subagentRequested" => DriverEvent::SubagentRequested(serde_json::from_value(payload)?),
+        "hostToolRequested" => DriverEvent::HostToolRequested(serde_json::from_value(payload)?),
         "planProposed" => DriverEvent::PlanProposed {
             request_id: payload
                 .get("requestId")
@@ -619,5 +623,24 @@ mod tests {
             event_from_wire(resolved_wire).unwrap(),
             DriverEvent::RequestResolved { request_id } if request_id == "request-1"
         ));
+    }
+
+    #[test]
+    fn host_tool_requested_round_trips_through_the_daemon_wire() {
+        let req = crate::model::HostToolRequest {
+            request_id: "ht-1".into(),
+            call_id: Some("call-9".into()),
+            tool: crate::model::HostToolKind::BrowserInspect,
+            arguments: serde_json::json!({ "action": "list" }),
+        };
+        let wire = event_to_wire(DriverEvent::HostToolRequested(req.clone())).unwrap();
+        assert_eq!(wire.kind, "hostToolRequested");
+        let DriverEvent::HostToolRequested(decoded) = event_from_wire(wire).unwrap() else {
+            panic!("expected HostToolRequested");
+        };
+        assert_eq!(decoded.request_id, req.request_id);
+        assert_eq!(decoded.call_id, req.call_id);
+        assert_eq!(decoded.tool, req.tool);
+        assert_eq!(decoded.arguments, req.arguments);
     }
 }

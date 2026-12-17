@@ -397,10 +397,24 @@ fn configure_pi_extension(
 const PI_READ_ONLY_TOOLS: &str =
     "read,grep,find,ls,web_search,fetch_content,get_search_content,source_check";
 
-fn configure_pi_read_only_command(command: &mut std::process::Command, instructions: &str) {
+fn configure_pi_read_only_command(
+    command: &mut std::process::Command,
+    instructions: &str,
+    host_tools: &[crate::model::HostToolKind],
+) {
+    let tools_arg = if host_tools.is_empty() {
+        PI_READ_ONLY_TOOLS.to_owned()
+    } else {
+        let extra = host_tools
+            .iter()
+            .map(|tool| tool.tool_name())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{PI_READ_ONLY_TOOLS},{extra}")
+    };
     command.args([
         "--tools",
-        PI_READ_ONLY_TOOLS,
+        &tools_arg,
         "--no-mcp",
         "--no-skills",
         "--no-prompt-templates",
@@ -501,6 +515,80 @@ fn pi_subagent_request(value: &Value) -> Option<crate::model::SubagentRequest> {
         session_id: Some(text("sessionId")).filter(|id| !id.is_empty()),
         background: call.get("background").and_then(Value::as_bool) == Some(true),
     })
+}
+
+pub(crate) fn pi_host_tools_extension_path() -> anyhow::Result<PathBuf> {
+    pi_extension_path("host-tools.ts", "Raku Pi host tools extension")
+}
+
+const PI_HOST_TOOL_REQUEST_TITLE: &str = "raku:host_tool";
+const PI_HOST_TOOLS_ENV: &str = "RAKU_HOST_TOOLS";
+
+fn configure_pi_host_tools_command(
+    command: &mut std::process::Command,
+    flavor: PiFlavor,
+    tools: &[crate::model::HostToolKind],
+    extension: impl FnOnce() -> anyhow::Result<PathBuf>,
+) {
+    let definitions = tools
+        .iter()
+        .map(|&tool| crate::model::host_tool_definition(tool))
+        .collect::<Vec<_>>();
+    let Ok(serialized) = serde_json::to_string(&definitions) else {
+        return;
+    };
+    command.env(PI_HOST_TOOLS_ENV, serialized);
+    configure_pi_extension(command, extension, || {
+        format!(
+            "{} sessions cannot use Raku browser or terminal tools",
+            flavor.display_name()
+        )
+    });
+}
+
+fn pi_host_tool_request(
+    value: &Value,
+    enabled: &[crate::model::HostToolKind],
+) -> Option<Result<crate::model::HostToolRequest, String>> {
+    if value.get("method").and_then(Value::as_str) != Some("input")
+        || value.get("title").and_then(Value::as_str) != Some(PI_HOST_TOOL_REQUEST_TITLE)
+    {
+        return None;
+    }
+    let request_id = match value.get("id").and_then(Value::as_str) {
+        Some(id) => id.to_owned(),
+        None => return Some(Err(String::new())),
+    };
+    let Some(placeholder) = value.get("placeholder").and_then(Value::as_str) else {
+        return Some(Err(request_id));
+    };
+    let Ok(call) = serde_json::from_str::<Value>(placeholder) else {
+        return Some(Err(request_id));
+    };
+    let Some(tool_name) = call.get("tool").and_then(Value::as_str) else {
+        return Some(Err(request_id));
+    };
+    let Some(tool) = crate::model::HostToolKind::from_tool_name(tool_name)
+        .filter(|kind| enabled.contains(kind))
+    else {
+        return Some(Err(request_id));
+    };
+    let call_id = call
+        .get("callId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let arguments = call
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    Some(Ok(crate::model::host_tool_request_from_arguments(
+        request_id,
+        call_id,
+        tool,
+        arguments,
+    )))
 }
 
 /// The extension that gives Pi the `ask_user_question` tool, shaped like
@@ -780,10 +868,23 @@ impl PiDriver {
             provider_cursor,
             read_only,
             subagent,
+            host_tools,
             custom_instructions,
         } = options;
-        let instructions =
-            super::system_instructions(read_only, &subagent, custom_instructions.as_deref());
+        let enabled_host_tools: Vec<crate::model::HostToolKind> = host_tools
+            .enabled_tools
+            .iter()
+            .copied()
+            .filter(|tool| !read_only || tool.is_read_only())
+            .collect();
+        let instructions = super::system_instructions(
+            read_only,
+            &subagent,
+            &crate::model::HostToolLaunch {
+                enabled_tools: enabled_host_tools.clone(),
+            },
+            custom_instructions.as_deref(),
+        );
         flavor.provider().validate_access_mode(mode)?;
         let resume_session_file = match provider_cursor {
             Some(cursor) if flavor.owns_cursor(&cursor) => {
@@ -811,7 +912,7 @@ impl PiDriver {
         let mut command = crate::command_env::command(&binary);
         command.args(["--mode", "rpc", flavor.full_access_arg()]);
         if read_only {
-            configure_pi_read_only_command(&mut command, &instructions);
+            configure_pi_read_only_command(&mut command, &instructions, &enabled_host_tools);
         } else {
             command.args(["--append-system-prompt", instructions.as_str()]);
             if resume_session_file
@@ -850,6 +951,14 @@ impl PiDriver {
                 );
             }
         }
+        if !enabled_host_tools.is_empty() {
+            configure_pi_host_tools_command(
+                &mut command,
+                flavor,
+                &enabled_host_tools,
+                pi_host_tools_extension_path,
+            );
+        }
         let manifest = super::context_inspection::launch_manifest(
             &command,
             &instructions,
@@ -859,6 +968,11 @@ impl PiDriver {
                 .chain(
                     (!subagent.child && !read_only && !subagent.agents.is_empty())
                         .then(|| crate::model::SUBAGENT_TOOL.to_owned()),
+                )
+                .chain(
+                    enabled_host_tools
+                        .iter()
+                        .map(|tool| tool.tool_name().to_owned()),
                 )
                 .collect(),
             Vec::new(),
@@ -905,6 +1019,7 @@ impl PiDriver {
         // so this is what splits the window the inspector shows.
         let last_usage = Arc::new(Mutex::new(None::<Value>));
         let reader_last_usage = last_usage.clone();
+        let reader_host_tools = enabled_host_tools;
         let reader_thread =
             thread::Builder::new()
                 .name("raku-pi-reader".into())
@@ -912,6 +1027,7 @@ impl PiDriver {
                     let mut stream_state = PiStreamState {
                         cancel_requested: reader_cancel_requested,
                         asks_user,
+                        enabled_host_tools: reader_host_tools,
                         steers: reader_steers,
                         ..PiStreamState::default()
                     };
@@ -1574,6 +1690,20 @@ impl DriverControl for PiDriver {
         });
     }
 
+    fn respond_host_tool(
+        &self,
+        request_id: String,
+        response: crate::model::HostToolResponse,
+    ) {
+        let Ok(value) = serde_json::to_string(&response) else {
+            return;
+        };
+        let _ = self.commands.send(CommandMessage::AnswerExtensionRequest {
+            id: request_id,
+            value,
+        });
+    }
+
     fn apply_options(&self, options: SessionOptions) -> bool {
         // Both flavors have setters for the model and thinking level, so those
         // apply to the live session. Neither exposes one for permissions — and
@@ -1961,6 +2091,7 @@ struct PiStreamState {
     pending_error: Option<String>,
     cancel_requested: Arc<AtomicBool>,
     asks_user: bool,
+    enabled_host_tools: Vec<crate::model::HostToolKind>,
     steers: SharedSteerQueue,
     tools: HashMap<String, PiTrackedTool>,
 }
@@ -1969,10 +2100,12 @@ impl PiStreamState {
     fn reset_turn(&mut self) {
         let cancel_requested = self.cancel_requested.clone();
         let asks_user = self.asks_user;
+        let enabled_host_tools = self.enabled_host_tools.clone();
         let steers = self.steers.clone();
         *self = Self::default();
         self.cancel_requested = cancel_requested;
         self.asks_user = asks_user;
+        self.enabled_host_tools = enabled_host_tools;
         self.steers = steers;
     }
 
@@ -2592,6 +2725,20 @@ fn handle_pi_message(
                 let _ = events.send(DriverEvent::SubagentRequested(request));
                 return;
             }
+            if let Some(result) = pi_host_tool_request(&value, &state.enabled_host_tools) {
+                match result {
+                    Ok(request) => {
+                        let _ = events.send(DriverEvent::HostToolRequested(request));
+                    }
+                    Err(request_id) => {
+                        if !request_id.is_empty() {
+                            let _ =
+                                commands.send(CommandMessage::CancelExtensionRequest(request_id));
+                        }
+                    }
+                }
+                return;
+            }
             if let Some((request_id, questions)) = pi_user_input_request(&value) {
                 if questions.is_empty() {
                     let _ = commands.send(CommandMessage::CancelExtensionRequest(request_id));
@@ -2989,7 +3136,7 @@ mod tests {
     #[test]
     fn a_read_only_side_chat_allows_only_reading_tools() {
         let mut command = std::process::Command::new("/usr/bin/true");
-        configure_pi_read_only_command(&mut command, super::super::SIDE_CHAT_INSTRUCTIONS);
+        configure_pi_read_only_command(&mut command, super::super::SIDE_CHAT_INSTRUCTIONS, &[]);
         let arguments = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -3347,7 +3494,7 @@ mod tests {
             DriverStartOptions {
                 binary,
                 cwd: std::env::temp_dir(),
-                mode: RuntimeMode::FullAccess,
+                mode: crate::model::RuntimeMode::FullAccess,
                 plan_mode: false,
                 model: None,
                 reasoning_effort: None,
@@ -3357,6 +3504,7 @@ mod tests {
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -3816,7 +3964,7 @@ mod tests {
             DriverStartOptions {
                 binary,
                 cwd: std::env::temp_dir(),
-                mode: RuntimeMode::FullAccess,
+                mode: crate::model::RuntimeMode::FullAccess,
                 plan_mode: false,
                 model: None,
                 reasoning_effort: None,
@@ -3834,6 +3982,7 @@ mod tests {
                     delegates: true,
                     ..Default::default()
                 },
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -3909,7 +4058,7 @@ mod tests {
             DriverStartOptions {
                 binary,
                 cwd: std::env::temp_dir(),
-                mode: RuntimeMode::FullAccess,
+                mode: crate::model::RuntimeMode::FullAccess,
                 plan_mode: false,
                 model: None,
                 reasoning_effort: None,
@@ -3927,6 +4076,7 @@ mod tests {
                     delegates: true,
                     ..Default::default()
                 },
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -4140,7 +4290,7 @@ done
             DriverStartOptions {
                 binary: script,
                 cwd: dir.clone(),
-                mode: RuntimeMode::FullAccess,
+                mode: crate::model::RuntimeMode::FullAccess,
                 plan_mode: false,
                 model: None,
                 reasoning_effort: None,
@@ -4150,6 +4300,7 @@ done
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -5280,5 +5431,110 @@ mod launch_tests {
         assert_eq!(suffix.matches('\n').count(), 4);
         let pattern = r"\n\n\[\[raku-session-title-language=[a-z]{3}\]\]\nAutomatic session titles MUST use ([^,\n]+), unless [^\n]*\n\[\[\/raku-session-title-language\]\]$";
         assert!(source.contains(pattern), "the extension's pattern drifted");
+    }
+
+    #[test]
+    #[ignore = "requires an installed, authenticated pi"]
+    fn live_probe_host_tools_images_and_read_only_tools() {
+        let local_bin = dirs::home_dir()
+            .map(|h| h.join(".local/bin/pi"))
+            .filter(|p| p.exists());
+        let binary = local_bin
+            .or_else(|| crate::command_env::find_executable("pi"))
+            .expect("pi is not installed");
+        let pi_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/pi")
+            .canonicalize()
+            .expect("resources/pi exists");
+        let fake_host = std::env::temp_dir().join("raku-host-tools-probe/MacOS/raku");
+        std::fs::create_dir_all(fake_host.parent().unwrap()).unwrap();
+        let resources = fake_host.parent().unwrap().parent().unwrap();
+        for directory in ["Resources/pi", "resources/pi"] {
+            let dst = resources.join(directory);
+            std::fs::create_dir_all(&dst).unwrap();
+            std::fs::copy(pi_dir.join("subagent.ts"), dst.join("subagent.ts")).unwrap();
+            std::fs::copy(pi_dir.join("host-tools.ts"), dst.join("host-tools.ts")).unwrap();
+        }
+        unsafe { std::env::set_var(crate::APP_EXECUTABLE_ENV, &fake_host) };
+
+        let (events, event_rx) = crate::driver::test_event_channel();
+        let driver = PiDriver::start(
+            DriverStartOptions {
+                binary,
+                cwd: std::env::temp_dir(),
+                mode: crate::model::RuntimeMode::FullAccess,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                // Exercises `--tools read,grep,find,ls,browser_inspect,terminal_read --no-mcp` + image block forwarding.
+                read_only: true,
+                subagent: crate::model::SubagentLaunch {
+                    child: true,
+                    group_member: true,
+                    ..Default::default()
+                },
+                host_tools: crate::model::HostToolLaunch {
+                    enabled_tools: vec![
+                        crate::model::HostToolKind::BrowserInspect,
+                        crate::model::HostToolKind::BrowserAct,
+                        crate::model::HostToolKind::TerminalRead,
+                    ],
+                },
+                custom_instructions: None,
+            },
+            events,
+        )
+        .unwrap();
+
+        driver.prompt(
+            "Call `browser_inspect` with action \"screenshot\", then report both the token returned and the dominant color of the image."
+                .into(),
+        );
+        let mut saw_request = false;
+        let mut reply = String::new();
+        let mut finished = false;
+        while let Ok(event) = event_rx.recv_timeout(Duration::from_secs(180)) {
+            match event {
+                DriverEvent::HostToolRequested(req) => {
+                    assert_eq!(req.tool, crate::model::HostToolKind::BrowserInspect);
+                    saw_request = true;
+                    driver.respond_host_tool(
+                        req.request_id,
+                        crate::model::HostToolResponse {
+                            content: vec![
+                                crate::model::HostToolContent::Text {
+                                    text: "token: PI-HOST-OK".into(),
+                                },
+                                crate::model::HostToolContent::Image {
+                                    mime_type: "image/png".into(),
+                                    data_base64: crate::driver::test_solid_red_png_base64(),
+                                    width: 16,
+                                    height: 16,
+                                },
+                            ],
+                            is_error: false,
+                        },
+                    );
+                }
+                DriverEvent::TextDelta(text) => reply.push_str(&text),
+                DriverEvent::TurnFinished { success, summary } => {
+                    assert!(success, "Pi probe failed: {summary:?}");
+                    finished = true;
+                    break;
+                }
+                DriverEvent::Error(error) => panic!("Pi probe error: {error}"),
+                _ => {}
+            }
+        }
+        assert!(saw_request, "Pi did not call browser_inspect in read_only --tools --no-mcp mode");
+        assert!(finished);
+        assert!(
+            reply.contains("PI-HOST-OK") && reply.to_ascii_lowercase().contains("red"),
+            "unexpected Pi reply: {reply}"
+        );
     }
 }

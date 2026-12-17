@@ -38,6 +38,7 @@ use crate::model::{
     UserInputAnswer, UserInputDelivery, UserInputQuestion, compact_path, strip_ansi, unix_time,
     unix_time_millis,
 };
+use host_tools::{HostToolApprovalDecision, PendingApproval, PendingApprovalKind};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::md::render::{
@@ -259,6 +260,19 @@ fn paused_toast_duration(remaining: Duration, elapsed: Duration) -> Duration {
         .max(MINIMUM_TOAST_RESUME_DURATION)
 }
 
+/// Ephemeral surface link carried by a one-time snapshot chip so the user
+/// can later trigger "Share live" without persisting live grants across restarts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ComposerSurfaceSource {
+    Browser {
+        tab_id: Uuid,
+        origin: Option<String>,
+    },
+    Terminal {
+        terminal_id: Uuid,
+    },
+}
+
 /// A file dropped onto the composer, staged as a chip until the next
 /// submission carries it as an `@` mention.
 #[derive(Clone, Debug)]
@@ -284,6 +298,8 @@ struct ComposerAttachment {
     pasted_text: Option<String>,
     /// Session opened by this chip; `path` holds its provider-readable snapshot.
     session_id: Option<Uuid>,
+    /// Ephemeral origin metadata for a surface snapshot chip ("Share live").
+    surface_source: Option<ComposerSurfaceSource>,
 }
 
 /// One accepted composer submission. `prompt` preserves the composer and
@@ -819,8 +835,16 @@ struct NavigationRailVisualState {
     emphasized_turn: Option<Uuid>,
 }
 
+enum OwnerSyncEvent {
+    Connected(Uuid),
+    Disconnected(Uuid),
+    Request(raku_client::OwnerRequestEnvelope),
+}
+
 struct SessionRuntime {
     driver: DriverHandle,
+    runtime_id: Option<Uuid>,
+    cancel_generation: u64,
     /// Invalidates stale ApplyOptions responses when settings change again or
     /// this runtime is replaced while the RPC is in flight.
     options_generation: u64,
@@ -839,10 +863,7 @@ struct SessionRuntime {
     /// wake that parks again does not repeat it. Cleared when the turn ends.
     park_announced: bool,
     stream_remeasure_pending: bool,
-    pending_permission: Option<PendingPermission>,
-    /// When `pending_permission` arrived, so an owner answering several
-    /// sessions' requests takes them in order.
-    permission_at: Instant,
+    pending_approvals: VecDeque<PendingApproval>,
     pending_user_input: Option<PendingUserInput>,
     last_driver_error: Option<String>,
     /// When this session last sent or received anything, for idle reaping.
@@ -1329,6 +1350,11 @@ pub struct Raku {
     event_wake_tx: smol::channel::Sender<()>,
     task_state_sync_tx: Sender<Result<RemoteTaskStateSnapshot, String>>,
     task_state_sync_events: Receiver<Result<RemoteTaskStateSnapshot, String>>,
+    owner_request_tx: Sender<OwnerSyncEvent>,
+    owner_request_events: Receiver<OwnerSyncEvent>,
+    active_owner_connection_id: Option<Uuid>,
+    window_handle: gpui::AnyWindowHandle,
+    host_tools: host_tools::HostToolsState,
     runtimes: HashMap<Uuid, SessionRuntime>,
     runtime_attach_pending: HashSet<Uuid>,
     runtime_attach_misses: HashMap<Uuid, u8>,
@@ -1684,6 +1710,7 @@ mod file_search;
 mod follow_up;
 mod goal_dialog;
 mod group_chat;
+mod host_tools;
 mod image_preview;
 mod project_list;
 mod project_picker;
@@ -2196,6 +2223,8 @@ impl Raku {
         let (plan_usage_tx, plan_usage_events) = unbounded();
         let (event_wake_tx, event_wake_events) = smol::channel::bounded(1);
         let (task_state_sync_tx, task_state_sync_events) = unbounded();
+        let (owner_request_tx, owner_request_events) = unbounded();
+        let window_handle = window.window_handle();
         let (save_outcomes_tx, save_outcomes) = unbounded();
         let task_state_save_waiter = save_status::spawn_task_state_save_waiter(
             save_outcomes_tx.clone(),
@@ -2892,6 +2921,11 @@ impl Raku {
                 event_wake_tx,
                 task_state_sync_tx,
                 task_state_sync_events,
+                owner_request_tx,
+                owner_request_events,
+                active_owner_connection_id: None,
+                window_handle,
+                host_tools: host_tools::HostToolsState::default(),
                 runtimes: HashMap::new(),
                 runtime_attach_pending: HashSet::new(),
                 runtime_attach_misses: HashMap::new(),
@@ -3066,6 +3100,7 @@ impl Raku {
             this.start_routine_scheduler(cx);
             this.schedule_automatic_backups(cx);
             this.restart_task_state_sync();
+            this.restart_owner_request_sync();
             for session_id in startup_live_session_ids {
                 this.start_runtime_attachment(session_id, cx);
             }

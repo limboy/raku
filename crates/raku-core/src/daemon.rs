@@ -94,9 +94,52 @@ impl RakuBackend {
                 .join("attachments"),
         );
         let settings = Arc::new(settings);
+        let sessions: Arc<Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let hub = Arc::new(crate::server::Hub::default());
+        let weak_sessions = Arc::downgrade(&sessions);
+        hub.set_owner_fail_fast(Arc::new(move |session_id, runtime_id, fail_fast| {
+            let Some(sessions) = weak_sessions.upgrade() else {
+                return;
+            };
+            let driver = {
+                let guard = sessions.lock();
+                guard
+                    .get(&session_id)
+                    .filter(|(active_runtime_id, _)| *active_runtime_id == runtime_id)
+                    .map(|(_, driver)| driver.clone())
+            };
+            let Some(driver) = driver else {
+                return;
+            };
+            match fail_fast {
+                crate::server::OwnerFailFast::HostTool {
+                    request_id,
+                    code,
+                    message,
+                } => {
+                    driver.respond_host_tool(
+                        request_id,
+                        crate::model::host_tool_error_response(code, message, None),
+                    );
+                }
+                crate::server::OwnerFailFast::Subagent {
+                    request_id,
+                    message,
+                } => {
+                    driver.respond_subagent(
+                        request_id,
+                        crate::model::subagent_result(
+                            None,
+                            crate::model::SubagentOutcome::Failed,
+                            &message,
+                        ),
+                    );
+                }
+            }
+        }));
         Ok(Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions,
             settings,
             backup_lock: Mutex::new(()),
             task_store,
@@ -883,6 +926,7 @@ impl Backend for RakuBackend {
                         .context("daemon received an invalid provider cursor")?,
                     read_only: options.read_only,
                     subagent: options.subagent,
+                    host_tools: options.host_tools,
                     custom_instructions,
                 };
                 let (wake, _wake_events) = smol::channel::bounded(1);
@@ -894,6 +938,7 @@ impl Backend for RakuBackend {
                     .lock()
                     .insert(session_id, (runtime_id, handle));
                 let sessions = Arc::clone(&self.sessions);
+                let hub_for_events = Arc::clone(&self.hub);
                 let spawned = std::thread::Builder::new()
                     .name(format!("raku-daemon-events-{session_id}"))
                     .spawn(move || {
@@ -925,6 +970,7 @@ impl Backend for RakuBackend {
                             });
                             let sent = events.send(wire);
                             if exited {
+                                hub_for_events.clear_runtime_owner_requests(session_id, runtime_id);
                                 evict_exited_session();
                             }
                             if sent.is_err() {
@@ -1512,6 +1558,7 @@ impl RakuBackend {
                 provider_cursor: source.provider_cursor.clone(),
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: self
                     .settings
                     .get()
@@ -1600,6 +1647,7 @@ impl RakuBackend {
                 provider_cursor: source.provider_cursor.clone(),
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: self
                     .settings
                     .get()
@@ -1811,6 +1859,10 @@ fn handle_driver_command(
         Command::RespondSubagent { request_id, result } => {
             driver.respond_subagent(request_id, result)
         }
+        Command::RespondHostTool {
+            request_id,
+            response,
+        } => driver.respond_host_tool(request_id, response),
         Command::RespondPlan {
             request_id,
             decision,

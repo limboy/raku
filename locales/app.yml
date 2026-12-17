@@ -209,6 +209,10 @@ command_palette.show_right_panel:
   en: Show right panel
 command_palette.hide_right_panel:
   en: Hide right panel
+command_palette.new_browser:
+  en: New browser tab
+command_palette.new_terminal:
+  en: New terminal tab
 command_palette.current:
   en: Current
 command_palette.you:
@@ -1930,6 +1934,14 @@ terminal.no_workspace_description:
   en: Select a task before opening a terminal.
 terminal.process_exited:
   en: Process exited
+terminal.send_to_agent:
+  en: Send to Agent
+terminal.command_failed:
+  en: Command failed (exit %{code})
+terminal.send_failed_command:
+  en: Send output
+terminal.dismiss:
+  en: Dismiss
 
 browser.back:
   en: Back (%{shortcut})
@@ -1941,6 +1953,12 @@ browser.reload:
   en: Reload (%{shortcut})
 browser.open_external:
   en: Open in default browser
+browser.pick_element:
+  en: Pick page element for agent
+browser.cancel_pick_element:
+  en: Cancel element picker (Esc)
+browser.send_console_errors:
+  en: Send console errors to agent (%{count})
 browser.browse_web:
   en: Browse the web
 browser.start_hint:
@@ -2372,8 +2390,16 @@ composer.skills:
   en: Skills
 composer.agents:
   en: Agents
+composer.surfaces:
+  en: Surfaces
 composer.files:
   en: Files
+composer.surface:
+  en: Surface
+composer.browser_snapshot_description:
+  en: Capture active browser tab snapshot
+composer.terminal_snapshot_description:
+  en: Capture active terminal output tail
 composer.command:
   en: Command
 composer.prompt:
@@ -2863,3 +2889,67 @@ notice.codex_safety_buffering_with_faster:
   en: "Safety checks are buffering %{model} output; %{faster} is available."
 notice.codex_mcp_reauth_required:
   en: "MCP server %{name} requires re-authentication"
+right_panel.badge_shared:
+  en: "Shared"
+right_panel.badge_shared_count:
+  en: "Shared (%{count})"
+right_panel.badge_agent:
+  en: "Agent"
+right_panel.badge_agent_named:
+  en: "Agent · %{name}"
+right_panel.badge_control:
+  en: "Agent control"
+right_panel.badge_suspended:
+  en: "Suspended"
+right_panel.share_menu_title:
+  en: "Agent access"
+right_panel.share_with_task:
+  en: "Share read access with this task"
+right_panel.share_stop:
+  en: "Stop sharing"
+right_panel.share_revoke_all:
+  en: "Revoke all agent access"
+right_panel.share_all_current_members:
+  en: "All current members"
+right_panel.share_scope_label:
+  en: "Duration"
+right_panel.share_scope_session:
+  en: "Until closed"
+right_panel.share_scope_15m:
+  en: "15 minutes"
+right_panel.share_scope_1h:
+  en: "1 hour"
+right_panel.share_origin_label:
+  en: "Origin: %{origin}"
+right_panel.share_suspended_notice:
+  en: "Suspended after origin change — share again to re-enable"
+right_panel.share_granted_toast:
+  en: "Shared read access to %{surface}"
+right_panel.share_revoked_toast:
+  en: "Revoked agent access"
+right_panel.open_tab:
+  en: "Open tab"
+composer.share_live:
+  en: "Share live"
+composer.share_live_unavailable:
+  en: "Original surface unavailable"
+composer.share_live_origin_changed:
+  en: "Origin changed — cannot share live from snapshot"
+composer.share_live_group_note:
+  en: "Only grants live read access; does not restrict the attached snapshot"
+composer.share_live_surface:
+  en: "Surface: %{surface}"
+activity.action_browser:
+  en: "Browser"
+activity.action_terminal:
+  en: "Terminal"
+activity.status_timed_out:
+  en: "Timed out"
+permission.allow_origin_for_task:
+  en: "Allow this origin for this task"
+permission.deny:
+  en: "Deny"
+right_panel.share_allow_control:
+  en: "Allow agent control"
+right_panel.share_control_origin:
+  en: "Agent control active on %{origin}"

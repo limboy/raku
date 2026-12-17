@@ -61,73 +61,179 @@ impl Raku {
         let Some(&target) = queue.first() else {
             return selected_runtime.and_then(|_| self.render_pending_plan(cx));
         };
-        let permission = self.runtimes.get(&target)?.pending_permission.as_ref()?;
+        let total_approvals: usize = queue
+            .iter()
+            .filter_map(|id| self.runtimes.get(id))
+            .map(|r| r.pending_approvals.len())
+            .sum();
+        let approval = self.runtimes.get(&target)?.pending_approvals.front()?.clone();
         let requester = (target != selected)
             .then(|| self.approval_requester_name(target))
             .flatten();
         let theme = Theme::current(cx);
-        let request_id = permission.request_id.clone();
-        // Escape declines, like dismissing a sheet.
-        let deny_option = permission
-            .options
-            .iter()
-            .find(|option| !option.allow)
-            .map(|option| option.id.clone());
+
         let mut buttons = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .mt(px(10.0));
-        for option in &permission.options {
-            let request_id = request_id.clone();
-            let option_id = option.id.clone();
-            let allow = option.allow;
-            let focus = self.transcript_control_focus(
-                format!("permission-{}-{}", permission.request_id, option.id),
-                cx,
-            );
-            buttons = buttons.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "permission-{}-{}",
-                        permission.request_id, option.id
-                    )))
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .tab_stop(true)
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .h(px(28.0))
-                    .px(px(13.0))
-                    .rounded(px(7.0))
-                    .flex()
-                    .items_center()
-                    .cursor_default()
-                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(allow, |element| {
-                        element
-                            .border_1()
-                            .border_color(theme.inverse)
-                            .bg(theme.inverse)
-                            .text_color(theme.on_inverse)
-                            .hover(|element| element.opacity(0.9))
-                    })
-                    .when(!allow, |element| {
-                        element
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .text_color(theme.text_secondary)
-                            .hover(|element| element.bg(theme.overlay).text_color(theme.text))
-                    })
-                    .active(|element| element.opacity(0.8))
-                    .child(SharedString::from(option.label.clone()))
-                    .on_activation(cx, move |this, _, cx| {
-                        this.respond_permission(target, request_id.clone(), option_id.clone(), cx);
-                    }),
-            );
-        }
-        let escape_request = request_id.clone();
+        let (title, detail, escape_handler): (
+            String,
+            String,
+            Box<dyn Fn(&mut Self, &mut Context<Self>)>,
+        ) = match approval.kind {
+            PendingApprovalKind::Provider(permission) => {
+                let request_id = permission.request_id.clone();
+                let deny_option = permission
+                    .options
+                    .iter()
+                    .find(|option| !option.allow)
+                    .map(|option| option.id.clone());
+                for option in &permission.options {
+                    let request_id = request_id.clone();
+                    let option_id = option.id.clone();
+                    let allow = option.allow;
+                    let focus = self.transcript_control_focus(
+                        format!("permission-{}-{}", permission.request_id, option.id),
+                        cx,
+                    );
+                    buttons = buttons.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "permission-{}-{}",
+                                permission.request_id, option.id
+                            )))
+                            .track_focus(&focus)
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .focus_visible(|style| style.border_color(theme.accent))
+                            .h(px(28.0))
+                            .px(px(13.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .cursor_default()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(allow, |element| {
+                                element
+                                    .border_1()
+                                    .border_color(theme.inverse)
+                                    .bg(theme.inverse)
+                                    .text_color(theme.on_inverse)
+                                    .hover(|element| element.opacity(0.9))
+                            })
+                            .when(!allow, |element| {
+                                element
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .text_color(theme.text_secondary)
+                                    .hover(|element| {
+                                        element.bg(theme.overlay).text_color(theme.text)
+                                    })
+                            })
+                            .active(|element| element.opacity(0.8))
+                            .child(SharedString::from(option.label.clone()))
+                            .on_activation(cx, move |this, _, cx| {
+                                this.respond_permission(
+                                    target,
+                                    request_id.clone(),
+                                    option_id.clone(),
+                                    cx,
+                                );
+                            }),
+                    );
+                }
+                let esc_req = request_id;
+                let esc: Box<dyn Fn(&mut Self, &mut Context<Self>)> = Box::new(move |this, cx| {
+                    if let Some(deny) = deny_option.clone() {
+                        this.respond_permission(target, esc_req.clone(), deny, cx);
+                    }
+                });
+                (permission.title, permission.detail, esc)
+            }
+            PendingApprovalKind::HostTool(host) => {
+                let mut choices = vec![(
+                    "allow-once",
+                    tr!("permission.allow_once"),
+                    HostToolApprovalDecision::AllowOnce,
+                    true,
+                )];
+                if host.offer_allow_origin && host.origin.is_some() {
+                    choices.push((
+                        "allow-origin",
+                        tr!("permission.allow_origin_for_task"),
+                        HostToolApprovalDecision::AllowOriginForTask,
+                        false,
+                    ));
+                }
+                choices.push((
+                    "deny",
+                    tr!("permission.deny"),
+                    HostToolApprovalDecision::Deny,
+                    false,
+                ));
+                for (slug, label, decision, primary) in choices {
+                    let approval_id = host.approval_id.clone();
+                    let focus = self.transcript_control_focus(
+                        format!("permission-{}-{}", host.approval_id, slug),
+                        cx,
+                    );
+                    buttons = buttons.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "permission-{}-{}",
+                                host.approval_id, slug
+                            )))
+                            .track_focus(&focus)
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .focus_visible(|style| style.border_color(theme.accent))
+                            .h(px(28.0))
+                            .px(px(13.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .cursor_default()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(primary, |element| {
+                                element
+                                    .border_1()
+                                    .border_color(theme.inverse)
+                                    .bg(theme.inverse)
+                                    .text_color(theme.on_inverse)
+                                    .hover(|element| element.opacity(0.9))
+                            })
+                            .when(!primary, |element| {
+                                element
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .text_color(theme.text_secondary)
+                                    .hover(|element| {
+                                        element.bg(theme.overlay).text_color(theme.text)
+                                    })
+                            })
+                            .active(|element| element.opacity(0.8))
+                            .child(SharedString::from(label))
+                            .on_activation(cx, move |this, _, cx| {
+                                this.respond_host_tool_approval(target, &approval_id, decision, cx);
+                            }),
+                    );
+                }
+                let esc_id = host.approval_id.clone();
+                let esc: Box<dyn Fn(&mut Self, &mut Context<Self>)> = Box::new(move |this, cx| {
+                    this.respond_host_tool_approval(
+                        target,
+                        &esc_id,
+                        HostToolApprovalDecision::Deny,
+                        cx,
+                    );
+                });
+                (host.title, host.detail, esc)
+            }
+        };
         let requester_row = requester.map(|name| {
             let icon_path = if self.group_of_member(target).is_some() {
                 "icons/ant/users.svg"
@@ -145,12 +251,12 @@ impl Raku {
                 .child(icon(icon_path, 12.0, theme.text_tertiary))
                 .child(tr!("permission.requested_by", name = name))
         });
-        let position = (queue.len() > 1).then(|| {
+        let position = (total_approvals > 1).then(|| {
             div()
                 .flex_none()
                 .text_size(sp(SMALL_UI_FONT_SIZE))
                 .text_color(theme.text_tertiary)
-                .child(tr!("permission.queue_position", count = queue.len()))
+                .child(tr!("permission.queue_position", count = total_approvals))
         });
         Some(
             div().px(px(20.0)).pb(px(8.0)).child(
@@ -168,9 +274,8 @@ impl Raku {
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                         if event.keystroke.key == "escape"
                             && !event.keystroke.modifiers.modified()
-                            && let Some(deny) = deny_option.clone()
                         {
-                            this.respond_permission(target, escape_request.clone(), deny, cx);
+                            escape_handler(this, cx);
                             cx.stop_propagation();
                         }
                     }))
@@ -188,7 +293,7 @@ impl Raku {
                                     .text_size(sp(SMALL_UI_FONT_SIZE))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
-                                    .child(SharedString::from(permission.title.clone())),
+                                    .child(SharedString::from(title)),
                             )
                             .children(position),
                     )
@@ -206,7 +311,7 @@ impl Raku {
                             .line_height(sp(16.0))
                             .text_color(theme.text_secondary)
                             .whitespace_normal()
-                            .child(SharedString::from(permission.detail.clone())),
+                            .child(SharedString::from(detail)),
                     )
                     .child(buttons),
             ),
@@ -1785,6 +1890,7 @@ impl Raku {
             blob_reference: Some(reference),
             pasted_text: None,
             session_id: None,
+            surface_source: None,
         });
         true
     }
@@ -1909,8 +2015,29 @@ impl Raku {
     }
 
     fn stage_named_text_snippet(&mut self, title: String, text: String, cx: &mut Context<Self>) {
-        let daemon = self.daemon.clone();
+        self.stage_named_text_snippet_with_surface(title, text, None, cx);
+    }
+
+    pub(super) fn stage_named_text_snippet_with_surface(
+        &mut self,
+        title: String,
+        text: String,
+        surface_source: Option<ComposerSurfaceSource>,
+        cx: &mut Context<Self>,
+    ) {
         let draft_owner = self.selected_composer_draft_key();
+        self.stage_named_text_snippet_for_draft(draft_owner, title, text, surface_source, cx);
+    }
+
+    pub(super) fn stage_named_text_snippet_for_draft(
+        &mut self,
+        draft_owner: Option<crate::persistence::ComposerDraftKey>,
+        title: String,
+        text: String,
+        surface_source: Option<ComposerSurfaceSource>,
+        cx: &mut Context<Self>,
+    ) {
+        let daemon = self.daemon.clone();
         let text_bytes = text.as_bytes().to_vec();
         cx.spawn(async move |raku, cx| {
             let stored = cx
@@ -1948,6 +2075,7 @@ impl Raku {
                         blob_reference: Some(attachment.reference),
                         pasted_text: Some(text),
                         session_id: None,
+                        surface_source,
                     };
                     if raku.selected_composer_draft_key() == draft_owner {
                         raku.composer_attachments.push(staged);
@@ -1968,6 +2096,227 @@ impl Raku {
         })
         .detach();
     }
+
+    pub(super) fn stage_png_image_attachment_for_draft(
+        &mut self,
+        draft_owner: Option<crate::persistence::ComposerDraftKey>,
+        name: String,
+        png_bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        if png_bytes.is_empty() {
+            return;
+        }
+        let daemon = self.daemon.clone();
+        let preview_image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes.clone()));
+        cx.spawn(async move |raku, cx| {
+            let stored = cx
+                .background_executor()
+                .spawn(async move {
+                    let response = daemon
+                        .client()
+                        .request(
+                            Uuid::nil(),
+                            Uuid::nil(),
+                            raku_client::Command::StoreBlob {
+                                mime_type: "image/png".to_owned(),
+                                bytes: png_bytes,
+                            },
+                        )
+                        .map_err(|error| error.to_string())?;
+                    let raku_client::ResponsePayload::BlobStored { reference, path } = response
+                    else {
+                        return Err("the daemon returned an invalid blob response".to_owned());
+                    };
+                    Ok::<_, String>((path, name, reference, preview_image))
+                })
+                .await;
+            let _ = raku.update(cx, |raku, cx| match stored {
+                Ok((path, name, reference, preview_image)) => {
+                    if raku.selected_composer_draft_key() == draft_owner {
+                        if raku.stage_daemon_attachment(
+                            path,
+                            name,
+                            false,
+                            true,
+                            reference,
+                            Some(preview_image),
+                        ) {
+                            raku.schedule_composer_draft_save(cx);
+                            cx.notify();
+                        }
+                    } else {
+                        let mention = path.display().to_string();
+                        let staged = ComposerAttachment {
+                            path,
+                            client_preview_image: Some(preview_image),
+                            mention,
+                            name: SharedString::from(name),
+                            is_dir: false,
+                            is_image: true,
+                            blob_reference: Some(reference),
+                            pasted_text: None,
+                            session_id: None,
+                            surface_source: None,
+                        };
+                        raku.store_draft_attachment(draft_owner, staged, cx);
+                        cx.notify();
+                    }
+                }
+                Err(error) => {
+                    raku.show_toast(tr!("errors.store_pasted_image", error = error));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn stage_picked_browser_element(
+        &mut self,
+        browser_id: Uuid,
+        element: &crate::browser::PickedBrowserElement,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner_session) = self
+            .right_panel
+            .read(cx)
+            .session_owning_browser(browser_id, self.state.selected_session)
+        else {
+            return;
+        };
+        let draft_owner = self.composer_draft_key_for_session(owner_session);
+        let payload = serde_json::json!({
+            "tab_id": browser_id,
+            "url": element.url,
+            "title": element.title,
+            "selector": element.selector,
+            "tag": element.tag,
+            "text": element.text,
+            "bounding_box": element.bounding_box,
+            "computed_styles": element.computed_styles,
+        });
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_default();
+        let formatted = crate::model::format_untrusted_surface_block(
+            &format!("Browser element ({})", element.url),
+            &body,
+        );
+        let chip_title = format!("element: {}", element.tag);
+        let origin = surface_origin_from_url(&element.url);
+        self.stage_named_text_snippet_for_draft(
+            draft_owner,
+            chip_title,
+            formatted,
+            Some(ComposerSurfaceSource::Browser {
+                tab_id: browser_id,
+                origin,
+            }),
+            cx,
+        );
+        if let Some(png) = element.screenshot_png.clone() {
+            self.stage_png_image_attachment_for_draft(
+                draft_owner,
+                "element.png".to_owned(),
+                png,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn stage_browser_console_errors(
+        &mut self,
+        browser_id: Uuid,
+        url: &str,
+        title: &str,
+        entries: &[crate::browser::BrowserConsoleEntry],
+        cx: &mut Context<Self>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let Some(owner_session) = self
+            .right_panel
+            .read(cx)
+            .session_owning_browser(browser_id, self.state.selected_session)
+        else {
+            return;
+        };
+        let draft_owner = self.composer_draft_key_for_session(owner_session);
+        let body = entries
+            .iter()
+            .map(|entry| format!("[{}] {} ({})", entry.level, entry.text, entry.source))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let header = if title.is_empty() {
+            format!("Browser console errors ({url})")
+        } else {
+            format!("Browser console errors — {title} ({url})")
+        };
+        let formatted = crate::model::format_untrusted_surface_block(&header, &body);
+        let chip_title = format!("console errors ({})", entries.len());
+        let origin = surface_origin_from_url(url);
+        self.stage_named_text_snippet_for_draft(
+            draft_owner,
+            chip_title,
+            formatted,
+            Some(ComposerSurfaceSource::Browser {
+                tab_id: browser_id,
+                origin,
+            }),
+            cx,
+        );
+    }
+
+    pub(super) fn stage_terminal_selection(
+        &mut self,
+        terminal_id: Uuid,
+        cwd: &Path,
+        selected_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let header = format!(
+            "Terminal selection (terminal_id={}, cwd={})",
+            terminal_id,
+            cwd.display()
+        );
+        let formatted = crate::model::format_untrusted_surface_block(&header, selected_text);
+        self.stage_named_text_snippet_with_surface(
+            "terminal selection".to_owned(),
+            formatted,
+            Some(ComposerSurfaceSource::Terminal { terminal_id }),
+            cx,
+        );
+    }
+
+    pub(super) fn stage_terminal_failed_command(
+        &mut self,
+        terminal_id: Uuid,
+        cwd: &Path,
+        exit_code: i32,
+        output: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let header = format!(
+            "Terminal command failed (terminal_id={}, cwd={}, exit_code={})",
+            terminal_id,
+            cwd.display(),
+            exit_code
+        );
+        let formatted = crate::model::format_untrusted_surface_block(&header, output);
+        self.stage_named_text_snippet_with_surface(
+            format!("terminal exit {exit_code}"),
+            formatted,
+            Some(ComposerSurfaceSource::Terminal { terminal_id }),
+            cx,
+        );
+    }
+}
+
+pub(super) fn surface_origin_from_url(raw: &str) -> Option<String> {
+    crate::browser::url_origin_key(raw)
+}
+
+impl Raku {
 
     /// Restore a collapsed text snippet attachment into the prompt text field.
     pub(super) fn expand_pasted_text_snippet(
@@ -2306,6 +2655,7 @@ impl Raku {
         for (index, attachment) in self.composer_attachments.iter().enumerate() {
             let menu = self.menu_handle(format!("composer-attachment-{index}-menu"), cx);
             let can_reveal = true;
+            let surface_source = attachment.surface_source.clone();
             let preview_name = attachment
                 .session_id
                 .map(|_| format!("{}.md", attachment.name));
@@ -2414,12 +2764,14 @@ impl Raku {
                 // action, but it is the only way to edit the pasted text, so
                 // the menu keeps it within reach of both pointer and keyboard.
                 let expand_weak = cx.entity().downgrade();
+                let share_surface_source = surface_source.clone();
                 row = row.child(context_menu(
                     tile,
                     SharedString::from(format!("composer-attachment-{index}-context-menu")),
                     &menu,
-                    move |_| {
+                    move |cx| {
                         let expand_weak = expand_weak.clone();
+                        let share_weak = expand_weak.clone();
                         let mut items = if let Some(session_id) = session_id {
                             super::session_links::session_link_menu_items(
                                 session_id,
@@ -2440,6 +2792,17 @@ impl Raku {
                             reveal_path.clone(),
                             can_reveal,
                         ));
+                        items.extend(
+                            share_weak
+                                .read_with(cx, |this, cx| {
+                                    this.share_live_menu_items(
+                                        share_surface_source.clone(),
+                                        share_weak.clone(),
+                                        cx,
+                                    )
+                                })
+                                .unwrap_or_default(),
+                        );
                         items
                     },
                 ));
@@ -2619,14 +2982,236 @@ impl Raku {
                     })),
             );
             let reveal_path = attachment.path.clone();
+            let share_weak = cx.entity().downgrade();
+            let share_surface_source = surface_source.clone();
             row = row.child(context_menu(
                 tile,
                 SharedString::from(format!("composer-attachment-{index}-context-menu")),
                 &menu,
-                move |_| image_preview::attachment_menu_items(reveal_path.clone(), can_reveal),
+                move |cx| {
+                    let mut items = image_preview::attachment_menu_items(
+                        reveal_path.clone(),
+                        can_reveal,
+                    );
+                    items.extend(
+                        share_weak
+                            .read_with(cx, |this, cx| {
+                                this.share_live_menu_items(
+                                    share_surface_source.clone(),
+                                    share_weak.clone(),
+                                    cx,
+                                )
+                            })
+                            .unwrap_or_default(),
+                    );
+                    items
+                },
             ));
         }
         row
+    }
+
+    fn share_live_menu_items(
+        &self,
+        surface_source: Option<ComposerSurfaceSource>,
+        weak: WeakEntity<Self>,
+        cx: &App,
+    ) -> Vec<MenuItem> {
+        let Some(source) = surface_source else {
+            return Vec::new();
+        };
+        let Some(session) = self.selected_session() else {
+            return Vec::new();
+        };
+        if session.side_chat.is_some() || session.subagent.is_some() {
+            return Vec::new();
+        }
+        let panel = self.right_panel.read(cx);
+        let (surface_id, is_browser, live, origin_changed, current_origin, surface_label) =
+            match source {
+                ComposerSurfaceSource::Browser { tab_id, origin } => {
+                    let live = panel.has_live_surface(&right_panel::RightPanelSurface::Browser(tab_id));
+                    let (cur_origin, pending_cross_origin, has_failure) = panel
+                        .browsers
+                        .get(&tab_id)
+                        .map(|b| {
+                            let bv = b.read(cx);
+                            (
+                                bv.committed_origin(),
+                                bv.has_pending_cross_origin_navigation(),
+                                bv.has_load_failure(),
+                            )
+                        })
+                        .unwrap_or((None, false, false));
+                    let origin_changed = live
+                        && (origin.is_none()
+                            || cur_origin.is_none()
+                            || pending_cross_origin
+                            || has_failure
+                            || origin != cur_origin);
+                    let label = panel
+                        .browsers
+                        .get(&tab_id)
+                        .and_then(|b| b.read(cx).tab_label())
+                        .unwrap_or_else(|| tr!("right_panel.browser"));
+                    (tab_id, true, live, origin_changed, cur_origin, label)
+                }
+                ComposerSurfaceSource::Terminal { terminal_id } => {
+                    let live =
+                        panel.has_live_surface(&right_panel::RightPanelSurface::Terminal(terminal_id));
+                    let label = panel
+                        .terminals
+                        .get(&terminal_id)
+                        .map(|t| t.read(cx).title().to_owned())
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| tr!("right_panel.terminal"));
+                    (terminal_id, false, live, false, None, label)
+                }
+            };
+
+        let mut items = vec![MenuItem::Separator];
+        if !live {
+            items.push(
+                MenuItem::new(tr!("composer.share_live"), |_, _| {})
+                    .icon("icons/eye.svg")
+                    .disabled(true),
+            );
+            items.push(MenuItem::Header(tr!("composer.share_live_unavailable").into()));
+            return items;
+        }
+        if origin_changed {
+            items.push(
+                MenuItem::new(tr!("composer.share_live"), |_, _| {})
+                    .icon("icons/eye.svg")
+                    .disabled(true),
+            );
+            items.push(MenuItem::Header(
+                tr!("composer.share_live_origin_changed").into(),
+            ));
+            return items;
+        }
+
+        let session_id = session.id;
+        let is_group = session.group_chat.is_some();
+        let active_members: Vec<(Uuid, String)> = session
+            .group_chat
+            .as_ref()
+            .map(|spec| {
+                spec.active_members()
+                    .map(|m| (m.session_id, m.name().to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        items.push(
+            MenuItem::submenu(tr!("composer.share_live"), move |_| {
+                let mut sub = vec![MenuItem::Header(
+                    tr!("composer.share_live_surface", surface = surface_label.clone()).into(),
+                )];
+                if let Some(ref origin) = current_origin {
+                    sub.push(MenuItem::Header(
+                        tr!("right_panel.share_origin_label", origin = origin).into(),
+                    ));
+                }
+                if is_group {
+                    sub.push(MenuItem::Header(
+                        tr!("composer.share_live_group_note").into(),
+                    ));
+                    let all_ids: Vec<Uuid> = active_members.iter().map(|(id, _)| *id).collect();
+                    let all_weak = weak.clone();
+                    let all_label = surface_label.clone();
+                    let all_origin = current_origin.clone();
+                    sub.push(
+                        MenuItem::new(tr!("right_panel.share_all_current_members"), move |_, cx| {
+                            let all_ids = all_ids.clone();
+                            let all_label = all_label.clone();
+                            let all_origin = all_origin.clone();
+                            let _ = all_weak.update(cx, |this, cx| {
+                                this.right_panel.update(cx, |panel, cx| {
+                                    panel.grant_surface_read(
+                                        surface_id,
+                                        is_browser,
+                                        &all_ids,
+                                        super::host_tools::ShareDuration::Session,
+                                        all_label,
+                                        all_origin,
+                                        cx,
+                                    );
+                                });
+                            });
+                        })
+                        .icon("icons/eye.svg")
+                        .disabled(active_members.is_empty()),
+                    );
+                    sub.push(MenuItem::Separator);
+                    for (member_id, member_name) in &active_members {
+                        let m_weak = weak.clone();
+                        let m_id = *member_id;
+                        let m_label = surface_label.clone();
+                        let m_origin = current_origin.clone();
+                        sub.push(MenuItem::new(member_name.clone(), move |_, cx| {
+                            let m_label = m_label.clone();
+                            let m_origin = m_origin.clone();
+                            let _ = m_weak.update(cx, |this, cx| {
+                                this.right_panel.update(cx, |panel, cx| {
+                                    panel.grant_surface_read(
+                                        surface_id,
+                                        is_browser,
+                                        &[m_id],
+                                        super::host_tools::ShareDuration::Session,
+                                        m_label,
+                                        m_origin,
+                                        cx,
+                                    );
+                                });
+                            });
+                        }));
+                    }
+                } else {
+                    for (duration, label) in [
+                        (
+                            super::host_tools::ShareDuration::Session,
+                            tr!("right_panel.share_scope_session"),
+                        ),
+                        (
+                            super::host_tools::ShareDuration::Minutes15,
+                            tr!("right_panel.share_scope_15m"),
+                        ),
+                        (
+                            super::host_tools::ShareDuration::Hours1,
+                            tr!("right_panel.share_scope_1h"),
+                        ),
+                    ] {
+                        let d_weak = weak.clone();
+                        let d_label = surface_label.clone();
+                        let d_origin = current_origin.clone();
+                        sub.push(
+                            MenuItem::new(label, move |_, cx| {
+                                let d_label = d_label.clone();
+                                let d_origin = d_origin.clone();
+                                let _ = d_weak.update(cx, |this, cx| {
+                                    this.right_panel.update(cx, |panel, cx| {
+                                        panel.grant_surface_read(
+                                            surface_id,
+                                            is_browser,
+                                            &[session_id],
+                                            duration,
+                                            d_label,
+                                            d_origin,
+                                            cx,
+                                        );
+                                    });
+                                });
+                            })
+                            .icon("icons/eye.svg"),
+                        );
+                    }
+                }
+                sub
+            })
+            .icon("icons/eye.svg"),
+        );
+        items
     }
 
     /// The pending follow-up queue rows for any session (main task, side chat,

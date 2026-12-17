@@ -1374,6 +1374,26 @@ impl Raku {
         {
             self.group_chat.reply_targets.remove(&group_id);
         }
+        for removed_member in &left {
+            let member_id = removed_member.session_id;
+            self.host_tools
+                .allowed_origins
+                .retain(|(caller, _)| *caller != member_id);
+            self.cancel_host_tools_for_caller(
+                member_id,
+                host_tools::CancelDisposition::ReplyError {
+                    code: "not_attached",
+                    message: "Member removed from group",
+                },
+            );
+            let effects = self.right_panel.update(cx, |panel, cx| {
+                panel.revoke_caller_grants(member_id, cx);
+                let mut effects = panel.close_agent_tabs_for_caller(member_id, cx);
+                effects.merge(panel.detach_agent_terminals_for_caller(member_id, cx));
+                effects
+            });
+            self.apply_right_panel_effects(effects, cx);
+        }
         for member in stop {
             self.cancel_session_turn(member, cx);
         }
@@ -1425,7 +1445,7 @@ impl Raku {
 
     /// Whether `group_id` is currently running a routine-triggered round that
     /// forces every member read-only.
-    fn group_round_is_read_only(&self, group_id: Uuid) -> bool {
+    pub(super) fn group_round_is_read_only(&self, group_id: Uuid) -> bool {
         self.group_chat
             .rounds
             .get(&group_id)
@@ -1498,6 +1518,23 @@ impl Raku {
         spec.read_only = read_only;
         group.runtime_mode = mode;
         for member in self.group_member_ids_for(group_id) {
+            if read_only {
+                self.cancel_host_tool_writes_for_caller(
+                    member,
+                    host_tools::CancelDisposition::ReplyError {
+                        code: "read_only_mode",
+                        message: "Group switched to read-only mode",
+                    },
+                );
+            } else {
+                self.cancel_host_tool_writes_for_caller(
+                    member,
+                    host_tools::CancelDisposition::ReplyError {
+                        code: "cancelled",
+                        message: "Group access mode changed",
+                    },
+                );
+            }
             self.sync_group_member_runtime_settings(group_id, member, cx);
         }
         self.save();

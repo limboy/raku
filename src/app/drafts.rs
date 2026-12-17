@@ -29,6 +29,7 @@ impl From<crate::persistence::ComposerDraftAttachment> for ComposerAttachment {
             blob_reference: attachment.blob_reference,
             pasted_text: attachment.pasted_text,
             session_id: attachment.session_id,
+            surface_source: None,
         }
     }
 }
@@ -60,23 +61,29 @@ impl From<MessageAttachment> for ComposerAttachment {
             blob_reference: attachment.blob_reference,
             pasted_text: attachment.pasted_text,
             session_id: attachment.session_id,
+            surface_source: None,
         }
     }
 }
 
 impl Raku {
+    pub(super) fn composer_draft_key_for_session(
+        &self,
+        session_id: Uuid,
+    ) -> Option<crate::persistence::ComposerDraftKey> {
+        self.state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .map(crate::persistence::ComposerDraftKey::for_session)
+    }
+
     pub(super) fn selected_composer_draft_key(
         &self,
     ) -> Option<crate::persistence::ComposerDraftKey> {
         self.state
             .selected_session
-            .and_then(|selected| {
-                self.state
-                    .sessions
-                    .iter()
-                    .find(|session| session.id == selected)
-            })
-            .map(crate::persistence::ComposerDraftKey::for_session)
+            .and_then(|selected| self.composer_draft_key_for_session(selected))
     }
 
     fn current_composer_draft(&self, cx: &App) -> crate::persistence::ComposerDraft {

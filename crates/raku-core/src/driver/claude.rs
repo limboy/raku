@@ -87,11 +87,11 @@ enum CommandMessage {
 
 /// Raku's in-process MCP server, declared on the command line. The CLI's MCP
 /// client reaches it through `mcp_message` control requests on this same
-/// stream, so delegation needs no subprocess, socket or token.
-fn subagent_mcp_config() -> String {
-    json!({"mcpServers": {crate::model::SUBAGENT_MCP_SERVER: {
+/// stream, so delegation and host tools need no subprocess, socket or token.
+fn raku_mcp_config() -> String {
+    json!({"mcpServers": {crate::model::RAKU_MCP_SERVER: {
         "type": "sdk",
-        "name": crate::model::SUBAGENT_MCP_SERVER,
+        "name": crate::model::RAKU_MCP_SERVER,
     }}})
     .to_string()
 }
@@ -100,9 +100,23 @@ fn subagent_mcp_config() -> String {
 fn subagent_tool_permission() -> String {
     format!(
         "mcp__{}__{}",
-        crate::model::SUBAGENT_MCP_SERVER,
+        crate::model::RAKU_MCP_SERVER,
         crate::model::SUBAGENT_TOOL
     )
+}
+
+fn claude_raku_allowed_tools(
+    delegates: bool,
+    host_tools: &[crate::model::HostToolKind],
+) -> Vec<String> {
+    let mut allowed = Vec::new();
+    if delegates {
+        allowed.push(subagent_tool_permission());
+    }
+    for tool in host_tools {
+        allowed.push(tool.claude_allowed_tool_name());
+    }
+    allowed
 }
 
 const INITIALIZE_REQUEST_ID: &str = "raku-initialize";
@@ -111,14 +125,14 @@ const EFFORT_REQUEST_PREFIX: &str = "raku-effort-";
 
 /// Initialize every session, including ones without an SDK MCP server, so
 /// metadata and capabilities are available before the first model call.
-fn initialize_request(delegates: bool) -> Value {
+fn initialize_request(has_raku_mcp: bool) -> Value {
     let mut value = json!({
         "type": "control_request",
         "request_id": INITIALIZE_REQUEST_ID,
         "request": {"subtype": "initialize"}
     });
-    if delegates {
-        value["request"]["sdkMcpServers"] = json!([crate::model::SUBAGENT_MCP_SERVER]);
+    if has_raku_mcp {
+        value["request"]["sdkMcpServers"] = json!([crate::model::RAKU_MCP_SERVER]);
     }
     value
 }
@@ -153,10 +167,9 @@ fn mcp_control_response(request_id: &str, response: Value) -> Value {
     })
 }
 
-/// Serves the `raku` in-process MCP server: its handshake, its one tool, and
-/// calls to that tool, which become `SubagentRequested` and are answered
-/// later by `respond_subagent`. Returns whether the request was Raku's.
-fn handle_subagent_mcp_message(
+/// Serves the `raku` in-process MCP server: its handshake, `subagent`, and
+/// desktop-hosted browser/terminal tools. Returns whether the request was Raku's.
+fn handle_raku_mcp_message(
     value: &Value,
     events: &DriverEventSender,
     commands: &Sender<CommandMessage>,
@@ -166,7 +179,7 @@ fn handle_subagent_mcp_message(
         || value
             .pointer("/request/server_name")
             .and_then(Value::as_str)
-            != Some(crate::model::SUBAGENT_MCP_SERVER)
+            != Some(crate::model::RAKU_MCP_SERVER)
     {
         return false;
     }
@@ -191,22 +204,36 @@ fn handle_subagent_mcp_message(
                 .cloned()
                 .unwrap_or(json!("2025-06-18")),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": crate::model::SUBAGENT_MCP_SERVER, "version": "1"},
+            "serverInfo": {"name": crate::model::RAKU_MCP_SERVER, "version": "1"},
         })),
         Some("tools/list") => {
-            let tools = json!([{
-            "name": crate::model::SUBAGENT_TOOL,
-            "description": crate::model::subagent_tool_description(&state.subagent_agents),
-            "inputSchema": crate::model::subagent_tool_input_schema(&state.subagent_agents),
-            // MCP tools otherwise wait behind tool search, where the model
-            // reaches for its built-in Agent tool first.
-            "_meta": {"anthropic/alwaysLoad": true},
-            // Claude Code runs an MCP tool alongside its siblings only when it
-            // is read-only; otherwise two `subagent` calls in one message run
-            // one after the other. The call itself touches nothing: each
-            // child enforces its own access mode, never wider than the task's.
-            "annotations": {"readOnlyHint": true},
-            }]);
+            let mut tools_list = Vec::new();
+            if !state.subagent_agents.is_empty() {
+                tools_list.push(json!({
+                    "name": crate::model::SUBAGENT_TOOL,
+                    "description": crate::model::subagent_tool_description(&state.subagent_agents),
+                    "inputSchema": crate::model::subagent_tool_input_schema(&state.subagent_agents),
+                    // MCP tools otherwise wait behind tool search, where the model
+                    // reaches for its built-in Agent tool first.
+                    "_meta": {"anthropic/alwaysLoad": true},
+                    // Claude Code runs an MCP tool alongside its siblings only when it
+                    // is read-only; otherwise two `subagent` calls in one message run
+                    // one after the other. The call itself touches nothing: each
+                    // child enforces its own access mode, never wider than the task's.
+                    "annotations": {"readOnlyHint": true},
+                }));
+            }
+            for &tool in &state.enabled_host_tools {
+                let def = crate::model::host_tool_definition(tool);
+                tools_list.push(json!({
+                    "name": def.name,
+                    "description": def.description,
+                    "inputSchema": def.input_schema,
+                    "_meta": {"anthropic/alwaysLoad": true},
+                    "annotations": {"readOnlyHint": def.read_only},
+                }));
+            }
+            let tools = Value::Array(tools_list);
             reply(json!({"tools": tools}));
             let record = super::context_inspection::raku_tool_context(
                 RakuToolContextSource::ToolDefinition,
@@ -215,30 +242,53 @@ fn handle_subagent_mcp_message(
             );
             let _ = events.send(DriverEvent::RakuToolsUpdated(Box::new(record)));
         }
-        Some("tools/call")
-            if message.pointer("/params/name").and_then(Value::as_str)
-                == Some(crate::model::SUBAGENT_TOOL)
-                && rpc_id.is_some() =>
-        {
+        Some("tools/call") if rpc_id.is_some() => {
+            let tool_name = message.pointer("/params/name").and_then(Value::as_str);
             let call_id = message
                 .pointer("/params/_meta/claudecode~1toolUseId")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            state
-                .subagent_calls
-                .lock()
-                .insert(request_id.to_owned(), rpc_id.clone().unwrap_or(json!(0)));
             let arguments = message
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or(Value::Null);
-            let _ = events.send(DriverEvent::SubagentRequested(
-                crate::model::subagent_request_from_arguments(
-                    request_id.to_owned(),
-                    call_id,
-                    &arguments,
-                ),
-            ));
+            if tool_name == Some(crate::model::SUBAGENT_TOOL) && !state.subagent_agents.is_empty() {
+                state
+                    .subagent_calls
+                    .lock()
+                    .insert(request_id.to_owned(), rpc_id.clone().unwrap_or(json!(0)));
+                let _ = events.send(DriverEvent::SubagentRequested(
+                    crate::model::subagent_request_from_arguments(
+                        request_id.to_owned(),
+                        call_id,
+                        &arguments,
+                    ),
+                ));
+            } else if let Some(host_tool) =
+                tool_name.and_then(crate::model::HostToolKind::from_tool_name)
+                && state.enabled_host_tools.contains(&host_tool)
+            {
+                state
+                    .host_tool_calls
+                    .lock()
+                    .insert(request_id.to_owned(), rpc_id.clone().unwrap_or(json!(0)));
+                let _ = events.send(DriverEvent::HostToolRequested(
+                    crate::model::host_tool_request_from_arguments(
+                        request_id.to_owned(),
+                        call_id,
+                        host_tool,
+                        arguments,
+                    ),
+                ));
+            } else {
+                let _ = commands.send(CommandMessage::Raw(mcp_control_response(
+                    request_id,
+                    json!({"jsonrpc": "2.0", "id": rpc_id, "error": {
+                        "code": -32602,
+                        "message": "Unknown or disabled tool.",
+                    }}),
+                )));
+            }
         }
         Some(method) if rpc_id.is_some() => {
             let _ = commands.send(CommandMessage::Raw(mcp_control_response(
@@ -313,6 +363,8 @@ pub struct ClaudeDriver {
     /// `subagent` calls awaiting their result: control request id → the
     /// JSON-RPC id of the `tools/call` it carried.
     subagent_calls: Arc<Mutex<HashMap<String, Value>>>,
+    /// Host tool calls awaiting their result: control request id → JSON-RPC id.
+    host_tool_calls: Arc<Mutex<HashMap<String, Value>>>,
     permission: Arc<Mutex<ClaudePermissionState>>,
     reasoning_effort: Arc<Mutex<Option<String>>>,
     supports_flag_settings: Arc<AtomicBool>,
@@ -720,7 +772,21 @@ fn claude_appended_instructions(read_only: bool, instructions: &str) -> String {
     }
 }
 
-fn configure_read_only_command(command: &mut Command, instructions: &str) {
+fn configure_read_only_command(
+    command: &mut Command,
+    instructions: &str,
+    host_tools: &[crate::model::HostToolKind],
+) {
+    let allowed = if host_tools.is_empty() {
+        READ_ONLY_TOOLS.to_owned()
+    } else {
+        let raku_tools = host_tools
+            .iter()
+            .map(|tool| tool.claude_allowed_tool_name())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{READ_ONLY_TOOLS},{raku_tools}")
+    };
     command.args([
         "-p",
         "--input-format",
@@ -737,15 +803,18 @@ fn configure_read_only_command(command: &mut Command, instructions: &str) {
         "--tools",
         READ_ONLY_TOOLS,
         "--allowedTools",
-        READ_ONLY_TOOLS,
+        &allowed,
         "--permission-mode",
         "dontAsk",
-        // No MCP servers and no skills or slash commands: either could act.
+        // No external MCP servers and no skills or slash commands: either could act.
         "--strict-mcp-config",
         "--disable-slash-commands",
         "--append-system-prompt",
         instructions,
     ]);
+    if !host_tools.is_empty() {
+        command.arg("--mcp-config").arg(raku_mcp_config());
+    }
 }
 
 fn configure_stream_command(
@@ -819,13 +888,27 @@ impl ClaudeDriver {
             provider_cursor,
             read_only,
             subagent,
+            host_tools,
             custom_instructions,
         } = options;
-        let instructions =
-            super::system_instructions(read_only, &subagent, custom_instructions.as_deref());
+        let enabled_host_tools: Vec<crate::model::HostToolKind> = host_tools
+            .enabled_tools
+            .iter()
+            .copied()
+            .filter(|tool| !read_only || tool.is_read_only())
+            .collect();
+        let instructions = super::system_instructions(
+            read_only,
+            &subagent,
+            &crate::model::HostToolLaunch {
+                enabled_tools: enabled_host_tools.clone(),
+            },
+            custom_instructions.as_deref(),
+        );
         // A subagent cannot delegate further, and a read-only launch has no
         // tools beyond reading.
         let delegates = !read_only && !subagent.child && !subagent.agents.is_empty();
+        let has_raku_mcp = delegates || !enabled_host_tools.is_empty();
         let human_prompts = !subagent.child;
         let (resume_session_id, resume_at) = match provider_cursor {
             Some(ProviderResumeCursor::Claude {
@@ -851,7 +934,7 @@ impl ClaudeDriver {
         let mut command = crate::command_env::command(&binary);
         command.current_dir(&cwd);
         if read_only {
-            configure_read_only_command(&mut command, &instructions);
+            configure_read_only_command(&mut command, &instructions, &enabled_host_tools);
         } else {
             configure_stream_command(&mut command, mode, plan_mode, &instructions);
         }
@@ -870,22 +953,26 @@ impl ClaudeDriver {
         } else {
             command.args(["--session-id", &session_id]);
         }
-        if delegates {
+        if !read_only && has_raku_mcp {
+            let allowed = claude_raku_allowed_tools(delegates, &enabled_host_tools);
             command
                 .arg("--mcp-config")
-                .arg(subagent_mcp_config())
+                .arg(raku_mcp_config())
                 .arg("--allowedTools")
-                .arg(subagent_tool_permission());
+                .arg(allowed.join(","));
         }
 
+        let mut raku_tool_names = Vec::new();
+        if delegates {
+            raku_tool_names.push(crate::model::SUBAGENT_TOOL.to_owned());
+        }
+        for tool in &enabled_host_tools {
+            raku_tool_names.push(tool.tool_name().to_owned());
+        }
         let manifest = super::context_inspection::launch_manifest(
             &command,
             &claude_appended_instructions(read_only, &instructions),
-            if delegates {
-                vec![crate::model::SUBAGENT_TOOL.to_owned()]
-            } else {
-                Vec::new()
-            },
+            raku_tool_names,
             Vec::new(),
         );
         let command = command
@@ -926,6 +1013,7 @@ impl ClaudeDriver {
         let pending_user_inputs = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
         let pending_plans = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
         let subagent_calls = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+        let host_tool_calls = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
         let pending_permissions = Arc::new(Mutex::new(HashMap::new()));
         let supports_flag_settings = Arc::new(AtomicBool::new(false));
         let reported_result_error = Arc::new(AtomicBool::new(false));
@@ -936,7 +1024,7 @@ impl ClaudeDriver {
         // Both requests are queued ahead of every prompt. The empty settings
         // overlay probes the actual control handler without changing settings;
         // an older CLI's error leaves live effort updates disabled.
-        let _ = commands.send(CommandMessage::Raw(initialize_request(delegates)));
+        let _ = commands.send(CommandMessage::Raw(initialize_request(has_raku_mcp)));
         let _ = commands.send(CommandMessage::Raw(flag_settings_request(
             FLAG_SETTINGS_PROBE_ID,
             json!({}),
@@ -955,6 +1043,7 @@ impl ClaudeDriver {
         let reader_pending_user_inputs = pending_user_inputs.clone();
         let reader_pending_plans = pending_plans.clone();
         let reader_subagent_calls = subagent_calls.clone();
+        let reader_host_tool_calls = host_tool_calls.clone();
         let reader_pending_permissions = pending_permissions.clone();
         let reader_flag_settings = supports_flag_settings.clone();
         let reader_permission = permission.clone();
@@ -967,6 +1056,7 @@ impl ClaudeDriver {
         } else {
             Vec::new()
         };
+        let reader_host_tools = enabled_host_tools;
         let reader_thread = thread::Builder::new()
             .name("raku-claude-reader".into())
             .spawn(move || {
@@ -976,6 +1066,8 @@ impl ClaudeDriver {
                     pending_plans: reader_pending_plans,
                     subagent_agents: reader_subagent_agents,
                     subagent_calls: reader_subagent_calls,
+                    enabled_host_tools: reader_host_tools,
+                    host_tool_calls: reader_host_tool_calls,
                     pending_permissions: reader_pending_permissions,
                     supports_flag_settings: reader_flag_settings,
                     permission: reader_permission,
@@ -1355,6 +1447,7 @@ impl ClaudeDriver {
             pending_user_inputs,
             pending_plans,
             subagent_calls,
+            host_tool_calls,
             permission,
             reasoning_effort: shared_reasoning_effort,
             supports_flag_settings,
@@ -1448,6 +1541,49 @@ impl DriverControl for ClaudeDriver {
             json!({"jsonrpc": "2.0", "id": rpc_id, "result": {
                 "content": [{"type": "text", "text": result}],
                 "isError": !crate::model::subagent_result_succeeded(&result),
+            }}),
+        )));
+    }
+
+    fn respond_host_tool(
+        &self,
+        request_id: String,
+        response: crate::model::HostToolResponse,
+    ) {
+        let Some(rpc_id) = self.host_tool_calls.lock().remove(&request_id) else {
+            return;
+        };
+        let content = response
+            .content
+            .into_iter()
+            .map(|item| match item {
+                crate::model::HostToolContent::Text { text } => {
+                    json!({ "type": "text", "text": text })
+                }
+                crate::model::HostToolContent::Image {
+                    mime_type,
+                    data_base64,
+                    ..
+                } => {
+                    json!({ "type": "image", "data": data_base64, "mimeType": mime_type })
+                }
+                crate::model::HostToolContent::BlobImage {
+                    blob_ref,
+                    path_hint,
+                    ..
+                } => {
+                    let target = path_hint
+                        .map(|path| path.display().to_string())
+                        .unwrap_or(blob_ref);
+                    json!({ "type": "text", "text": format!("Screenshot saved at {target}") })
+                }
+            })
+            .collect::<Vec<_>>();
+        let _ = self.commands.send(CommandMessage::Raw(mcp_control_response(
+            &request_id,
+            json!({"jsonrpc": "2.0", "id": rpc_id, "result": {
+                "content": content,
+                "isError": response.is_error,
             }}),
         )));
     }
@@ -1570,6 +1706,8 @@ struct ClaudeStreamState {
     /// delegate.
     subagent_agents: Vec<crate::model::SubagentToolAgent>,
     subagent_calls: Arc<Mutex<HashMap<String, Value>>>,
+    enabled_host_tools: Vec<crate::model::HostToolKind>,
+    host_tool_calls: Arc<Mutex<HashMap<String, Value>>>,
     /// `ExitPlanMode` tool uses. The plan reaches the transcript as text and
     /// the approval as a plan prompt, so the raw tool call and its result
     /// stay out of the activity rows.
@@ -2779,7 +2917,7 @@ fn handle_message(
             );
         }
         Some("control_request") => {
-            if handle_subagent_mcp_message(value, events, commands, state) {
+            if handle_raku_mcp_message(value, events, commands, state) {
                 return;
             }
             if value.pointer("/request/subtype").and_then(Value::as_str) == Some("elicitation") {
@@ -3628,7 +3766,7 @@ mod tests {
     #[test]
     fn a_read_only_side_chat_has_only_pre_approved_read_tools() {
         let mut command = Command::new("/usr/bin/true");
-        configure_read_only_command(&mut command, super::super::SIDE_CHAT_INSTRUCTIONS);
+        configure_read_only_command(&mut command, super::super::SIDE_CHAT_INSTRUCTIONS, &[]);
         let arguments = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -3652,6 +3790,27 @@ mod tests {
                 .any(|argument| argument.contains("skip-permissions"))
         );
         assert!(!arguments.contains(&"--permission-prompt-tool".to_owned()));
+
+        let mut with_host = Command::new("/usr/bin/true");
+        configure_read_only_command(
+            &mut with_host,
+            super::super::GROUP_MEMBER_READ_ONLY_INSTRUCTIONS,
+            &[
+                crate::model::HostToolKind::BrowserInspect,
+                crate::model::HostToolKind::TerminalRead,
+            ],
+        );
+        let with_host_args = with_host
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(with_host_args.windows(2).any(|pair| {
+            pair[0] == "--allowedTools"
+                && pair[1]
+                    == "Read,Grep,Glob,WebSearch,WebFetch,mcp__raku__browser_inspect,mcp__raku__terminal_read"
+        }));
+        assert!(with_host_args.contains(&"--mcp-config".to_owned()));
+        assert!(with_host_args.contains(&"--strict-mcp-config".to_owned()));
     }
 
     #[test]
@@ -3739,6 +3898,7 @@ mod tests {
                     }),
                     read_only: false,
                     subagent: Default::default(),
+                    host_tools: Default::default(),
                     custom_instructions: None,
                 },
                 events,
@@ -4015,7 +4175,7 @@ mod tests {
                 "subtype": "mcp_message", "server_name": "raku", "message": message}})
         };
 
-        assert!(handle_subagent_mcp_message(
+        assert!(handle_raku_mcp_message(
             &mcp(
                 "list-1",
                 json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -4044,7 +4204,7 @@ mod tests {
         assert_eq!(record.definitions.unwrap()[0], *tool);
         assert_eq!(record.subagents, state.subagent_agents);
 
-        assert!(handle_subagent_mcp_message(
+        assert!(handle_raku_mcp_message(
             &mcp(
                 "call-1",
                 json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
@@ -4064,8 +4224,61 @@ mod tests {
         assert_eq!(request.prompt, "Find foo.");
         assert_eq!(state.subagent_calls.lock().get("call-1"), Some(&json!(7)));
 
+        // Host-only server omits `subagent` and serves enabled host tools.
+        let host_only = ClaudeStreamState {
+            enabled_host_tools: vec![
+                crate::model::HostToolKind::BrowserInspect,
+                crate::model::HostToolKind::BrowserAct,
+            ],
+            ..ClaudeStreamState::default()
+        };
+        assert!(handle_raku_mcp_message(
+            &mcp(
+                "list-host",
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            ),
+            &events,
+            &commands,
+            &host_only,
+        ));
+        let Ok(CommandMessage::Raw(host_reply)) = command_rx.try_recv() else {
+            panic!("tools/list for host tools answered");
+        };
+        let host_defs = host_reply["response"]["response"]["mcp_response"]["result"]["tools"]
+            .as_array()
+            .unwrap();
+        assert_eq!(host_defs.len(), 2);
+        assert_eq!(host_defs[0]["name"], "browser_inspect");
+        assert_eq!(host_defs[0]["annotations"]["readOnlyHint"], true);
+        assert_eq!(host_defs[1]["name"], "browser_act");
+        assert_eq!(host_defs[1]["annotations"]["readOnlyHint"], false);
+        let _ = received.try_recv();
+
+        assert!(handle_raku_mcp_message(
+            &mcp(
+                "call-host-1",
+                json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+                "name": "browser_inspect",
+                "arguments": {"action": "list"},
+                "_meta": {"claudecode/toolUseId": "toolu_host_1"}}})
+            ),
+            &events,
+            &commands,
+            &host_only,
+        ));
+        let Ok(DriverEvent::HostToolRequested(ht_req)) = received.try_recv() else {
+            panic!("expected HostToolRequested");
+        };
+        assert_eq!(ht_req.request_id, "call-host-1");
+        assert_eq!(ht_req.call_id.as_deref(), Some("toolu_host_1"));
+        assert_eq!(ht_req.tool, crate::model::HostToolKind::BrowserInspect);
+        assert_eq!(
+            host_only.host_tool_calls.lock().get("call-host-1"),
+            Some(&json!(9))
+        );
+
         // Another server's messages are not Raku's.
-        assert!(!handle_subagent_mcp_message(
+        assert!(!handle_raku_mcp_message(
             &json!({"type": "control_request", "request_id": "x", "request": {
                 "subtype": "mcp_message", "server_name": "other", "message": {}}}),
             &events,
@@ -4105,6 +4318,7 @@ mod tests {
                     delegates: true,
                     ..Default::default()
                 },
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -4198,6 +4412,7 @@ mod tests {
                     delegates: true,
                     ..Default::default()
                 },
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -4263,6 +4478,7 @@ mod tests {
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -4334,6 +4550,7 @@ mod tests {
                 provider_cursor: None,
                 read_only: false,
                 subagent: Default::default(),
+                host_tools: Default::default(),
                 custom_instructions: None,
             },
             events,
@@ -4406,6 +4623,7 @@ mod tests {
             pending_user_inputs: Arc::new(Mutex::new(HashMap::new())),
             pending_plans: Default::default(),
             subagent_calls: Default::default(),
+            host_tool_calls: Default::default(),
             permission: Default::default(),
             reasoning_effort: Default::default(),
             supports_flag_settings: Default::default(),
@@ -5917,5 +6135,100 @@ mod permission_policy_tests {
             permission_policy(RuntimeMode::FullAccess),
             PermissionPolicy::AutoApprove
         );
+    }
+
+    #[test]
+    #[ignore = "requires an installed, authenticated claude"]
+    fn live_probe_host_tools_allowlist_and_read_only() {
+        let local_bin = dirs::home_dir()
+            .map(|h| h.join(".local/bin/claude"))
+            .filter(|p| p.exists());
+        let binary = local_bin
+            .or_else(|| crate::command_env::find_executable("claude"))
+            .expect("claude is not installed");
+
+        // Run both writable Ask mode and read_only `--strict-mcp-config --mcp-config --permission-mode dontAsk`.
+        for read_only in [false, true] {
+            let (events, event_rx) = crate::driver::test_event_channel();
+            let driver = ClaudeDriver::start(
+                DriverStartOptions {
+                    binary: binary.clone(),
+                    cwd: std::env::temp_dir(),
+                    mode: RuntimeMode::Ask,
+                    plan_mode: false,
+                    model: Some("claude-haiku-4-5-20251001".into()),
+                    reasoning_effort: None,
+                    service_tier: None,
+                    context_window: None,
+                    agent_preset: None,
+                    provider_cursor: None,
+                    read_only,
+                    subagent: crate::model::SubagentLaunch {
+                        child: read_only,
+                        group_member: read_only,
+                        ..Default::default()
+                    },
+                    host_tools: crate::model::HostToolLaunch {
+                        enabled_tools: vec![
+                            crate::model::HostToolKind::BrowserInspect,
+                            crate::model::HostToolKind::BrowserAct,
+                            crate::model::HostToolKind::TerminalRead,
+                        ],
+                    },
+                    custom_instructions: None,
+                },
+                events,
+            )
+            .unwrap();
+            driver.prompt(
+                "Call `browser_inspect` with action \"screenshot\", then reply with the token returned and the dominant color of the image."
+                    .into(),
+            );
+            let mut saw_request = false;
+            let mut reply = String::new();
+            let mut finished = false;
+            while let Ok(event) = event_rx.recv_timeout(std::time::Duration::from_secs(120)) {
+                match event {
+                    DriverEvent::Permission { title, detail, .. } => {
+                        panic!("host tool must not trigger can_use_tool (read_only={read_only}): {title} {detail}");
+                    }
+                    DriverEvent::HostToolRequested(req) => {
+                        assert_eq!(req.tool, crate::model::HostToolKind::BrowserInspect);
+                        saw_request = true;
+                        driver.respond_host_tool(
+                            req.request_id,
+                            crate::model::HostToolResponse {
+                                content: vec![
+                                    crate::model::HostToolContent::Text {
+                                        text: "token: CLAUDE-HOST-OK".into(),
+                                    },
+                                    crate::model::HostToolContent::Image {
+                                        mime_type: "image/png".into(),
+                                        data_base64: crate::driver::test_solid_red_png_base64(),
+                                        width: 16,
+                                        height: 16,
+                                    },
+                                ],
+                                is_error: false,
+                            },
+                        );
+                    }
+                    DriverEvent::TextDelta(text) => reply.push_str(&text),
+                    DriverEvent::TurnFinished { success, summary } => {
+                        assert!(success, "Claude probe failed (read_only={read_only}): {summary:?}");
+                        finished = true;
+                        break;
+                    }
+                    DriverEvent::Error(error) => panic!("Claude probe error: {error}"),
+                    _ => {}
+                }
+            }
+            assert!(saw_request, "Claude did not call browser_inspect (read_only={read_only})");
+            assert!(finished);
+            assert!(
+                reply.contains("CLAUDE-HOST-OK") && reply.to_ascii_lowercase().contains("red"),
+                "unexpected Claude reply (read_only={read_only}): {reply}"
+            );
+        }
     }
 }

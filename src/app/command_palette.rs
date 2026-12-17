@@ -113,6 +113,8 @@ enum PaletteAction {
     RunSessionRoutineNow(Uuid),
     ChooseModel,
     OpenResume,
+    NewBrowser,
+    NewTerminal,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1300,6 +1302,16 @@ impl Raku {
                 &["resume", "continue", "terminal session", "terminal", "session"][..],
                 PaletteAction::OpenResume,
             ),
+            (
+                "command_palette.new_browser",
+                &["browser", "web", "url", "localhost", "open url"][..],
+                PaletteAction::NewBrowser,
+            ),
+            (
+                "command_palette.new_terminal",
+                &["terminal", "shell", "console", "pty"][..],
+                PaletteAction::NewTerminal,
+            ),
         ] {
             if action == PaletteAction::ChooseModel
                 && !self
@@ -1703,6 +1715,14 @@ impl Raku {
                 self.toggle_model_picker_action(&ToggleModelPicker, window, cx);
             }
             PaletteAction::OpenResume => self.open_command_palette_resume_view(None, cx),
+            PaletteAction::NewBrowser => {
+                self.close_command_palette(window, cx);
+                self.open_right_panel_surface(right_panel::RightPanelSurface::new_browser(), cx);
+            }
+            PaletteAction::NewTerminal => {
+                self.close_command_palette(window, cx);
+                self.open_right_panel_surface(right_panel::RightPanelSurface::new_terminal(), cx);
+            }
             PaletteAction::CompactContext(session_id) => {
                 self.close_command_palette(window, cx);
                 self.request_session_compaction(session_id, None, cx);

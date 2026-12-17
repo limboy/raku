@@ -105,6 +105,8 @@ command_palette.show_sidebar: サイドバーを表示
 command_palette.hide_sidebar: サイドバーを隠す
 command_palette.show_right_panel: 右パネルを表示
 command_palette.hide_right_panel: 右パネルを隠す
+command_palette.new_browser: 新しいブラウザータブ
+command_palette.new_terminal: 新しいターミナルタブ
 command_palette.current: 現在
 command_palette.you: あなた
 command_palette.agent: エージェント
@@ -984,12 +986,19 @@ diff.rows_hidden: "残り %{count} 行 · レビューを開くと変更全体�
 terminal.transport_failed: ターミナル転送に失敗しました
 terminal.no_workspace_description: ターミナルを開く前にタスクを選択してください。
 terminal.process_exited: プロセスが終了しました
+terminal.send_to_agent: エージェントに送信
+terminal.command_failed: コマンドが失敗しました（終了コード %{code}）
+terminal.send_failed_command: 出力を送信
+terminal.dismiss: 閉じる
 
 browser.back: 戻る（%{shortcut}）
 browser.forward: 進む（%{shortcut}）
 browser.stop_loading: 読み込みを停止（Esc）
 browser.reload: 再読み込み（%{shortcut}）
 browser.open_external: デフォルトのブラウザで開く
+browser.pick_element: ページ要素を選択してエージェントに送信
+browser.cancel_pick_element: 要素選択をキャンセル（Esc）
+browser.send_console_errors: コンソールエラーをエージェントに送信（%{count}）
 browser.browse_web: ウェブを閲覧
 browser.start_hint: 上に URL または検索語句を入力してください — %{shortcut} でアドレスバーにフォーカス
 browser.unavailable: ブラウザを利用できません
@@ -1210,7 +1219,11 @@ composer.commands: コマンド
 composer.prompts: プロンプト
 composer.skills: スキル
 composer.agents: エージェント
+composer.surfaces: サーフェス
 composer.files: ファイル
+composer.surface: サーフェス
+composer.browser_snapshot_description: アクティブなブラウザータブのスナップショットを取得
+composer.terminal_snapshot_description: アクティブなターミナルの最新出力を取得
 composer.command: コマンド
 composer.prompt: プロンプト
 composer.skill: スキル
@@ -1456,3 +1469,35 @@ notice.codex_auth_recovery_completed: "%{provider} の認証を回復しまし�
 notice.codex_safety_buffering: "安全チェックにより %{model} の出力をバッファリングしています。"
 notice.codex_safety_buffering_with_faster: "安全チェックにより %{model} の出力をバッファリングしています（%{faster} も利用可能です）。"
 notice.codex_mcp_reauth_required: "MCP サーバー %{name} は再認証が必要です"
+right_panel.badge_shared: "共有中"
+right_panel.badge_shared_count: "共有中 (%{count})"
+right_panel.badge_agent: "エージェント"
+right_panel.badge_agent_named: "エージェント · %{name}"
+right_panel.badge_control: "エージェント操作"
+right_panel.badge_suspended: "一時停止"
+right_panel.share_menu_title: "エージェントアクセス"
+right_panel.share_with_task: "このタスクと読み取り共有"
+right_panel.share_stop: "共有を停止"
+right_panel.share_revoke_all: "すべてのエージェントアクセスを取り消す"
+right_panel.share_all_current_members: "現在のすべてのメンバー"
+right_panel.share_scope_label: "期間"
+right_panel.share_scope_session: "閉じるまで"
+right_panel.share_scope_15m: "15 分"
+right_panel.share_scope_1h: "1 時間"
+right_panel.share_origin_label: "オリジン: %{origin}"
+right_panel.share_suspended_notice: "オリジン変更により停止 — 再有効化するには再共有してください"
+right_panel.share_granted_toast: "%{surface} の読み取りアクセスを共有しました"
+right_panel.share_revoked_toast: "エージェントアクセスを取り消しました"
+right_panel.open_tab: "タブを開く"
+composer.share_live: "ライブ共有"
+composer.share_live_unavailable: "元のサーフェスは利用できません"
+composer.share_live_origin_changed: "オリジンが変更されたためスナップショットからライブ共有できません"
+composer.share_live_group_note: "ライブ読み取りアクセスのみを付与し、添付済みスナップショットは制限しません"
+composer.share_live_surface: "対象: %{surface}"
+activity.action_browser: "ブラウザ"
+activity.action_terminal: "ターミナル"
+activity.status_timed_out: "タイムアウト"
+permission.allow_origin_for_task: "このタスクでこのオリジンを許可"
+permission.deny: "拒否"
+right_panel.share_allow_control: "エージェント操作を許可"
+right_panel.share_control_origin: "%{origin} でエージェント操作が有効"

@@ -2433,7 +2433,11 @@ pub(super) fn activity_action_label(activity: &ActivityItem) -> String {
         ActivityKind::Notice => activity.title.clone(),
         ActivityKind::Tool if is_ask_user_question(activity) => tr!("activity.ask_questions"),
         ActivityKind::Tool if activity.is_subagent() => tr!("subagent.badge"),
-        ActivityKind::Tool | ActivityKind::Compaction => tr!("activity.tool"),
+        ActivityKind::Tool => match activity.host_tool_kind() {
+            Some(kind) => super::host_tools::activity_host_tool_action_label(kind),
+            None => tr!("activity.tool"),
+        },
+        ActivityKind::Compaction => tr!("activity.tool"),
     }
 }
 
@@ -2483,14 +2487,18 @@ pub(super) fn activity_row_detail(activity: &ActivityItem, reasoning_live: bool)
         ActivityKind::Tool if is_ask_user_question(activity) => String::new(),
         ActivityKind::Tool if activity.is_subagent() => subagent_activity_label(activity),
         ActivityKind::Tool | ActivityKind::Compaction => {
-            let has_name = activity
-                .display_target
-                .as_deref()
-                .is_some_and(|target| !target.trim().is_empty())
-                || !crate::model::is_generic_activity_title(activity.kind, &activity.title);
-            has_name
-                .then(|| activity_tool_display_name(activity))
-                .unwrap_or_default()
+            if let Some(detail) = super::host_tools::activity_host_tool_detail(activity) {
+                detail
+            } else {
+                let has_name = activity
+                    .display_target
+                    .as_deref()
+                    .is_some_and(|target| !target.trim().is_empty())
+                    || !crate::model::is_generic_activity_title(activity.kind, &activity.title);
+                has_name
+                    .then(|| activity_tool_display_name(activity))
+                    .unwrap_or_default()
+            }
         }
     }
 }

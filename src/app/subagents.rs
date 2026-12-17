@@ -39,11 +39,13 @@ struct NewSubagent<'a> {
     /// The blocked call to answer when the child settles; `None` launches it
     /// in the background.
     request_id: Option<String>,
+    runtime_id: Option<Uuid>,
 }
 
 /// A subagent still working for its task.
 struct PendingSubagentCall {
     parent: Uuid,
+    runtime_id: Option<Uuid>,
     /// The tool call the parent's model is blocked on. `None` once nothing
     /// is: a background launch, `/agent`, or a call promoted by a steer. Its
     /// result is then delivered to the parent as a message.
@@ -60,13 +62,18 @@ struct SubagentIndex {
     children: HashSet<Uuid>,
 }
 
+const MAX_RECENT_SUBAGENT_ANSWERS: usize = 128;
+
 /// Everything the desktop keeps for subagents beyond their sessions.
 pub(super) struct SubagentsState {
     /// Calls waiting on a child, keyed by that child's session.
     pending: HashMap<Uuid, PendingSubagentCall>,
-    /// Calls seen while draining driver events, started once the drain has
-    /// put every runtime back.
-    requests: Vec<(Uuid, SubagentRequest)>,
+    /// Calls seen while draining driver or owner channels, started once every
+    /// runtime has been put back.
+    requests: Vec<(Uuid, Option<Uuid>, SubagentRequest)>,
+    /// Bounded recent `(parent, runtime_id, request_id) -> result` answers for
+    /// idempotent owner-channel reconnect delivery.
+    recent_answers: VecDeque<((Uuid, Option<Uuid>, String), String)>,
     /// Parent and call lookups, rebuilt only when subagents change.
     index: RefCell<Option<Rc<SubagentIndex>>>,
     /// Settling a call can stop a session, which settles calls in turn.
@@ -79,14 +86,51 @@ impl SubagentsState {
         Self {
             pending: HashMap::new(),
             requests: Vec::new(),
+            recent_answers: VecDeque::new(),
             index: RefCell::new(None),
             reconciling: false,
             settings: settings_page::SubagentSettingsState::new(window, cx),
         }
     }
 
-    pub(super) fn queue_request(&mut self, parent: Uuid, request: SubagentRequest) {
-        self.requests.push((parent, request));
+    /// Queues a `subagent` request while deduplicating against queued, running,
+    /// and recently answered `(parent, runtime_id, request_id)` tuples.
+    pub(super) fn queue_owner_request(
+        &mut self,
+        parent: Uuid,
+        runtime_id: Option<Uuid>,
+        request: SubagentRequest,
+    ) -> Option<String> {
+        if let Some((_, cached)) = self
+            .recent_answers
+            .iter()
+            .rev()
+            .find(|(key, _)| key.0 == parent && key.1 == runtime_id && key.2 == request.request_id)
+        {
+            return Some(cached.clone());
+        }
+        if self.requests.iter().any(|(p, r, existing)| {
+            *p == parent && *r == runtime_id && existing.request_id == request.request_id
+        }) {
+            return None;
+        }
+        if self.pending.values().any(|call| {
+            call.parent == parent
+                && call.runtime_id == runtime_id
+                && call.request_id.as_deref() == Some(request.request_id.as_str())
+        }) {
+            return None;
+        }
+        self.requests.push((parent, runtime_id, request));
+        None
+    }
+
+    fn record_answer(&mut self, parent: Uuid, runtime_id: Option<Uuid>, request_id: String, result: String) {
+        if self.recent_answers.len() >= MAX_RECENT_SUBAGENT_ANSWERS {
+            self.recent_answers.pop_front();
+        }
+        self.recent_answers
+            .push_back(((parent, runtime_id, request_id), result));
     }
 
     /// Whether a drain has anything to start or settle.
@@ -331,6 +375,13 @@ impl Raku {
             .collect::<Vec<_>>();
         for session_id in stale {
             if let Some(runtime) = self.runtimes.remove(&session_id) {
+                if let Some(rt_id) = runtime.runtime_id {
+                    self.cancel_host_tools_for_runtime(
+                        session_id,
+                        rt_id,
+                        host_tools::CancelDisposition::SuppressReply,
+                    );
+                }
                 runtime.driver.close();
             }
         }
@@ -350,7 +401,9 @@ impl Raku {
     pub(super) fn forget_subagent_session(&mut self, id: Uuid) {
         self.subagents.pending.remove(&id);
         self.subagents.pending.retain(|_, call| call.parent != id);
-        self.subagents.requests.retain(|(parent, _)| *parent != id);
+        self.subagents
+            .requests
+            .retain(|(parent, _, _)| *parent != id);
         self.invalidate_subagent_index();
     }
 
@@ -413,15 +466,35 @@ impl Raku {
         }
     }
 
-    fn answer_subagent_call(&self, parent: Uuid, request_id: String, result: String) {
-        if let Some(runtime) = self.runtimes.get(&parent) {
+    fn answer_subagent_call(
+        &mut self,
+        parent: Uuid,
+        runtime_id: Option<Uuid>,
+        request_id: String,
+        result: String,
+    ) {
+        self.subagents
+            .record_answer(parent, runtime_id, request_id.clone(), result.clone());
+        if let Some(rt_id) = runtime_id {
+            let _ = self
+                .daemon
+                .client()
+                .respond_subagent(parent, rt_id, request_id, result);
+        } else if let Some(runtime) = self.runtimes.get(&parent) {
             runtime.driver.respond_subagent(request_id, result);
         }
     }
 
-    fn reject_subagent_call(&self, parent: Uuid, request: SubagentRequest, reason: String) {
+    fn reject_subagent_call(
+        &mut self,
+        parent: Uuid,
+        runtime_id: Option<Uuid>,
+        request: SubagentRequest,
+        reason: String,
+    ) {
         self.answer_subagent_call(
             parent,
+            runtime_id,
             request.request_id,
             subagent_result(None, SubagentOutcome::Rejected, &reason),
         );
@@ -451,6 +524,7 @@ impl Raku {
             call_id,
             prompt,
             request_id: call,
+            runtime_id,
         } = launch;
         let parent = self
             .state
@@ -502,6 +576,7 @@ impl Raku {
             child_id,
             PendingSubagentCall {
                 parent: parent_id,
+                runtime_id,
                 request_id: call,
             },
         );
@@ -543,6 +618,7 @@ impl Raku {
     fn start_subagent(
         &mut self,
         parent_id: Uuid,
+        runtime_id: Option<Uuid>,
         request: SubagentRequest,
         cx: &mut Context<Self>,
     ) {
@@ -555,6 +631,7 @@ impl Raku {
         else {
             self.reject_subagent_call(
                 parent_id,
+                runtime_id,
                 request,
                 "Subagents cannot delegate to other subagents.".to_owned(),
             );
@@ -563,13 +640,21 @@ impl Raku {
         if request.prompt.is_empty() {
             self.reject_subagent_call(
                 parent_id,
+                runtime_id,
                 request,
                 "The subagent prompt is empty.".to_owned(),
             );
             return;
         }
         if let Some(session_id) = request.session_id.clone() {
-            self.continue_subagent(parent_id, parent_provider, &session_id, request, cx);
+            self.continue_subagent(
+                parent_id,
+                runtime_id,
+                parent_provider,
+                &session_id,
+                request,
+                cx,
+            );
             return;
         }
         let agents = self.subagent_tool_agents(parent_provider);
@@ -589,6 +674,7 @@ impl Raku {
                 .join(", ");
             self.reject_subagent_call(
                 parent_id,
+                runtime_id,
                 request.clone(),
                 format!(
                     "There is no agent named \"{}\". Available agents: {available}.",
@@ -599,7 +685,7 @@ impl Raku {
         };
         if self.live_subagents_for(parent_id) >= MAX_LIVE_SUBAGENTS {
             let reason = self.too_many_subagents();
-            self.reject_subagent_call(parent_id, request, reason);
+            self.reject_subagent_call(parent_id, runtime_id, request, reason);
             return;
         }
         let background = request.background;
@@ -612,13 +698,14 @@ impl Raku {
                 call_id: request.call_id,
                 prompt: request.prompt,
                 request_id: (!background).then(|| request_id.clone()),
+                runtime_id,
             },
             cx,
         ) else {
             return;
         };
         if background {
-            self.answer_subagent_call(parent_id, request_id, Self::running_result(child));
+            self.answer_subagent_call(parent_id, runtime_id, request_id, Self::running_result(child));
         }
     }
 
@@ -628,6 +715,7 @@ impl Raku {
     fn continue_subagent(
         &mut self,
         parent_id: Uuid,
+        runtime_id: Option<Uuid>,
         parent_provider: ProviderKind,
         session_id: &str,
         request: SubagentRequest,
@@ -639,6 +727,7 @@ impl Raku {
         else {
             self.reject_subagent_call(
                 parent_id,
+                runtime_id,
                 request,
                 format!("There is no subagent of this task with session_id \"{session_id}\"."),
             );
@@ -671,12 +760,14 @@ impl Raku {
                 }
                 self.answer_subagent_call(
                     parent_id,
+                    runtime_id,
                     request.request_id,
                     Self::running_result(child),
                 );
             } else {
                 self.reject_subagent_call(
                     parent_id,
+                    runtime_id,
                     request,
                     "That subagent is still working. Its result will arrive when it finishes."
                         .to_owned(),
@@ -686,7 +777,7 @@ impl Raku {
         }
         if self.live_subagents_for(parent_id) >= MAX_LIVE_SUBAGENTS {
             let reason = self.too_many_subagents();
-            self.reject_subagent_call(parent_id, request, reason);
+            self.reject_subagent_call(parent_id, runtime_id, request, reason);
             return;
         }
         let background = request.background;
@@ -702,6 +793,7 @@ impl Raku {
             child,
             PendingSubagentCall {
                 parent: parent_id,
+                runtime_id,
                 request_id: (!background).then(|| request.request_id.clone()),
             },
         );
@@ -715,7 +807,12 @@ impl Raku {
         }
         self.submit_submission_for_session(child, ComposerSubmission::plain(request.prompt), cx);
         if background {
-            self.answer_subagent_call(parent_id, request.request_id, Self::running_result(child));
+            self.answer_subagent_call(
+                parent_id,
+                runtime_id,
+                request.request_id,
+                Self::running_result(child),
+            );
         }
         cx.notify();
     }
@@ -762,6 +859,7 @@ impl Raku {
                 call_id: None,
                 prompt: task.to_owned(),
                 request_id: None,
+                runtime_id: None,
             },
             cx,
         );
@@ -841,12 +939,12 @@ impl Raku {
         expected_request_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some((parent, request_id)) = self
+        let Some((parent, runtime_id, request_id)) = self
             .subagents
             .pending
             .get_mut(&child)
             .filter(|call| call.request_id.as_deref() == Some(expected_request_id))
-            .and_then(|call| Some((call.parent, call.request_id.take()?)))
+            .and_then(|call| Some((call.parent, call.runtime_id, call.request_id.take()?)))
         else {
             return;
         };
@@ -857,7 +955,7 @@ impl Raku {
         {
             origin.background = true;
         }
-        self.answer_subagent_call(parent, request_id, Self::running_result(child));
+        self.answer_subagent_call(parent, runtime_id, request_id, Self::running_result(child));
         self.save();
         cx.notify();
     }
@@ -871,9 +969,11 @@ impl Raku {
             .pending
             .iter_mut()
             .filter(|(_, call)| call.parent == parent && call.request_id.is_some())
-            .filter_map(|(child, call)| Some((*child, call.request_id.take()?)))
+            .filter_map(|(child, call)| {
+                Some((*child, call.runtime_id, call.request_id.take()?))
+            })
             .collect::<Vec<_>>();
-        for (child, request_id) in promoted {
+        for (child, runtime_id, request_id) in promoted {
             if let Some(origin) = self
                 .state
                 .session_mut(child)
@@ -881,7 +981,7 @@ impl Raku {
             {
                 origin.background = true;
             }
-            self.answer_subagent_call(parent, request_id, Self::running_result(child));
+            self.answer_subagent_call(parent, runtime_id, request_id, Self::running_result(child));
         }
     }
 
@@ -948,8 +1048,8 @@ impl Raku {
             return;
         }
         self.subagents.reconciling = true;
-        for (parent, request) in std::mem::take(&mut self.subagents.requests) {
-            self.start_subagent(parent, request, cx);
+        for (parent, runtime_id, request) in std::mem::take(&mut self.subagents.requests) {
+            self.start_subagent(parent, runtime_id, request, cx);
         }
         let children = self.subagents.pending.keys().copied().collect::<Vec<_>>();
         let mut settled = false;
@@ -999,6 +1099,7 @@ impl Raku {
                     let (outcome, report) = subagent_report(child);
                     self.answer_subagent_call(
                         call.parent,
+                        call.runtime_id,
                         request_id,
                         subagent_result(Some(child_id), outcome, &report),
                     );
@@ -1006,6 +1107,7 @@ impl Raku {
                 (Some(request_id), None) => {
                     self.answer_subagent_call(
                         call.parent,
+                        call.runtime_id,
                         request_id,
                         subagent_result(
                             None,

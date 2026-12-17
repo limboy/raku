@@ -28,13 +28,14 @@ use gpui::{
     FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
-    SharedString, StrikethroughStyle, Styled, StyledText, Subscription, Task, TextRun,
-    UnderlineStyle, Window, canvas, div, px, rgb,
+    SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, Subscription,
+    Task, TextRun, UnderlineStyle, Window, canvas, div, px, rgb,
 };
 use parking_lot::Mutex;
 
 use raku_client::persistence::DEFAULT_RIGHT_PANEL_WIDTH;
 use raku_ui::theme::{SMALL_UI_FONT_SIZE, Theme, default_font, sp};
+use raku_ui::ui::icon;
 use raku_ui::ui::scrollbar::{self, ScrollbarState};
 
 /// Fallback advance width, used only until the font has been measured.
@@ -56,6 +57,35 @@ const INLINE_TERMINAL_DEFAULT_COLUMNS: usize = 80;
 pub struct TerminalCommandFinished {
     pub exit_code: Option<i32>,
     pub output: String,
+}
+
+mod bridge;
+mod shell_integration;
+
+pub use bridge::{
+    CommandState, FailedCommandSnapshot, TERMINAL_DELTA_RING_BYTES,
+    TERMINAL_READ_DEFAULT_MAX_CHARS, TERMINAL_READ_MAX_CHARS, TERMINAL_RUN_DEFAULT_WAIT_MS,
+    TERMINAL_SCROLLBACK_DEFAULT_LINES, TERMINAL_SCROLLBACK_MAX_LINES,
+    TERMINAL_WAIT_DEFAULT_TIMEOUT_MS, TERMINAL_WAIT_MAX_TIMEOUT_MS, TerminalReadMode,
+    TerminalReadResult, TerminalReaderHandle, TerminalRunResult, TerminalSignal,
+    TerminalStatusSnapshot, TerminalWaitCondition, TerminalWaitResult, TerminalWriteError,
+    USER_INPUT_ACTIVE_COOLDOWN, classify_secret_prompt, mask_secret_tail,
+};
+use bridge::{
+    TeePty, TeeShared, TerminalInputSink, copy_bounded_tail_from_term, format_bounded_tail,
+};
+
+#[derive(Clone, Debug)]
+pub enum TerminalBridgeEvent {
+    SendSelectionToAgent {
+        cwd: PathBuf,
+        selected_text: String,
+    },
+    AttachFailedCommand {
+        cwd: PathBuf,
+        exit_code: i32,
+        output: String,
+    },
 }
 
 #[inline]
@@ -109,7 +139,7 @@ enum TerminalUiEvent {
 }
 
 #[derive(Clone)]
-struct TerminalEventProxy {
+pub(crate) struct TerminalEventProxy {
     dirty: Arc<AtomicBool>,
     wake: smol::channel::Sender<()>,
     sender: Arc<OnceLock<EventLoopSender>>,
@@ -118,6 +148,7 @@ struct TerminalEventProxy {
     /// Palette OSC replies run on the PTY thread; `snapshot` refreshes this
     /// so they track the active theme.
     dark_theme: Arc<AtomicBool>,
+    tee: Arc<TeeShared>,
 }
 
 impl TerminalEventProxy {
@@ -165,12 +196,14 @@ impl EventListener for TerminalEventProxy {
             }
             Event::Bell => {}
             Event::ChildExit(status) => {
+                self.tee.mark_child_exit_code(status.code());
                 let _ = self
                     .ui_events
                     .send(TerminalUiEvent::ChildExited(status.code()));
                 self.mark_dirty();
             }
             Event::Exit => {
+                self.tee.mark_exited(None);
                 let _ = self.ui_events.send(TerminalUiEvent::Exited);
                 self.mark_dirty();
             }
@@ -207,6 +240,7 @@ struct TerminalSession {
     grid_size: (usize, usize),
     dark_theme: Arc<AtomicBool>,
     url_regex: RegexSearch,
+    tee: Arc<TeeShared>,
 }
 
 impl TerminalSession {
@@ -234,6 +268,8 @@ impl TerminalSession {
         let (ui_event_tx, ui_events) = unbounded();
         let url_regex = RegexSearch::new(TERMINAL_LINK_REGEX)
             .map_err(|error| anyhow::anyhow!("compile terminal link regex: {error}"))?;
+        let tee = TeeShared::new(working_directory.to_path_buf(), (columns, rows));
+        tee.set_wake_hook(wake.clone());
         let proxy = TerminalEventProxy {
             dirty: dirty.clone(),
             wake: wake.clone(),
@@ -241,6 +277,7 @@ impl TerminalSession {
             ui_events: ui_event_tx,
             window_size: shared_window_size.clone(),
             dark_theme: dark_theme.clone(),
+            tee: tee.clone(),
         };
 
         let config = Config {
@@ -255,12 +292,8 @@ impl TerminalSession {
         )));
 
         let shell = raku_client::command_env::default_terminal_shell();
-        let shell_args = match command {
-            Some(command) => command_shell_args(command),
-            None => vec!["-l".into()],
-        };
         let mut options = tty::Options {
-            shell: Some(Shell::new(shell.to_string_lossy().into_owned(), shell_args)),
+            shell: None,
             working_directory: Some(working_directory.to_path_buf()),
             drain_on_exit: command.is_some(),
             ..Default::default()
@@ -272,10 +305,17 @@ impl TerminalSession {
                 .env
                 .insert("PATH".into(), path.to_string_lossy().into_owned());
         }
+        let shell_args = match command {
+            Some(command) => command_shell_args(command),
+            None => shell_integration::prepare_interactive_shell_args_and_env(&shell, &mut options.env),
+        };
+        options.shell = Some(Shell::new(shell.to_string_lossy().into_owned(), shell_args));
 
         let pty = tty::new(&options, window_size, 0)
             .with_context(|| format!("spawn terminal in {}", working_directory.display()))?;
-        let event_loop = EventLoop::new(term.clone(), proxy, pty, command.is_some(), false)
+        let tee_pty = TeePty::new(pty, tee.clone())
+            .with_context(|| format!("clone PTY master fd in {}", working_directory.display()))?;
+        let event_loop = EventLoop::new(term.clone(), proxy, tee_pty, command.is_some(), false)
             .context("create Alacritty PTY event loop")?;
         let sender = event_loop.channel();
         sender_slot
@@ -295,6 +335,7 @@ impl TerminalSession {
                 grid_size: (columns, rows),
                 dark_theme,
                 url_regex,
+                tee,
             },
             wake_rx,
         ))
@@ -320,6 +361,7 @@ impl TerminalSession {
         }
 
         self.grid_size = (columns, rows);
+        self.tee.set_grid_size(self.grid_size);
         let dimensions = TerminalDimensions { columns, rows };
         self.term.lock().resize(dimensions);
         let size = WindowSize {
@@ -752,23 +794,39 @@ pub struct TerminalView {
     hovered_link: Option<TerminalLink>,
     cursor_blink: gpui::Entity<TerminalCursorBlink>,
     cursor_focus_tracking_started: bool,
+    failed_command: Option<FailedCommandSnapshot>,
+    failed_attach_focus: FocusHandle,
+    failed_dismiss_focus: FocusHandle,
     context_menu: ContextMenuHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TerminalView {
     pub fn new(working_directory: PathBuf, cx: &mut Context<Self>) -> Self {
-        Self::start(working_directory, None, cx)
+        Self::start(working_directory.clone(), working_directory, None, cx)
+    }
+
+    pub fn new_in_workspace(
+        workspace_directory: PathBuf,
+        initial_cwd: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::start(workspace_directory, initial_cwd, None, cx)
     }
 
     /// An inline terminal that runs `command` once and then stays readable.
     /// Emits [`TerminalCommandFinished`] when it exits.
     pub fn command(working_directory: PathBuf, command: String, cx: &mut Context<Self>) -> Self {
-        Self::start(working_directory, Some(command), cx)
+        Self::start(working_directory.clone(), working_directory, Some(command), cx)
     }
 
-    fn start(working_directory: PathBuf, command: Option<String>, cx: &mut Context<Self>) -> Self {
-        let terminal_cwd = working_directory.clone();
+    fn start(
+        working_directory: PathBuf,
+        initial_cwd: PathBuf,
+        command: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let terminal_cwd = initial_cwd.clone();
         let inline = command.is_some();
         let (columns, rows) = if inline {
             (INLINE_TERMINAL_DEFAULT_COLUMNS, INLINE_TERMINAL_ROWS)
@@ -841,6 +899,9 @@ impl TerminalView {
             hovered_link: None,
             cursor_blink,
             cursor_focus_tracking_started: false,
+            failed_command: None,
+            failed_attach_focus: cx.focus_handle(),
+            failed_dismiss_focus: cx.focus_handle(),
             context_menu,
             _subscriptions: subscriptions,
         }
@@ -848,6 +909,112 @@ impl TerminalView {
 
     pub fn working_directory(&self) -> &Path {
         &self.working_directory
+    }
+
+    pub fn startup_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn live_cwd(&self) -> PathBuf {
+        self.session
+            .as_ref()
+            .map_or_else(|| self.working_directory.clone(), |s| s.tee.live_cwd())
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn exited(&self) -> bool {
+        self.exited
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.child_exit.flatten()
+    }
+
+    pub fn alt_screen(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.tee.alt_screen())
+    }
+
+    pub fn command_state(&self) -> CommandState {
+        self.session
+            .as_ref()
+            .map_or(CommandState::Unknown, |session| session.tee.command_state())
+    }
+
+    pub fn last_exit_code(&self) -> Option<i32> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.tee.last_exit_code())
+    }
+
+    pub fn output_seq(&self) -> u64 {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.tee.output_seq())
+    }
+
+    pub fn cached_fg_process(&self) -> Option<String> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.tee.cached_fg_process())
+    }
+
+    pub fn reader_handle(&self) -> Option<TerminalReaderHandle> {
+        self.session.as_ref().map(|session| TerminalReaderHandle {
+            term: session.term.clone(),
+            shared: session.tee.clone(),
+            sender: TerminalInputSink::Pty(session.sender.clone()),
+        })
+    }
+
+    pub fn set_custom_title(&mut self, title: String, cx: &mut Context<Self>) {
+        self.title = title;
+        self.has_custom_title = true;
+        cx.notify();
+    }
+
+    fn attach_failed_command(&mut self, cx: &mut Context<Self>) {
+        let Some(failed) = self.failed_command.take() else {
+            return;
+        };
+        if let Some(session) = &self.session {
+            session.tee.clear_failed_command();
+        }
+        cx.emit(TerminalBridgeEvent::AttachFailedCommand {
+            cwd: failed.cwd,
+            exit_code: failed.exit_code,
+            output: failed.output,
+        });
+        cx.notify();
+    }
+
+    fn dismiss_failed_command(&mut self, cx: &mut Context<Self>) {
+        if self.failed_command.take().is_some() {
+            if let Some(session) = &self.session {
+                session.tee.clear_failed_command();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Copy up to `max_lines` non-blank trailing lines from `Term`, releasing the
+    /// lock before trimming/truncating to `max_chars`.
+    pub fn read_bounded_screen_tail(
+        &self,
+        max_lines: usize,
+        max_chars: usize,
+    ) -> Option<(PathBuf, String)> {
+        let session = self.session.as_ref()?;
+        let raw = {
+            let term = session.term.lock();
+            copy_bounded_tail_from_term(&term, max_lines)
+        };
+        let formatted = format_bounded_tail(&raw, max_chars);
+        Some((self.live_cwd().to_path_buf(), formatted))
     }
 
     pub fn set_panel_width(&mut self, width: f32) {
@@ -894,6 +1061,12 @@ impl TerminalView {
                 });
             }
         }
+        if !self.inline
+            && let Some(update) = session.tee.take_failed_command_update()
+        {
+            self.failed_command = update;
+            changed = true;
+        }
         changed
     }
 
@@ -925,6 +1098,7 @@ impl TerminalView {
         {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 session.term.lock().selection = None;
+                session.tee.record_user_input();
                 let bytes = bracketed_paste(text, session.mode());
                 session.write(bytes);
                 session.mark_dirty();
@@ -936,6 +1110,7 @@ impl TerminalView {
 
         if let Some(bytes) = terminal_key_bytes(keystroke, session.mode()) {
             session.term.lock().selection = None;
+            session.tee.record_user_input();
             session.write(bytes);
             session.mark_dirty();
             window.prevent_default();
@@ -1123,6 +1298,7 @@ impl TerminalView {
             return;
         };
         session.term.lock().selection = None;
+        session.tee.record_user_input();
         session.write(bracketed_paste(text, session.mode()));
         session.mark_dirty();
         cx.notify();
@@ -1417,6 +1593,7 @@ impl Render for TerminalView {
                 let has_session = context_terminal.read(cx).session.is_some();
 
                 let copy_terminal = context_terminal.clone();
+                let send_terminal = context_terminal.clone();
                 let paste_terminal = context_terminal.clone();
                 let select_all_terminal = context_terminal.clone();
                 vec![
@@ -1425,6 +1602,18 @@ impl Render for TerminalView {
                         if let Some(text) = selected_text {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                         }
+                    })
+                    .disabled(!has_selection),
+                    MenuItem::new(tr!("terminal.send_to_agent"), move |_, cx| {
+                        send_terminal.update(cx, |terminal, cx| {
+                            if let Some(selected_text) = terminal.selected_text() {
+                                let cwd = terminal.live_cwd().to_path_buf();
+                                cx.emit(TerminalBridgeEvent::SendSelectionToAgent {
+                                    cwd,
+                                    selected_text,
+                                });
+                            }
+                        });
                     })
                     .disabled(!has_selection),
                     MenuItem::new(tr!("menu.paste"), move |_, cx| {
@@ -1488,6 +1677,90 @@ impl Render for TerminalView {
                 .into_any_element();
         }
 
+        let failed_banner = self.failed_command.clone().map(|failed| {
+            let label = tr!("terminal.command_failed", code = failed.exit_code);
+            let attach_btn = div()
+                .id("terminal-failed-attach")
+                .track_focus(&self.failed_attach_focus)
+                .tab_index(0)
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(theme.overlay)
+                .hover(|s| s.bg(theme.overlay_strong))
+                .active(|s| s.bg(theme.overlay_strong))
+                .cursor_pointer()
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .text_color(theme.text)
+                .child(tr!("terminal.send_failed_command"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.attach_failed_command(cx);
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" | "space" => {
+                            cx.stop_propagation();
+                            this.attach_failed_command(cx);
+                        }
+                        "escape" => {
+                            cx.stop_propagation();
+                            this.dismiss_failed_command(cx);
+                        }
+                        _ => {}
+                    }
+                }));
+            let dismiss_btn = div()
+                .id("terminal-failed-dismiss")
+                .track_focus(&self.failed_dismiss_focus)
+                .tab_index(0)
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(theme.overlay))
+                .active(|s| s.bg(theme.overlay_strong))
+                .cursor_pointer()
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .text_color(theme.text_tertiary)
+                .child(tr!("terminal.dismiss"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dismiss_failed_command(cx);
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" | "space" | "escape" => {
+                            cx.stop_propagation();
+                            this.dismiss_failed_command(cx);
+                        }
+                        _ => {}
+                    }
+                }));
+            div()
+                .flex_none()
+                .px(px(10.0))
+                .py(px(5.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.surface)
+                .child(icon("icons/alert.svg", 13.0, theme.danger))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .text_color(theme.text_secondary)
+                        .child(label),
+                )
+                .child(attach_btn)
+                .child(dismiss_btn)
+        });
         div()
             .id("alacritty-terminal")
             .key_context("Terminal")
@@ -1537,6 +1810,7 @@ impl Render for TerminalView {
                             .child(directory),
                     ),
             )
+            .children(failed_banner)
             .child(grid)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
@@ -1545,6 +1819,7 @@ impl Render for TerminalView {
 }
 
 impl gpui::EventEmitter<TerminalCommandFinished> for TerminalView {}
+impl gpui::EventEmitter<TerminalBridgeEvent> for TerminalView {}
 
 /// Whether a wheel delta (in lines, positive toward history) has room to move
 /// an inline terminal's viewport. `offset` is how far the view sits above the
@@ -2258,5 +2533,400 @@ mod tests {
             ),
             Some((TerminalPoint::new(Line(-3), Column(0)), Side::Left))
         );
+    }
+
+    #[test]
+    fn bounded_tail_skips_blank_trailing_rows_and_limits_chars() {
+        struct DummyListener;
+        impl EventListener for DummyListener {}
+        struct TestSize(usize, usize);
+        impl Dimensions for TestSize {
+            fn total_lines(&self) -> usize {
+                self.1
+            }
+            fn screen_lines(&self) -> usize {
+                self.1
+            }
+            fn columns(&self) -> usize {
+                self.0
+            }
+        }
+        let mut term = Term::new(Config::default(), &TestSize(40, 20), DummyListener);
+        let mut processor: Processor = Processor::new();
+        processor.advance(&mut term, b"line-1\r\nline-2\r\n$ ");
+        let raw = copy_bounded_tail_from_term(&term, 2);
+        let formatted = format_bounded_tail(&raw, 1024);
+        assert!(formatted.contains("line-2"));
+        assert!(!formatted.contains("line-1"));
+        assert_eq!(format_bounded_tail("abcdefghij", 4), "ghij");
+    }
+
+    fn reader_harness_with_sink(
+        columns: usize,
+        rows: usize,
+    ) -> (TerminalReaderHandle, crossbeam_channel::Receiver<Vec<u8>>) {
+        let shared = TeeShared::new(PathBuf::from("/tmp"), (columns, rows));
+        let (wake, _) = smol::channel::bounded(1);
+        let (ui_event_tx, _) = unbounded();
+        let (pty_tx, pty_rx) = unbounded();
+        let proxy = TerminalEventProxy {
+            dirty: Arc::new(AtomicBool::new(false)),
+            wake,
+            sender: Arc::new(OnceLock::new()),
+            ui_events: ui_event_tx,
+            window_size: Arc::new(Mutex::new(WindowSize {
+                num_lines: rows as u16,
+                num_cols: columns as u16,
+                cell_width: 8,
+                cell_height: 18,
+            })),
+            dark_theme: Arc::new(AtomicBool::new(true)),
+            tee: shared.clone(),
+        };
+        let config = Config {
+            scrolling_history: 500,
+            ..Default::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(
+            config,
+            &TerminalDimensions { columns, rows },
+            proxy,
+        )));
+        (
+            TerminalReaderHandle {
+                term,
+                shared,
+                sender: TerminalInputSink::Test(pty_tx),
+            },
+            pty_rx,
+        )
+    }
+
+    fn reader_harness(columns: usize, rows: usize) -> TerminalReaderHandle {
+        reader_harness_with_sink(columns, rows).0
+    }
+
+    #[test]
+    fn delta_read_never_locks_term_and_suppresses_alt_screen_and_normalizes_cr() {
+        let handle = reader_harness(80, 10);
+        let mut parser = alacritty_terminal::vte::Parser::new();
+
+        // Feed progress overwrites via `\r`, alt-screen spam (`?1049h` .. `?1049l`), and final line.
+        handle.shared.feed_bytes(&mut parser, b"compile 10%\rcompile 100%\r\n");
+        let after_first = handle.read_bounded(TerminalReadMode::Delta, None, 200, 16_384);
+        assert_eq!(after_first.text, "compile 100%\n");
+        assert!(!after_first.alt_screen);
+        let cursor1 = after_first.cursor;
+
+        // Alt-screen traffic must not pollute or evict the delta buffer.
+        handle.shared.feed_bytes(
+            &mut parser,
+            b"\x1b[?1049hSECRET TUI SCREEN\r\nMORE TUI TEXT\x1b[?1049l",
+        );
+        let during_after_alt =
+            handle.read_bounded(TerminalReadMode::Delta, Some(cursor1), 200, 16_384);
+        assert!(during_after_alt.text.is_empty());
+        assert_eq!(during_after_alt.cursor, cursor1);
+
+        // Hold `FairMutex<Term>` exclusively on this thread while reading delta and waiting:
+        // neither may touch `term`.
+        let _term_guard = handle.term.lock();
+        handle
+            .shared
+            .feed_bytes(&mut parser, b"\x1b[32mREADY_TOKEN\x1b[0m\r\n");
+        let delta = handle.read_bounded(TerminalReadMode::Delta, Some(cursor1), 200, 16_384);
+        assert_eq!(delta.text, "READY_TOKEN\n");
+        assert!(!delta.truncated);
+        assert!(delta.cursor > cursor1);
+
+        let pattern_wait = smol::block_on(handle.wait_for(
+            TerminalWaitCondition::Pattern(regex::Regex::new("READY_TOKEN").unwrap()),
+            Duration::from_millis(500),
+        ));
+        assert!(pattern_wait.matched);
+        assert!(!pattern_wait.timed_out);
+        assert!(pattern_wait.tail.contains("READY_TOKEN"));
+    }
+
+    #[test]
+    fn scrollback_screen_and_wait_conditions_behave_as_specified() {
+        let handle = reader_harness(40, 5);
+        let mut processor: Processor = Processor::new();
+        {
+            let mut term = handle.term.lock();
+            for i in 1..=25 {
+                let line = format!("row-{i}\r\n");
+                processor.advance(&mut *term, line.as_bytes());
+            }
+        }
+
+        // Scrollback respects `tail_lines` and reports truncation when history exceeds `tail_lines`.
+        let sb = handle.read_bounded(TerminalReadMode::Scrollback, None, 3, 16_384);
+        assert!(sb.truncated);
+        assert!(sb.text.contains("row-25"));
+        assert!(!sb.text.contains("row-1\n"));
+
+        // Screen reads only visible grid rows.
+        let scr = handle.read_bounded(TerminalReadMode::Screen, None, 200, 16_384);
+        assert!(scr.text.contains("row-25"));
+        assert!(!scr.text.contains("row-1\n"));
+
+        // Without shell integration, wait(command_finish) returns immediately with Unknown.
+        let started = std::time::Instant::now();
+        let finish_wait = smol::block_on(handle.wait_for(
+            TerminalWaitCondition::CommandFinish,
+            Duration::from_secs(5),
+        ));
+        assert!(!finish_wait.matched);
+        assert!(!finish_wait.timed_out);
+        assert_eq!(finish_wait.command_state, CommandState::Unknown);
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // wait(idle) completes once silence exceeds idle_ms.
+        let idle_wait = smol::block_on(handle.wait_for(
+            TerminalWaitCondition::Idle(Duration::from_millis(30)),
+            Duration::from_secs(1),
+        ));
+        assert!(idle_wait.matched);
+        assert!(!idle_wait.timed_out);
+    }
+
+    #[test]
+    fn tee_pty_preserves_wakeup_and_resize_with_real_shell() {
+        let handle = match TerminalSession::new(Path::new("/tmp"), 40, 10, Some("printf 'TEE_PTY_OK\\n'")) {
+            Ok((session, _wake)) => {
+                let h = TerminalReaderHandle {
+                    term: session.term.clone(),
+                    shared: session.tee.clone(),
+                    sender: TerminalInputSink::Pty(session.sender.clone()),
+                };
+                let waited = smol::block_on(h.wait_for(
+                    TerminalWaitCondition::Pattern(regex::Regex::new("TEE_PTY_OK").unwrap()),
+                    Duration::from_secs(5),
+                ));
+                assert!(waited.matched, "real PTY output should reach TeePty waiter: {waited:?}");
+                drop(session);
+                h
+            }
+            Err(error) => {
+                // Sandbox may block openpty; fail only on non-permission errors.
+                let msg = format!("{error:#}");
+                assert!(
+                    msg.contains("Operation not permitted") || msg.contains("Permission denied"),
+                    "unexpected PTY spawn failure: {msg}"
+                );
+                return;
+            }
+        };
+        let status = handle.status_snapshot();
+        assert_eq!(status.grid_size, (40, 10));
+    }
+
+    #[test]
+    fn osc_133_and_osc_7_track_command_lifecycle_failed_snapshot_and_cwd() {
+        let handle = reader_harness(80, 12);
+        let mut parser = alacritty_terminal::vte::Parser::new();
+        // Prompt ready (B)
+        handle.shared.feed_bytes(&mut parser, b"$ \x1b]133;B\x07");
+        assert_eq!(handle.status_snapshot().command_state, CommandState::Prompt);
+
+        // User types command, starts execution (C), emits output, fails with exit 2 (D;2)
+        handle
+            .shared
+            .feed_bytes(&mut parser, b"cargo test\r\n\x1b]133;C;cargo test\x07");
+        assert!(matches!(
+            handle.status_snapshot().command_state,
+            CommandState::Running {
+                seq: 1,
+                command_line: Some(ref cmd),
+                ..
+            } if cmd == "cargo test"
+        ));
+
+        handle.shared.feed_bytes(
+            &mut parser,
+            b"test failed\r\n\x1b]133;D;2\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+        );
+        let status = handle.status_snapshot();
+        assert_eq!(status.command_state, CommandState::Prompt);
+        assert_eq!(status.last_exit_code, Some(2));
+
+        let failed = handle
+            .shared
+            .take_failed_command_update()
+            .expect("failed command update should be dirty")
+            .expect("nonzero exit should record failed command snapshot");
+        assert_eq!(failed.exit_code, 2);
+        assert_eq!(failed.command_line.as_deref(), Some("cargo test"));
+        assert!(failed.output.contains("test failed"));
+
+        // Subsequent zero exit clears failed-command banner.
+        handle.shared.feed_bytes(
+            &mut parser,
+            b"\x1b]133;C;true\x07\x1b]133;D;0\x07\x1b]133;B\x07",
+        );
+        assert_eq!(handle.shared.take_failed_command_update(), Some(None));
+
+        // OSC 7 updates live cwd.
+        handle.shared.feed_bytes(
+            &mut parser,
+            b"\x1b]7;file://localhost/tmp/project%20name\x07",
+        );
+        assert_eq!(
+            handle.live_cwd(),
+            PathBuf::from("/tmp/project name")
+        );
+
+        // wait_for(CommandFinish) settles immediately once 133;D arrives.
+        handle
+            .shared
+            .feed_bytes(&mut parser, b"\x1b]133;C;sleep\x07");
+        let waiter_handle = handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let mut bg_parser = alacritty_terminal::vte::Parser::new();
+            waiter_handle
+                .shared
+                .feed_bytes(&mut bg_parser, b"done\r\n\x1b]133;D;0\x07");
+        });
+        let finish = smol::block_on(handle.wait_for(
+            TerminalWaitCondition::CommandFinish,
+            Duration::from_secs(2),
+        ));
+        assert!(finish.matched);
+        assert!(!finish.timed_out);
+        assert_eq!(finish.last_exit_code, Some(0));
+    }
+
+    #[test]
+    fn secret_prompt_classifier_and_tail_masking() {
+        let running = CommandState::Running {
+            seq: 1,
+            started_at: std::time::Instant::now(),
+            command_line: Some("sudo ls".into()),
+        };
+        let secret_lflag = libc::ICANON; // ECHO bit clear, ICANON set
+        assert!(classify_secret_prompt(secret_lflag, &running, false));
+        // Idle shell prompt does not trip secret heuristic even with flags clear.
+        assert!(!classify_secret_prompt(secret_lflag, &CommandState::Prompt, true));
+        // Raw TUI mode (ICANON clear) does not trip secret heuristic.
+        assert!(!classify_secret_prompt(0, &running, false));
+
+        assert_eq!(
+            mask_secret_tail("user@host\nPassword:\nmysecret"),
+            "user@host\nPassword:\n[input hidden]"
+        );
+        assert_eq!(mask_secret_tail("secret-only"), "[input hidden]");
+    }
+
+    #[test]
+    fn format_command_bytes_sanitizes_bracketed_paste_and_terminates_single_line() {
+        assert_eq!(
+            TerminalReaderHandle::format_command_bytes("echo hi\n", true),
+            b"echo hi\r".to_vec()
+        );
+        let multi = TerminalReaderHandle::format_command_bytes("echo a\x1b[201~evil\x1b[200~\necho b", true);
+        assert_eq!(multi, b"\x1b[200~echo aevil\necho b\x1b[201~\r".to_vec());
+    }
+
+    #[test]
+    fn write_guards_block_unsafe_states_with_zero_pty_bytes() {
+        let (handle, pty_rx) = reader_harness_with_sink(80, 12);
+        let mut parser = alacritty_terminal::vte::Parser::new();
+        handle.shared.feed_bytes(&mut parser, b"\x1b]133;B\x07");
+
+        // 1. Alt-screen active blocks run_command.
+        handle.shared.feed_bytes(&mut parser, b"\x1b[?1049h");
+        assert_eq!(
+            smol::block_on(handle.run_command("ls", 0)).unwrap_err(),
+            TerminalWriteError::AltScreenActive
+        );
+        assert!(pty_rx.try_recv().is_err());
+        handle.shared.feed_bytes(&mut parser, b"\x1b[?1049l");
+
+        // 2. Command running blocks run_command.
+        handle
+            .shared
+            .feed_bytes(&mut parser, b"\x1b]133;C;sleep 10\x07");
+        assert_eq!(
+            smol::block_on(handle.run_command("ls", 0)).unwrap_err(),
+            TerminalWriteError::CommandInProgress
+        );
+        assert!(pty_rx.try_recv().is_err());
+        handle
+            .shared
+            .feed_bytes(&mut parser, b"\x1b]133;D;0\x07\x1b]133;B\x07");
+
+        // 3. Recent user input blocks run_command, send_keys, and send_signal.
+        handle.shared.record_user_input();
+        assert_eq!(
+            smol::block_on(handle.run_command("ls", 0)).unwrap_err(),
+            TerminalWriteError::UserInputActive
+        );
+        assert_eq!(
+            handle.send_keys("y", false).unwrap_err(),
+            TerminalWriteError::UserInputActive
+        );
+        assert_eq!(
+            handle.send_signal(TerminalSignal::Int).unwrap_err(),
+            TerminalWriteError::UserInputActive
+        );
+        assert!(pty_rx.try_recv().is_err());
+
+        // Clear cooldown timestamp and verify valid writes send exact bytes.
+        handle.shared.clear_user_input_cooldown();
+        let _ = smol::block_on(handle.run_command("pwd", 0)).unwrap();
+        assert_eq!(pty_rx.try_recv().unwrap(), b"pwd\r".to_vec());
+        let _ = handle.send_keys("Enter", false).unwrap();
+        assert_eq!(pty_rx.try_recv().unwrap(), b"\r".to_vec());
+        handle.send_signal(TerminalSignal::Int).unwrap();
+        assert_eq!(pty_rx.try_recv().unwrap(), b"\x03".to_vec());
+    }
+
+    #[test]
+    fn shell_integration_prepares_zsh_bash_fish_and_respects_opt_out_and_unknown_shells() {
+        let mut zsh_env = std::collections::HashMap::new();
+        let zsh_args = shell_integration::prepare_interactive_shell_args_and_env(
+            Path::new("/bin/zsh"),
+            &mut zsh_env,
+        );
+        assert_eq!(zsh_args, vec!["-l".to_string()]);
+        assert!(zsh_env.contains_key("ZDOTDIR"));
+        let zdotdir = PathBuf::from(&zsh_env["ZDOTDIR"]);
+        assert!(zdotdir.join(".zshenv").is_file());
+        assert!(zdotdir.join(".zshrc").is_file());
+
+        let mut bash_env = std::collections::HashMap::new();
+        let bash_args = shell_integration::prepare_interactive_shell_args_and_env(
+            Path::new("/opt/homebrew/bin/bash"),
+            &mut bash_env,
+        );
+        assert_eq!(bash_args.first().map(String::as_str), Some("--rcfile"));
+        assert!(PathBuf::from(&bash_args[1]).is_file());
+
+        let mut fish_env = std::collections::HashMap::new();
+        let fish_args = shell_integration::prepare_interactive_shell_args_and_env(
+            Path::new("/opt/homebrew/bin/fish"),
+            &mut fish_env,
+        );
+        assert_eq!(fish_args[0], "-l");
+        assert_eq!(fish_args[1], "-C");
+        assert!(fish_args[2].starts_with("source "));
+
+        let mut unknown_env = std::collections::HashMap::new();
+        let unknown_args = shell_integration::prepare_interactive_shell_args_and_env(
+            Path::new("/usr/local/bin/nu"),
+            &mut unknown_env,
+        );
+        assert_eq!(unknown_args, vec!["-l".to_string()]);
+        assert!(unknown_env.is_empty());
+
+        let mut optout_env = std::collections::HashMap::new();
+        optout_env.insert("RAKU_SHELL_INTEGRATION".into(), "0".into());
+        let optout_args = shell_integration::prepare_interactive_shell_args_and_env(
+            Path::new("/bin/zsh"),
+            &mut optout_env,
+        );
+        assert_eq!(optout_args, vec!["-l".to_string()]);
     }
 }

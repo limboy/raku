@@ -564,7 +564,7 @@ impl Raku {
         let waiting: HashSet<_> = self
             .runtimes
             .iter()
-            .filter(|(_, runtime)| runtime.pending_permission.is_some())
+            .filter(|(_, runtime)| !runtime.pending_approvals.is_empty())
             .filter_map(|(id, _)| self.approval_owner_of(*id))
             .collect();
         let live: HashSet<_> = self.live_subagent_parents().collect();

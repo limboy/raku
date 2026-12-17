@@ -16,13 +16,26 @@ use uuid::Uuid;
 
 use crate::diagnostics::log_daemon_event;
 use raku_protocol::{
-    ClientMessage, Command, PROTOCOL_VERSION, ReplayCursor, Request, ResponseOutcome,
-    ResponsePayload, RpcError, SequencedEvent, ServerMessage,
+    ClientMessage, Command, HostToolResponse, OwnerCapabilities, OwnerRequest, PROTOCOL_VERSION,
+    ReplayCursor, Request, ResponseOutcome, ResponsePayload, RpcError, SequencedEvent,
+    ServerMessage,
 };
 use raku_protocol::{MAX_HANDSHAKE_MESSAGE_BYTES, MAX_WIRE_MESSAGE_BYTES};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_BUFFERED_EVENTS_PER_RUNTIME: usize = 4096;
+const MAX_BUFFERED_OWNER_REQUESTS: usize = 256;
+
+/// One owner-routed request received on the client-level owner channel,
+/// tagged with the originating WebSocket connection identity.
+#[derive(Clone, Debug)]
+pub struct OwnerRequestEnvelope {
+    pub session_id: Uuid,
+    pub runtime_id: Uuid,
+    pub connection_id: Uuid,
+    pub request: OwnerRequest,
+    pub cancel_generation: u64,
+}
 
 enum Outgoing {
     Message(ClientMessage),
@@ -30,10 +43,14 @@ enum Outgoing {
 }
 
 struct ClientInner {
+    connection_id: Uuid,
+    owner: OwnerCapabilities,
     outgoing: Sender<Outgoing>,
     pending: Mutex<HashMap<Uuid, Sender<Result<ResponsePayload, RpcError>>>>,
     sessions: Mutex<HashMap<(Uuid, Uuid), Sender<SequencedEvent>>>,
     pending_events: Mutex<HashMap<(Uuid, Uuid), VecDeque<SequencedEvent>>>,
+    owner_subscribers: Mutex<Vec<Sender<OwnerRequestEnvelope>>>,
+    pending_owner_requests: Mutex<VecDeque<OwnerRequestEnvelope>>,
     task_state_subscribers: Mutex<Vec<Sender<u64>>>,
     last_sequences: Mutex<HashMap<(Uuid, Uuid), LastSequence>>,
     disconnected: AtomicBool,
@@ -60,10 +77,32 @@ impl DaemonClient {
         Self::connect_with_resume(address, token, Vec::new())
     }
 
+    pub fn connect_with_owner(
+        address: &str,
+        token: String,
+        owner: OwnerCapabilities,
+    ) -> anyhow::Result<Self> {
+        Self::connect_resuming(address, token, HashMap::new(), owner)
+    }
+
     pub fn connect_with_resume(
         address: &str,
         token: String,
         resume_from: Vec<ReplayCursor>,
+    ) -> anyhow::Result<Self> {
+        Self::connect_with_resume_and_owner(
+            address,
+            token,
+            resume_from,
+            OwnerCapabilities::default(),
+        )
+    }
+
+    pub fn connect_with_resume_and_owner(
+        address: &str,
+        token: String,
+        resume_from: Vec<ReplayCursor>,
+        owner: OwnerCapabilities,
     ) -> anyhow::Result<Self> {
         let seen = Instant::now();
         let last_sequences = resume_from
@@ -79,7 +118,7 @@ impl DaemonClient {
                 )
             })
             .collect();
-        Self::connect_resuming(address, token, last_sequences)
+        Self::connect_resuming(address, token, last_sequences, owner)
     }
 
     /// Connects and asks the daemon to replay what `known` has not seen.
@@ -93,8 +132,9 @@ impl DaemonClient {
         address: &str,
         token: String,
         known: HashMap<RuntimeKey, LastSequence>,
+        owner: OwnerCapabilities,
     ) -> anyhow::Result<Self> {
-        let resume_from = resume_cursors_that_fit(&token, &known);
+        let resume_from = resume_cursors_that_fit(&token, &owner, &known);
         let last_sequences = known;
         let url = daemon_url(address)?;
         let config = WebSocketConfig::default()
@@ -111,6 +151,7 @@ impl DaemonClient {
                 protocol_version: PROTOCOL_VERSION,
                 token,
                 resume_from,
+                owner: owner.clone(),
             },
         )?;
         let hello = read_server_message(&mut socket)?;
@@ -133,10 +174,14 @@ impl DaemonClient {
 
         let (outgoing, outgoing_rx) = unbounded();
         let inner = Arc::new(ClientInner {
+            connection_id: Uuid::new_v4(),
+            owner,
             outgoing,
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             pending_events: Mutex::new(HashMap::new()),
+            owner_subscribers: Mutex::new(Vec::new()),
+            pending_owner_requests: Mutex::new(VecDeque::new()),
             task_state_subscribers: Mutex::new(Vec::new()),
             last_sequences: Mutex::new(last_sequences),
             disconnected: AtomicBool::new(false),
@@ -147,6 +192,55 @@ impl DaemonClient {
             .spawn(move || run_client(socket, readable, outgoing_rx, thread_inner))
             .context("could not start Raku daemon client thread")?;
         Ok(Self { inner })
+    }
+
+    pub fn connection_id(&self) -> Uuid {
+        self.inner.connection_id
+    }
+
+    pub fn subscribe_owner_requests(&self) -> Receiver<OwnerRequestEnvelope> {
+        let (requests, receiver) = unbounded();
+        let mut subscribers = self.inner.owner_subscribers.lock();
+        if self.is_disconnected() {
+            return receiver;
+        }
+        subscribers.push(requests.clone());
+        let mut buffered = self.inner.pending_owner_requests.lock();
+        while let Some(envelope) = buffered.pop_front() {
+            let _ = requests.send(envelope);
+        }
+        receiver
+    }
+
+    pub fn respond_host_tool(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        request_id: String,
+        response: HostToolResponse,
+    ) -> anyhow::Result<()> {
+        self.notify(
+            session_id,
+            runtime_id,
+            Command::RespondHostTool {
+                request_id,
+                response,
+            },
+        )
+    }
+
+    pub fn respond_subagent(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        request_id: String,
+        result: String,
+    ) -> anyhow::Result<()> {
+        self.notify(
+            session_id,
+            runtime_id,
+            Command::RespondSubagent { request_id, result },
+        )
     }
 
     pub fn subscribe(&self, session_id: Uuid, runtime_id: Uuid) -> Receiver<SequencedEvent> {
@@ -186,7 +280,7 @@ impl DaemonClient {
     pub(crate) fn reconnect(&self, address: &str, token: String) -> anyhow::Result<Self> {
         debug_assert!(self.is_disconnected());
         let known = self.inner.last_sequences.lock().clone();
-        let replacement = Self::connect_resuming(address, token, known)?;
+        let replacement = Self::connect_resuming(address, token, known, self.inner.owner.clone())?;
         // Cursors include events buffered before a runtime subscribed. They
         // will not be replayed again, so carry them into the new connection
         // ahead of anything it has just received. No caller can subscribe to
@@ -362,6 +456,7 @@ impl Drop for PendingResponse {
 /// as fit under [`MAX_HANDSHAKE_MESSAGE_BYTES`] with room to spare.
 fn resume_cursors_that_fit(
     token: &str,
+    owner: &OwnerCapabilities,
     known: &HashMap<RuntimeKey, LastSequence>,
 ) -> Vec<ReplayCursor> {
     // Headroom for the WebSocket framing and any serializer variance.
@@ -370,6 +465,7 @@ fn resume_cursors_that_fit(
         protocol_version: PROTOCOL_VERSION,
         token: token.to_owned(),
         resume_from: Vec::new(),
+        owner: owner.clone(),
     })
     .map_or(usize::MAX, |hello| hello.len());
     let mut budget = MAX_HANDSHAKE_MESSAGE_BYTES
@@ -499,6 +595,7 @@ fn run_client(
     // runtime still exists. Real provider exits arrive through the replayable
     // `processExited` event emitted by the daemon.
     drop(std::mem::take(&mut *inner.sessions.lock()));
+    inner.owner_subscribers.lock().clear();
     inner.task_state_subscribers.lock().clear();
     if let Some(reason) = disconnect_reason {
         log_daemon_event(format_args!("Raku daemon transport disconnected: {reason}"));
@@ -561,6 +658,29 @@ fn deliver_server_message(message: ServerMessage, inner: &ClientInner) -> bool {
                     while buffered.len() > MAX_BUFFERED_EVENTS_PER_RUNTIME {
                         buffered.pop_front();
                     }
+                }
+            }
+        }
+        ServerMessage::OwnerRequest {
+            session_id,
+            runtime_id,
+            request,
+            cancel_generation,
+        } => {
+            let envelope = OwnerRequestEnvelope {
+                session_id,
+                runtime_id,
+                connection_id: inner.connection_id,
+                request,
+                cancel_generation,
+            };
+            let mut subscribers = inner.owner_subscribers.lock();
+            subscribers.retain(|subscriber| subscriber.send(envelope.clone()).is_ok());
+            if subscribers.is_empty() {
+                let mut buffered = inner.pending_owner_requests.lock();
+                buffered.push_back(envelope);
+                while buffered.len() > MAX_BUFFERED_OWNER_REQUESTS {
+                    buffered.pop_front();
                 }
             }
         }
@@ -954,11 +1074,12 @@ mod tests {
         runtimes.push((recent, 7, now));
         let known = cursor_table(runtimes, epoch);
         let token = "t".repeat(64);
-        let cursors = resume_cursors_that_fit(&token, &known);
+        let cursors = resume_cursors_that_fit(&token, &OwnerCapabilities::default(), &known);
         let hello = serde_json::to_string(&ClientMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             token: token.clone(),
             resume_from: cursors.clone(),
+            owner: OwnerCapabilities::default(),
         })
         .unwrap();
         assert!(
@@ -974,7 +1095,10 @@ mod tests {
         );
 
         let few = cursor_table([(recent, 7, now)], epoch);
-        assert_eq!(resume_cursors_that_fit(&token, &few).len(), 1);
+        assert_eq!(
+            resume_cursors_that_fit(&token, &OwnerCapabilities::default(), &few).len(),
+            1
+        );
     }
 
     /// Starting a runtime deletes the session's previous journal in the
@@ -982,10 +1106,14 @@ mod tests {
     #[test]
     fn a_new_runtime_supersedes_the_sessions_previous_cursor() {
         let inner = ClientInner {
+            connection_id: Uuid::new_v4(),
+            owner: OwnerCapabilities::default(),
             outgoing: unbounded().0,
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             pending_events: Mutex::new(HashMap::new()),
+            owner_subscribers: Mutex::new(Vec::new()),
+            pending_owner_requests: Mutex::new(VecDeque::new()),
             task_state_subscribers: Mutex::new(Vec::new()),
             last_sequences: Mutex::new(HashMap::new()),
             disconnected: AtomicBool::new(false),
@@ -1078,7 +1206,13 @@ mod tests {
             }
             let _ = socket.read();
         });
-        let client = DaemonClient::connect_resuming(&address, "token".into(), known).unwrap();
+        let client = DaemonClient::connect_resuming(
+            &address,
+            "token".into(),
+            known,
+            OwnerCapabilities::default(),
+        )
+        .unwrap();
         let events = client.subscribe(stale.0, stale.1);
         let first = events.recv_timeout(Duration::from_secs(5)).unwrap();
         let extra = events.recv_timeout(Duration::from_millis(200));
@@ -1104,10 +1238,14 @@ mod tests {
     fn dropping_pending_response_removes_pending_entry() {
         let (outgoing, _outgoing_rx) = unbounded();
         let inner = Arc::new(ClientInner {
+            connection_id: Uuid::new_v4(),
+            owner: OwnerCapabilities::default(),
             outgoing,
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             pending_events: Mutex::new(HashMap::new()),
+            owner_subscribers: Mutex::new(Vec::new()),
+            pending_owner_requests: Mutex::new(VecDeque::new()),
             task_state_subscribers: Mutex::new(Vec::new()),
             last_sequences: Mutex::new(HashMap::new()),
             disconnected: AtomicBool::new(false),
@@ -1124,5 +1262,141 @@ mod tests {
         assert!(inner.pending.lock().contains_key(&request_id));
         drop(pending);
         assert!(!inner.pending.lock().contains_key(&request_id));
+    }
+
+    #[test]
+    fn owner_capabilities_survive_reconnect_and_buffer_pre_subscribe_requests() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let owner = OwnerCapabilities {
+            owner: true,
+            subagents: true,
+            host_tools: vec![
+                raku_protocol::HostToolKind::BrowserInspect,
+                raku_protocol::HostToolKind::TerminalRead,
+            ],
+        };
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let expected_owner = owner.clone();
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut socket = tungstenite::accept(stream).unwrap();
+                let hello_text = socket.read().unwrap().into_text().unwrap();
+                let ClientMessage::Hello {
+                    owner: got_owner, ..
+                } = serde_json::from_str(&hello_text).unwrap()
+                else {
+                    panic!("expected hello");
+                };
+                assert_eq!(got_owner, expected_owner);
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(&ServerMessage::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            daemon_version: "test".into(),
+                        })
+                        .unwrap()
+                        .into(),
+                    ))
+                    .unwrap();
+                if idx == 0 {
+                    socket
+                        .send(Message::Text(
+                            serde_json::to_string(&ServerMessage::OwnerRequest {
+                                session_id,
+                                runtime_id,
+                                request: OwnerRequest::HostTool(raku_protocol::HostToolRequest {
+                                    request_id: "ht-early".into(),
+                                    call_id: Some("call-1".into()),
+                                    tool: raku_protocol::HostToolKind::BrowserInspect,
+                                    arguments: serde_json::json!({ "action": "list" }),
+                                }),
+                                cancel_generation: 0,
+                            })
+                            .unwrap()
+                            .into(),
+                        ))
+                        .unwrap();
+                    let reply_text = socket.read().unwrap().into_text().unwrap();
+                    let ClientMessage::Request(req) = serde_json::from_str(&reply_text).unwrap()
+                    else {
+                        panic!("expected RespondHostTool request");
+                    };
+                    assert!(matches!(
+                        req.command,
+                        Command::RespondHostTool { ref request_id, .. } if request_id == "ht-early"
+                    ));
+                } else {
+                    socket
+                        .send(Message::Text(
+                            serde_json::to_string(&ServerMessage::OwnerRequest {
+                                session_id,
+                                runtime_id,
+                                request: OwnerRequest::Subagent(
+                                    raku_protocol::model::SubagentRequest {
+                                        request_id: "sub-redelivered".into(),
+                                        call_id: None,
+                                        agent: "research".into(),
+                                        description: "desc".into(),
+                                        prompt: "go".into(),
+                                        session_id: None,
+                                        background: false,
+                                    },
+                                ),
+                                cancel_generation: 0,
+                            })
+                            .unwrap()
+                            .into(),
+                        ))
+                        .unwrap();
+                    let _ = socket.read();
+                }
+            }
+        });
+
+        let client = DaemonClient::connect_with_owner(&address, "token".into(), owner).unwrap();
+        let owner_rx = client.subscribe_owner_requests();
+        let first = owner_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.connection_id, client.connection_id());
+        assert_eq!(first.session_id, session_id);
+        assert_eq!(first.runtime_id, runtime_id);
+        let OwnerRequest::HostTool(ht) = first.request else {
+            panic!("expected host tool request");
+        };
+        assert_eq!(ht.request_id, "ht-early");
+        client
+            .respond_host_tool(
+                session_id,
+                runtime_id,
+                ht.request_id,
+                HostToolResponse {
+                    content: vec![raku_protocol::HostToolContent::Text {
+                        text: "ok".into(),
+                    }],
+                    is_error: false,
+                },
+            )
+            .unwrap();
+        // Wait for disconnect from connection 0, then reconnect using the same client settings.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !client.is_disconnected() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.is_disconnected());
+        let reconnected = client.reconnect(&address, "token".into()).unwrap();
+        // Re-delivered OwnerRequest arrives before subscribe_owner_requests is called.
+        std::thread::sleep(Duration::from_millis(50));
+        let owner_rx2 = reconnected.subscribe_owner_requests();
+        let second = owner_rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(second.connection_id, reconnected.connection_id());
+        assert_ne!(second.connection_id, client.connection_id());
+        assert!(matches!(
+            second.request,
+            OwnerRequest::Subagent(req) if req.request_id == "sub-redelivered"
+        ));
+        reconnected.shutdown();
+        server.join().unwrap();
     }
 }

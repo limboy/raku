@@ -137,6 +137,7 @@ impl Raku {
                         blob_reference: Some(attachment.reference),
                         pasted_text: None,
                         session_id: Some(session_id),
+                        surface_source: None,
                     })
                 })
                 .await;
@@ -199,6 +200,7 @@ mod tests {
             blob_reference: Some(format!("waku-attachment:{}", Uuid::new_v4())),
             pasted_text: None,
             session_id: Some(source),
+            surface_source: None,
         };
         let draft = crate::persistence::ComposerDraftAttachment::from(&attachment);
         let persisted = serde_json::to_value(&draft).unwrap();

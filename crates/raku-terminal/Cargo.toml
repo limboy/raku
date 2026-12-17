@@ -10,10 +10,14 @@ alacritty_terminal = { workspace = true }
 anyhow = { workspace = true }
 crossbeam-channel = { workspace = true }
 dirs = { workspace = true }
+futures-lite = { workspace = true }
 gpui = { workspace = true }
+libc = { workspace = true }
 parking_lot = { workspace = true }
+polling = "3.11"
 raku-client = { path = "../raku-client" }
 raku-protocol = { path = "../raku-protocol" }
 raku-ui = { path = "../raku-ui" }
+regex = { workspace = true }
 smol = { workspace = true }
 url = { workspace = true }

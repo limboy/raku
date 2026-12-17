@@ -376,6 +376,13 @@ impl Raku {
             .workspace_path_for_session(&self.state.sessions[index])
             .map(std::path::Path::to_path_buf);
         let was_selected = self.state.selected_session == Some(session_id);
+        self.cancel_host_tools_for_surface_session(
+            session_id,
+            host_tools::CancelDisposition::SuppressReply,
+        );
+        self.host_tools
+            .allowed_origins
+            .retain(|(caller, _)| *caller != session_id);
         self.submission_preparations.remove(&session_id);
         self.goal_runtime_starts.remove(&session_id);
         self.pending_goal_operations.remove(&session_id);
@@ -1068,6 +1075,10 @@ impl Raku {
 
     pub(super) fn reset_session_runtime(&mut self, session_id: Uuid) {
         self.stop_context_fetch(session_id);
+        self.cancel_host_tools_for_caller(
+            session_id,
+            host_tools::CancelDisposition::SuppressReply,
+        );
         if let Some(runtime) = self.runtimes.remove(&session_id) {
             runtime.driver.cancel();
             runtime.driver.close();
@@ -1272,6 +1283,13 @@ impl Raku {
             self.selected_session_mut()
                 .expect("selected session still exists")
                 .runtime_mode = mode;
+            self.cancel_host_tool_writes_for_caller(
+                session_id,
+                host_tools::CancelDisposition::ReplyError {
+                    code: "cancelled",
+                    message: "Access mode changed",
+                },
+            );
             self.apply_session_options(session_id, cx);
         }
         if session_changed || remembered_changed {
@@ -1289,6 +1307,17 @@ impl Raku {
         };
         let session_id = session.id;
         session.plan_mode = enabled;
+        if enabled {
+            self.cancel_host_tool_writes_for_caller(
+                session_id,
+                host_tools::CancelDisposition::ReplyError {
+                    code: "read_only_mode",
+                    message: "Plan mode enabled; write host tools are disabled",
+                },
+            );
+        } else {
+            self.sync_agent_tab_policies_for_caller(session_id);
+        }
         // Both providers switch plan mode inside the live session, so this
         // never costs a restart.
         self.apply_session_options(session_id, cx);
@@ -1383,6 +1412,7 @@ impl Raku {
                 }
             }
         }
+        self.sync_agent_tab_policies_for_caller(session_id);
         self.save();
         cx.notify();
     }
@@ -1549,8 +1579,14 @@ impl Raku {
         // stop, so they leave with the turn.
         self.pending_goal_operations.remove(&session_id);
         self.interrupt_session_compactions(session_id);
+        self.drain_owner_request_events(cx);
+        self.cancel_host_tools_for_caller(
+            session_id,
+            host_tools::CancelDisposition::SuppressReply,
+        );
         let mut runtime = self.runtimes.remove(&session_id);
-        if let Some(runtime) = runtime.as_ref() {
+        if let Some(runtime) = runtime.as_mut() {
+            runtime.cancel_generation = runtime.cancel_generation.saturating_add(1);
             runtime.driver.cancel();
         }
         // Do not leave already-received text in the smoothing queue: once the
@@ -1584,7 +1620,7 @@ impl Raku {
         self.settle_foreground_work(session_id, BackgroundWorkStatus::Stopped);
         if let Some(runtime) = runtime.as_mut() {
             runtime.stream_phase = None;
-            runtime.pending_permission = None;
+            runtime.pending_approvals.clear();
             runtime.pending_user_input = None;
         }
         self.clear_blocking_plan(session_id);
@@ -1625,6 +1661,9 @@ impl Raku {
         self.reconcile_subagents(cx);
         // Stopping a member from its panel settles its place in the round.
         self.reconcile_group_rounds(cx);
+        if self.host_tools.has_work() || self.subagents.has_work() {
+            signal_event_pump(&self.event_wake_tx);
+        }
         cx.notify();
     }
 
@@ -1637,15 +1676,18 @@ impl Raku {
         option_id: String,
         cx: &mut Context<Self>,
     ) {
-        let responded = if let Some(runtime) = self.runtimes.get_mut(&session_id) {
+        let mut responded = false;
+        if let Some(runtime) = self.runtimes.get_mut(&session_id) {
+            if let Some(pos) = runtime.pending_approvals.iter().position(|approval| {
+                matches!(&approval.kind, PendingApprovalKind::Provider(p) if p.request_id == request_id)
+            }) {
+                runtime.pending_approvals.remove(pos);
+            }
             runtime.driver.respond(request_id, option_id);
-            runtime.pending_permission = None;
-            true
-        } else {
-            false
-        };
-        if responded && let Some(session) = self.state.session_mut(session_id) {
-            session.status = SessionStatus::Working;
+            responded = true;
+        }
+        if responded {
+            self.restore_session_status_after_approval(session_id);
         }
         cx.notify();
     }

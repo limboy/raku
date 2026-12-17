@@ -1,14 +1,16 @@
-//! The loopback MCP server that carries Raku's `subagent` tool to Antigravity.
+//! The loopback MCP server that carries Raku's `subagent` and desktop-hosted
+//! browser/terminal tools to Antigravity.
 //!
 //! `agy acp` hosts no client-side tools over ACP, but it connects to the HTTP
-//! MCP servers a `session/new` names. A delegating runtime therefore serves
-//! one streamable-HTTP endpoint on 127.0.0.1 for its own `agy` process,
-//! guarded by a bearer token only that process is handed. A `tools/call`
-//! becomes `SubagentRequested`, and its HTTP response waits until the app
-//! answers through `respond_subagent`.
+//! MCP servers a `session/new` names. A runtime therefore serves one
+//! streamable-HTTP endpoint on 127.0.0.1 for its own `agy` process, guarded by
+//! a bearer token only that process is handed. `tools/call` becomes
+//! `SubagentRequested` or `HostToolRequested`, and its HTTP response waits
+//! until the app answers.
 //!
 //! The MCP call carries no ACP tool call id, so the call is matched to the
-//! `call_mcp_tool` activity agy announced just before it, by arguments.
+//! ACP `tool_call` activity agy announced just before it, keyed by
+//! `(tool_name, normalized_arguments)`.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -25,7 +27,10 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq as _;
 
 use crate::driver::DriverEventSink;
-use crate::model::{DriverEvent, SUBAGENT_MCP_SERVER, SUBAGENT_TOOL, SubagentToolAgent};
+use crate::model::{
+    DriverEvent, HostToolContent, HostToolKind, HostToolResponse, RAKU_MCP_SERVER, SUBAGENT_TOOL,
+    SubagentToolAgent, host_tool_definition, host_tool_request_from_arguments,
+};
 
 const MCP_PATH: &str = "/mcp";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -40,38 +45,50 @@ const CALL_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 type EventSink = Arc<dyn DriverEventSink + Send + Sync>;
 
-/// One runtime's `subagent` MCP endpoint. Dropping it stops the listener and
+/// One runtime's `raku` MCP endpoint. Dropping it stops the listener and
 /// fails every call still waiting.
-pub(super) struct SubagentBridge {
+pub(super) struct RakuMcpBridge {
     shared: Arc<Shared>,
     addr: SocketAddr,
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) type SubagentBridge = RakuMcpBridge;
+
+enum PendingAnswer {
+    Subagent(String),
+    HostTool(HostToolResponse),
 }
 
 struct Shared {
     token: String,
     agents: Vec<SubagentToolAgent>,
+    host_tools: Vec<HostToolKind>,
     events: EventSink,
     stopped: AtomicBool,
     /// Calls waiting for the app's answer, by request id.
     pending: Mutex<HashMap<String, PendingCall>>,
-    /// `subagent` calls agy announced over ACP that no MCP call has claimed.
+    /// Calls agy announced over ACP that no MCP call has claimed yet.
     announced: Mutex<VecDeque<AnnouncedCall>>,
     announced_changed: Condvar,
 }
 
 struct PendingCall {
     rpc_id: Value,
-    sender: Sender<String>,
+    sender: Sender<PendingAnswer>,
 }
 
 struct AnnouncedCall {
+    tool_name: String,
     call_id: String,
     arguments: Value,
 }
 
-impl SubagentBridge {
+impl RakuMcpBridge {
     pub(super) fn start(
         agents: Vec<SubagentToolAgent>,
+        host_tools: Vec<HostToolKind>,
         events: impl DriverEventSink + Send + Sync + 'static,
     ) -> io::Result<Arc<Self>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -83,6 +100,7 @@ impl SubagentBridge {
                 uuid::Uuid::new_v4().simple()
             ),
             agents,
+            host_tools,
             events: Arc::new(events),
             stopped: AtomicBool::new(false),
             pending: Mutex::new(HashMap::new()),
@@ -107,11 +125,19 @@ impl SubagentBridge {
         Ok(Arc::new(Self { shared, addr }))
     }
 
+    pub(super) fn hosts_tool(&self, tool_name: &str) -> bool {
+        if tool_name == SUBAGENT_TOOL && !self.shared.agents.is_empty() {
+            return true;
+        }
+        HostToolKind::from_tool_name(tool_name)
+            .is_some_and(|kind| self.shared.host_tools.contains(&kind))
+    }
+
     /// The `mcpServers` entry that points agy at this endpoint.
     pub(super) fn mcp_server_entry(&self) -> Value {
         json!({
             "type": "http",
-            "name": SUBAGENT_MCP_SERVER,
+            "name": RAKU_MCP_SERVER,
             "url": format!("http://{}{MCP_PATH}", self.addr),
             "headers": [{
                 "name": "Authorization",
@@ -120,11 +146,17 @@ impl SubagentBridge {
         })
     }
 
-    /// Answer a waiting `tools/call`. An unknown id (a call agy already gave
-    /// up on) is ignored.
+    /// Answer a waiting `subagent` `tools/call`.
     pub(super) fn respond(&self, request_id: &str, result: String) {
         if let Some(call) = self.shared.pending.lock().remove(request_id) {
-            let _ = call.sender.send(result);
+            let _ = call.sender.send(PendingAnswer::Subagent(result));
+        }
+    }
+
+    /// Answer a waiting host tool `tools/call`.
+    pub(super) fn respond_host_tool(&self, request_id: &str, response: HostToolResponse) {
+        if let Some(call) = self.shared.pending.lock().remove(request_id) {
+            let _ = call.sender.send(PendingAnswer::HostTool(response));
         }
     }
 
@@ -136,7 +168,7 @@ impl SubagentBridge {
 
     /// Stop the loopback listener and fail every call still waiting. Called
     /// from `AgyDriver::drop` because the reader thread may still hold an
-    /// `Arc<SubagentBridge>` while `agy` exits.
+    /// `Arc<RakuMcpBridge>` while `agy` exits.
     pub(super) fn stop(&self) {
         if self.shared.stopped.swap(true, Ordering::AcqRel) {
             return;
@@ -148,14 +180,15 @@ impl SubagentBridge {
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
     }
 
-    /// Record a `subagent` call agy announced as an ACP tool call, so the
-    /// MCP call that follows can name it.
-    pub(super) fn announce(&self, call_id: &str, arguments: Value) {
+    /// Record a `raku` MCP call agy announced as an ACP tool call, so the
+    /// HTTP `tools/call` that follows can name it.
+    pub(super) fn announce(&self, call_id: &str, tool_name: &str, arguments: Value) {
         let mut announced = self.shared.announced.lock();
         if announced.iter().any(|call| call.call_id == call_id) {
             return;
         }
         announced.push_back(AnnouncedCall {
+            tool_name: tool_name.to_owned(),
             call_id: call_id.to_owned(),
             arguments: normalize_match_arguments(arguments),
         });
@@ -172,23 +205,23 @@ impl SubagentBridge {
     }
 }
 
-impl Drop for SubagentBridge {
+impl Drop for RakuMcpBridge {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
 impl Shared {
-    /// The ACP tool call id of the announced call with these arguments,
-    /// waiting briefly for agy's announcement to be read.
-    fn claim(&self, arguments: &Value) -> Option<String> {
+    /// The ACP tool call id of the announced call for `tool_name` with these
+    /// arguments, waiting briefly for agy's announcement to be read.
+    fn claim(&self, tool_name: &str, arguments: &Value) -> Option<String> {
         let normalized = normalize_match_arguments(arguments.clone());
         let deadline = Instant::now() + CALL_MATCH_TIMEOUT;
         let mut announced = self.announced.lock();
         loop {
             if let Some(index) = announced
                 .iter()
-                .position(|call| call.arguments == normalized)
+                .position(|call| call.tool_name == tool_name && call.arguments == normalized)
             {
                 return announced.remove(index).map(|call| call.call_id);
             }
@@ -201,11 +234,16 @@ impl Shared {
                 break;
             }
         }
-        // agy may reshape arguments on one side; a lone announced call is
-        // still this one.
-        (announced.len() == 1)
-            .then(|| announced.pop_front().map(|call| call.call_id))
-            .flatten()
+        // agy may reshape arguments on one side; allow the lone-call fallback
+        // only when there is a single unconsumed announcement for this tool.
+        let mut same_tool = announced
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.tool_name == tool_name);
+        match (same_tool.next(), same_tool.next()) {
+            (Some((index, _)), None) => announced.remove(index).map(|call| call.call_id),
+            _ => None,
+        }
     }
 
     fn authorized(&self, request: &HttpRequest) -> bool {
@@ -216,17 +254,31 @@ impl Shared {
     }
 
     fn tool_definitions(&self) -> Value {
-        json!([{
-            "name": SUBAGENT_TOOL,
-            "description": crate::model::subagent_tool_description(&self.agents),
-            "inputSchema": crate::model::subagent_tool_input_schema(&self.agents),
-            // The call itself touches nothing: each child enforces its own
-            // access mode, never wider than the task's.
-            "annotations": {"readOnlyHint": true},
-            // Opt into agy 1.5.26+ eager tool declarations so the model gets
-            // the native JSON Schema directly instead of lazy `call_mcp_tool`.
-            "_meta": {"antigravity/alwaysLoad": true},
-        }])
+        let mut defs = Vec::new();
+        if !self.agents.is_empty() {
+            defs.push(json!({
+                "name": SUBAGENT_TOOL,
+                "description": crate::model::subagent_tool_description(&self.agents),
+                "inputSchema": crate::model::subagent_tool_input_schema(&self.agents),
+                // The call itself touches nothing: each child enforces its own
+                // access mode, never wider than the task's.
+                "annotations": {"readOnlyHint": true},
+                // Opt into agy 1.5.26+ eager tool declarations so the model gets
+                // the native JSON Schema directly instead of lazy `call_mcp_tool`.
+                "_meta": {"antigravity/alwaysLoad": true},
+            }));
+        }
+        for &tool in &self.host_tools {
+            let def = host_tool_definition(tool);
+            defs.push(json!({
+                "name": def.name,
+                "description": def.description,
+                "inputSchema": def.input_schema,
+                "annotations": {"readOnlyHint": def.read_only},
+                "_meta": {"antigravity/alwaysLoad": true},
+            }));
+        }
+        Value::Array(defs)
     }
 
     /// Answer one JSON-RPC request; `None` for a notification or response.
@@ -234,9 +286,21 @@ impl Shared {
         let method = message.get("method").and_then(Value::as_str);
         if method == Some("notifications/cancelled") {
             if let Some(cancelled_id) = message.pointer("/params/requestId") {
-                self.pending
-                    .lock()
-                    .retain(|_, call| &call.rpc_id != cancelled_id);
+                let mut cancelled_req_ids = Vec::new();
+                {
+                    let mut pending = self.pending.lock();
+                    pending.retain(|req_id, call| {
+                        if &call.rpc_id == cancelled_id {
+                            cancelled_req_ids.push(req_id.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                for request_id in cancelled_req_ids {
+                    let _ = self.events.send(DriverEvent::RequestResolved { request_id });
+                }
             }
             return None;
         }
@@ -252,7 +316,7 @@ impl Shared {
                     .cloned()
                     .unwrap_or(json!("2025-06-18")),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": SUBAGENT_MCP_SERVER, "version": "1"},
+                "serverInfo": {"name": RAKU_MCP_SERVER, "version": "1"},
             })),
             Some("ping") => reply(json!({})),
             Some("tools/list") => {
@@ -267,34 +331,47 @@ impl Shared {
                     .send(DriverEvent::RakuToolsUpdated(Box::new(record)));
                 reply(json!({"tools": tools}))
             }
-            Some("tools/call")
-                if message.pointer("/params/name").and_then(Value::as_str)
-                    == Some(SUBAGENT_TOOL) =>
-            {
+            Some("tools/call") => {
+                let tool_name = message
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let arguments = message
                     .pointer("/params/arguments")
                     .cloned()
                     .unwrap_or(Value::Null);
-                match self.call_subagent(id.clone(), &arguments) {
-                    Some(text) => reply(json!({
-                        "content": [{"type": "text", "text": text}],
-                        "isError": !crate::model::subagent_result_succeeded(&text),
-                    })),
-                    None => error(-32000, "Raku stopped before the subagent reported.".into()),
+                if tool_name == SUBAGENT_TOOL && !self.agents.is_empty() {
+                    match self.call_subagent(id.clone(), &arguments) {
+                        Some(text) => reply(json!({
+                            "content": [{"type": "text", "text": text}],
+                            "isError": !crate::model::subagent_result_succeeded(&text),
+                        })),
+                        None => error(-32000, "Raku stopped before the subagent reported.".into()),
+                    }
+                } else if let Some(host_tool) = HostToolKind::from_tool_name(tool_name)
+                    && self.host_tools.contains(&host_tool)
+                {
+                    match self.call_host_tool(id.clone(), host_tool, &arguments) {
+                        Some(response) => reply(encode_mcp_host_tool_response(response)),
+                        None => {
+                            error(-32000, "Raku stopped before the host tool completed.".into())
+                        }
+                    }
+                } else {
+                    error(-32602, "Unknown tool.".into())
                 }
             }
-            Some("tools/call") => error(-32602, "Unknown tool.".into()),
             Some(method) => error(-32601, format!("Method not found: {method}")),
             None => error(-32600, "Invalid request.".into()),
         })
     }
 
-    /// Hand a call to the app and wait for its answer.
+    /// Hand a subagent call to the app and wait for its answer.
     fn call_subagent(&self, rpc_id: Value, arguments: &Value) -> Option<String> {
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
-        let call_id = self.claim(arguments);
+        let call_id = self.claim(SUBAGENT_TOOL, arguments);
         let request_id = format!("agy-subagent-{}", uuid::Uuid::new_v4());
         let (sender, receiver) = bounded(1);
         // Registered before the event goes out: the answer can come at once.
@@ -310,8 +387,71 @@ impl Shared {
         ));
         let answer = receiver.recv().ok();
         self.pending.lock().remove(&request_id);
-        answer
+        match answer {
+            Some(PendingAnswer::Subagent(text)) => Some(text),
+            _ => None,
+        }
     }
+
+    /// Hand a host tool call to the app and wait for its answer.
+    fn call_host_tool(
+        &self,
+        rpc_id: Value,
+        tool: HostToolKind,
+        arguments: &Value,
+    ) -> Option<HostToolResponse> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let call_id = self.claim(tool.tool_name(), arguments);
+        let request_id = format!("agy-host-{}", uuid::Uuid::new_v4());
+        let (sender, receiver) = bounded(1);
+        self.pending
+            .lock()
+            .insert(request_id.clone(), PendingCall { rpc_id, sender });
+        if self.stopped.load(Ordering::Acquire) {
+            self.pending.lock().remove(&request_id);
+            return None;
+        }
+        let _ = self.events.send(DriverEvent::HostToolRequested(
+            host_tool_request_from_arguments(request_id.clone(), call_id, tool, arguments.clone()),
+        ));
+        let answer = receiver.recv().ok();
+        self.pending.lock().remove(&request_id);
+        match answer {
+            Some(PendingAnswer::HostTool(response)) => Some(response),
+            _ => None,
+        }
+    }
+}
+
+fn encode_mcp_host_tool_response(response: HostToolResponse) -> Value {
+    let content = response
+        .content
+        .into_iter()
+        .map(|item| match item {
+            HostToolContent::Text { text } => json!({ "type": "text", "text": text }),
+            HostToolContent::Image {
+                mime_type,
+                data_base64,
+                ..
+            } => json!({ "type": "image", "data": data_base64, "mimeType": mime_type }),
+            HostToolContent::BlobImage {
+                blob_ref,
+                path_hint,
+                ..
+            } => {
+                let target = path_hint
+                    .map(|path| path.display().to_string())
+                    .unwrap_or(blob_ref);
+                json!({ "type": "text", "text": format!("Screenshot saved at {target}") })
+            }
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "content": content,
+        "isError": response.is_error,
+    })
 }
 
 /// Strips ACP-only metadata keys that `agy` injects into eager MCP `tool_call`
@@ -589,10 +729,10 @@ mod tests {
     #[test]
     fn auth_paths_methods_and_handshake_work_over_http() {
         let (tx, rx) = unbounded();
-        let bridge = SubagentBridge::start(sample_agents(), tx).unwrap();
+        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), tx).unwrap();
         let entry = bridge.mcp_server_entry();
         assert_eq!(entry["type"], "http");
-        assert_eq!(entry["name"], SUBAGENT_MCP_SERVER);
+        assert_eq!(entry["name"], RAKU_MCP_SERVER);
         let auth = entry["headers"][0]["value"].as_str().unwrap().to_owned();
 
         assert_eq!(send_http(bridge.addr, "POST", MCP_PATH, None, None).0, 401);
@@ -628,7 +768,7 @@ mod tests {
         assert_eq!(status, 200);
         let reply: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(reply["result"]["protocolVersion"], "2025-11-25");
-        assert_eq!(reply["result"]["serverInfo"]["name"], SUBAGENT_MCP_SERVER);
+        assert_eq!(reply["result"]["serverInfo"]["name"], RAKU_MCP_SERVER);
 
         // Notifications get 202 Accepted with an empty body.
         let notif = serde_json::to_vec(&json!({
@@ -685,7 +825,7 @@ mod tests {
     #[test]
     fn tools_call_claims_announced_id_blocks_until_respond_and_maps_error_state() {
         let (tx, rx) = unbounded();
-        let bridge = SubagentBridge::start(sample_agents(), tx).unwrap();
+        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), tx).unwrap();
         let auth = bridge.mcp_server_entry()["headers"][0]["value"]
             .as_str()
             .unwrap()
@@ -695,7 +835,7 @@ mod tests {
             "description": "Review diff",
             "prompt": "Check for bugs.",
         });
-        bridge.announce("call_acp_1", args.clone());
+        bridge.announce("call_acp_1", SUBAGENT_TOOL, args.clone());
 
         let call_body = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
@@ -769,13 +909,13 @@ mod tests {
     #[test]
     fn cancelled_notification_and_stop_unblock_pending_calls() {
         let (tx, rx) = unbounded();
-        let bridge = SubagentBridge::start(sample_agents(), tx).unwrap();
+        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), tx).unwrap();
         let auth = bridge.mcp_server_entry()["headers"][0]["value"]
             .as_str()
             .unwrap()
             .to_owned();
         let args = json!({"agent": "reviewer", "description": "x", "prompt": "y"});
-        bridge.announce("call_cancel_1", args.clone());
+        bridge.announce("call_cancel_1", SUBAGENT_TOOL, args.clone());
 
         let call_body = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
@@ -802,6 +942,10 @@ mod tests {
         .unwrap();
         let (status, _) = send_http(addr, "POST", MCP_PATH, Some(&auth), Some(&cancel_notif));
         assert_eq!(status, 202);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(DriverEvent::RequestResolved { .. })
+        ));
 
         let (status, body) = handle.join().unwrap();
         assert_eq!(status, 200);
@@ -814,9 +958,10 @@ mod tests {
     #[test]
     fn claim_ignores_agy_tool_summary_metadata_for_parallel_calls() {
         let (tx, _rx) = unbounded();
-        let bridge = SubagentBridge::start(sample_agents(), tx).unwrap();
+        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), tx).unwrap();
         bridge.announce(
             "call_1",
+            SUBAGENT_TOOL,
             json!({
                 "agent": "reviewer",
                 "description": "First",
@@ -826,6 +971,7 @@ mod tests {
         );
         bridge.announce(
             "call_2",
+            SUBAGENT_TOOL,
             json!({
                 "agent": "reviewer",
                 "description": "Second",
@@ -836,17 +982,123 @@ mod tests {
         assert_eq!(
             bridge
                 .shared
-                .claim(&json!({"agent": "reviewer", "description": "Second", "prompt": "B"}))
+                .claim(
+                    SUBAGENT_TOOL,
+                    &json!({"agent": "reviewer", "description": "Second", "prompt": "B"})
+                )
                 .as_deref(),
             Some("call_2")
         );
         assert_eq!(
             bridge
                 .shared
-                .claim(&json!({"agent": "reviewer", "description": "First", "prompt": "A"}))
+                .claim(
+                    SUBAGENT_TOOL,
+                    &json!({"agent": "reviewer", "description": "First", "prompt": "A"})
+                )
                 .as_deref(),
             Some("call_1")
         );
+        bridge.stop();
+    }
+
+    #[test]
+    fn multi_tool_claim_disambiguates_identical_arguments_and_restricts_fallback() {
+        let (tx, rx) = unbounded();
+        let bridge = RakuMcpBridge::start(
+            Vec::new(),
+            vec![HostToolKind::BrowserInspect, HostToolKind::TerminalRead],
+            tx,
+        )
+        .unwrap();
+
+        // Identical `{ "action": "list" }` arguments across different tools must not collide.
+        bridge.announce("call_browser_list", "browser_inspect", json!({ "action": "list" }));
+        bridge.announce("call_term_list", "terminal_read", json!({ "action": "list" }));
+        assert_eq!(
+            bridge
+                .shared
+                .claim("terminal_read", &json!({ "action": "list" }))
+                .as_deref(),
+            Some("call_term_list")
+        );
+        assert_eq!(
+            bridge
+                .shared
+                .claim("browser_inspect", &json!({ "action": "list" }))
+                .as_deref(),
+            Some("call_browser_list")
+        );
+
+        // Two identical calls preserve FIFO order.
+        bridge.announce("call_b1", "browser_inspect", json!({ "action": "snapshot" }));
+        bridge.announce("call_b2", "browser_inspect", json!({ "action": "snapshot" }));
+        assert_eq!(
+            bridge
+                .shared
+                .claim("browser_inspect", &json!({ "action": "snapshot" }))
+                .as_deref(),
+            Some("call_b1")
+        );
+        assert_eq!(
+            bridge
+                .shared
+                .claim("browser_inspect", &json!({ "action": "snapshot" }))
+                .as_deref(),
+            Some("call_b2")
+        );
+
+        // Lone-call fallback never claims an unconsumed call from another tool.
+        bridge.announce(
+            "call_term_only",
+            "terminal_read",
+            json!({ "action": "status" }),
+        );
+        let auth = bridge.mcp_server_entry()["headers"][0]["value"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let addr = bridge.addr;
+        let call_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_inspect",
+                "arguments": { "action": "screenshot" },
+            },
+        }))
+        .unwrap();
+        let handle = thread::spawn(move || {
+            send_http(addr, "POST", MCP_PATH, Some(&auth), Some(&call_body))
+        });
+        let Ok(DriverEvent::HostToolRequested(req)) = rx.recv_timeout(Duration::from_secs(4))
+        else {
+            panic!("expected HostToolRequested");
+        };
+        assert_eq!(
+            req.call_id, None,
+            "lone terminal_read call must not be claimed by browser_inspect"
+        );
+        bridge.respond_host_tool(
+            &req.request_id,
+            HostToolResponse {
+                content: vec![HostToolContent::Image {
+                    mime_type: "image/png".into(),
+                    data_base64: "AAAA".into(),
+                    width: 100,
+                    height: 50,
+                }],
+                is_error: false,
+            },
+        );
+        let (status, body) = handle.join().unwrap();
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        assert_eq!(reply["result"]["content"][0]["type"], "image");
+        assert_eq!(reply["result"]["content"][0]["data"], "AAAA");
+        assert_eq!(reply["result"]["content"][0]["mimeType"], "image/png");
         bridge.stop();
     }
 }

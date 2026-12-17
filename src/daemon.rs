@@ -4,11 +4,27 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, anyhow, bail};
 
+pub fn desktop_owner_capabilities() -> raku_client::OwnerCapabilities {
+    raku_client::OwnerCapabilities {
+        owner: true,
+        subagents: true,
+        host_tools: vec![
+            raku_client::HostToolKind::BrowserInspect,
+            raku_client::HostToolKind::BrowserAct,
+            raku_client::HostToolKind::TerminalRead,
+            raku_client::HostToolKind::TerminalWrite,
+        ],
+    }
+}
+
 pub fn start_process() -> anyhow::Result<raku_client::DaemonSupervisor> {
     let _ = raku_client::persistence::load_or_create_app_settings()
         .context("could not load desktop daemon settings")?;
-    let daemon =
-        raku_client::DaemonSupervisor::spawn(&daemon_executable_path()?, cfg!(debug_assertions))?;
+    let daemon = raku_client::DaemonSupervisor::spawn_with_owner(
+        &daemon_executable_path()?,
+        cfg!(debug_assertions),
+        desktop_owner_capabilities(),
+    )?;
     Ok(daemon)
 }
 

@@ -22,10 +22,15 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 // Keep in sync with CONTEXT_* in crates/raku-core/src/driver/title_language.rs.
 const TITLE_LANGUAGE_CONTEXT =
   /\n\n\[\[raku-session-title-language=[a-z]{3}\]\]\nAutomatic session titles MUST use ([^,\n]+), unless [^\n]*\n\[\[\/raku-session-title-language\]\]$/;
+const SURFACES_CONTEXT = /(?:^|\n\n?)\[\[raku-surfaces\]\][\s\S]*?\[\[\/raku-surfaces\]\]$/;
 
 const REQUEST_SAMPLE_CHARS = 2_000;
 const TITLE_MAX_CHARS = 60;
 const TITLE_TIMEOUT_MS = 30_000;
+
+function stripSurfacesContext(text: string): string {
+  return text.replace(SURFACES_CONTEXT, "").trimEnd();
+}
 
 function splitTitleLanguage(text: string): { request: string; language?: string } {
   const match = TITLE_LANGUAGE_CONTEXT.exec(text);
@@ -102,9 +107,16 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("input", (event, ctx) => {
-    const { request, language } = splitTitleLanguage(event.text);
+    // Strip surfaces suffix only when computing the title prompt so the agent
+    // itself still sees `[[raku-surfaces]]`, while only title-language meta is
+    // removed from the forwarded prompt.
+    let { request, language } = splitTitleLanguage(event.text);
     const stripped = request !== event.text;
-    const titleRequest = sideChatQuestion(request);
+    if (!language) {
+      const maybeTitle = splitTitleLanguage(stripSurfacesContext(event.text));
+      language = maybeTitle.language;
+    }
+    const titleRequest = sideChatQuestion(stripSurfacesContext(request));
 
     if (
       !attempted &&

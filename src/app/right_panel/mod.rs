@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
@@ -49,13 +50,10 @@ pub(super) enum RightPanelSurface {
 }
 
 impl RightPanelSurface {
-    // Keep the browser and terminal implementations while their entry points are hidden.
-    #[allow(dead_code)]
-    fn new_browser() -> Self {
+    pub(super) fn new_browser() -> Self {
         Self::Browser(Uuid::new_v4())
     }
 
-    #[allow(dead_code)]
     pub(super) fn new_terminal() -> Self {
         Self::Terminal(Uuid::new_v4())
     }
@@ -182,6 +180,7 @@ pub(super) struct RightPanelSessionState {
     pub(super) visible: bool,
     pub(super) surfaces: Vec<RightPanelSurface>,
     pub(super) active_surface: Option<usize>,
+    pub(super) surface_meta: HashMap<Uuid, host_tools::SurfaceMetadata>,
     pub(super) tabs_scroll_handle: ScrollHandle,
     pub(super) pending_tab_reveal: Option<usize>,
     pub(super) expanded_paths: HashSet<PathBuf>,
@@ -201,6 +200,7 @@ impl RightPanelSessionState {
             visible,
             surfaces: Vec::new(),
             active_surface: None,
+            surface_meta: HashMap::new(),
             tabs_scroll_handle: ScrollHandle::new(),
             pending_tab_reveal: None,
             expanded_paths: HashSet::new(),
@@ -252,6 +252,8 @@ pub(super) struct RightPanelEffects {
     pub(super) toast: Option<String>,
     pub(super) refresh_composer_sources: bool,
     pub(super) notify_transcript_pane: bool,
+    pub(super) surfaces_changed: bool,
+    pub(super) closed_surfaces: Vec<Uuid>,
 }
 
 impl RightPanelEffects {
@@ -262,6 +264,8 @@ impl RightPanelEffects {
             && self.toast.is_none()
             && !self.refresh_composer_sources
             && !self.notify_transcript_pane
+            && !self.surfaces_changed
+            && self.closed_surfaces.is_empty()
     }
 
     pub(super) fn merge(&mut self, other: Self) {
@@ -277,6 +281,8 @@ impl RightPanelEffects {
         }
         self.refresh_composer_sources |= other.refresh_composer_sources;
         self.notify_transcript_pane |= other.notify_transcript_pane;
+        self.surfaces_changed |= other.surfaces_changed;
+        self.closed_surfaces.extend(other.closed_surfaces);
     }
 }
 
@@ -288,6 +294,49 @@ pub(super) enum RightPanelEvent {
         target: PanelResizeTarget,
         mouse_x: f32,
     },
+    StagePickedElement {
+        browser_id: Uuid,
+        element: crate::browser::PickedBrowserElement,
+    },
+    StageConsoleErrors {
+        browser_id: Uuid,
+        url: String,
+        title: String,
+        entries: Vec<crate::browser::BrowserConsoleEntry>,
+    },
+    StageTerminalSelection {
+        terminal_id: Uuid,
+        cwd: PathBuf,
+        selected_text: String,
+    },
+    StageFailedCommand {
+        terminal_id: Uuid,
+        cwd: PathBuf,
+        exit_code: i32,
+        output: String,
+    },
+    BrowserOriginChanged {
+        browser_id: Uuid,
+        url: Option<String>,
+    },
+    BrowserCommitted {
+        browser_id: Uuid,
+        url: String,
+        document_generation: u64,
+    },
+    SurfaceGrantRevoked {
+        surface_id: Uuid,
+        caller_session_id: Option<Uuid>,
+    },
+}
+
+#[derive(Clone, Default)]
+struct ShareContextSnapshot {
+    session_id: Option<Uuid>,
+    is_eligible: bool,
+    is_group: bool,
+    group_members: Vec<(Uuid, String)>,
+    caller_names: HashMap<Uuid, String>,
 }
 
 /// Cheaply comparable projection of root state that can invalidate a cached
@@ -558,6 +607,7 @@ pub(super) struct RightPanel {
     session_states: HashMap<Uuid, RightPanelSessionState>,
     surfaces: Vec<RightPanelSurface>,
     active_surface: Option<usize>,
+    pub(super) surface_meta: HashMap<Uuid, host_tools::SurfaceMetadata>,
     tabs_scroll_handle: ScrollHandle,
     pending_tab_reveal: Option<usize>,
     pending_terminal_focus: Option<Uuid>,
@@ -609,6 +659,11 @@ pub(super) struct RightPanel {
 
     pub(super) terminals: HashMap<Uuid, Entity<TerminalView>>,
     pub(super) browsers: HashMap<Uuid, Entity<BrowserView>>,
+    agent_data_stores: HashMap<
+        Uuid,
+        crate::browser::BrowserRetained<crate::browser::BrowserWebsiteDataStore>,
+    >,
+    browser_download_blocks: HashMap<Uuid, Arc<AtomicBool>>,
 }
 
 impl gpui::EventEmitter<RightPanelEvent> for RightPanel {}
@@ -672,6 +727,7 @@ impl RightPanel {
             session_states: HashMap::new(),
             surfaces: Vec::new(),
             active_surface: None,
+            surface_meta: HashMap::new(),
             tabs_scroll_handle: ScrollHandle::new(),
             pending_tab_reveal: None,
             pending_terminal_focus: None,
@@ -720,6 +776,8 @@ impl RightPanel {
             diff_tree_cursor: None,
             terminals: HashMap::new(),
             browsers: HashMap::new(),
+            agent_data_stores: HashMap::new(),
+            browser_download_blocks: HashMap::new(),
         }
     }
 
@@ -949,14 +1007,22 @@ impl RightPanel {
                 }
                 if let Some(browser_id) = surface.browser_id() {
                     self.browsers.remove(&browser_id);
+                    self.browser_download_blocks.remove(&browser_id);
+                }
+            }
+            for meta in state.surface_meta.values() {
+                if let host_tools::SurfaceOwner::Agent { caller_session_id } = &meta.owner {
+                    self.agent_data_stores.remove(caller_session_id);
                 }
             }
             for editor in state.file_editors.values() {
                 if let Some(browser_id) = editor.webview_id {
                     self.browsers.remove(&browser_id);
+                    self.browser_download_blocks.remove(&browser_id);
                 }
             }
         }
+        self.agent_data_stores.remove(&session_id);
     }
 
     pub(super) fn remove_side_chat_tabs(
@@ -982,6 +1048,7 @@ impl RightPanel {
                 };
             }
         }
+        effects.merge(self.close_agent_tabs_for_caller(id, cx));
         effects
     }
 
@@ -990,6 +1057,7 @@ impl RightPanel {
             visible,
             surfaces: std::mem::take(&mut self.surfaces),
             active_surface: self.active_surface.take(),
+            surface_meta: std::mem::take(&mut self.surface_meta),
             tabs_scroll_handle: std::mem::replace(
                 &mut self.tabs_scroll_handle,
                 ScrollHandle::new(),
@@ -1013,6 +1081,7 @@ impl RightPanel {
         self.files_filter_collapsed_paths.clear();
         self.surfaces = state.surfaces;
         self.active_surface = state.active_surface;
+        self.surface_meta = state.surface_meta;
         self.tabs_scroll_handle = state.tabs_scroll_handle;
         self.pending_tab_reveal = state.pending_tab_reveal;
         self.expanded_paths = state.expanded_paths;
@@ -1129,6 +1198,90 @@ impl RightPanel {
                     | RightPanelSurface::PastedText { .. }
             )
         )
+    }
+
+    pub(super) fn browser_is_active(&self) -> bool {
+        matches!(self.active_surface(), Some(RightPanelSurface::Browser(_)))
+    }
+
+    pub(super) fn terminal_is_active(&self) -> bool {
+        matches!(self.active_surface(), Some(RightPanelSurface::Terminal(_)))
+    }
+
+    pub(super) fn has_open_browser(&self) -> bool {
+        self.surfaces
+            .iter()
+            .any(|surface| surface.browser_id().is_some())
+    }
+
+    pub(super) fn has_open_terminal(&self) -> bool {
+        self.surfaces
+            .iter()
+            .any(|surface| surface.terminal_id().is_some())
+    }
+
+    pub(super) fn preferred_browser(&self) -> Option<(Uuid, Entity<BrowserView>)> {
+        if let Some(id) = self.active_surface().and_then(RightPanelSurface::browser_id)
+            && let Some(browser) = self.browsers.get(&id)
+        {
+            return Some((id, browser.clone()));
+        }
+        self.surfaces.iter().rev().find_map(|surface| {
+            let id = surface.browser_id()?;
+            Some((id, self.browsers.get(&id)?.clone()))
+        })
+    }
+
+    pub(super) fn preferred_terminal(&self) -> Option<(Uuid, Entity<TerminalView>)> {
+        if let Some(id) = self
+            .active_surface()
+            .and_then(RightPanelSurface::terminal_id)
+            && let Some(terminal) = self.terminals.get(&id)
+        {
+            return Some((id, terminal.clone()));
+        }
+        self.surfaces.iter().rev().find_map(|surface| {
+            let id = surface.terminal_id()?;
+            Some((id, self.terminals.get(&id)?.clone()))
+        })
+    }
+
+    pub(super) fn open_or_focus_browser(
+        &mut self,
+        host: &RightPanelHostContext,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        if let Some(index) = self
+            .surfaces
+            .iter()
+            .position(|surface| surface.browser_id().is_some())
+        {
+            self.activate_tab(index, cx);
+            return RightPanelEffects {
+                visible: Some(true),
+                ..Default::default()
+            };
+        }
+        self.open_surface(RightPanelSurface::new_browser(), host, cx)
+    }
+
+    pub(super) fn open_or_focus_terminal(
+        &mut self,
+        host: &RightPanelHostContext,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        if let Some(index) = self
+            .surfaces
+            .iter()
+            .position(|surface| surface.terminal_id().is_some())
+        {
+            self.activate_tab(index, cx);
+            return RightPanelEffects {
+                visible: Some(true),
+                ..Default::default()
+            };
+        }
+        self.open_surface(RightPanelSurface::new_terminal(), host, cx)
     }
 
     pub(super) fn is_side_chat_active(&self, session_id: Uuid) -> bool {
@@ -1291,6 +1444,17 @@ impl RightPanel {
         if let Some(terminal_id) = surface.terminal_id() {
             self.ensure_terminal(terminal_id, host.workspace_path.as_deref(), cx);
         }
+        if matches!(
+            surface,
+            RightPanelSurface::Browser(_) | RightPanelSurface::Terminal(_)
+        ) {
+            if let Some(id) = surface.browser_id().or_else(|| surface.terminal_id()) {
+                self.surface_meta
+                    .entry(id)
+                    .or_insert_with(host_tools::SurfaceMetadata::user);
+            }
+            effects.surfaces_changed = true;
+        }
         // Browser views are created on the surface's first render, which has
         // the `Window` their webview must attach to.
         let index = match reusable_index {
@@ -1342,9 +1506,16 @@ impl RightPanel {
         let closed = self.surfaces.remove(index);
         if let Some(terminal_id) = closed.terminal_id() {
             self.terminals.remove(&terminal_id);
+            self.surface_meta.remove(&terminal_id);
+            effects.surfaces_changed = true;
+            effects.closed_surfaces.push(terminal_id);
         }
         if let Some(browser_id) = closed.browser_id() {
             self.browsers.remove(&browser_id);
+            self.surface_meta.remove(&browser_id);
+            self.browser_download_blocks.remove(&browser_id);
+            effects.surfaces_changed = true;
+            effects.closed_surfaces.push(browser_id);
         }
         if let RightPanelSurface::PastedText { id, .. } = &closed {
             self.pasted_text_views.remove(id);
@@ -1380,6 +1551,245 @@ impl RightPanel {
         effects
     }
 
+    fn subscribe_browser_view(
+        &mut self,
+        browser_id: Uuid,
+        browser: &Entity<crate::browser::BrowserView>,
+        cx: &mut Context<Self>,
+    ) {
+        // Tab titles and toolbar state live on the browser entity; the panel
+        // chrome re-renders when they move.
+        cx.observe(browser, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(
+            browser,
+            move |this, _, event: &crate::browser::BrowserEvent, cx| match event {
+                crate::browser::BrowserEvent::SendPickedElement(element) => {
+                    cx.emit(RightPanelEvent::StagePickedElement {
+                        browser_id,
+                        element: element.clone(),
+                    });
+                }
+                crate::browser::BrowserEvent::SendConsoleErrors { url, title, entries } => {
+                    cx.emit(RightPanelEvent::StageConsoleErrors {
+                        browser_id,
+                        url: url.clone(),
+                        title: title.clone(),
+                        entries: entries.clone(),
+                    });
+                }
+                crate::browser::BrowserEvent::NavigationOriginChanged { url } => {
+                    this.suspend_browser_grants_on_origin_change(
+                        browser_id,
+                        url.as_deref(),
+                        cx,
+                    );
+                    cx.emit(RightPanelEvent::BrowserOriginChanged {
+                        browser_id,
+                        url: url.clone(),
+                    });
+                }
+                crate::browser::BrowserEvent::NavigationCommitted {
+                    url,
+                    document_generation,
+                } => {
+                    cx.emit(RightPanelEvent::BrowserCommitted {
+                        browser_id,
+                        url: url.clone(),
+                        document_generation: *document_generation,
+                    });
+                }
+                crate::browser::BrowserEvent::NavigationBlocked { .. } => {}
+            },
+        )
+        .detach();
+    }
+
+    fn sync_browser_download_policy(&self, surface_id: Uuid) {
+        let Some(flag) = self.browser_download_blocks.get(&surface_id) else {
+            return;
+        };
+        let meta = self
+            .surface_meta
+            .get(&surface_id)
+            .or_else(|| self.session_states.values().find_map(|s| s.surface_meta.get(&surface_id)));
+        let now = std::time::Instant::now();
+        let blocked = meta.is_some_and(|meta| match &meta.owner {
+            host_tools::SurfaceOwner::Agent { .. } => true,
+            host_tools::SurfaceOwner::User { grants, .. } => grants.values().any(|record| {
+                record.grant == host_tools::AttachGrant::Control
+                    && !record.expires_at.is_some_and(|exp| now >= exp)
+            }),
+        });
+        flag.store(blocked, Ordering::Release);
+    }
+
+    pub(super) fn open_agent_browser_tab(
+        &mut self,
+        selected_session: Option<Uuid>,
+        surface_session_id: Uuid,
+        caller_session_id: Uuid,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Uuid, Entity<crate::browser::BrowserView>, RightPanelEffects) {
+        let browser_id = Uuid::new_v4();
+        let store = self
+            .agent_data_stores
+            .get(&caller_session_id)
+            .cloned()
+            .or_else(|| {
+                let created = crate::browser::new_ephemeral_data_store()?;
+                self.agent_data_stores
+                    .insert(caller_session_id, created.clone());
+                Some(created)
+            });
+        let browser = cx.new(|cx| crate::browser::BrowserView::new_agent(window, store, cx));
+        self.subscribe_browser_view(browser_id, &browser, cx);
+        self.browsers.insert(browser_id, browser.clone());
+
+        let mut effects = RightPanelEffects {
+            surfaces_changed: true,
+            ..Default::default()
+        };
+        let meta = host_tools::SurfaceMetadata::agent(caller_session_id);
+        if selected_session == Some(surface_session_id) {
+            let was_files_active = self.files_are_active();
+            let index = self.surfaces.len();
+            self.surfaces.push(RightPanelSurface::Browser(browser_id));
+            self.surface_meta.insert(browser_id, meta);
+            if reveal {
+                self.active_surface = Some(index);
+                self.reveal_tab(index);
+                effects.visible = Some(true);
+            }
+            if was_files_active != self.files_are_active() {
+                effects.notify_transcript_pane = true;
+            }
+        } else {
+            let state = self
+                .session_states
+                .entry(surface_session_id)
+                .or_insert_with(|| RightPanelSessionState::empty(false));
+            let index = state.surfaces.len();
+            state.surfaces.push(RightPanelSurface::Browser(browser_id));
+            state.surface_meta.insert(browser_id, meta);
+            if reveal {
+                state.active_surface = Some(index);
+                state.visible = true;
+                state.pending_tab_reveal = Some(index);
+            }
+        }
+        cx.notify();
+        (browser_id, browser, effects)
+    }
+
+    pub(super) fn close_browser_tab_by_id(
+        &mut self,
+        selected_session: Option<Uuid>,
+        surface_session_id: Uuid,
+        browser_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> Option<RightPanelEffects> {
+        if selected_session == Some(surface_session_id) {
+            let pos = self
+                .surfaces
+                .iter()
+                .position(|s| s.browser_id() == Some(browser_id))?;
+            return Some(self.close_surface(pos, cx));
+        }
+        let state = self.session_states.get_mut(&surface_session_id)?;
+        let pos = state
+            .surfaces
+            .iter()
+            .position(|s| s.browser_id() == Some(browser_id))?;
+        state.surfaces.remove(pos);
+        state.surface_meta.remove(&browser_id);
+        state.active_surface = if state.surfaces.is_empty() {
+            None
+        } else {
+            Some(match state.active_surface {
+                Some(active) if active > pos => active - 1,
+                Some(active) if active == pos => pos.saturating_sub(1),
+                Some(active) => active.min(state.surfaces.len() - 1),
+                None => 0,
+            })
+        };
+        self.browsers.remove(&browser_id);
+        self.browser_download_blocks.remove(&browser_id);
+        cx.notify();
+        Some(RightPanelEffects {
+            surfaces_changed: true,
+            closed_surfaces: vec![browser_id],
+            ..Default::default()
+        })
+    }
+
+    pub(super) fn close_agent_tabs_for_caller(
+        &mut self,
+        caller_session_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        let mut effects = RightPanelEffects::default();
+        let active_ids: Vec<Uuid> = self
+            .surface_meta
+            .iter()
+            .filter_map(|(&id, meta)| {
+                matches!(
+                    meta.owner,
+                    host_tools::SurfaceOwner::Agent {
+                        caller_session_id: c
+                    } if c == caller_session_id
+                )
+                .then_some(id)
+            })
+            .collect();
+        for id in active_ids {
+            if let Some(pos) = self.surfaces.iter().position(|s| s.browser_id() == Some(id)) {
+                effects.merge(self.close_surface(pos, cx));
+            }
+        }
+        for state in self.session_states.values_mut() {
+            let bg_ids: Vec<Uuid> = state
+                .surface_meta
+                .iter()
+                .filter_map(|(&id, meta)| {
+                    matches!(
+                        meta.owner,
+                        host_tools::SurfaceOwner::Agent {
+                            caller_session_id: c
+                        } if c == caller_session_id
+                    )
+                    .then_some(id)
+                })
+                .collect();
+            for id in bg_ids {
+                if let Some(pos) = state.surfaces.iter().position(|s| s.browser_id() == Some(id)) {
+                    state.surfaces.remove(pos);
+                    state.surface_meta.remove(&id);
+                    state.active_surface = if state.surfaces.is_empty() {
+                        None
+                    } else {
+                        Some(match state.active_surface {
+                            Some(active) if active > pos => active - 1,
+                            Some(active) if active == pos => pos.saturating_sub(1),
+                            Some(active) => active.min(state.surfaces.len() - 1),
+                            None => 0,
+                        })
+                    };
+                    self.browsers.remove(&id);
+                    self.browser_download_blocks.remove(&id);
+                    effects.surfaces_changed = true;
+                    effects.closed_surfaces.push(id);
+                }
+            }
+        }
+        self.agent_data_stores.remove(&caller_session_id);
+        if effects.surfaces_changed {
+            cx.notify();
+        }
+        effects
+    }
+
     fn ensure_browser_view_with(
         &mut self,
         browser_id: Uuid,
@@ -1397,9 +1807,24 @@ impl RightPanel {
                 crate::browser::BrowserView::new(window, cx)
             }
         });
-        // Tab titles and toolbar state live on the browser entity; the panel
-        // chrome re-renders when they move.
-        cx.observe(&browser, |_, _, cx| cx.notify()).detach();
+        if !embedded {
+            self.subscribe_browser_view(browser_id, &browser, cx);
+            let dl_flag = self
+                .browser_download_blocks
+                .entry(browser_id)
+                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                .clone();
+            self.sync_browser_download_policy(browser_id);
+            browser.update(cx, |view, _| {
+                view.set_navigation_policies(
+                    None,
+                    None,
+                    Some(Rc::new(move || dl_flag.load(Ordering::Acquire))),
+                );
+            });
+        } else {
+            cx.observe(&browser, |_, _, cx| cx.notify()).detach();
+        }
         self.browsers.insert(browser_id, browser.clone());
         browser
     }
@@ -1513,6 +1938,164 @@ impl RightPanel {
         }
     }
 
+    fn subscribe_terminal_view(
+        &mut self,
+        terminal_id: Uuid,
+        terminal: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(terminal, move |_, _, event: &crate::terminal::TerminalBridgeEvent, cx| {
+            match event {
+                crate::terminal::TerminalBridgeEvent::SendSelectionToAgent {
+                    cwd,
+                    selected_text,
+                } => {
+                    cx.emit(RightPanelEvent::StageTerminalSelection {
+                        terminal_id,
+                        cwd: cwd.clone(),
+                        selected_text: selected_text.clone(),
+                    });
+                }
+                crate::terminal::TerminalBridgeEvent::AttachFailedCommand {
+                    cwd,
+                    exit_code,
+                    output,
+                } => {
+                    cx.emit(RightPanelEvent::StageFailedCommand {
+                        terminal_id,
+                        cwd: cwd.clone(),
+                        exit_code: *exit_code,
+                        output: output.clone(),
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_agent_terminal_tab(
+        &mut self,
+        selected_session: Option<Uuid>,
+        surface_session_id: Uuid,
+        caller_session_id: Uuid,
+        workspace_directory: PathBuf,
+        initial_cwd: PathBuf,
+        title: Option<String>,
+        reveal: bool,
+        cx: &mut Context<Self>,
+    ) -> (Uuid, Entity<TerminalView>, RightPanelEffects) {
+        let terminal_id = Uuid::new_v4();
+        let terminal = cx.new(|cx| {
+            let mut view = TerminalView::new_in_workspace(workspace_directory, initial_cwd, cx);
+            if let Some(title) = title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                view.set_custom_title(title.to_owned(), cx);
+            }
+            view
+        });
+        self.subscribe_terminal_view(terminal_id, &terminal, cx);
+        self.terminals.insert(terminal_id, terminal.clone());
+
+        let mut effects = RightPanelEffects {
+            surfaces_changed: true,
+            ..Default::default()
+        };
+        let meta = host_tools::SurfaceMetadata::agent(caller_session_id);
+        if selected_session == Some(surface_session_id) {
+            let was_files_active = self.files_are_active();
+            let index = self.surfaces.len();
+            self.surfaces.push(RightPanelSurface::Terminal(terminal_id));
+            self.surface_meta.insert(terminal_id, meta);
+            if reveal {
+                self.active_surface = Some(index);
+                self.reveal_tab(index);
+                effects.visible = Some(true);
+            }
+            if was_files_active != self.files_are_active() {
+                effects.notify_transcript_pane = true;
+            }
+        } else {
+            let state = self
+                .session_states
+                .entry(surface_session_id)
+                .or_insert_with(|| RightPanelSessionState::empty(false));
+            let index = state.surfaces.len();
+            state.surfaces.push(RightPanelSurface::Terminal(terminal_id));
+            state.surface_meta.insert(terminal_id, meta);
+            if reveal {
+                state.active_surface = Some(index);
+                state.visible = true;
+                state.pending_tab_reveal = Some(index);
+            }
+        }
+        cx.notify();
+        (terminal_id, terminal, effects)
+    }
+
+    pub(super) fn close_terminal_tab_by_id(
+        &mut self,
+        selected_session: Option<Uuid>,
+        surface_session_id: Uuid,
+        terminal_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> Option<RightPanelEffects> {
+        if selected_session == Some(surface_session_id) {
+            let pos = self
+                .surfaces
+                .iter()
+                .position(|s| s.terminal_id() == Some(terminal_id))?;
+            return Some(self.close_surface(pos, cx));
+        }
+        let state = self.session_states.get_mut(&surface_session_id)?;
+        let pos = state
+            .surfaces
+            .iter()
+            .position(|s| s.terminal_id() == Some(terminal_id))?;
+        state.surfaces.remove(pos);
+        state.surface_meta.remove(&terminal_id);
+        state.active_surface = if state.surfaces.is_empty() {
+            None
+        } else {
+            Some(match state.active_surface {
+                Some(active) if active > pos => active - 1,
+                Some(active) if active == pos => pos.saturating_sub(1),
+                Some(active) => active.min(state.surfaces.len() - 1),
+                None => 0,
+            })
+        };
+        self.terminals.remove(&terminal_id);
+        cx.notify();
+        Some(RightPanelEffects {
+            surfaces_changed: true,
+            closed_surfaces: vec![terminal_id],
+            ..Default::default()
+        })
+    }
+
+    pub(super) fn detach_agent_terminals_for_caller(
+        &mut self,
+        caller_session_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        let mut effects = RightPanelEffects::default();
+        if detach_agent_terminals_in(&self.surfaces, &mut self.surface_meta, caller_session_id) {
+            effects.surfaces_changed = true;
+        }
+        for state in self.session_states.values_mut() {
+            if detach_agent_terminals_in(
+                &state.surfaces,
+                &mut state.surface_meta,
+                caller_session_id,
+            ) {
+                effects.surfaces_changed = true;
+            }
+        }
+        if effects.surfaces_changed {
+            cx.notify();
+        }
+        effects
+    }
+
     fn ensure_terminal(
         &mut self,
         terminal_id: Uuid,
@@ -1528,10 +2111,9 @@ impl RightPanel {
             .get(&terminal_id)
             .is_some_and(|terminal| terminal.read(cx).working_directory() == working_directory);
         if !matches_project {
-            self.terminals.insert(
-                terminal_id,
-                cx.new(|cx| TerminalView::new(working_directory.clone(), cx)),
-            );
+            let terminal = cx.new(|cx| TerminalView::new(working_directory.clone(), cx));
+            self.subscribe_terminal_view(terminal_id, &terminal, cx);
+            self.terminals.insert(terminal_id, terminal);
         }
     }
 
@@ -1560,6 +2142,630 @@ impl RightPanel {
         for terminal_id in active_terminal_ids {
             self.ensure_terminal(terminal_id, working_directory, cx);
         }
+    }
+
+    pub(super) fn panel_surfaces_for(
+        &self,
+        selected_session: Option<Uuid>,
+        surface_session_id: Uuid,
+    ) -> Vec<host_tools::PanelSurfaceEntry> {
+        let (surfaces, active_surface, surface_meta): (
+            &[RightPanelSurface],
+            Option<usize>,
+            &HashMap<Uuid, host_tools::SurfaceMetadata>,
+        ) = if selected_session == Some(surface_session_id) {
+            (&self.surfaces, self.active_surface, &self.surface_meta)
+        } else if let Some(state) = self.session_states.get(&surface_session_id) {
+            (&state.surfaces, state.active_surface, &state.surface_meta)
+        } else {
+            return Vec::new();
+        };
+
+        surfaces
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, surface)| match surface {
+                RightPanelSurface::Browser(id) => Some(host_tools::PanelSurfaceEntry {
+                    id: *id,
+                    kind: host_tools::PanelSurfaceKind::Browser,
+                    active: active_surface == Some(idx),
+                    metadata: surface_meta
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(host_tools::SurfaceMetadata::user),
+                }),
+                RightPanelSurface::Terminal(id) => Some(host_tools::PanelSurfaceEntry {
+                    id: *id,
+                    kind: host_tools::PanelSurfaceKind::Terminal,
+                    active: active_surface == Some(idx),
+                    metadata: surface_meta
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(host_tools::SurfaceMetadata::user),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn has_live_surface(&self, surface: &RightPanelSurface) -> bool {
+        self.surfaces.iter().any(|candidate| candidate == surface)
+    }
+
+    pub(super) fn session_owning_browser(
+        &self,
+        browser_id: Uuid,
+        selected_session: Option<Uuid>,
+    ) -> Option<Uuid> {
+        if self
+            .surfaces
+            .iter()
+            .any(|surface| surface.browser_id() == Some(browser_id))
+        {
+            return selected_session;
+        }
+        self.session_states.iter().find_map(|(&session_id, state)| {
+            state
+                .surfaces
+                .iter()
+                .any(|surface| surface.browser_id() == Some(browser_id))
+                .then_some(session_id)
+        })
+    }
+
+    pub(super) fn reveal_surface_by_id(
+        &mut self,
+        surface: RightPanelSurface,
+        _host: &RightPanelHostContext,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        let mut effects = RightPanelEffects::default();
+        let Some(index) = self.surfaces.iter().position(|candidate| candidate == &surface) else {
+            return effects;
+        };
+        self.active_surface = Some(index);
+        self.reveal_tab(index);
+        self.request_active_terminal_focus();
+        self.request_active_browser_focus();
+        effects.visible = Some(true);
+        cx.notify();
+        effects
+    }
+
+    pub(super) fn grant_surface_read(
+        &mut self,
+        surface_id: Uuid,
+        is_browser: bool,
+        callers: &[Uuid],
+        duration: host_tools::ShareDuration,
+        surface_label: String,
+        expected_origin: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.grant_surface_access(
+            surface_id,
+            is_browser,
+            callers,
+            host_tools::AttachGrant::Read,
+            duration,
+            surface_label,
+            expected_origin,
+            cx,
+        );
+    }
+
+    pub(super) fn grant_surface_access(
+        &mut self,
+        surface_id: Uuid,
+        is_browser: bool,
+        callers: &[Uuid],
+        grant: host_tools::AttachGrant,
+        duration: host_tools::ShareDuration,
+        surface_label: String,
+        expected_origin: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if callers.is_empty() {
+            return;
+        }
+        let bound_origin = if is_browser {
+            let Some(browser) = self.browsers.get(&surface_id) else {
+                return;
+            };
+            let bv = browser.read(cx);
+            let committed = bv.committed_origin();
+            if bv.has_pending_cross_origin_navigation()
+                || bv.has_load_failure()
+                || committed.is_none()
+                || committed != expected_origin
+            {
+                cx.emit(RightPanelEvent::ApplyEffects(RightPanelEffects {
+                    toast: Some(tr!("composer.share_live_origin_changed")),
+                    ..Default::default()
+                }));
+                return;
+            }
+            committed
+        } else {
+            None
+        };
+        let now = std::time::Instant::now();
+        let expires_at = duration.expires_at_from(now);
+        let meta = self
+            .surface_meta
+            .entry(surface_id)
+            .or_insert_with(host_tools::SurfaceMetadata::user);
+        if meta.is_agent_owned() {
+            return;
+        }
+        for &caller in callers {
+            meta.grant_for_caller(caller, grant, bound_origin.clone(), expires_at);
+        }
+        if is_browser {
+            self.sync_browser_download_policy(surface_id);
+        }
+        cx.emit(RightPanelEvent::ApplyEffects(RightPanelEffects {
+            toast: Some(tr!("right_panel.share_granted_toast", surface = surface_label)),
+            surfaces_changed: true,
+            ..Default::default()
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn revoke_surface_caller_grant(
+        &mut self,
+        surface_id: Uuid,
+        caller_session_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(meta) = self.surface_meta.get_mut(&surface_id)
+            && meta.revoke_caller(caller_session_id)
+        {
+            self.sync_browser_download_policy(surface_id);
+            cx.emit(RightPanelEvent::SurfaceGrantRevoked {
+                surface_id,
+                caller_session_id: Some(caller_session_id),
+            });
+            cx.emit(RightPanelEvent::ApplyEffects(RightPanelEffects {
+                toast: Some(tr!("right_panel.share_revoked_toast")),
+                surfaces_changed: true,
+                ..Default::default()
+            }));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn revoke_all_surface_grants(
+        &mut self,
+        surface_id: Uuid,
+        notify_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(meta) = self.surface_meta.get_mut(&surface_id)
+            && !meta.revoke_all().is_empty()
+        {
+            self.sync_browser_download_policy(surface_id);
+            cx.emit(RightPanelEvent::SurfaceGrantRevoked {
+                surface_id,
+                caller_session_id: None,
+            });
+            if notify_toast {
+                cx.emit(RightPanelEvent::ApplyEffects(RightPanelEffects {
+                    toast: Some(tr!("right_panel.share_revoked_toast")),
+                    surfaces_changed: true,
+                    ..Default::default()
+                }));
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn revoke_caller_grants(&mut self, caller_session_id: Uuid, cx: &mut Context<Self>) {
+        let mut changed_ids = Vec::new();
+        for (&id, meta) in &mut self.surface_meta {
+            if meta.revoke_caller(caller_session_id) {
+                changed_ids.push(id);
+            }
+        }
+        for state in self.session_states.values_mut() {
+            for (&id, meta) in &mut state.surface_meta {
+                if meta.revoke_caller(caller_session_id) {
+                    changed_ids.push(id);
+                }
+            }
+        }
+        for id in &changed_ids {
+            self.sync_browser_download_policy(*id);
+        }
+        if !changed_ids.is_empty() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn suspend_browser_grants_on_origin_change(
+        &mut self,
+        browser_id: Uuid,
+        new_url: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Uuid> {
+        let new_origin = new_url.and_then(crate::browser::url_origin_key);
+        let mut suspended = Vec::new();
+        if let Some(meta) = self.surface_meta.get_mut(&browser_id) {
+            suspended.extend(meta.suspend_if_origin_changed(new_origin.as_deref()));
+        }
+        for state in self.session_states.values_mut() {
+            if let Some(meta) = state.surface_meta.get_mut(&browser_id) {
+                suspended.extend(meta.suspend_if_origin_changed(new_origin.as_deref()));
+            }
+        }
+        if !suspended.is_empty() {
+            self.sync_browser_download_policy(browser_id);
+            cx.notify();
+        }
+        suspended
+    }
+
+    fn surface_badge(
+        &self,
+        surface_id: Uuid,
+        share_ctx: &ShareContextSnapshot,
+    ) -> Option<(&'static str, String, bool /* is_warning */)> {
+        let meta = self.surface_meta.get(&surface_id)?;
+        let now = std::time::Instant::now();
+        match &meta.owner {
+            host_tools::SurfaceOwner::Agent { caller_session_id } => {
+                let text = match share_ctx.caller_names.get(caller_session_id) {
+                    Some(name) => tr!("right_panel.badge_agent_named", name = name),
+                    None => tr!("right_panel.badge_agent"),
+                };
+                Some(("icons/bot.svg", text, false))
+            }
+            host_tools::SurfaceOwner::User { grants, .. } => {
+                let mut active_count = 0usize;
+                let mut has_control = false;
+                for record in grants.values() {
+                    if record.expires_at.is_some_and(|exp| now >= exp)
+                        || record.grant == host_tools::AttachGrant::None
+                    {
+                        continue;
+                    }
+                    active_count += 1;
+                    if record.grant == host_tools::AttachGrant::Control {
+                        has_control = true;
+                    }
+                }
+                if active_count > 0 {
+                    let (icon_path, label) = if has_control {
+                        ("icons/lock-open.svg", tr!("right_panel.badge_control"))
+                    } else if share_ctx.is_group {
+                        (
+                            "icons/eye.svg",
+                            tr!("right_panel.badge_shared_count", count = active_count),
+                        )
+                    } else {
+                        ("icons/eye.svg", tr!("right_panel.badge_shared"))
+                    };
+                    Some((icon_path, label, false))
+                } else if meta.suspended_origin_note.is_some() {
+                    Some(("icons/alert.svg", tr!("right_panel.badge_suspended"), true))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn surface_share_menu_items(
+        &self,
+        weak: WeakEntity<Self>,
+        surface_id: Uuid,
+        is_browser: bool,
+        share_ctx: &ShareContextSnapshot,
+        cx: &App,
+    ) -> Vec<MenuItem> {
+        let now = std::time::Instant::now();
+        let meta = self.surface_meta.get(&surface_id);
+        let surface_label = if is_browser {
+            self.browsers
+                .get(&surface_id)
+                .and_then(|b| b.read(cx).tab_label())
+                .unwrap_or_else(|| tr!("right_panel.browser"))
+        } else {
+            self.terminals
+                .get(&surface_id)
+                .map(|t| t.read(cx).title().to_owned())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| tr!("right_panel.terminal"))
+        };
+        let (origin, browser_share_blocked) = if is_browser {
+            self.browsers
+                .get(&surface_id)
+                .map(|b| {
+                    let bv = b.read(cx);
+                    let committed = bv.committed_origin();
+                    let blocked = committed.is_none()
+                        || bv.has_pending_cross_origin_navigation()
+                        || bv.has_load_failure();
+                    (committed, blocked)
+                })
+                .unwrap_or((None, true))
+        } else {
+            (None, false)
+        };
+
+        let mut items = vec![MenuItem::Header(tr!("right_panel.share_menu_title").into())];
+        if let Some(ref origin_str) = origin {
+            items.push(MenuItem::Header(
+                tr!("right_panel.share_origin_label", origin = origin_str).into(),
+            ));
+        }
+
+        if let Some(meta) = meta {
+            if let host_tools::SurfaceOwner::Agent { caller_session_id } = &meta.owner {
+                let text = match share_ctx.caller_names.get(caller_session_id) {
+                    Some(name) => tr!("right_panel.badge_agent_named", name = name),
+                    None => tr!("right_panel.badge_agent"),
+                };
+                items.push(MenuItem::new(text, |_, _| {}).icon("icons/bot.svg").disabled(true));
+                return items;
+            }
+            if meta.active_grants_count(now) == 0 && meta.suspended_origin_note.is_some() {
+                items.push(MenuItem::Header(
+                    tr!("right_panel.share_suspended_notice").into(),
+                ));
+            }
+        }
+
+        if !share_ctx.is_eligible {
+            return items;
+        }
+
+        if share_ctx.is_group {
+            let active_members = share_ctx.group_members.clone();
+            let member_ids: Vec<Uuid> = active_members.iter().map(|(id, _)| *id).collect();
+            let grant_label = surface_label.clone();
+            let grant_weak = weak.clone();
+            let grant_origin = origin.clone();
+            let all_ids = member_ids.clone();
+            items.push(
+                MenuItem::new(tr!("right_panel.share_all_current_members"), move |_, cx| {
+                    let _ = grant_weak.update(cx, |panel, cx| {
+                        panel.grant_surface_read(
+                            surface_id,
+                            is_browser,
+                            &all_ids,
+                            host_tools::ShareDuration::Session,
+                            grant_label.clone(),
+                            grant_origin.clone(),
+                            cx,
+                        );
+                    });
+                })
+                .icon("icons/eye.svg")
+                .disabled(member_ids.is_empty() || browser_share_blocked),
+            );
+            items.push(MenuItem::Separator);
+
+            for (member_id, member_name) in &active_members {
+                let member_id = *member_id;
+                let is_granted = meta
+                    .and_then(|m| m.active_grant_for(member_id, now))
+                    .is_some();
+                let member_weak = weak.clone();
+                let member_label = surface_label.clone();
+                let member_origin = origin.clone();
+                items.push(
+                    MenuItem::new(member_name.clone(), move |_, cx| {
+                        let _ = member_weak.update(cx, |panel, cx| {
+                            if is_granted {
+                                panel.revoke_surface_caller_grant(surface_id, member_id, cx);
+                            } else {
+                                panel.grant_surface_read(
+                                    surface_id,
+                                    is_browser,
+                                    &[member_id],
+                                    host_tools::ShareDuration::Session,
+                                    member_label.clone(),
+                                    member_origin.clone(),
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .selected(is_granted)
+                    .disabled(!is_granted && browser_share_blocked),
+                );
+            }
+
+            items.push(MenuItem::Separator);
+            let ctrl_rows: Vec<(Uuid, String, bool)> = active_members
+                .iter()
+                .map(|(member_id, member_name)| {
+                    let has_ctrl = meta
+                        .and_then(|m| m.active_grant_for(*member_id, now))
+                        .is_some_and(|g| g.grant == host_tools::AttachGrant::Control);
+                    (*member_id, member_name.clone(), has_ctrl)
+                })
+                .collect();
+            let any_control = ctrl_rows.iter().any(|(_, _, has_ctrl)| *has_ctrl);
+            let ctrl_weak = weak.clone();
+            let ctrl_label = surface_label.clone();
+            let ctrl_origin = origin.clone();
+            items.push(
+                MenuItem::submenu(tr!("right_panel.share_allow_control"), move |_| {
+                    let mut sub = Vec::new();
+                    if any_control
+                        && let Some(ref origin_str) = ctrl_origin
+                    {
+                        sub.push(MenuItem::Header(
+                            tr!("right_panel.share_control_origin", origin = origin_str).into(),
+                        ));
+                    }
+                    let all_ctrl_weak = ctrl_weak.clone();
+                    let all_ctrl_ids: Vec<Uuid> =
+                        ctrl_rows.iter().map(|(id, _, _)| *id).collect();
+                    let all_ctrl_disabled = all_ctrl_ids.is_empty() || browser_share_blocked;
+                    let all_ctrl_label = ctrl_label.clone();
+                    let all_ctrl_origin = ctrl_origin.clone();
+                    sub.push(
+                        MenuItem::new(tr!("right_panel.share_all_current_members"), move |_, cx| {
+                            let _ = all_ctrl_weak.update(cx, |panel, cx| {
+                                panel.grant_surface_access(
+                                    surface_id,
+                                    is_browser,
+                                    &all_ctrl_ids,
+                                    host_tools::AttachGrant::Control,
+                                    host_tools::ShareDuration::Session,
+                                    all_ctrl_label.clone(),
+                                    all_ctrl_origin.clone(),
+                                    cx,
+                                );
+                            });
+                        })
+                        .icon("icons/lock-open.svg")
+                        .disabled(all_ctrl_disabled),
+                    );
+                    sub.push(MenuItem::Separator);
+                    for (member_id, member_name, has_ctrl) in &ctrl_rows {
+                        let member_id = *member_id;
+                        let has_ctrl = *has_ctrl;
+                        let m_weak = ctrl_weak.clone();
+                        let m_label = ctrl_label.clone();
+                        let m_origin = ctrl_origin.clone();
+                        sub.push(
+                            MenuItem::new(member_name.clone(), move |_, cx| {
+                                let _ = m_weak.update(cx, |panel, cx| {
+                                    if has_ctrl {
+                                        panel.revoke_surface_caller_grant(
+                                            surface_id, member_id, cx,
+                                        );
+                                    } else {
+                                        panel.grant_surface_access(
+                                            surface_id,
+                                            is_browser,
+                                            &[member_id],
+                                            host_tools::AttachGrant::Control,
+                                            host_tools::ShareDuration::Session,
+                                            m_label.clone(),
+                                            m_origin.clone(),
+                                            cx,
+                                        );
+                                    }
+                                });
+                            })
+                            .selected(has_ctrl)
+                            .disabled(!has_ctrl && browser_share_blocked),
+                        );
+                    }
+                    sub
+                })
+                .icon("icons/lock-open.svg"),
+            );
+
+            if meta.is_some_and(|m| m.active_grants_count(now) > 0) {
+                items.push(MenuItem::Separator);
+                let revoke_weak = weak;
+                items.push(
+                    MenuItem::new(tr!("right_panel.share_revoke_all"), move |_, cx| {
+                        let _ = revoke_weak.update(cx, |panel, cx| {
+                            panel.revoke_all_surface_grants(surface_id, true, cx);
+                        });
+                    })
+                    .icon("icons/x.svg")
+                    .destructive(),
+                );
+            }
+        } else if let Some(session_id) = share_ctx.session_id {
+            let active_grant = meta
+                .and_then(|m| m.active_grant_for(session_id, now))
+                .map(|g| g.grant);
+            if active_grant.is_none() {
+                for (duration, label) in [
+                    (
+                        host_tools::ShareDuration::Session,
+                        tr!("right_panel.share_with_task"),
+                    ),
+                    (
+                        host_tools::ShareDuration::Minutes15,
+                        tr!("right_panel.share_scope_15m"),
+                    ),
+                    (
+                        host_tools::ShareDuration::Hours1,
+                        tr!("right_panel.share_scope_1h"),
+                    ),
+                ] {
+                    let grant_weak = weak.clone();
+                    let grant_label = surface_label.clone();
+                    let grant_origin = origin.clone();
+                    items.push(
+                        MenuItem::new(label, move |_, cx| {
+                            let _ = grant_weak.update(cx, |panel, cx| {
+                                panel.grant_surface_read(
+                                    surface_id,
+                                    is_browser,
+                                    &[session_id],
+                                    duration,
+                                    grant_label.clone(),
+                                    grant_origin.clone(),
+                                    cx,
+                                );
+                            });
+                        })
+                        .icon("icons/eye.svg")
+                        .disabled(browser_share_blocked),
+                    );
+                }
+            }
+            let has_control = active_grant == Some(host_tools::AttachGrant::Control);
+            if active_grant.is_none() {
+                items.push(MenuItem::Separator);
+            }
+            if has_control && let Some(ref origin_str) = origin {
+                items.push(MenuItem::Header(
+                    tr!("right_panel.share_control_origin", origin = origin_str).into(),
+                ));
+            }
+            let ctrl_weak = weak.clone();
+            let ctrl_label = surface_label;
+            let ctrl_origin = origin;
+            items.push(
+                MenuItem::new(tr!("right_panel.share_allow_control"), move |_, cx| {
+                    let _ = ctrl_weak.update(cx, |panel, cx| {
+                        if has_control {
+                            panel.revoke_surface_caller_grant(surface_id, session_id, cx);
+                        } else {
+                            panel.grant_surface_access(
+                                surface_id,
+                                is_browser,
+                                &[session_id],
+                                host_tools::AttachGrant::Control,
+                                host_tools::ShareDuration::Session,
+                                ctrl_label.clone(),
+                                ctrl_origin.clone(),
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .icon("icons/lock-open.svg")
+                .selected(has_control)
+                .disabled(!has_control && browser_share_blocked),
+            );
+            if active_grant.is_some() {
+                items.push(MenuItem::Separator);
+                let stop_weak = weak;
+                items.push(
+                    MenuItem::new(tr!("right_panel.share_stop"), move |_, cx| {
+                        let _ = stop_weak.update(cx, |panel, cx| {
+                            panel.revoke_surface_caller_grant(surface_id, session_id, cx);
+                        });
+                    })
+                    .icon("icons/x.svg")
+                    .destructive(),
+                );
+            }
+        }
+        items
     }
 
     pub(super) fn remeasure_font_sized_surfaces(&self) {
@@ -1591,6 +2797,7 @@ impl RightPanel {
     fn render_right_panel_header(
         &self,
         side_chat_tab_meta: &HashMap<Uuid, (Option<String>, bool)>,
+        share_ctx: &ShareContextSnapshot,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = Theme::current(cx);
@@ -1644,142 +2851,213 @@ impl RightPanel {
                 && self.files_selected_path.is_some();
             let activate_weak = cx.entity().downgrade();
             let close_weak = cx.entity().downgrade();
+            let tab_surface_info = match &surface {
+                RightPanelSurface::Browser(id) => Some((*id, true)),
+                RightPanelSurface::Terminal(id) => Some((*id, false)),
+                _ => None,
+            };
+            let badge = tab_surface_info.and_then(|(id, _)| self.surface_badge(id, share_ctx));
+            let has_badge = badge.is_some();
+            let tab_menu = tab_surface_info
+                .map(|(id, _)| self.menu_handle(format!("right-panel-tab-share-{id}"), cx));
             let tab_focus = self.tab_focus(index, cx);
             let close_focus = self.tab_close_focus(index, cx);
             let close_label =
                 SharedString::from(tr!("right_panel.close_tab", title = label.clone()));
-            tabs = tabs.child(
-                div()
-                    .id(SharedString::from(format!("right-panel-tab-{index}")))
-                    .track_focus(&tab_focus)
-                    .tab_index(0)
-                    .tab_stop(true)
-                    .h(px(28.0))
-                    .min_w(px(100.0))
-                    .max_w(px(176.0))
-                    // 7px + the 1px focus-ring border keeps the old 8px inset.
-                    .px(px(7.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(theme.accent.opacity(0.0))
-                    .focus_visible(|element| element.border_color(theme.accent))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_default()
-                    // Stopping here also runs ahead of the tab's own
-                    // focus-on-mouse-down listener, so a click activates the
-                    // tab without pulling focus off the composer or editor.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        let keystroke = &event.keystroke;
-                        if keystroke.modifiers.modified() {
-                            return;
+            let key_tab_menu = tab_menu.clone();
+            let tab_element = div()
+                .id(SharedString::from(format!("right-panel-tab-{index}")))
+                .track_focus(&tab_focus)
+                .tab_index(0)
+                .tab_stop(true)
+                .h(px(28.0))
+                .min_w(px(100.0))
+                .max_w(px(if has_badge { 228.0 } else { 176.0 }))
+                // 7px + the 1px focus-ring border keeps the old 8px inset.
+                .px(px(7.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.accent.opacity(0.0))
+                .focus_visible(|element| element.border_color(theme.accent))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_default()
+                // Stopping here also runs ahead of the tab's own
+                // focus-on-mouse-down listener, so a click activates the
+                // tab without pulling focus off the composer or editor.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    let keystroke = &event.keystroke;
+                    if keystroke.key.as_str() == "f10" && keystroke.modifiers.shift {
+                        if let Some(ref menu) = key_tab_menu {
+                            menu.open_context_menu(window, cx);
+                            cx.stop_propagation();
                         }
-                        // Enter/space arrive as a keyboard click via `on_click`.
-                        let Some(action) =
-                            tab_strip_key_action(keystroke.key.as_str(), index, tab_count)
-                        else {
-                            return;
-                        };
-                        match action {
-                            TabStripKeyAction::Focus(target) => this.focus_tab(target, window, cx),
-                            TabStripKeyAction::Close(target) => {
-                                this.close_tab_from_keyboard(target, window, cx)
-                            }
-                            TabStripKeyAction::Consume => {}
+                        return;
+                    }
+                    if keystroke.modifiers.modified() {
+                        return;
+                    }
+                    // Enter/space arrive as a keyboard click via `on_click`.
+                    let Some(action) =
+                        tab_strip_key_action(keystroke.key.as_str(), index, tab_count)
+                    else {
+                        return;
+                    };
+                    match action {
+                        TabStripKeyAction::Focus(target) => this.focus_tab(target, window, cx),
+                        TabStripKeyAction::Close(target) => {
+                            this.close_tab_from_keyboard(target, window, cx)
                         }
-                        cx.stop_propagation();
-                    }))
-                    .when(active, |element| element.bg(theme.overlay_strong))
-                    .when(!active, |element| {
-                        element.hover(|element| element.bg(theme.overlay))
-                    })
-                    .child(if uses_file_icon {
-                        file_icon(icon_path, files::RIGHT_PANEL_FILE_ICON_SIZE).into_any_element()
+                        TabStripKeyAction::Consume => {}
+                    }
+                    cx.stop_propagation();
+                }))
+                .when(active, |element| element.bg(theme.overlay_strong))
+                .when(!active, |element| {
+                    element.hover(|element| element.bg(theme.overlay))
+                })
+                .child(if uses_file_icon {
+                    file_icon(icon_path, files::RIGHT_PANEL_FILE_ICON_SIZE).into_any_element()
+                } else {
+                    let size = if matches!(surface, RightPanelSurface::Files) {
+                        files::RIGHT_PANEL_FOLDER_ICON_SIZE
                     } else {
-                        let size = if matches!(surface, RightPanelSurface::Files) {
-                            files::RIGHT_PANEL_FOLDER_ICON_SIZE
+                        files::RIGHT_PANEL_ICON_SIZE
+                    };
+                    icon(icon_path, size, theme.text_secondary).into_any_element()
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .text_color(if active {
+                            theme.text
                         } else {
-                            files::RIGHT_PANEL_ICON_SIZE
-                        };
-                        icon(icon_path, size, theme.text_secondary).into_any_element()
-                    })
-                    .child(
+                            theme.text_secondary
+                        })
+                        .child(label),
+                )
+                .when_some(badge, |element, (badge_icon, badge_text, is_warning)| {
+                    let (bg, fg) = if is_warning {
+                        (theme.warning.opacity(0.14), theme.warning)
+                    } else {
+                        (theme.accent.opacity(0.14), theme.accent)
+                    };
+                    element.child(
                         div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(sp(SMALL_UI_FONT_SIZE))
-                            .text_color(if active {
-                                theme.text
-                            } else {
-                                theme.text_secondary
-                            })
-                            .child(label),
-                    )
-                    .when(dirty, |element| {
-                        element.child(
-                            div()
-                                .id(SharedString::from(format!("right-panel-tab-dirty-{index}")))
-                                .size(px(7.0))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(theme.warning)
-                                .tooltip(|window, cx| {
-                                    Tooltip::new(tr!("files.unsaved_changes", shortcut = "⌘S"))
-                                        .build(window, cx)
-                                }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("close-right-panel-tab-{index}")))
-                            .track_focus(&close_focus)
-                            .tab_index(0)
-                            .tab_stop(true)
-                            .size(px(16.0))
                             .flex_none()
+                            .px(px(5.0))
+                            .py(px(1.0))
                             .rounded(px(4.0))
-                            .border_1()
-                            .border_color(theme.accent.opacity(0.0))
-                            .focus_visible(|element| element.border_color(theme.accent))
+                            .bg(bg)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .hover(|element| element.bg(theme.overlay_strong))
-                            .child(icon("icons/x.svg", 10.0, theme.text_tertiary))
-                            .tooltip(Tooltip::text(close_label))
-                            // Suppress this button's focus-on-mouse-down (it
-                            // runs after this listener) so a click closes the
-                            // tab without moving focus onto a vanishing control.
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.prevent_default();
-                            })
-                            .on_click(move |event, window, cx| {
-                                cx.stop_propagation();
-                                let _ = close_weak.update(cx, |this, cx| {
-                                    // Enter/space on the focused button: keep
-                                    // focus on the strip instead of dropping it.
-                                    if event.is_keyboard() {
-                                        this.close_tab_from_keyboard(index, window, cx);
-                                    } else {
-                                        let effects = this.close_surface(index, cx);
-                                        this.emit_effects(effects, cx);
-                                    }
-                                });
+                            .gap(px(3.0))
+                            .text_size(sp(10.5))
+                            .text_color(fg)
+                            .child(icon(badge_icon, 10.0, fg))
+                            .child(SharedString::from(badge_text)),
+                    )
+                })
+                .when(dirty, |element| {
+                    element.child(
+                        div()
+                            .id(SharedString::from(format!("right-panel-tab-dirty-{index}")))
+                            .size(px(7.0))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(theme.warning)
+                            .tooltip(|window, cx| {
+                                Tooltip::new(tr!("files.unsaved_changes", shortcut = "⌘S"))
+                                    .build(window, cx)
                             }),
                     )
-                    .on_click(move |_, _, cx| {
-                        let _ = activate_weak.update(cx, |this, cx| this.activate_tab(index, cx));
-                    }),
-            );
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("close-right-panel-tab-{index}")))
+                        .track_focus(&close_focus)
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .size(px(16.0))
+                        .flex_none()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(theme.accent.opacity(0.0))
+                        .focus_visible(|element| element.border_color(theme.accent))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|element| element.bg(theme.overlay_strong))
+                        .child(icon("icons/x.svg", 10.0, theme.text_tertiary))
+                        .tooltip(Tooltip::text(close_label))
+                        // Suppress this button's focus-on-mouse-down (it
+                        // runs after this listener) so a click closes the
+                        // tab without moving focus onto a vanishing control.
+                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
+                        })
+                        .on_click(move |event, window, cx| {
+                            cx.stop_propagation();
+                            let _ = close_weak.update(cx, |this, cx| {
+                                // Enter/space on the focused button: keep
+                                // focus on the strip instead of dropping it.
+                                if event.is_keyboard() {
+                                    this.close_tab_from_keyboard(index, window, cx);
+                                } else {
+                                    let effects = this.close_surface(index, cx);
+                                    this.emit_effects(effects, cx);
+                                }
+                            });
+                        }),
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = activate_weak.update(cx, |this, cx| this.activate_tab(index, cx));
+                });
+
+            if let (Some((surface_id, is_browser)), Some(tab_menu)) = (tab_surface_info, tab_menu) {
+                let menu_weak = cx.entity().downgrade();
+                let menu_share_ctx = share_ctx.clone();
+                tabs = tabs.child(context_menu(
+                    tab_element,
+                    SharedString::from(format!("right-panel-tab-{index}-context-menu")),
+                    &tab_menu,
+                    move |cx| {
+                        menu_weak
+                            .read_with(cx, |panel, cx| {
+                                panel.surface_share_menu_items(
+                                    menu_weak.clone(),
+                                    surface_id,
+                                    is_browser,
+                                    &menu_share_ctx,
+                                    cx,
+                                )
+                            })
+                            .unwrap_or_default()
+                    },
+                ));
+            } else {
+                tabs = tabs.child(tab_element);
+            }
         }
         tabs = tabs.child(div().w(px(TAB_SCROLL_FADE_WIDTH)).h(px(1.0)).flex_none());
 
+        let active_share_surface = if share_ctx.is_eligible {
+            match self.active_surface() {
+                Some(RightPanelSurface::Browser(id)) => Some((*id, true)),
+                Some(RightPanelSurface::Terminal(id)) => Some((*id, false)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let header = div()
             .id("right-panel-header")
             .h(px(48.0))
@@ -1816,7 +3094,138 @@ impl RightPanel {
                         TabScrollFadeSide::Right,
                         theme.surface,
                     )),
-            );
+            )
+            .when_some(active_share_surface, |header, (surface_id, is_browser)| {
+                let share_weak = cx.entity().downgrade();
+                let share_handle = self.menu_handle("share-right-panel-surface", cx);
+                let share_focus = self.control_focus("share-right-panel-surface", cx);
+                let share_ctx_clone = share_ctx.clone();
+                let badge = self.surface_badge(surface_id, share_ctx);
+                let (btn_icon, btn_text, btn_bg, btn_fg) = match badge {
+                    Some((ic, txt, true)) => {
+                        (ic, txt, theme.warning.opacity(0.14), theme.warning)
+                    }
+                    Some((ic, txt, false)) => (ic, txt, theme.accent.opacity(0.14), theme.accent),
+                    None => (
+                        "icons/eye.svg",
+                        tr!("right_panel.share_menu_title"),
+                        theme.overlay.opacity(0.0),
+                        theme.text_secondary,
+                    ),
+                };
+                let share_button = div()
+                    .id("share-right-panel-surface")
+                    .track_focus(&share_focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .h(px(26.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(btn_bg)
+                    .border_1()
+                    .border_color(theme.accent.opacity(0.0))
+                    .focus_visible(|style| style.border_color(theme.accent))
+                    .hover(|style| style.bg(theme.overlay))
+                    .active(|style| style.bg(theme.overlay_strong))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_default()
+                    .text_size(sp(SMALL_UI_FONT_SIZE))
+                    .text_color(btn_fg)
+                    .child(icon(btn_icon, 12.0, btn_fg))
+                    .child(SharedString::from(btn_text))
+                    .tooltip(Tooltip::text(tr!("right_panel.share_menu_title")));
+                header.child(
+                    div()
+                        .flex_none()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(dropdown_menu(
+                            share_button,
+                            "share-right-panel-surface-menu",
+                            &share_handle,
+                            MenuAlign::BelowRight,
+                            move |cx| {
+                                share_weak
+                                    .read_with(cx, |panel, cx| {
+                                        panel.surface_share_menu_items(
+                                            share_weak.clone(),
+                                            surface_id,
+                                            is_browser,
+                                            &share_ctx_clone,
+                                            cx,
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            },
+                        )),
+                )
+            })
+            .when(!self.surfaces.is_empty(), |header| {
+                let weak = cx.entity().downgrade();
+                let existing_surfaces = self.surfaces.clone();
+                let handle = self.menu_handle("add-right-panel-surface", cx);
+                let add_button = div()
+                    .id("add-right-panel-surface")
+                    .size(px(26.0))
+                    .rounded(px(6.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_default()
+                    .border_1()
+                    .border_color(theme.accent.opacity(0.0))
+                    .focus_visible(|style| style.border_color(theme.accent))
+                    .hover(|style| style.bg(theme.overlay))
+                    .active(|style| style.bg(theme.overlay_strong))
+                    .child(icon("icons/plus.svg", 14.0, theme.text_secondary))
+                    .tooltip(Tooltip::text(tr!("right_panel.add_tab")));
+                header.child(
+                    div()
+                        .flex_none()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(dropdown_menu(
+                            add_button,
+                            "add-right-panel-surface-menu",
+                            &handle,
+                            MenuAlign::BelowRight,
+                            move |_| {
+                                [
+                                    RightPanelSurface::new_browser(),
+                                    RightPanelSurface::new_terminal(),
+                                    RightPanelSurface::Files,
+                                    RightPanelSurface::Diff,
+                                ]
+                                .into_iter()
+                                .map(|surface| {
+                                    let weak = weak.clone();
+                                    let open_surface = surface.clone();
+                                    let already_open =
+                                        reusable_surface_index(&existing_surfaces, &surface)
+                                            .is_some();
+                                    MenuItem::new(surface.label(), move |_, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            if let Some(host) = this.host_context(cx) {
+                                                let effects =
+                                                    this.open_surface(open_surface.clone(), &host, cx);
+                                                this.emit_effects(effects, cx);
+                                            }
+                                        });
+                                    })
+                                    .icon(surface.icon_path())
+                                    .selected(already_open)
+                                })
+                                .collect()
+                            },
+                        )),
+                )
+            });
 
         self.window_drag_region(header, cx)
     }
@@ -1827,7 +3236,7 @@ impl Render for RightPanel {
         let Some(raku) = self.raku.upgrade() else {
             return div().into_any_element();
         };
-        let (width, host_ctx, snapshot, side_chat_tab_meta) = {
+        let (width, host_ctx, snapshot, side_chat_tab_meta, share_ctx) = {
             let raku_ref = raku.read(cx);
             if !raku_ref.panels_sliding() {
                 raku_ref
@@ -1855,7 +3264,34 @@ impl Render for RightPanel {
                     }
                 })
                 .collect::<HashMap<_, _>>();
-            (width, host_ctx, snapshot, side_chat_tab_meta)
+            let selected_session = raku_ref
+                .state
+                .selected_session
+                .and_then(|sid| raku_ref.state.sessions.iter().find(|s| s.id == sid));
+            let share_ctx = if let Some(session) = selected_session {
+                let is_group = session.group_chat.is_some();
+                let is_eligible = session.side_chat.is_none() && session.subagent.is_none();
+                let mut group_members = Vec::new();
+                let mut caller_names = HashMap::new();
+                if let Some(spec) = &session.group_chat {
+                    for member in spec.active_members() {
+                        group_members.push((member.session_id, member.name().to_owned()));
+                    }
+                    for member in &spec.members {
+                        caller_names.insert(member.session_id, member.name().to_owned());
+                    }
+                }
+                ShareContextSnapshot {
+                    session_id: Some(session.id),
+                    is_eligible,
+                    is_group,
+                    group_members,
+                    caller_names,
+                }
+            } else {
+                ShareContextSnapshot::default()
+            };
+            (width, host_ctx, snapshot, side_chat_tab_meta, share_ctx)
         };
         self.last_root_snapshot = Some(snapshot);
 
@@ -1953,7 +3389,7 @@ impl Render for RightPanel {
             .border_color(theme.border_strong)
             .bg(theme.surface)
             .relative()
-            .child(self.render_right_panel_header(&side_chat_tab_meta, cx))
+            .child(self.render_right_panel_header(&side_chat_tab_meta, &share_ctx, cx))
             .child(body)
             .child(self.render_resize_handle(
                 "right-panel-resize-handle",
@@ -2042,6 +3478,19 @@ impl Raku {
         if effects.refresh_composer_sources {
             self.refresh_composer_sources(cx);
         }
+        if effects.surfaces_changed {
+            self.invalidate_agent_completions();
+        }
+        for closed_id in effects.closed_surfaces {
+            self.cancel_host_tools_for_surface(
+                closed_id,
+                None,
+                host_tools::CancelDisposition::ReplyError {
+                    code: "cancelled",
+                    message: "Target surface was closed",
+                },
+            );
+        }
     }
 
     pub(super) fn handle_right_panel_event(
@@ -2060,6 +3509,90 @@ impl Raku {
             }
             RightPanelEvent::BeginPanelResize { target, mouse_x } => {
                 self.begin_panel_resize_at(*target, *mouse_x, window, cx);
+            }
+            RightPanelEvent::StagePickedElement {
+                browser_id,
+                element,
+            } => {
+                self.stage_picked_browser_element(*browser_id, element, cx);
+            }
+            RightPanelEvent::StageConsoleErrors {
+                browser_id,
+                url,
+                title,
+                entries,
+            } => {
+                self.stage_browser_console_errors(*browser_id, url, title, entries, cx);
+            }
+            RightPanelEvent::StageTerminalSelection {
+                terminal_id,
+                cwd,
+                selected_text,
+            } => {
+                self.stage_terminal_selection(*terminal_id, cwd, selected_text, cx);
+            }
+            RightPanelEvent::StageFailedCommand {
+                terminal_id,
+                cwd,
+                exit_code,
+                output,
+            } => {
+                self.stage_terminal_failed_command(*terminal_id, cwd, *exit_code, output, cx);
+            }
+            RightPanelEvent::BrowserOriginChanged { browser_id, url } => {
+                let suspended = self.right_panel.update(cx, |panel, cx| {
+                    panel.suspend_browser_grants_on_origin_change(
+                        *browser_id,
+                        url.as_deref(),
+                        cx,
+                    )
+                });
+                for caller_id in suspended {
+                    self.cancel_host_tools_for_surface(
+                        *browser_id,
+                        Some(caller_id),
+                        host_tools::CancelDisposition::ReplyError {
+                            code: "not_attached",
+                            message: "Browser navigated to another origin; live sharing suspended",
+                        },
+                    );
+                }
+                // Cancel any active non-agent calls on this tab whose pinned origin differs from the new destination.
+                let new_origin = url.as_deref().and_then(crate::browser::url_origin_key);
+                let cancelled = self.host_tools.cancel_matching(|_, _, item| {
+                    item.pinned().is_some_and(|p| {
+                        p.surface_id == *browser_id
+                            && !p.agent_owned
+                            && p.bound_origin != new_origin
+                    })
+                });
+                self.apply_host_tool_cancel(
+                    cancelled,
+                    host_tools::CancelDisposition::ReplyError {
+                        code: "not_attached",
+                        message: "Browser navigated to another origin; live sharing suspended",
+                    },
+                );
+            }
+            RightPanelEvent::BrowserCommitted {
+                browser_id,
+                url,
+                document_generation,
+            } => {
+                self.invalidate_browser_approvals(*browser_id, Some(url), Some(*document_generation));
+            }
+            RightPanelEvent::SurfaceGrantRevoked {
+                surface_id,
+                caller_session_id,
+            } => {
+                self.cancel_host_tools_for_surface(
+                    *surface_id,
+                    *caller_session_id,
+                    host_tools::CancelDisposition::ReplyError {
+                        code: "not_attached",
+                        message: "Surface live sharing was revoked",
+                    },
+                );
             }
         }
     }
@@ -2157,6 +3690,32 @@ impl Raku {
         } else {
             self.open_right_panel_surface(RightPanelSurface::Files, cx);
         }
+    }
+
+    pub(super) fn toggle_right_panel_browser(&mut self, cx: &mut Context<Self>) {
+        let active = self.right_panel_visible && self.right_panel.read(cx).browser_is_active();
+        if active {
+            self.set_right_panel_visible(false, cx);
+            return;
+        }
+        let host = self.right_panel_context();
+        let effects = self
+            .right_panel
+            .update(cx, |panel, cx| panel.open_or_focus_browser(&host, cx));
+        self.apply_right_panel_effects(effects, cx);
+    }
+
+    pub(super) fn toggle_right_panel_terminal(&mut self, cx: &mut Context<Self>) {
+        let active = self.right_panel_visible && self.right_panel.read(cx).terminal_is_active();
+        if active {
+            self.set_right_panel_visible(false, cx);
+            return;
+        }
+        let host = self.right_panel_context();
+        let effects = self
+            .right_panel
+            .update(cx, |panel, cx| panel.open_or_focus_terminal(&host, cx));
+        self.apply_right_panel_effects(effects, cx);
     }
 
     pub(super) fn open_right_panel_surface(
@@ -2347,11 +3906,57 @@ impl Raku {
     }
 
     pub(super) fn render_right_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme = Theme::current(cx);
         let selected = self.right_panel_visible && self.right_panel.read(cx).files_are_active();
-        let focus = self.transcript_control_focus("toggle-right-panel", cx);
+        self.render_header_surface_toggle(
+            "toggle-right-panel",
+            "icons/folder.svg",
+            tr!("right_panel.files"),
+            selected,
+            |this, cx| this.toggle_right_panel_files(cx),
+            cx,
+        )
+    }
+
+    pub(super) fn render_right_panel_browser_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let selected = self.right_panel_visible && self.right_panel.read(cx).browser_is_active();
+        self.render_header_surface_toggle(
+            "toggle-right-panel-browser",
+            "icons/globe.svg",
+            tr!("right_panel.browser"),
+            selected,
+            |this, cx| this.toggle_right_panel_browser(cx),
+            cx,
+        )
+    }
+
+    pub(super) fn render_right_panel_terminal_toggle(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = self.right_panel_visible && self.right_panel.read(cx).terminal_is_active();
+        self.render_header_surface_toggle(
+            "toggle-right-panel-terminal",
+            "icons/terminal.svg",
+            tr!("right_panel.terminal"),
+            selected,
+            |this, cx| this.toggle_right_panel_terminal(cx),
+            cx,
+        )
+    }
+
+    fn render_header_surface_toggle(
+        &self,
+        id: &'static str,
+        icon_path: &'static str,
+        tooltip: String,
+        selected: bool,
+        on_activate: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        let focus = self.transcript_control_focus(id, cx);
         div()
-            .id("toggle-right-panel")
+            .id(id)
             .track_focus(&focus)
             .tab_index(0)
             .tab_stop(true)
@@ -2368,26 +3973,50 @@ impl Raku {
             })
             .active(|element| element.bg(theme.overlay_strong))
             .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .child(icon(
-                "icons/folder.svg",
-                files::RIGHT_PANEL_ICON_SIZE,
-                theme.text,
-            ))
-            .tooltip(Tooltip::text(tr!("right_panel.files")))
+            .child(icon(icon_path, files::RIGHT_PANEL_ICON_SIZE, theme.text))
+            .tooltip(Tooltip::text(tooltip))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.toggle_right_panel_files(cx);
+                on_activate(this, cx);
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                 if !event.keystroke.modifiers.modified()
                     && matches!(event.keystroke.key.as_str(), "enter" | "space")
                 {
-                    this.toggle_right_panel_files(cx);
+                    on_activate(this, cx);
                     cx.stop_propagation();
                 }
             }))
     }
+}
+
+fn detach_agent_terminals_in(
+    surfaces: &[RightPanelSurface],
+    surface_meta: &mut HashMap<Uuid, host_tools::SurfaceMetadata>,
+    caller_session_id: Uuid,
+) -> bool {
+    let matching_ids: Vec<Uuid> = surfaces
+        .iter()
+        .filter_map(RightPanelSurface::terminal_id)
+        .filter(|id| {
+            surface_meta.get(id).is_some_and(|meta| {
+                matches!(
+                    meta.owner,
+                    host_tools::SurfaceOwner::Agent {
+                        caller_session_id: c
+                    } if c == caller_session_id
+                )
+            })
+        })
+        .collect();
+    if matching_ids.is_empty() {
+        return false;
+    }
+    for id in matching_ids {
+        surface_meta.insert(id, host_tools::SurfaceMetadata::user());
+    }
+    true
 }

@@ -18,7 +18,7 @@ pub mod session_export;
 pub mod session_link;
 mod workspace_client;
 
-pub use client::{DaemonClient, PendingResponse};
+pub use client::{DaemonClient, OwnerRequestEnvelope, PendingResponse};
 pub use process::{DaemonProcess, DaemonSupervisor};
 pub use raku_protocol::*;
 pub use workspace_client::WorkspaceClient;

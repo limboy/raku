@@ -134,6 +134,8 @@ cp "resources/$icon_catalog" "$contents/Resources/Assets.car"
 rm -rf "$contents/Resources/pi"
 mkdir -p "$contents/Resources/pi"
 cp resources/pi/*.ts "$contents/Resources/pi/"
+rm -rf "$contents/Resources/shell"
+cp -R resources/shell "$contents/Resources/shell"
 if [ "$reuse_sparkle" = "0" ]; then
   mkdir -p "$frameworks_directory"
   cp -R "$sparkle_framework_source" "$sparkle_framework"

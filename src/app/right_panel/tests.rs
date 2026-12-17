@@ -1954,9 +1954,12 @@ fn right_panel_effects_track_empty_state_and_merge() {
         toast: None,
         refresh_composer_sources: false,
         notify_transcript_pane: false,
+        surfaces_changed: false,
+        closed_surfaces: Vec::new(),
     });
     assert!(!effects.is_empty());
 
+    let closed_id = Uuid::new_v4();
     effects.merge(RightPanelEffects {
         visible: Some(false),
         widen_for_file_editor: None,
@@ -1964,6 +1967,8 @@ fn right_panel_effects_track_empty_state_and_merge() {
         toast: Some("saved".to_owned()),
         refresh_composer_sources: true,
         notify_transcript_pane: true,
+        surfaces_changed: true,
+        closed_surfaces: vec![closed_id],
     });
     assert_eq!(
         effects,
@@ -1974,6 +1979,8 @@ fn right_panel_effects_track_empty_state_and_merge() {
             toast: Some("saved".to_owned()),
             refresh_composer_sources: true,
             notify_transcript_pane: true,
+            surfaces_changed: true,
+            closed_surfaces: vec![closed_id],
         }
     );
 
@@ -2282,4 +2289,50 @@ fn tab_strip_keys_navigate_close_and_consume_boundaries() {
     );
     assert_eq!(tab_strip_key_action("enter", 1, 3), None);
     assert_eq!(tab_strip_key_action("left", 0, 0), None);
+}
+
+#[test]
+fn browser_and_terminal_tabs_are_distinct_surfaces_with_expected_icons() {
+    let b1 = RightPanelSurface::new_browser();
+    let b2 = RightPanelSurface::new_browser();
+    let t1 = RightPanelSurface::new_terminal();
+    let t2 = RightPanelSurface::new_terminal();
+    assert_ne!(b1, b2);
+    assert_ne!(t1, t2);
+    let surfaces = vec![b1.clone(), t1.clone()];
+    assert_eq!(reusable_surface_index(&surfaces, &b2), None);
+    assert_eq!(reusable_surface_index(&surfaces, &t2), None);
+    assert_eq!(right_panel_tab_icon(&b1, None), "icons/globe.svg");
+    assert_eq!(right_panel_tab_icon(&t1, None), "icons/terminal.svg");
+}
+
+#[test]
+fn detach_agent_terminals_leaves_tabs_intact_under_user_control() {
+    let removed_caller = Uuid::new_v4();
+    let other_caller = Uuid::new_v4();
+    let term_removed = Uuid::new_v4();
+    let term_other = Uuid::new_v4();
+    let browser_removed = Uuid::new_v4();
+
+    let surfaces = vec![
+        RightPanelSurface::Terminal(term_removed),
+        RightPanelSurface::Terminal(term_other),
+        RightPanelSurface::Browser(browser_removed),
+    ];
+    let mut meta = HashMap::from([
+        (term_removed, host_tools::SurfaceMetadata::agent(removed_caller)),
+        (term_other, host_tools::SurfaceMetadata::agent(other_caller)),
+        (browser_removed, host_tools::SurfaceMetadata::agent(removed_caller)),
+    ]);
+
+    assert!(detach_agent_terminals_in(&surfaces, &mut meta, removed_caller));
+    // Terminal stays in surfaces list, converted to user-owned with no grants.
+    assert_eq!(surfaces.len(), 3);
+    assert!(!meta[&term_removed].is_agent_owned());
+    assert_eq!(meta[&term_removed].active_grants_count(std::time::Instant::now()), 0);
+    // Other caller's terminal and browser tab are untouched by terminal detachment.
+    assert!(meta[&term_other].is_agent_owned());
+    assert!(meta[&browser_removed].is_agent_owned());
+    // Second pass is a no-op.
+    assert!(!detach_agent_terminals_in(&surfaces, &mut meta, removed_caller));
 }

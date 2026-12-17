@@ -9,8 +9,8 @@ use parking_lot::Mutex;
 use raku_protocol::capabilities::RuntimeCapabilities;
 use raku_protocol::context_inspection::ContextDetail;
 use raku_protocol::model::{
-    BackgroundWorkKey, DriverEvent, GoalOperation, PlanDecision, ProviderKind,
-    ProviderResumeCursor, RuntimeEventCursor, RuntimeMode, UserInputAnswer,
+    BackgroundWorkKey, DriverEvent, GoalOperation, HostToolLaunch, HostToolResponse, PlanDecision,
+    ProviderKind, ProviderResumeCursor, RuntimeEventCursor, RuntimeMode, UserInputAnswer,
 };
 
 #[derive(Clone)]
@@ -46,6 +46,10 @@ impl DriverHandle {
 
     pub fn compact(&self, request: raku_protocol::compaction::CompactionRequest) {
         self.inner.compact(request);
+    }
+
+    pub fn runtime_id(&self) -> Option<uuid::Uuid> {
+        self.inner.runtime_id()
     }
 
     pub fn prompt(&self, prompt: String) {
@@ -88,6 +92,10 @@ impl DriverHandle {
         self.inner.respond_subagent(request_id, result);
     }
 
+    pub fn respond_host_tool(&self, request_id: String, response: HostToolResponse) {
+        self.inner.respond_host_tool(request_id, response);
+    }
+
     /// Read or mutate the provider-persisted thread goal. Outcomes arrive
     /// asynchronously as `DriverEvent::GoalUpdated` or `DriverEvent::Error`.
     pub fn goal(&self, operation: GoalOperation) {
@@ -118,6 +126,9 @@ impl DriverHandle {
 }
 
 pub trait DriverControl: Send + Sync {
+    fn runtime_id(&self) -> Option<uuid::Uuid> {
+        None
+    }
     fn compact(&self, _request: raku_protocol::compaction::CompactionRequest) {}
     fn prompt(&self, prompt: String);
     fn capabilities(&self) -> RuntimeCapabilities;
@@ -129,6 +140,7 @@ pub trait DriverControl: Send + Sync {
     fn respond_user_input(&self, _request_id: String, _answers: Vec<UserInputAnswer>) {}
     fn respond_plan(&self, _request_id: String, _decision: PlanDecision) {}
     fn respond_subagent(&self, _request_id: String, _result: String) {}
+    fn respond_host_tool(&self, _request_id: String, _response: HostToolResponse) {}
     fn goal(&self, _operation: GoalOperation) {}
     fn context_breakdown(&self, _detail: ContextDetail) {}
     fn apply_options(&self, _options: SessionOptions) -> bool {
@@ -158,6 +170,8 @@ pub struct DriverStartOptions {
     /// Delegation role: which agents this runtime's model may delegate to,
     /// and whether the runtime is itself a subagent.
     pub subagent: raku_protocol::model::SubagentLaunch,
+    /// Host tools enabled for this runtime.
+    pub host_tools: HostToolLaunch,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -197,6 +211,7 @@ pub fn start_remote(
                 .transpose()?,
             read_only: options.read_only,
             subagent: options.subagent,
+            host_tools: options.host_tools,
         },
     };
     let capabilities = match client.request(session_id, runtime_id, command) {
@@ -394,6 +409,10 @@ impl RemoteDriverControl {
 }
 
 impl DriverControl for RemoteDriverControl {
+    fn runtime_id(&self) -> Option<uuid::Uuid> {
+        Some(self.runtime_id)
+    }
+
     fn compact(&self, request: raku_protocol::compaction::CompactionRequest) {
         self.notify(crate::Command::Compact { request });
     }
@@ -449,6 +468,13 @@ impl DriverControl for RemoteDriverControl {
 
     fn respond_subagent(&self, request_id: String, result: String) {
         self.notify(crate::Command::RespondSubagent { request_id, result });
+    }
+
+    fn respond_host_tool(&self, request_id: String, response: HostToolResponse) {
+        self.notify(crate::Command::RespondHostTool {
+            request_id,
+            response,
+        });
     }
 
     fn respond_plan(&self, request_id: String, decision: PlanDecision) {

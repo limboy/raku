@@ -1152,7 +1152,7 @@ impl Raku {
             fingerprint = mix_uuid(fingerprint, *id);
         }
         for (id, runtime) in &self.runtimes {
-            if runtime.pending_permission.is_some() {
+            if !runtime.pending_approvals.is_empty() {
                 fingerprint = mix_uuid(fingerprint, *id);
             }
         }

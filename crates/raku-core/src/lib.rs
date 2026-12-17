@@ -49,9 +49,11 @@ mod server;
 
 pub use protocol::{
     APP_EXECUTABLE_ENV, ClientMessage, Command, DAEMON_ADDRESS_ENV, DAEMON_TOKEN_ENV, DaemonReady,
-    IndexedMessage, IndexedTranscriptBlock, PROTOCOL_VERSION, ReplayCursor, Request,
-    ResponseOutcome, ResponsePayload, RpcError, SequencedEvent, ServerMessage, SessionSaveDelta,
-    WireDriverEvent, WireDriverStartOptions, WireSessionOptions,
+    HostToolContent, HostToolDefinition, HostToolKind, HostToolLaunch, HostToolRequest,
+    HostToolResponse, IndexedMessage, IndexedTranscriptBlock, OwnerCapabilities, OwnerRequest,
+    PROTOCOL_VERSION, RAKU_MCP_SERVER, ReplayCursor, Request, ResponseOutcome, ResponsePayload,
+    RpcError, SequencedEvent, ServerMessage, SessionSaveDelta, WireDriverEvent,
+    WireDriverStartOptions, WireSessionOptions,
 };
 pub use server::{Backend, EventSink, ServerOptions, serve};
 pub use settings::{DaemonSettings, DaemonSettingsStore};

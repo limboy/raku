@@ -23,7 +23,7 @@ impl Raku {
     /// prompt, a question, or a plan awaiting approval — under the same
     /// conditions as a turn-end banner. A side chat or subagent blocks the
     /// task it belongs to, so the banner names that task and opens it.
-    fn notify_waiting_for_user(&self, session_id: Uuid, body: String, cx: &App) {
+    pub(super) fn notify_waiting_for_user(&self, session_id: Uuid, body: String, cx: &App) {
         let Some(session) = self
             .state
             .sessions
@@ -279,12 +279,41 @@ impl Raku {
                 }
             }
             DriverEvent::PermissionModeUpdated { mode, plan_mode } => {
-                if let Some(session) = self.state.session_mut(session_id) {
+                let transition = if let Some(session) = self.state.session_mut(session_id) {
+                    let prev_mode = session.runtime_mode;
+                    let prev_plan = session.plan_mode;
                     if let Some(mode) = mode {
                         session.runtime_mode = mode;
                     }
                     session.plan_mode = plan_mode;
+                    let next_mode = session.runtime_mode;
                     self.state.mark_session_dirty(session_id);
+                    Some((prev_mode, prev_plan, next_mode, plan_mode))
+                } else {
+                    None
+                };
+                if let Some((prev_mode, prev_plan, next_mode, next_plan)) = transition {
+                    if !prev_plan && next_plan {
+                        self.cancel_host_tool_writes_for_runtime(
+                            session_id,
+                            runtime,
+                            host_tools::CancelDisposition::ReplyError {
+                                code: "read_only_mode",
+                                message: "Plan mode enabled; write host tools are disabled",
+                            },
+                        );
+                    } else if prev_mode != next_mode {
+                        self.cancel_host_tool_writes_for_runtime(
+                            session_id,
+                            runtime,
+                            host_tools::CancelDisposition::ReplyError {
+                                code: "cancelled",
+                                message: "Access mode changed",
+                            },
+                        );
+                    } else if prev_plan && !next_plan {
+                        self.sync_agent_tab_policies_for_caller(session_id);
+                    }
                 }
             }
             DriverEvent::AutoTitleUpdated(title) => {
@@ -317,7 +346,11 @@ impl Raku {
                 }
             }
             DriverEvent::ConversationReset => {
-                runtime.pending_permission = None;
+                runtime.pending_approvals.clear();
+                self.cancel_host_tools_for_caller(
+                    session_id,
+                    host_tools::CancelDisposition::SuppressReply,
+                );
                 if runtime.pending_user_input.take().is_some()
                     && self.state.selected_session == Some(session_id)
                 {
@@ -584,13 +617,15 @@ impl Raku {
                 options,
             } => {
                 if self.accepts_turn_output(session_id) {
-                    runtime.pending_permission = Some(PendingPermission {
-                        request_id,
-                        title,
-                        detail,
-                        options,
+                    runtime.pending_approvals.push_back(PendingApproval {
+                        requested_at: Instant::now(),
+                        kind: PendingApprovalKind::Provider(PendingPermission {
+                            request_id,
+                            title,
+                            detail,
+                            options,
+                        }),
                     });
-                    runtime.permission_at = Instant::now();
                     if let Some(session) = self.state.session_mut(session_id) {
                         session.status = SessionStatus::Waiting;
                     }
@@ -600,8 +635,16 @@ impl Raku {
             DriverEvent::SubagentRequested(request) => {
                 // Starting a child needs every runtime in place; the drain
                 // loop acts on this once it has put them back.
-                self.subagents.queue_request(session_id, request);
+                let req_id = request.request_id.clone();
+                if let Some(cached) = self.subagents.queue_owner_request(
+                    session_id,
+                    runtime.runtime_id,
+                    request,
+                ) {
+                    runtime.driver.respond_subagent(req_id, cached);
+                }
             }
+            DriverEvent::HostToolRequested(_) => {}
             DriverEvent::PlanProposed { request_id } => {
                 if self.accepts_turn_output(session_id) {
                     let blocking = request_id.is_some();
@@ -665,12 +708,18 @@ impl Raku {
                 }
             }
             DriverEvent::RequestResolved { request_id } => {
+                self.cancel_host_tool_by_request_id_for_runtime(
+                    session_id,
+                    runtime,
+                    &request_id,
+                    host_tools::CancelDisposition::SuppressReply,
+                );
                 let blocking_plan = self
                     .pending_plans
                     .get(&session_id)
                     .is_some_and(|plan| plan.request_id.is_some());
                 let (cleared_user_input, status_changed) = resolve_pending_request(
-                    &mut runtime.pending_permission,
+                    &mut runtime.pending_approvals,
                     &mut runtime.pending_user_input,
                     blocking_plan,
                     self.state.session_mut(session_id),
@@ -993,7 +1042,11 @@ impl Raku {
                         TurnStatus::Failed
                     },
                 );
-                runtime.pending_permission = None;
+                runtime.pending_approvals.clear();
+                self.cancel_host_tools_for_caller(
+                    session_id,
+                    host_tools::CancelDisposition::SuppressReply,
+                );
                 self.clear_blocking_plan(session_id);
                 // An async question outlives the turn that asked it; its
                 // answer is what starts the next one.
@@ -1080,7 +1133,11 @@ impl Raku {
                 self.finish_streaming_assistant(session_id);
                 self.complete_turn_blocks(session_id);
                 runtime.stream_phase = None;
-                runtime.pending_permission = None;
+                runtime.pending_approvals.clear();
+                self.cancel_host_tools_for_caller(
+                    session_id,
+                    host_tools::CancelDisposition::SuppressReply,
+                );
                 if runtime.pending_user_input.take().is_some()
                     && self.state.selected_session == Some(session_id)
                 {
@@ -1643,7 +1700,7 @@ pub(super) fn update_session_activity(
 }
 
 pub(super) fn resolve_pending_request(
-    pending_permission: &mut Option<PendingPermission>,
+    pending_approvals: &mut VecDeque<PendingApproval>,
     pending_user_input: &mut Option<PendingUserInput>,
     blocking_plan: bool,
     session: Option<&mut AgentSession>,
@@ -1651,11 +1708,10 @@ pub(super) fn resolve_pending_request(
 ) -> (bool, bool) {
     let mut cleared = false;
     let mut cleared_user_input = false;
-    if pending_permission
-        .as_ref()
-        .is_some_and(|permission| permission.request_id == request_id)
-    {
-        *pending_permission = None;
+    if let Some(pos) = pending_approvals.iter().position(|approval| {
+        matches!(&approval.kind, PendingApprovalKind::Provider(p) if p.request_id == request_id)
+    }) {
+        pending_approvals.remove(pos);
         cleared = true;
     }
     if pending_user_input
@@ -1668,7 +1724,7 @@ pub(super) fn resolve_pending_request(
     }
     let mut status_changed = false;
     if cleared
-        && pending_permission.is_none()
+        && pending_approvals.is_empty()
         && pending_user_input.is_none()
         && !blocking_plan
         && let Some(session) = session

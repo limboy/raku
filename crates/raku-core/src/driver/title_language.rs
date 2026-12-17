@@ -180,8 +180,10 @@ impl TitleLanguageContext {
             prompt = original.to_owned();
         }
         // A side chat's first prompt is mostly borrowed conversation; its
-        // title follows the language of the user's own question.
-        let Some(language) = predominant_language(crate::model::side_chat_question(&prompt)) else {
+        // title follows the language of the user's own question. Strip any
+        // appended [[raku-surfaces]] note so surface paths/URLs never skew it.
+        let cleaned = crate::model::strip_surfaces_context(&prompt);
+        let Some(language) = predominant_language(crate::model::side_chat_question(&cleaned)) else {
             return prompt;
         };
         if self.pending.swap(false, Ordering::AcqRel) {
@@ -208,10 +210,21 @@ pub(super) fn appended_context(prompt: &str) -> Option<&str> {
 
 pub(crate) fn hide_title_language_context(history: &mut ProviderSessionHistory) {
     for message in &mut history.messages {
-        if message.role == MessageRole::User
-            && let Some(text) = strip_context(message.visible_content())
-        {
-            message.display_content = Some(text.to_owned());
+        if message.role == MessageRole::User {
+            let mut stripped = message.visible_content().to_owned();
+            loop {
+                let before = stripped.clone();
+                if let Some(next) = strip_context(&stripped) {
+                    stripped = next.to_owned();
+                }
+                stripped = crate::model::strip_surfaces_context(&stripped);
+                if stripped == before {
+                    break;
+                }
+            }
+            if stripped != message.visible_content() {
+                message.display_content = Some(stripped);
+            }
         }
     }
 }
@@ -385,6 +398,7 @@ mod tests {
                     provider_cursor: None,
                     read_only: false,
                     subagent: Default::default(),
+                    host_tools: Default::default(),
                     custom_instructions: None,
                 },
                 events,

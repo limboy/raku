@@ -1009,6 +1009,49 @@ impl Raku {
             .into_any_element()
     }
 
+    fn render_activity_open_surface_button(
+        &self,
+        id: String,
+        kind: crate::model::HostToolKind,
+        surface_id: Uuid,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = self.transcript_control_focus(id.clone(), cx);
+        div()
+            .id(SharedString::from(id))
+            .track_focus(&focus)
+            .tab_index(0)
+            .h(px(20.0))
+            .px(px(6.0))
+            .flex_none()
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(theme.border_strong)
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .cursor_default()
+            .text_size(sp(SMALL_UI_FONT_SIZE))
+            .text_color(theme.text_secondary)
+            .focus_visible(|button| button.border_color(theme.accent))
+            .hover(|button| button.bg(theme.overlay_strong))
+            .child(icon("icons/panel-right.svg", 12.0, theme.text_ghost))
+            .child(tr!("right_panel.open_tab"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_surface_from_activity(kind, surface_id, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.open_surface_from_activity(kind, surface_id, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .into_any_element()
+    }
+
     /// Opens the subagent a `subagent` tool row launched in the right panel.
     ///
     /// Like the open-file button, it sits inside a row that toggles on click.
@@ -3150,6 +3193,36 @@ impl Raku {
                     cx,
                 )
             });
+            let host_tool_kind = activity.host_tool_kind();
+            let host_tool_timed_out = !activity.failed
+                && super::host_tools::activity_host_tool_timed_out(
+                    activity,
+                    &self.host_tools.call_timed_out,
+                );
+            let open_surface_button = host_tool_kind
+                .and_then(|_| {
+                    super::host_tools::activity_host_tool_surface(
+                        activity,
+                        &self.host_tools.call_surfaces,
+                    )
+                })
+                .filter(|(kind, surface_id)| {
+                    let target = if kind.is_browser() {
+                        super::right_panel::RightPanelSurface::Browser(*surface_id)
+                    } else {
+                        super::right_panel::RightPanelSurface::Terminal(*surface_id)
+                    };
+                    self.right_panel.read(cx).has_live_surface(&target)
+                })
+                .map(|(kind, surface_id)| {
+                    self.render_activity_open_surface_button(
+                        format!("activity-open-surface-{id}"),
+                        kind,
+                        surface_id,
+                        theme,
+                        cx,
+                    )
+                });
             let shows_diff = reasoning.is_none() && activity_shows_diff(activity);
             let has_detail = reasoning
                 .is_some_and(|reasoning| !reasoning.content.trim().is_empty())
@@ -3186,6 +3259,14 @@ impl Raku {
                             .focus_visible(|element| element.bg(activity_hover_surface))
                             .hover(|element| element.bg(activity_hover_surface))
                             .active(|element| element.bg(activity_active_surface))
+                    })
+                    .when_some(host_tool_kind, |row, kind| {
+                        let surface_icon = if kind.is_browser() {
+                            "icons/globe.svg"
+                        } else {
+                            "icons/terminal.svg"
+                        };
+                        row.child(icon(surface_icon, 12.0, theme.text_secondary))
                     })
                     .child(
                         div()
@@ -3256,6 +3337,18 @@ impl Raku {
                                 .child(tr!("activity.status_failed")),
                         )
                     })
+                    .when(host_tool_timed_out, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_color(theme.warning)
+                                .child(icon("icons/hourglass.svg", 10.0, theme.warning))
+                                .child(tr!("activity.status_timed_out")),
+                        )
+                    })
                     .when(
                         !activity.failed
                             && !has_background_badge
@@ -3278,6 +3371,7 @@ impl Raku {
                     .children(background_badge)
                     .children(open_file_button)
                     .children(open_subagent_button)
+                    .children(open_surface_button)
                     .when(has_detail, |element| {
                         element.child(activity_chevron(item_expanded, theme))
                     })

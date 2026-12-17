@@ -18,7 +18,10 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket, accept_hdr_with_config};
 use uuid::Uuid;
 
-use crate::model::{AgentSession, Project, ProviderKind, SessionRoutine, SessionStatus};
+use crate::model::{
+    AgentSession, HostToolRequest, OwnerCapabilities, OwnerRequest, Project, ProviderKind,
+    SessionRoutine, SessionStatus, SubagentRequest,
+};
 use crate::protocol::{
     ClientMessage, Command, PROTOCOL_VERSION, ReplayCursor, Request, ResponseOutcome,
     ResponsePayload, RpcError, SequencedEvent, ServerMessage, WireDriverEvent,
@@ -85,6 +88,20 @@ pub struct EventSink {
 
 impl EventSink {
     pub fn send(&self, event: WireDriverEvent) -> anyhow::Result<()> {
+        if matches!(event.kind.as_str(), "hostToolRequested" | "subagentRequested") {
+            self.hub
+                .route_to_owner(self.session_id, self.runtime_id, event);
+            return Ok(());
+        }
+        if event.kind == "requestResolved"
+            && let Some(request_id) = event
+                .payload
+                .get("requestId")
+                .and_then(serde_json::Value::as_str)
+        {
+            self.hub
+                .resolve_owner_request(self.session_id, self.runtime_id, request_id);
+        }
         self.hub.emit(self.session_id, self.runtime_id, event, true);
         Ok(())
     }
@@ -94,10 +111,73 @@ impl EventSink {
     /// is currently attached; replaying raw chunks into a fresh emulator would
     /// also retain an unbounded terminal transcript in daemon memory.
     pub fn send_ephemeral(&self, event: WireDriverEvent) -> anyhow::Result<()> {
+        if matches!(event.kind.as_str(), "hostToolRequested" | "subagentRequested") {
+            self.hub
+                .route_to_owner(self.session_id, self.runtime_id, event);
+            return Ok(());
+        }
+        if event.kind == "requestResolved"
+            && let Some(request_id) = event
+                .payload
+                .get("requestId")
+                .and_then(serde_json::Value::as_str)
+        {
+            self.hub
+                .resolve_owner_request(self.session_id, self.runtime_id, request_id);
+        }
         self.hub
             .emit(self.session_id, self.runtime_id, event, false);
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OwnerFailFast {
+    HostTool {
+        request_id: String,
+        code: &'static str,
+        message: String,
+    },
+    Subagent {
+        request_id: String,
+        message: String,
+    },
+}
+
+pub type OwnerFailFastFn = Arc<dyn Fn(Uuid, Uuid, OwnerFailFast) + Send + Sync>;
+
+const SUBAGENT_DISCONNECT_GRACE: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OwnerRequestKind {
+    HostTool,
+    Subagent,
+}
+
+enum PendingOwnerKind {
+    HostTool,
+    Subagent { request: SubagentRequest },
+}
+
+impl PendingOwnerKind {
+    fn kind(&self) -> OwnerRequestKind {
+        match self {
+            Self::HostTool => OwnerRequestKind::HostTool,
+            Self::Subagent { .. } => OwnerRequestKind::Subagent,
+        }
+    }
+}
+
+struct PendingOwnerRequest {
+    kind: PendingOwnerKind,
+    owner_subscriber_id: Option<u64>,
+    grace_cancel: Option<Sender<()>>,
+}
+
+struct FailFastItem {
+    session_id: Uuid,
+    runtime_id: Uuid,
+    detail: OwnerFailFast,
 }
 
 /// One connected client's delivery state.
@@ -121,6 +201,9 @@ struct HubState {
     next_subscriber_id: u64,
     task_state_revision: u64,
     subscribers: HashMap<u64, Subscriber>,
+    owner: Option<(u64, OwnerCapabilities)>,
+    pending_owner_requests: HashMap<(Uuid, Uuid, String), PendingOwnerRequest>,
+    cancel_generations: HashMap<(Uuid, Uuid), u64>,
     active_runtimes: HashMap<Uuid, Uuid>,
     next_sequences: HashMap<(Uuid, Uuid), u64>,
     journal: HashMap<(Uuid, Uuid), VecDeque<SequencedEvent>>,
@@ -179,6 +262,8 @@ impl From<&AgentSession> for SessionCatalogEntry {
 pub struct Hub {
     epoch: Uuid,
     state: Mutex<HubState>,
+    fail_fast: Mutex<Option<OwnerFailFastFn>>,
+    subagent_grace: Duration,
 }
 
 impl Default for Hub {
@@ -186,6 +271,8 @@ impl Default for Hub {
         Self {
             epoch: Uuid::new_v4(),
             state: Mutex::new(HubState::default()),
+            fail_fast: Mutex::new(None),
+            subagent_grace: SUBAGENT_DISCONNECT_GRACE,
         }
     }
 }
@@ -217,6 +304,36 @@ struct RequestDispatcher {
 }
 
 impl Hub {
+    #[cfg(test)]
+    pub(crate) fn with_subagent_grace_window(grace: Duration) -> Self {
+        Self {
+            subagent_grace: grace,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_owner_fail_fast(&self, callback: OwnerFailFastFn) {
+        *self.fail_fast.lock() = Some(callback);
+    }
+
+    fn invoke_fail_fast(&self, items: Vec<FailFastItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let callback = self.fail_fast.lock().clone();
+        if let Some(callback) = callback {
+            for item in items {
+                callback(item.session_id, item.runtime_id, item.detail);
+            }
+        }
+    }
+
+    fn cancel_grace_timers(cancels: Vec<Sender<()>>) {
+        for cancel in cancels {
+            let _ = cancel.send(());
+        }
+    }
+
     pub(crate) fn event_sink(self: &Arc<Self>, session_id: Uuid, runtime_id: Uuid) -> EventSink {
         EventSink {
             session_id,
@@ -226,30 +343,239 @@ impl Hub {
     }
 
     pub(crate) fn begin_runtime(&self, session_id: Uuid, runtime_id: Uuid) {
-        let mut state = self.state.lock();
-        state.active_runtimes.insert(session_id, runtime_id);
-        state
-            .next_sequences
-            .retain(|(candidate, _), _| *candidate != session_id);
-        state
-            .journal
-            .retain(|(candidate, _), _| *candidate != session_id);
+        let cancels = {
+            let mut state = self.state.lock();
+            state.active_runtimes.insert(session_id, runtime_id);
+            state
+                .next_sequences
+                .retain(|(candidate, _), _| *candidate != session_id);
+            state
+                .journal
+                .retain(|(candidate, _), _| *candidate != session_id);
+            state
+                .cancel_generations
+                .retain(|(candidate, _), _| *candidate != session_id);
+            Self::drain_session_owner_requests(&mut state, session_id, None)
+        };
+        Self::cancel_grace_timers(cancels);
     }
 
     pub(crate) fn end_runtime(&self, session_id: Uuid, runtime_id: Option<Uuid>) {
-        let mut state = self.state.lock();
-        let matches_active = runtime_id
-            .is_none_or(|runtime_id| state.active_runtimes.get(&session_id) == Some(&runtime_id));
-        if !matches_active {
-            return;
+        let cancels = {
+            let mut state = self.state.lock();
+            let matches_active = runtime_id.is_none_or(|runtime_id| {
+                state.active_runtimes.get(&session_id) == Some(&runtime_id)
+            });
+            if !matches_active {
+                return;
+            }
+            state.active_runtimes.remove(&session_id);
+            state
+                .next_sequences
+                .retain(|(candidate, _), _| *candidate != session_id);
+            state
+                .journal
+                .retain(|(candidate, _), _| *candidate != session_id);
+            state
+                .cancel_generations
+                .retain(|(candidate, _), _| *candidate != session_id);
+            Self::drain_session_owner_requests(&mut state, session_id, runtime_id)
+        };
+        Self::cancel_grace_timers(cancels);
+    }
+
+    pub(crate) fn clear_runtime_owner_requests(&self, session_id: Uuid, runtime_id: Uuid) {
+        let cancels = {
+            let mut state = self.state.lock();
+            let gen_entry = state
+                .cancel_generations
+                .entry((session_id, runtime_id))
+                .or_default();
+            *gen_entry = gen_entry.saturating_add(1);
+            Self::drain_session_owner_requests(&mut state, session_id, Some(runtime_id))
+        };
+        Self::cancel_grace_timers(cancels);
+    }
+
+    pub(crate) fn resolve_owner_request(&self, session_id: Uuid, runtime_id: Uuid, request_id: &str) {
+        let cancel = {
+            let mut state = self.state.lock();
+            state
+                .pending_owner_requests
+                .remove(&(session_id, runtime_id, request_id.to_owned()))
+                .and_then(|mut entry| entry.grace_cancel.take())
+        };
+        if let Some(cancel) = cancel {
+            let _ = cancel.send(());
         }
-        state.active_runtimes.remove(&session_id);
-        state
-            .next_sequences
-            .retain(|(candidate, _), _| *candidate != session_id);
-        state
-            .journal
-            .retain(|(candidate, _), _| *candidate != session_id);
+    }
+
+    fn drain_session_owner_requests(
+        state: &mut HubState,
+        session_id: Uuid,
+        runtime_id: Option<Uuid>,
+    ) -> Vec<Sender<()>> {
+        let matching_keys = state
+            .pending_owner_requests
+            .keys()
+            .filter(|(s, r, _)| *s == session_id && runtime_id.is_none_or(|target| *r == target))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut cancels = Vec::new();
+        for key in matching_keys {
+            if let Some(mut entry) = state.pending_owner_requests.remove(&key)
+                && let Some(cancel) = entry.grace_cancel.take()
+            {
+                cancels.push(cancel);
+            }
+        }
+        cancels
+    }
+
+    fn route_to_owner(&self, session_id: Uuid, runtime_id: Uuid, event: WireDriverEvent) {
+        let (request_id, owner_request, pending_kind, required_host_tool) = match event.kind.as_str()
+        {
+            "hostToolRequested" => match serde_json::from_value::<HostToolRequest>(event.payload) {
+                Ok(req) => {
+                    let request_id = req.request_id.clone();
+                    let tool = req.tool;
+                    (
+                        request_id,
+                        OwnerRequest::HostTool(req),
+                        PendingOwnerKind::HostTool,
+                        Some(tool),
+                    )
+                }
+                Err(error) => {
+                    eprintln!("raku-daemon ignored malformed hostToolRequested payload: {error}");
+                    return;
+                }
+            },
+            "subagentRequested" => match serde_json::from_value::<SubagentRequest>(event.payload) {
+                Ok(req) => {
+                    let request_id = req.request_id.clone();
+                    (
+                        request_id,
+                        OwnerRequest::Subagent(req.clone()),
+                        PendingOwnerKind::Subagent { request: req },
+                        None,
+                    )
+                }
+                Err(error) => {
+                    eprintln!("raku-daemon ignored malformed subagentRequested payload: {error}");
+                    return;
+                }
+            },
+            _ => return,
+        };
+
+        let fail_fast = {
+            let mut state = self.state.lock();
+            if state.active_runtimes.get(&session_id) != Some(&runtime_id) {
+                return;
+            }
+            let capable_owner = state.owner.as_ref().and_then(|(owner_id, caps)| {
+                let capable = caps.owner
+                    && match required_host_tool {
+                        Some(tool) => caps.host_tools.contains(&tool),
+                        None => caps.subagents,
+                    };
+                capable.then_some(*owner_id)
+            });
+            let cancel_generation = state
+                .cancel_generations
+                .get(&(session_id, runtime_id))
+                .copied()
+                .unwrap_or(0);
+            let delivered = if let Some(owner_id) = capable_owner
+                && let Some(subscriber) = state.subscribers.get(&owner_id)
+            {
+                subscriber
+                    .messages
+                    .try_send(ServerMessage::OwnerRequest {
+                        session_id,
+                        runtime_id,
+                        request: owner_request,
+                        cancel_generation,
+                    })
+                    .is_ok()
+            } else {
+                false
+            };
+            if delivered && let Some(owner_id) = capable_owner {
+                state.pending_owner_requests.insert(
+                    (session_id, runtime_id, request_id),
+                    PendingOwnerRequest {
+                        kind: pending_kind,
+                        owner_subscriber_id: Some(owner_id),
+                        grace_cancel: None,
+                    },
+                );
+                return;
+            }
+            let detail = match required_host_tool {
+                Some(tool) => OwnerFailFast::HostTool {
+                    request_id,
+                    code: "surface_unavailable",
+                    message: format!(
+                        "No capable desktop surface owner is connected to handle `{}`.",
+                        tool.tool_name()
+                    ),
+                },
+                None => OwnerFailFast::Subagent {
+                    request_id,
+                    message: "No desktop surface owner is connected to host subagent calls.".into(),
+                },
+            };
+            vec![FailFastItem {
+                session_id,
+                runtime_id,
+                detail,
+            }]
+        };
+        self.invoke_fail_fast(fail_fast);
+    }
+
+    fn claim_owner_answer(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        request_id: &str,
+        expected_kind: OwnerRequestKind,
+        source_subscriber_id: u64,
+    ) -> anyhow::Result<()> {
+        let cancel = {
+            let mut state = self.state.lock();
+            if state.active_runtimes.get(&session_id) != Some(&runtime_id) {
+                bail!("runtime {runtime_id} is no longer active");
+            }
+            if state
+                .owner
+                .as_ref()
+                .map(|(owner_id, _)| *owner_id)
+                != Some(source_subscriber_id)
+            {
+                bail!("only the active surface owner may answer owner requests");
+            }
+            let key = (session_id, runtime_id, request_id.to_owned());
+            let Some(existing) = state.pending_owner_requests.get(&key) else {
+                bail!("owner request {request_id} is not pending");
+            };
+            if existing.kind.kind() != expected_kind {
+                bail!("owner request {request_id} has a different kind");
+            }
+            if existing.owner_subscriber_id != Some(source_subscriber_id) {
+                bail!("owner request {request_id} belongs to another owner connection");
+            }
+            state
+                .pending_owner_requests
+                .remove(&key)
+                .and_then(|entry| entry.grace_cancel)
+        };
+        if let Some(cancel) = cancel {
+            let _ = cancel.send(());
+        }
+        Ok(())
     }
 
     fn emit(&self, session_id: Uuid, runtime_id: Uuid, event: WireDriverEvent, replayable: bool) {
@@ -279,63 +605,229 @@ impl Hub {
         Self::broadcast(&mut state, &ServerMessage::Event(event), None);
     }
 
+    #[cfg(test)]
     fn subscribe(&self, resume_from: &[ReplayCursor], subscriber: Subscriber) -> u64 {
-        let mut state = self.state.lock();
-        let id = state.next_subscriber_id;
-        state.next_subscriber_id = state.next_subscriber_id.saturating_add(1);
-        // Register before replay so no live event between replay and
-        // `serve_connection` is missed. Replay runs under the hub lock and is
-        // capped to leave headroom for live broadcasts; oversized journals keep
-        // each runtime's newest events, and clients reconcile gaps from state.
-        let messages = subscriber.messages.clone();
-        state.subscribers.insert(id, subscriber);
-        let mut pending_journals = Vec::new();
-        let mut total_pending = 0usize;
-        for (&(session_id, runtime_id), events) in &state.journal {
-            let sequence = resume_from
-                .iter()
-                .find(|cursor| {
-                    cursor.session_id == session_id
-                        && cursor.runtime_id == runtime_id
-                        && cursor.epoch == self.epoch
-                })
-                .map(|cursor| cursor.sequence)
-                .unwrap_or_default();
-            let start_idx = events.partition_point(|event| event.sequence <= sequence);
-            let pending = events.len().saturating_sub(start_idx);
-            if pending > 0 {
-                pending_journals.push((events, start_idx, pending));
-                total_pending = total_pending.saturating_add(pending);
-            }
-        }
-        if total_pending > MAX_REPLAY_MESSAGES_ON_SUBSCRIBE {
-            pending_journals.sort_by_key(|(_, _, pending)| *pending);
-            let mut remaining_budget = MAX_REPLAY_MESSAGES_ON_SUBSCRIBE;
-            let len = pending_journals.len();
-            for (idx, (_, start_idx, pending)) in pending_journals.iter_mut().enumerate() {
-                let remaining_journals = len - idx;
-                let share = remaining_budget / remaining_journals;
-                let take = (*pending).min(share);
-                remaining_budget -= take;
-                *start_idx += *pending - take;
-                *pending = take;
-            }
-        }
-        for (events, start_idx, pending) in pending_journals {
-            for event in events.range(start_idx..start_idx + pending) {
-                if messages
-                    .try_send(ServerMessage::Event(event.clone()))
-                    .is_err()
-                {
-                    return id;
+        self.subscribe_with_owner(resume_from, &OwnerCapabilities::default(), subscriber)
+    }
+
+    fn subscribe_with_owner(
+        &self,
+        resume_from: &[ReplayCursor],
+        owner: &OwnerCapabilities,
+        subscriber: Subscriber,
+    ) -> u64 {
+        let mut cancels = Vec::new();
+        let mut fail_fast = Vec::new();
+        let id = {
+            let mut state = self.state.lock();
+            let id = state.next_subscriber_id;
+            state.next_subscriber_id = state.next_subscriber_id.saturating_add(1);
+            // Register before replay so no live event between replay and
+            // `serve_connection` is missed. Replay runs under the hub lock and is
+            // capped to leave headroom for live broadcasts; oversized journals keep
+            // each runtime's newest events, and clients reconcile gaps from state.
+            let messages = subscriber.messages.clone();
+            state.subscribers.insert(id, subscriber);
+
+            if owner.owner {
+                state.owner = Some((id, owner.clone()));
+                let keys = state
+                    .pending_owner_requests
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for key in keys {
+                    let Some(mut entry) = state.pending_owner_requests.remove(&key) else {
+                        continue;
+                    };
+                    if let Some(cancel) = entry.grace_cancel.take() {
+                        cancels.push(cancel);
+                    }
+                    let (session_id, runtime_id, request_id) = key.clone();
+                    match entry.kind {
+                        PendingOwnerKind::HostTool => {
+                            fail_fast.push(FailFastItem {
+                                session_id,
+                                runtime_id,
+                                detail: OwnerFailFast::HostTool {
+                                    request_id,
+                                    code: "surface_disconnected",
+                                    message: "The desktop surface owner connection was replaced before answering.".into(),
+                                },
+                            });
+                        }
+                        PendingOwnerKind::Subagent { request } => {
+                            let active =
+                                state.active_runtimes.get(&session_id) == Some(&runtime_id);
+                            if !active {
+                                continue;
+                            }
+                            let cancel_generation = state
+                                .cancel_generations
+                                .get(&(session_id, runtime_id))
+                                .copied()
+                                .unwrap_or(0);
+                            if owner.subagents
+                                && messages
+                                    .try_send(ServerMessage::OwnerRequest {
+                                        session_id,
+                                        runtime_id,
+                                        request: OwnerRequest::Subagent(request.clone()),
+                                        cancel_generation,
+                                    })
+                                    .is_ok()
+                            {
+                                state.pending_owner_requests.insert(
+                                    key,
+                                    PendingOwnerRequest {
+                                        kind: PendingOwnerKind::Subagent { request },
+                                        owner_subscriber_id: Some(id),
+                                        grace_cancel: None,
+                                    },
+                                );
+                            } else {
+                                fail_fast.push(FailFastItem {
+                                    session_id,
+                                    runtime_id,
+                                    detail: OwnerFailFast::Subagent {
+                                        request_id,
+                                        message: "The replacement desktop owner cannot host subagent calls.".into(),
+                                    },
+                                });
+                            }
+                        }
+                    }
                 }
             }
-        }
+
+            let mut pending_journals = Vec::new();
+            let mut total_pending = 0usize;
+            for (&(session_id, runtime_id), events) in &state.journal {
+                let sequence = resume_from
+                    .iter()
+                    .find(|cursor| {
+                        cursor.session_id == session_id
+                            && cursor.runtime_id == runtime_id
+                            && cursor.epoch == self.epoch
+                    })
+                    .map(|cursor| cursor.sequence)
+                    .unwrap_or_default();
+                let start_idx = events.partition_point(|event| event.sequence <= sequence);
+                let pending = events.len().saturating_sub(start_idx);
+                if pending > 0 {
+                    pending_journals.push((events, start_idx, pending));
+                    total_pending = total_pending.saturating_add(pending);
+                }
+            }
+            if total_pending > MAX_REPLAY_MESSAGES_ON_SUBSCRIBE {
+                pending_journals.sort_by_key(|(_, _, pending)| *pending);
+                let mut remaining_budget = MAX_REPLAY_MESSAGES_ON_SUBSCRIBE;
+                let len = pending_journals.len();
+                for (idx, (_, start_idx, pending)) in pending_journals.iter_mut().enumerate() {
+                    let remaining_journals = len - idx;
+                    let share = remaining_budget / remaining_journals;
+                    let take = (*pending).min(share);
+                    remaining_budget -= take;
+                    *start_idx += *pending - take;
+                    *pending = take;
+                }
+            }
+            'replay: for (events, start_idx, pending) in pending_journals {
+                for event in events.range(start_idx..start_idx + pending) {
+                    if messages
+                        .try_send(ServerMessage::Event(event.clone()))
+                        .is_err()
+                    {
+                        break 'replay;
+                    }
+                }
+            }
+            id
+        };
+        Self::cancel_grace_timers(cancels);
+        self.invoke_fail_fast(fail_fast);
         id
     }
 
-    fn unsubscribe(&self, subscriber_id: u64) {
-        self.state.lock().subscribers.remove(&subscriber_id);
+    fn unsubscribe(self: &Arc<Self>, subscriber_id: u64) {
+        let mut fail_fast = Vec::new();
+        let mut grace_timers = Vec::new();
+        {
+            let mut state = self.state.lock();
+            state.subscribers.remove(&subscriber_id);
+            if state
+                .owner
+                .as_ref()
+                .is_some_and(|(owner_id, _)| *owner_id == subscriber_id)
+            {
+                state.owner = None;
+                let matching_keys = state
+                    .pending_owner_requests
+                    .iter()
+                    .filter(|(_, entry)| entry.owner_subscriber_id == Some(subscriber_id))
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>();
+                for key in matching_keys {
+                    let is_host_tool = state
+                        .pending_owner_requests
+                        .get(&key)
+                        .is_some_and(|entry| matches!(entry.kind, PendingOwnerKind::HostTool));
+                    if is_host_tool {
+                        state.pending_owner_requests.remove(&key);
+                        fail_fast.push(FailFastItem {
+                            session_id: key.0,
+                            runtime_id: key.1,
+                            detail: OwnerFailFast::HostTool {
+                                request_id: key.2,
+                                code: "surface_disconnected",
+                                message: "Desktop surface owner disconnected while handling the request.".into(),
+                            },
+                        });
+                    } else if let Some(entry) = state.pending_owner_requests.get_mut(&key) {
+                        entry.owner_subscriber_id = None;
+                        let (cancel_tx, cancel_rx) = bounded(1);
+                        entry.grace_cancel = Some(cancel_tx);
+                        grace_timers.push((key, cancel_rx));
+                    }
+                }
+            }
+        }
+        self.invoke_fail_fast(fail_fast);
+        for (key, cancel_rx) in grace_timers {
+            let weak_hub = Arc::downgrade(self);
+            let grace = self.subagent_grace;
+            let _ = std::thread::Builder::new()
+                .name("raku-subagent-grace".into())
+                .spawn(move || {
+                    match cancel_rx.recv_timeout(grace) {
+                        Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    }
+                    let Some(hub) = weak_hub.upgrade() else {
+                        return;
+                    };
+                    let item = {
+                        let mut state = hub.state.lock();
+                        let still_orphaned = state
+                            .pending_owner_requests
+                            .get(&key)
+                            .is_some_and(|entry| entry.owner_subscriber_id.is_none());
+                        if !still_orphaned {
+                            return;
+                        }
+                        state.pending_owner_requests.remove(&key);
+                        FailFastItem {
+                            session_id: key.0,
+                            runtime_id: key.1,
+                            detail: OwnerFailFast::Subagent {
+                                request_id: key.2,
+                                message: "Desktop surface owner did not reconnect in time.".into(),
+                            },
+                        }
+                    };
+                    hub.invoke_fail_fast(vec![item]);
+                });
+        }
     }
 
     /// Sends `message` to every subscriber except `skip`, dropping any whose
@@ -859,14 +1351,14 @@ fn handle_connection(
     )
     .context("WebSocket handshake failed")?;
     let hello = read_client_message(&mut socket)?;
-    let resume_from = match hello {
+    let (resume_from, owner) = match hello {
         ClientMessage::Hello {
             protocol_version,
             token,
             resume_from,
-            ..
+            owner,
         } if protocol_version == PROTOCOL_VERSION && token_matches(expected_token, &token) => {
-            resume_from
+            (resume_from, owner)
         }
         ClientMessage::Hello {
             protocol_version, ..
@@ -908,7 +1400,7 @@ fn handle_connection(
 
     let (outgoing, outgoing_rx) = bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
     let (subscriber, kicked) = Subscriber::new(outgoing.clone());
-    let subscriber_id = hub.subscribe(&resume_from, subscriber);
+    let subscriber_id = hub.subscribe_with_owner(&resume_from, &owner, subscriber);
 
     let result = serve_connection(
         &mut socket,
@@ -1077,6 +1569,7 @@ fn command_targets_runtime(command: &Command) -> bool {
             | Command::Respond { .. }
             | Command::RespondUserInput { .. }
             | Command::RespondSubagent { .. }
+            | Command::RespondHostTool { .. }
             | Command::RespondPlan { .. }
             | Command::ApplyOptions { .. }
             | Command::Rollback { .. }
@@ -1228,9 +1721,35 @@ fn handle_request(
     let runtime_id = request.runtime_id;
     let task_catalog_action = task_catalog_action(&request.command);
     let starts_runtime = matches!(&request.command, Command::Start { .. });
+    let cancels_runtime = matches!(&request.command, Command::Cancel);
+    let owner_answer_claim = match &request.command {
+        Command::RespondHostTool { request_id, .. } => {
+            Some((request_id.clone(), OwnerRequestKind::HostTool))
+        }
+        Command::RespondSubagent { request_id, .. } => {
+            Some((request_id.clone(), OwnerRequestKind::Subagent))
+        }
+        _ => None,
+    };
     let (outcome, executed) = if !notification && let Some(cached) = hub.cached_response(request_id)
     {
         (cached, false)
+    } else if let Some((owner_req_id, expected_kind)) = owner_answer_claim
+        && let Err(error) = hub.claim_owner_answer(
+            session_id,
+            runtime_id,
+            &owner_req_id,
+            expected_kind,
+            source_subscriber_id,
+        )
+    {
+        let outcome = ResponseOutcome::Error {
+            error: RpcError::from(error),
+        };
+        if !notification {
+            hub.cache_response(request_id, outcome.clone());
+        }
+        (outcome, false)
     } else {
         if starts_runtime {
             hub.begin_runtime(session_id, runtime_id);
@@ -1246,6 +1765,9 @@ fn handle_request(
         }
         (outcome, true)
     };
+    if executed && cancels_runtime && matches!(&outcome, ResponseOutcome::Ok { .. }) {
+        hub.clear_runtime_owner_requests(session_id, runtime_id);
+    }
     if executed && starts_runtime && matches!(&outcome, ResponseOutcome::Error { .. }) {
         hub.end_runtime(session_id, Some(runtime_id));
     }
@@ -1737,6 +2259,7 @@ mod tests {
                         provider_cursor: None,
                         read_only: false,
                         subagent: Default::default(),
+                        host_tools: Default::default(),
                     },
                 },
             )
@@ -1806,6 +2329,7 @@ mod tests {
                         provider_cursor: None,
                         read_only: false,
                         subagent: Default::default(),
+                        host_tools: Default::default(),
                     },
                 },
             )
@@ -2345,6 +2869,7 @@ mod tests {
             provider_cursor: None,
             read_only: false,
             subagent: Default::default(),
+            host_tools: Default::default(),
         }
     }
 
@@ -2459,5 +2984,653 @@ mod tests {
                 },
             } if session_ids.is_empty() && stale_session_ids == vec![id]
         ));
+    }
+
+    fn owner_caps(subagents: bool, host_tools: Vec<crate::model::HostToolKind>) -> OwnerCapabilities {
+        OwnerCapabilities {
+            owner: true,
+            subagents,
+            host_tools,
+        }
+    }
+
+    fn host_tool_wire_event(request_id: &str, tool: crate::model::HostToolKind) -> WireDriverEvent {
+        WireDriverEvent::new(
+            "hostToolRequested",
+            serde_json::to_value(HostToolRequest {
+                request_id: request_id.to_owned(),
+                call_id: Some(format!("call_{request_id}")),
+                tool,
+                arguments: json!({ "action": "list" }),
+            })
+            .unwrap(),
+        )
+    }
+
+    fn subagent_wire_event(request_id: &str) -> WireDriverEvent {
+        WireDriverEvent::new(
+            "subagentRequested",
+            serde_json::to_value(SubagentRequest {
+                request_id: request_id.to_owned(),
+                call_id: Some(format!("call_{request_id}")),
+                agent: "reviewer".into(),
+                description: "Inspect patch".into(),
+                prompt: "Check for regressions.".into(),
+                background: false,
+                session_id: None,
+            })
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn owner_requests_unicast_without_journaling_sequences_or_replay() {
+        let hub = Arc::new(Hub::default());
+        let (owner_tx, owner_rx) = unbounded();
+        let _owner_id = hub.subscribe_with_owner(
+            &[],
+            &owner_caps(true, vec![crate::model::HostToolKind::BrowserInspect]),
+            Subscriber::new(owner_tx).0,
+        );
+        let (viewer_tx, viewer_rx) = unbounded();
+        let _viewer_id = hub.subscribe(&[], Subscriber::new(viewer_tx).0);
+
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        hub.begin_runtime(session_id, runtime_id);
+        let sink = hub.event_sink(session_id, runtime_id);
+
+        sink.send(host_tool_wire_event(
+            "ht-1",
+            crate::model::HostToolKind::BrowserInspect,
+        ))
+        .unwrap();
+        sink.send_ephemeral(subagent_wire_event("sub-1")).unwrap();
+
+        let owner_msgs: Vec<_> = std::iter::from_fn(|| owner_rx.try_recv().ok()).collect();
+        assert_eq!(owner_msgs.len(), 2);
+        assert!(matches!(
+            &owner_msgs[0],
+            ServerMessage::OwnerRequest {
+                session_id: s,
+                runtime_id: r,
+                request: OwnerRequest::HostTool(req),
+                ..
+            } if *s == session_id && *r == runtime_id && req.request_id == "ht-1"
+        ));
+        assert!(matches!(
+            &owner_msgs[1],
+            ServerMessage::OwnerRequest {
+                session_id: s,
+                runtime_id: r,
+                request: OwnerRequest::Subagent(req),
+                ..
+            } if *s == session_id && *r == runtime_id && req.request_id == "sub-1"
+        ));
+        assert!(viewer_rx.try_recv().is_err(), "viewer must not receive owner requests");
+
+        {
+            let state = hub.state.lock();
+            assert!(!state.journal.contains_key(&(session_id, runtime_id)));
+            assert!(!state.next_sequences.contains_key(&(session_id, runtime_id)));
+        }
+
+        // Next sequenced event starts at sequence 1, proving owner requests took no sequence number.
+        sink.send(WireDriverEvent::new("tick", serde_json::Value::Null))
+            .unwrap();
+        let viewer_msg = viewer_rx.try_recv().expect("viewer should receive tick");
+        assert!(matches!(
+            viewer_msg,
+            ServerMessage::Event(SequencedEvent { sequence: 1, .. })
+        ));
+
+        // Fresh subscriber after owner requests sees only the sequenced `tick`, never OwnerRequest replay.
+        let (fresh_tx, fresh_rx) = unbounded();
+        let _fresh_id = hub.subscribe(&[], Subscriber::new(fresh_tx).0);
+        let fresh_msgs: Vec<_> = std::iter::from_fn(|| fresh_rx.try_recv().ok()).collect();
+        assert_eq!(fresh_msgs.len(), 1);
+        assert!(matches!(
+            &fresh_msgs[0],
+            ServerMessage::Event(SequencedEvent { sequence: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn owner_requests_fail_fast_when_no_capable_owner_is_connected() {
+        let hub = Arc::new(Hub::default());
+        let (fail_tx, fail_rx) = unbounded();
+        hub.set_owner_fail_fast(Arc::new(move |session_id, runtime_id, detail| {
+            let _ = fail_tx.send((session_id, runtime_id, detail));
+        }));
+
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        hub.begin_runtime(session_id, runtime_id);
+        let sink = hub.event_sink(session_id, runtime_id);
+
+        // No owner at all.
+        sink.send(host_tool_wire_event(
+            "ht-none",
+            crate::model::HostToolKind::BrowserInspect,
+        ))
+        .unwrap();
+        sink.send(subagent_wire_event("sub-none")).unwrap();
+
+        let first = fail_rx.try_recv().unwrap();
+        assert_eq!(first.0, session_id);
+        assert_eq!(first.1, runtime_id);
+        assert!(matches!(
+            first.2,
+            OwnerFailFast::HostTool {
+                ref request_id,
+                code: "surface_unavailable",
+                ..
+            } if request_id == "ht-none"
+        ));
+        let second = fail_rx.try_recv().unwrap();
+        assert!(matches!(
+            second.2,
+            OwnerFailFast::Subagent { ref request_id, .. } if request_id == "sub-none"
+        ));
+
+        // Connected owner lacks TerminalRead capability & subagents=false.
+        let (owner_tx, owner_rx) = unbounded();
+        let _owner_id = hub.subscribe_with_owner(
+            &[],
+            &owner_caps(false, vec![crate::model::HostToolKind::BrowserInspect]),
+            Subscriber::new(owner_tx).0,
+        );
+        sink.send(host_tool_wire_event(
+            "ht-uncapable",
+            crate::model::HostToolKind::TerminalRead,
+        ))
+        .unwrap();
+        sink.send(subagent_wire_event("sub-uncapable")).unwrap();
+        assert!(owner_rx.try_recv().is_err());
+
+        let third = fail_rx.try_recv().unwrap();
+        assert!(matches!(
+            third.2,
+            OwnerFailFast::HostTool {
+                ref request_id,
+                code: "surface_unavailable",
+                ..
+            } if request_id == "ht-uncapable"
+        ));
+        let fourth = fail_rx.try_recv().unwrap();
+        assert!(matches!(
+            fourth.2,
+            OwnerFailFast::Subagent { ref request_id, .. } if request_id == "sub-uncapable"
+        ));
+    }
+
+    #[test]
+    fn displaced_owner_fails_host_tools_and_rebinds_subagents_to_new_owner() {
+        let hub = Arc::new(Hub::default());
+        let (fail_tx, fail_rx) = unbounded();
+        hub.set_owner_fail_fast(Arc::new(move |session_id, runtime_id, detail| {
+            let _ = fail_tx.send((session_id, runtime_id, detail));
+        }));
+
+        let (owner1_tx, owner1_rx) = unbounded();
+        let owner1_id = hub.subscribe_with_owner(
+            &[],
+            &owner_caps(true, vec![crate::model::HostToolKind::BrowserInspect]),
+            Subscriber::new(owner1_tx).0,
+        );
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        hub.begin_runtime(session_id, runtime_id);
+        let sink = hub.event_sink(session_id, runtime_id);
+
+        sink.send(host_tool_wire_event(
+            "ht-disp",
+            crate::model::HostToolKind::BrowserInspect,
+        ))
+        .unwrap();
+        sink.send(subagent_wire_event("sub-disp")).unwrap();
+        assert_eq!(std::iter::from_fn(|| owner1_rx.try_recv().ok()).count(), 2);
+
+        // Replacement owner connects before owner1 unsubscribes.
+        let (owner2_tx, owner2_rx) = unbounded();
+        let owner2_id = hub.subscribe_with_owner(
+            &[],
+            &owner_caps(true, vec![crate::model::HostToolKind::BrowserInspect]),
+            Subscriber::new(owner2_tx).0,
+        );
+
+        let failed = fail_rx.try_recv().expect("displaced host tool must fail immediately");
+        assert!(matches!(
+            failed.2,
+            OwnerFailFast::HostTool {
+                ref request_id,
+                code: "surface_disconnected",
+                ..
+            } if request_id == "ht-disp"
+        ));
+        assert!(fail_rx.try_recv().is_err(), "subagent must not fail when replacement supports it");
+
+        let redelivered = owner2_rx.try_recv().expect("subagent should re-deliver once to new owner");
+        assert!(matches!(
+            redelivered,
+            ServerMessage::OwnerRequest {
+                request: OwnerRequest::Subagent(ref req),
+                ..
+            } if req.request_id == "sub-disp"
+        ));
+        assert!(owner2_rx.try_recv().is_err());
+
+        // Old owner disconnecting or trying to answer later must not disturb owner2.
+        assert!(
+            hub.claim_owner_answer(
+                session_id,
+                runtime_id,
+                "sub-disp",
+                OwnerRequestKind::Subagent,
+                owner1_id,
+            )
+            .is_err()
+        );
+        hub.unsubscribe(owner1_id);
+        assert!(fail_rx.try_recv().is_err());
+        assert!(
+            hub.claim_owner_answer(
+                session_id,
+                runtime_id,
+                "sub-disp",
+                OwnerRequestKind::Subagent,
+                owner2_id,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn owner_disconnect_fails_host_tool_immediately_while_subagent_uses_grace_window() {
+        // Case A: Subagent survives reconnect within grace window.
+        let hub = Arc::new(Hub::with_subagent_grace_window(Duration::from_millis(250)));
+        let (fail_tx, fail_rx) = unbounded();
+        hub.set_owner_fail_fast(Arc::new(move |session_id, runtime_id, detail| {
+            let _ = fail_tx.send((session_id, runtime_id, detail));
+        }));
+
+        let (owner1_tx, owner1_rx) = unbounded();
+        let owner1_id = hub.subscribe_with_owner(
+            &[],
+            &owner_caps(true, vec![crate::model::HostToolKind::BrowserInspect]),
+            Subscriber::new(owner1_tx).0,
+        );
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        hub.begin_runtime(session_id, runtime_id);
+        let sink = hub.event_sink(session_id, runtime_id);
+        sink.send(host_tool_wire_event(
+            "ht-disc",
+            crate::model::HostToolKind::BrowserInspect,
+        ))
+        .unwrap();
+        sink.send(subagent_wire_event("sub-grace-ok")).unwrap();
+        let _ = std::iter::from_fn(|| owner1_rx.try_recv().ok()).count();
+
+        hub.unsubscribe(owner1_id);
+        let immediate = fail_rx.try_recv().expect("host tool fails immediately on disconnect");
+        assert!(matches!(
+            immediate.2,
+            OwnerFailFast::HostTool {
+                ref request_id,
+                code: "surface_disconnected",
+                ..
+            } if request_id == "ht-disc"
+        ));
+        assert!(fail_rx.try_recv().is_err(), "subagent should enter grace window");
+
+        let (owner2_tx, owner2_rx) = unbounded();
+        let owner2_id = hub.subscribe_with_owner(
+            &[],
+            &owner_caps(true, vec![crate::model::HostToolKind::BrowserInspect]),
+            Subscriber::new(owner2_tx).0,
+        );
+        let rebound = owner2_rx.try_recv().expect("subagent should re-deliver to reconnected owner");
+        assert!(matches!(
+            rebound,
+            ServerMessage::OwnerRequest {
+                request: OwnerRequest::Subagent(ref req),
+                ..
+            } if req.request_id == "sub-grace-ok"
+        ));
+        std::thread::sleep(Duration::from_millis(320));
+        assert!(
+            fail_rx.try_recv().is_err(),
+            "cancelled grace timer must not fire after reconnect"
+        );
+        assert!(
+            hub.claim_owner_answer(
+                session_id,
+                runtime_id,
+                "sub-grace-ok",
+                OwnerRequestKind::Subagent,
+                owner2_id,
+            )
+            .is_ok()
+        );
+
+        // Case B: Subagent fails after grace window expires without reconnect.
+        let hub_exp = Arc::new(Hub::with_subagent_grace_window(Duration::from_millis(40)));
+        let (exp_tx, exp_rx) = unbounded();
+        hub_exp.set_owner_fail_fast(Arc::new(move |s, r, d| {
+            let _ = exp_tx.send((s, r, d));
+        }));
+        let (o_tx, o_rx) = unbounded();
+        let o_id = hub_exp.subscribe_with_owner(
+            &[],
+            &owner_caps(true, Vec::new()),
+            Subscriber::new(o_tx).0,
+        );
+        hub_exp.begin_runtime(session_id, runtime_id);
+        hub_exp
+            .event_sink(session_id, runtime_id)
+            .send(subagent_wire_event("sub-grace-timeout"))
+            .unwrap();
+        assert!(o_rx.try_recv().is_ok());
+
+        hub_exp.unsubscribe(o_id);
+        assert!(exp_rx.try_recv().is_err());
+        let timed_out = exp_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("grace expiry should fail orphaned subagent");
+        assert!(matches!(
+            timed_out.2,
+            OwnerFailFast::Subagent { ref request_id, .. } if request_id == "sub-grace-timeout"
+        ));
+    }
+
+    #[derive(Default)]
+    struct SpyOwnerBackend {
+        handled_commands: Mutex<Vec<String>>,
+    }
+
+    impl Backend for SpyOwnerBackend {
+        fn handle(&self, request: Request, _events: EventSink) -> anyhow::Result<ResponsePayload> {
+            match request.command {
+                Command::RespondHostTool { request_id, .. } => {
+                    self.handled_commands
+                        .lock()
+                        .push(format!("host:{request_id}"));
+                    Ok(ResponsePayload::Ack)
+                }
+                Command::RespondSubagent { request_id, .. } => {
+                    self.handled_commands
+                        .lock()
+                        .push(format!("sub:{request_id}"));
+                    Ok(ResponsePayload::Ack)
+                }
+                Command::Cancel => {
+                    self.handled_commands.lock().push("cancel".into());
+                    Ok(ResponsePayload::Ack)
+                }
+                _ => Ok(ResponsePayload::Ack),
+            }
+        }
+    }
+
+    #[test]
+    fn non_owner_wrong_runtime_wrong_kind_and_duplicate_answers_are_rejected_and_cleanup_cancels() {
+        let hub = Arc::new(Hub::with_subagent_grace_window(Duration::from_millis(80)));
+        let (fail_tx, fail_rx) = unbounded();
+        hub.set_owner_fail_fast(Arc::new(move |s, r, d| {
+            let _ = fail_tx.send((s, r, d));
+        }));
+        let backend = Arc::new(SpyOwnerBackend::default());
+
+        let (owner_tx, owner_rx) = unbounded();
+        let owner_id = hub.subscribe_with_owner(
+            &[],
+            &owner_caps(true, vec![crate::model::HostToolKind::BrowserInspect]),
+            Subscriber::new(owner_tx).0,
+        );
+        let (viewer_tx, _viewer_rx) = unbounded();
+        let viewer_id = hub.subscribe(&[], Subscriber::new(viewer_tx).0);
+
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        hub.begin_runtime(session_id, runtime_id);
+        let sink = hub.event_sink(session_id, runtime_id);
+        sink.send(host_tool_wire_event(
+            "ht-auth",
+            crate::model::HostToolKind::BrowserInspect,
+        ))
+        .unwrap();
+        sink.send(subagent_wire_event("sub-auth")).unwrap();
+        let _ = std::iter::from_fn(|| owner_rx.try_recv().ok()).count();
+
+        let (reply_tx, reply_rx) = unbounded();
+        let send_cmd = |sub_id: u64, rt: Uuid, cmd: Command| -> ResponseOutcome {
+            let req = Request {
+                request_id: Uuid::new_v4(),
+                session_id,
+                runtime_id: rt,
+                command: cmd,
+            };
+            handle_request(req, reply_tx.clone(), sub_id, backend.clone(), hub.clone());
+            let ServerMessage::Response { outcome, .. } = reply_rx.try_recv().unwrap() else {
+                panic!("expected response");
+            };
+            outcome
+        };
+
+        let ok_ht = || crate::model::HostToolResponse {
+            content: vec![crate::model::HostToolContent::Text { text: "ok".into() }],
+            is_error: false,
+        };
+
+        // 1. Non-owner rejected without touching backend.
+        assert!(matches!(
+            send_cmd(
+                viewer_id,
+                runtime_id,
+                Command::RespondHostTool {
+                    request_id: "ht-auth".into(),
+                    response: ok_ht(),
+                },
+            ),
+            ResponseOutcome::Error { .. }
+        ));
+        assert!(backend.handled_commands.lock().is_empty());
+
+        // 2. Wrong runtime rejected without consuming pending entry.
+        assert!(matches!(
+            send_cmd(
+                owner_id,
+                Uuid::new_v4(),
+                Command::RespondHostTool {
+                    request_id: "ht-auth".into(),
+                    response: ok_ht(),
+                },
+            ),
+            ResponseOutcome::Error { .. }
+        ));
+        assert!(backend.handled_commands.lock().is_empty());
+
+        // 3. Wrong kind rejected without consuming pending entry.
+        assert!(matches!(
+            send_cmd(
+                owner_id,
+                runtime_id,
+                Command::RespondSubagent {
+                    request_id: "ht-auth".into(),
+                    result: "wrong".into(),
+                },
+            ),
+            ResponseOutcome::Error { .. }
+        ));
+        assert!(matches!(
+            send_cmd(
+                owner_id,
+                runtime_id,
+                Command::RespondHostTool {
+                    request_id: "sub-auth".into(),
+                    response: ok_ht(),
+                },
+            ),
+            ResponseOutcome::Error { .. }
+        ));
+        assert!(backend.handled_commands.lock().is_empty());
+
+        // 4. First valid owner answer succeeds; duplicate answer fails.
+        assert!(matches!(
+            send_cmd(
+                owner_id,
+                runtime_id,
+                Command::RespondHostTool {
+                    request_id: "ht-auth".into(),
+                    response: ok_ht(),
+                },
+            ),
+            ResponseOutcome::Ok { .. }
+        ));
+        assert!(matches!(
+            send_cmd(
+                owner_id,
+                runtime_id,
+                Command::RespondHostTool {
+                    request_id: "ht-auth".into(),
+                    response: ok_ht(),
+                },
+            ),
+            ResponseOutcome::Error { .. }
+        ));
+        assert_eq!(*backend.handled_commands.lock(), vec!["host:ht-auth"]);
+
+        // 5. Command::Cancel clears pending owner requests; later answers fail.
+        assert!(matches!(
+            send_cmd(owner_id, runtime_id, Command::Cancel),
+            ResponseOutcome::Ok { .. }
+        ));
+        assert!(matches!(
+            send_cmd(
+                owner_id,
+                runtime_id,
+                Command::RespondSubagent {
+                    request_id: "sub-auth".into(),
+                    result: "late".into(),
+                },
+            ),
+            ResponseOutcome::Error { .. }
+        ));
+
+        // 6. end_runtime and clear_runtime_owner_requests cancel active subagent grace timers.
+        sink.send(subagent_wire_event("sub-cancel-grace")).unwrap();
+        let _ = owner_rx.try_recv();
+        hub.unsubscribe(owner_id);
+        hub.clear_runtime_owner_requests(session_id, runtime_id);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(fail_rx.try_recv().is_err());
+
+        let (owner2_tx, owner2_rx) = unbounded();
+        let owner2_id = hub.subscribe_with_owner(
+            &[],
+            &owner_caps(true, Vec::new()),
+            Subscriber::new(owner2_tx).0,
+        );
+        sink.send(subagent_wire_event("sub-end-runtime")).unwrap();
+        assert!(owner2_rx.try_recv().is_ok());
+        hub.unsubscribe(owner2_id);
+        hub.end_runtime(session_id, Some(runtime_id));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(fail_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clear_runtime_owner_requests_bumps_cancel_gen_and_request_resolved_clears_pending() {
+        let hub = Arc::new(Hub::with_subagent_grace_window(Duration::from_millis(80)));
+        let (fail_tx, fail_rx) = unbounded();
+        hub.set_owner_fail_fast(Arc::new(move |s, r, d| {
+            let _ = fail_tx.send((s, r, d));
+        }));
+        let (owner_tx, owner_rx) = unbounded();
+        let _owner_id = hub.subscribe_with_owner(
+            &[],
+            &owner_caps(true, vec![crate::model::HostToolKind::BrowserInspect]),
+            Subscriber::new(owner_tx).0,
+        );
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        hub.begin_runtime(session_id, runtime_id);
+        let sink = hub.event_sink(session_id, runtime_id);
+
+        // First request arrives with cancel_generation == 0.
+        sink.send(host_tool_wire_event(
+            "ht-1",
+            crate::model::HostToolKind::BrowserInspect,
+        ))
+        .unwrap();
+        match owner_rx.try_recv().unwrap() {
+            ServerMessage::OwnerRequest {
+                request: crate::model::OwnerRequest::HostTool(req),
+                cancel_generation,
+                ..
+            } => {
+                assert_eq!(req.request_id, "ht-1");
+                assert_eq!(cancel_generation, 0);
+            }
+            other => panic!("unexpected owner message: {other:?}"),
+        }
+
+        // Emitting WireDriverEvent("requestResolved") via EventSink purges both host-tool and subagent pending entries.
+        sink.send(host_tool_wire_event(
+            "ht-2",
+            crate::model::HostToolKind::BrowserInspect,
+        ))
+        .unwrap();
+        sink.send(subagent_wire_event("sub-1")).unwrap();
+        let _ = std::iter::from_fn(|| owner_rx.try_recv().ok()).count();
+        sink.send(WireDriverEvent::new(
+            "requestResolved",
+            json!({ "requestId": "ht-2" }),
+        ))
+        .unwrap();
+        sink.send(WireDriverEvent::new(
+            "requestResolved",
+            json!({ "requestId": "sub-1" }),
+        ))
+        .unwrap();
+        hub.resolve_owner_request(session_id, runtime_id, "ht-1");
+
+        // New owner reconnecting sees journaled Event(s) but zero OwnerRequest replays and zero fail_fast.
+        let (replay_tx, replay_rx) = unbounded();
+        let _owner2 = hub.subscribe_with_owner(
+            &[],
+            &owner_caps(true, vec![crate::model::HostToolKind::BrowserInspect]),
+            Subscriber::new(replay_tx).0,
+        );
+        while let Ok(msg) = replay_rx.try_recv() {
+            assert!(
+                !matches!(msg, ServerMessage::OwnerRequest { .. }),
+                "resolved request must not replay or re-deliver: {msg:?}"
+            );
+        }
+        assert!(fail_rx.try_recv().is_err());
+
+        // Clearing runtime owner requests bumps cancel_generation so subsequent requests carry gen == 1.
+        hub.clear_runtime_owner_requests(session_id, runtime_id);
+        sink.send(host_tool_wire_event(
+            "ht-3",
+            crate::model::HostToolKind::BrowserInspect,
+        ))
+        .unwrap();
+        let mut saw_ht3 = false;
+        while let Ok(msg) = replay_rx.try_recv() {
+            if let ServerMessage::OwnerRequest {
+                request: crate::model::OwnerRequest::HostTool(req),
+                cancel_generation,
+                ..
+            } = msg
+                && req.request_id == "ht-3"
+            {
+                assert_eq!(cancel_generation, 1);
+                saw_ht3 = true;
+            }
+        }
+        assert!(saw_ht3);
     }
 }

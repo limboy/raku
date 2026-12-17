@@ -1,61 +1,69 @@
-//! WebKit load-state signals wry does not surface.
-//!
-//! wry reports a page's commit and finish but neither a failed navigation nor
-//! load progress. [`LoadObserver`] watches the webview's KVO-compliant
-//! `loading` and `estimatedProgress`; [`NavigationRelay`] stands in as its
-//! navigation delegate to receive failures, forwarding everything else to
-//! wry's delegate. Kept free of GPUI so the pair can be exercised against a
-//! real webview outside the app.
+//! Native WebKit navigation, UI, download, and KVO observers.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 
+use block2::DynBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{AllocAnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
 use objc2_foundation::{
-    NSDictionary, NSError, NSKeyValueChangeKey, NSKeyValueObservingOptions,
-    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSString, NSURL, ns_string,
+    MainThreadMarker, NSArray, NSData, NSDictionary, NSError, NSKeyValueChangeKey,
+    NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration,
+    NSObjectProtocol, NSString, NSURL, NSURLResponse, ns_string,
 };
-use objc2_web_kit::{WKNavigation, WKNavigationDelegate, WKWebView};
+use objc2_web_kit::{
+    WKDownload, WKDownloadDelegate, WKFrameInfo, WKMediaCaptureType, WKNavigation,
+    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKPermissionDecision,
+    WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+};
+
+pub(super) const LOAD_KEY_PATHS: [&str; 6] = [
+    "loading",
+    "estimatedProgress",
+    "URL",
+    "title",
+    "canGoBack",
+    "canGoForward",
+];
 
 pub struct LoadObserverIvars {
     webview: Retained<WKWebView>,
-    handler: Box<dyn Fn()>,
+    handler: Box<dyn Fn(&str)>,
 }
 
 define_class!(
-    #[unsafe(super(objc2::runtime::NSObject))]
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
     #[ivars = LoadObserverIvars]
     pub struct LoadObserver;
 
-    /// NSKeyValueObserving on the webview's `loading` and
-    /// `estimatedProgress`, both documented KVO-compliant. They are the
-    /// push signals for load state: wry reports commits and finishes but
-    /// not failures, so a load that never commits left the toolbar
-    /// "loading" forever, and progress used to be polled every display
-    /// frame for as long as that lasted.
     impl LoadObserver {
         #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
         fn observe_value_for_key_path(
             &self,
-            _key_path: Option<&NSString>,
+            key_path: Option<&NSString>,
             _of_object: Option<&AnyObject>,
             _change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
             _context: *mut c_void,
         ) {
-            (self.ivars().handler)();
+            let key = key_path.map(|s| s.to_string()).unwrap_or_default();
+            (self.ivars().handler)(&key);
         }
     }
 
     unsafe impl NSObjectProtocol for LoadObserver {}
 );
 
-const LOAD_KEY_PATHS: [&str; 2] = ["loading", "estimatedProgress"];
-
 impl LoadObserver {
-    pub fn new(webview: Retained<WKWebView>, handler: Box<dyn Fn()>) -> Retained<Self> {
-        let observer = Self::alloc().set_ivars(LoadObserverIvars { webview, handler });
+    pub fn new(webview: Retained<WKWebView>, handler: Box<dyn Fn(&str)>) -> Retained<Self> {
+        let mtm = webview.mtm();
+        let observer = Self::alloc(mtm).set_ivars(LoadObserverIvars { webview, handler });
         let observer: Retained<Self> = unsafe { msg_send![super(observer), init] };
         for key_path in LOAD_KEY_PATHS {
             unsafe {
@@ -86,6 +94,29 @@ impl Drop for LoadObserver {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationLifecycle {
+    ProvisionalStart,
+    Committed,
+    Finished,
+}
+
+#[derive(Clone, Debug)]
+pub struct NavigationActionInfo {
+    pub url: Option<String>,
+    pub is_main_frame: bool,
+    pub navigation_type: WKNavigationType,
+    pub should_perform_download: bool,
+    pub user_gesture: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NavigationResponseInfo {
+    pub url: Option<String>,
+    pub is_main_frame: bool,
+    pub can_show_mime_type: bool,
+}
+
 /// A main-frame navigation that failed, in WebKit's own words.
 pub struct NavigationError {
     pub domain: String,
@@ -95,10 +126,11 @@ pub struct NavigationError {
     /// Whether the page had committed: a provisional failure never showed
     /// anything, while a committed one leaves partial content on screen.
     pub provisional: bool,
+    pub nav_id: Option<usize>,
 }
 
 impl NavigationError {
-    fn from_ns_error(error: &NSError, provisional: bool) -> Self {
+    fn from_ns_error(error: &NSError, provisional: bool, nav_id: Option<usize>) -> Self {
         let user_info = error.userInfo();
         let url = user_info
             .objectForKey(ns_string!("NSErrorFailingURLStringKey"))
@@ -117,102 +149,359 @@ impl NavigationError {
             url,
             message: error.localizedDescription().to_string(),
             provisional,
+            nav_id,
         }
     }
 }
 
-pub struct NavigationRelayIvars {
-    inner: Retained<ProtocolObject<dyn WKNavigationDelegate>>,
-    on_failure: Box<dyn Fn(NavigationError)>,
+pub struct RakuDownloadDelegateIvars {
+    destinations: RefCell<HashMap<usize, PathBuf>>,
+    on_started: Box<dyn Fn(&str, &str) -> Option<PathBuf>>,
+    on_completed: Box<dyn Fn(&str, Option<PathBuf>, bool)>,
 }
 
 define_class!(
-    #[unsafe(super(objc2::runtime::NSObject))]
+    #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = NavigationRelayIvars]
-    pub struct NavigationRelay;
+    #[ivars = RakuDownloadDelegateIvars]
+    pub struct RakuDownloadDelegate;
 
-    /// Stands in as the webview's navigation delegate so failures reach
-    /// Raku. wry's own delegate implements the policy, commit, finish
-    /// and download callbacks and none of the failure ones; every
-    /// selector this class lacks is forwarded to it unchanged, and
-    /// `respondsToSelector:` answers for both, so WebKit sees one
-    /// delegate with the union of their methods.
-    impl NavigationRelay {
-        #[unsafe(method(respondsToSelector:))]
-        fn responds_to_selector(&self, selector: Sel) -> bool {
-            let own: bool = unsafe { msg_send![super(self), respondsToSelector: selector] };
-            own || self.ivars().inner.respondsToSelector(selector)
-        }
+    unsafe impl NSObjectProtocol for RakuDownloadDelegate {}
 
-        #[unsafe(method(forwardingTargetForSelector:))]
-        fn forwarding_target_for_selector(&self, selector: Sel) -> *mut AnyObject {
-            let inner = &self.ivars().inner;
-            if inner.respondsToSelector(selector) {
-                Retained::as_ptr(inner) as *mut AnyObject
+    unsafe impl WKDownloadDelegate for RakuDownloadDelegate {
+        #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
+        fn download_decide_destination(
+            &self,
+            download: &WKDownload,
+            _response: &NSURLResponse,
+            suggested_filename: &NSString,
+            completion_handler: &DynBlock<dyn Fn(*mut NSURL)>,
+        ) {
+            let url = unsafe { download.originalRequest() }
+                .and_then(|req| req.URL())
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let suggested = suggested_filename.to_string();
+            if let Some(dest) = (self.ivars().on_started)(&url, &suggested) {
+                let key = download as *const WKDownload as usize;
+                self.ivars().destinations.borrow_mut().insert(key, dest.clone());
+                let ns_path = NSString::from_str(&dest.to_string_lossy());
+                let file_url = NSURL::fileURLWithPath_isDirectory(&ns_path, false);
+                completion_handler.call((Retained::as_ptr(&file_url) as *mut NSURL,));
             } else {
-                null_mut()
+                completion_handler.call((null_mut(),));
             }
         }
-    }
 
-    unsafe impl NSObjectProtocol for NavigationRelay {}
-
-    unsafe impl WKNavigationDelegate for NavigationRelay {
-        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
-        fn did_fail_provisional_navigation(
-            &self,
-            web_view: &WKWebView,
-            navigation: Option<&WKNavigation>,
-            error: &NSError,
-        ) {
-            let inner = &self.ivars().inner;
-            if inner.respondsToSelector(sel!(webView:didFailProvisionalNavigation:withError:)) {
-                unsafe {
-                    inner.webView_didFailProvisionalNavigation_withError(
-                        web_view, navigation, error,
-                    );
-                }
-            }
-            (self.ivars().on_failure)(NavigationError::from_ns_error(error, true));
+        #[unsafe(method(downloadDidFinish:))]
+        fn download_did_finish(&self, download: &WKDownload) {
+            let key = download as *const WKDownload as usize;
+            let dest = self.ivars().destinations.borrow_mut().remove(&key);
+            let url = unsafe { download.originalRequest() }
+                .and_then(|req| req.URL())
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            (self.ivars().on_completed)(&url, dest, true);
         }
 
-        #[unsafe(method(webView:didFailNavigation:withError:))]
-        fn did_fail_navigation(
+        #[unsafe(method(download:didFailWithError:resumeData:))]
+        fn download_did_fail(
             &self,
-            web_view: &WKWebView,
-            navigation: Option<&WKNavigation>,
-            error: &NSError,
+            download: &WKDownload,
+            _error: &NSError,
+            _resume_data: Option<&NSData>,
         ) {
-            let inner = &self.ivars().inner;
-            if inner.respondsToSelector(sel!(webView:didFailNavigation:withError:)) {
-                unsafe {
-                    inner.webView_didFailNavigation_withError(web_view, navigation, error);
-                }
-            }
-            (self.ivars().on_failure)(NavigationError::from_ns_error(error, false));
+            let key = download as *const WKDownload as usize;
+            let dest = self.ivars().destinations.borrow_mut().remove(&key);
+            let url = unsafe { download.originalRequest() }
+                .and_then(|req| req.URL())
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            (self.ivars().on_completed)(&url, dest, false);
         }
     }
 );
 
-impl NavigationRelay {
-    /// Installs a relay as `webview`'s navigation delegate, in front of the
-    /// one already there. `None` if there was no delegate to forward to. The
-    /// webview holds delegates weakly: keep the relay alive while installed.
-    pub fn install(
-        webview: &WKWebView,
-        on_failure: Box<dyn Fn(NavigationError)>,
-    ) -> Option<Retained<Self>> {
-        let inner = unsafe { webview.navigationDelegate() }?;
-        let relay =
-            Self::alloc(webview.mtm()).set_ivars(NavigationRelayIvars { inner, on_failure });
-        let relay: Retained<Self> = unsafe { msg_send![super(relay), init] };
-        unsafe { webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*relay))) };
-        Some(relay)
+impl RakuDownloadDelegate {
+    pub fn new(
+        mtm: MainThreadMarker,
+        on_started: Box<dyn Fn(&str, &str) -> Option<PathBuf>>,
+        on_completed: Box<dyn Fn(&str, Option<PathBuf>, bool)>,
+    ) -> Retained<Self> {
+        let delegate = Self::alloc(mtm).set_ivars(RakuDownloadDelegateIvars {
+            destinations: RefCell::new(HashMap::new()),
+            on_started,
+            on_completed,
+        });
+        unsafe { msg_send![super(delegate), init] }
     }
+}
 
-    /// Puts the forwarded delegate back on `webview`.
-    pub fn uninstall(&self, webview: &WKWebView) {
-        unsafe { webview.setNavigationDelegate(Some(&self.ivars().inner)) };
+pub struct RakuNavigationDelegateIvars {
+    on_action: Box<dyn Fn(NavigationActionInfo) -> WKNavigationActionPolicy>,
+    on_response: Box<dyn Fn(NavigationResponseInfo) -> WKNavigationResponsePolicy>,
+    on_lifecycle: Box<dyn Fn(NavigationLifecycle, Option<String>, Option<usize>)>,
+    on_failure: Box<dyn Fn(NavigationError)>,
+    download_delegate: Retained<RakuDownloadDelegate>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = RakuNavigationDelegateIvars]
+    pub struct RakuNavigationDelegate;
+
+    unsafe impl NSObjectProtocol for RakuNavigationDelegate {}
+
+    unsafe impl WKNavigationDelegate for RakuNavigationDelegate {
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide_policy_for_action(
+            &self,
+            web_view: &WKWebView,
+            navigation_action: &WKNavigationAction,
+            decision_handler: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            let should_perform_download = unsafe {
+                if navigation_action.respondsToSelector(sel!(shouldPerformDownload)) {
+                    navigation_action.shouldPerformDownload()
+                } else {
+                    false
+                }
+            };
+            let is_main_frame = unsafe {
+                navigation_action
+                    .targetFrame()
+                    .is_none_or(|frame| frame.isMainFrame())
+            };
+            let navigation_type = unsafe { navigation_action.navigationType() };
+            let url = unsafe { navigation_action.request() }
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            let user_gesture = super::recent_user_gesture_in_webview(web_view);
+            let policy = (self.ivars().on_action)(NavigationActionInfo {
+                url,
+                is_main_frame,
+                navigation_type,
+                should_perform_download,
+                user_gesture,
+            });
+            decision_handler.call((policy,));
+        }
+
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_policy_for_response(
+            &self,
+            _web_view: &WKWebView,
+            navigation_response: &WKNavigationResponse,
+            decision_handler: &DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            let is_main_frame = unsafe { navigation_response.isForMainFrame() };
+            let can_show_mime_type = unsafe { navigation_response.canShowMIMEType() };
+            let url = unsafe { navigation_response.response() }
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            let policy = (self.ivars().on_response)(NavigationResponseInfo {
+                url,
+                is_main_frame,
+                can_show_mime_type,
+            });
+            decision_handler.call((policy,));
+        }
+
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        fn did_start_provisional(
+            &self,
+            web_view: &WKWebView,
+            navigation: Option<&WKNavigation>,
+        ) {
+            let url = unsafe { web_view.URL() }
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            let nav_id = navigation.map(|n| n as *const WKNavigation as usize);
+            (self.ivars().on_lifecycle)(NavigationLifecycle::ProvisionalStart, url, nav_id);
+        }
+
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn did_commit(&self, web_view: &WKWebView, navigation: Option<&WKNavigation>) {
+            let url = unsafe { web_view.URL() }
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            let nav_id = navigation.map(|n| n as *const WKNavigation as usize);
+            (self.ivars().on_lifecycle)(NavigationLifecycle::Committed, url, nav_id);
+        }
+
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn did_finish(&self, web_view: &WKWebView, navigation: Option<&WKNavigation>) {
+            let url = unsafe { web_view.URL() }
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            let nav_id = navigation.map(|n| n as *const WKNavigation as usize);
+            (self.ivars().on_lifecycle)(NavigationLifecycle::Finished, url, nav_id);
+        }
+
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        fn did_fail_provisional(
+            &self,
+            _web_view: &WKWebView,
+            navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            let nav_id = navigation.map(|n| n as *const WKNavigation as usize);
+            (self.ivars().on_failure)(NavigationError::from_ns_error(error, true, nav_id));
+        }
+
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        fn did_fail(
+            &self,
+            _web_view: &WKWebView,
+            navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            let nav_id = navigation.map(|n| n as *const WKNavigation as usize);
+            (self.ivars().on_failure)(NavigationError::from_ns_error(error, false, nav_id));
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn action_did_become_download(
+            &self,
+            _web_view: &WKWebView,
+            _navigation_action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            let delegate = ProtocolObject::from_ref(&*self.ivars().download_delegate);
+            unsafe { download.setDelegate(Some(delegate)) };
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn response_did_become_download(
+            &self,
+            _web_view: &WKWebView,
+            _navigation_response: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            let delegate = ProtocolObject::from_ref(&*self.ivars().download_delegate);
+            unsafe { download.setDelegate(Some(delegate)) };
+        }
+    }
+);
+
+impl RakuNavigationDelegate {
+    pub fn new(
+        mtm: MainThreadMarker,
+        download_delegate: Retained<RakuDownloadDelegate>,
+        on_action: Box<dyn Fn(NavigationActionInfo) -> WKNavigationActionPolicy>,
+        on_response: Box<dyn Fn(NavigationResponseInfo) -> WKNavigationResponsePolicy>,
+        on_lifecycle: Box<dyn Fn(NavigationLifecycle, Option<String>, Option<usize>)>,
+        on_failure: Box<dyn Fn(NavigationError)>,
+    ) -> Retained<Self> {
+        let delegate = Self::alloc(mtm).set_ivars(RakuNavigationDelegateIvars {
+            on_action,
+            on_response,
+            on_lifecycle,
+            on_failure,
+            download_delegate,
+        });
+        unsafe { msg_send![super(delegate), init] }
+    }
+}
+
+pub struct RakuUIDelegateIvars {
+    is_agent_owned: bool,
+    on_new_window: Box<dyn Fn(String, bool)>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = RakuUIDelegateIvars]
+    pub struct RakuUIDelegate;
+
+    unsafe impl NSObjectProtocol for RakuUIDelegate {}
+
+    unsafe impl WKUIDelegate for RakuUIDelegate {
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create_web_view(
+            &self,
+            web_view: &WKWebView,
+            _configuration: &WKWebViewConfiguration,
+            navigation_action: &WKNavigationAction,
+            _window_features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            if let Some(url) = unsafe { navigation_action.request() }
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string())
+            {
+                let user_gesture = super::recent_user_gesture_in_webview(web_view);
+                (self.ivars().on_new_window)(url, user_gesture);
+            }
+            None
+        }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn run_open_panel(
+            &self,
+            _web_view: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            _initiated_by_frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            if self.ivars().is_agent_owned {
+                completion_handler.call((null_mut(),));
+                return;
+            }
+            let Some(mtm) = MainThreadMarker::new() else {
+                completion_handler.call((null_mut(),));
+                return;
+            };
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setCanChooseFiles(true);
+            unsafe {
+                panel.setAllowsMultipleSelection(parameters.allowsMultipleSelection());
+                panel.setCanChooseDirectories(parameters.allowsDirectories());
+            }
+            if panel.runModal() == NSModalResponseOK {
+                let urls = panel.URLs();
+                completion_handler.call((Retained::as_ptr(&urls) as *mut NSArray<NSURL>,));
+            } else {
+                completion_handler.call((null_mut(),));
+            }
+        }
+
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        fn request_media_capture_permission(
+            &self,
+            _web_view: &WKWebView,
+            _origin: &WKSecurityOrigin,
+            _initiated_by_frame: &WKFrameInfo,
+            _type: WKMediaCaptureType,
+            decision_handler: &DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            let decision = if self.ivars().is_agent_owned {
+                WKPermissionDecision::Deny
+            } else {
+                WKPermissionDecision::Prompt
+            };
+            decision_handler.call((decision,));
+        }
+    }
+);
+
+impl RakuUIDelegate {
+    pub fn new(
+        mtm: MainThreadMarker,
+        is_agent_owned: bool,
+        on_new_window: Box<dyn Fn(String, bool)>,
+    ) -> Retained<Self> {
+        let delegate = Self::alloc(mtm).set_ivars(RakuUIDelegateIvars {
+            is_agent_owned,
+            on_new_window,
+        });
+        unsafe { msg_send![super(delegate), init] }
     }
 }

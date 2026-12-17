@@ -121,6 +121,15 @@ pub(crate) const GROUP_MEMBER_READ_ONLY_INSTRUCTIONS: &str = concat!(
     "questions here, so ask in your reply if you need something."
 );
 
+/// Static note appended to system instructions whenever host tools are enabled
+/// for a runtime. Never include dynamic per-turn URLs, DOM, or terminal output
+/// here so provider prompt caches stay intact.
+const HOST_TOOLS_INSTRUCTIONS: &str = concat!(
+    "When `browser_*` or `terminal_*` tools are enabled, they reach only this task's ",
+    "agent-opened and user-shared right-panel browser tabs and terminals. ",
+    "A turn may end with a `[[raku-surfaces]]` note listing currently reachable surfaces and live errors."
+);
+
 /// Introduces the user's own text from Settings → Providers, so the model
 /// can tell it apart from Raku's conventions above it.
 const CUSTOM_INSTRUCTIONS_HEADER: &str =
@@ -128,16 +137,22 @@ const CUSTOM_INSTRUCTIONS_HEADER: &str =
 
 /// The system instructions a runtime launches with: Raku's text for its
 /// role — a task's own agent, a read-only side chat, a subagent or a group
-/// member of either access — then the user's custom text, if any.
+/// member of either access — optional static host-tools guidance, then the
+/// user's custom text, if any.
 pub(crate) fn system_instructions(
     read_only: bool,
     subagent: &crate::model::SubagentLaunch,
+    host_tools: &crate::model::HostToolLaunch,
     custom: Option<&str>,
 ) -> String {
-    let base = role_instructions(read_only, subagent);
+    let mut base = role_instructions(read_only, subagent).to_owned();
+    if !host_tools.enabled_tools.is_empty() {
+        base.push_str("\n\n");
+        base.push_str(HOST_TOOLS_INSTRUCTIONS);
+    }
     match custom.map(str::trim).filter(|text| !text.is_empty()) {
         Some(custom) => format!("{base}\n\n{CUSTOM_INSTRUCTIONS_HEADER}\n\n{custom}"),
-        None => base.to_owned(),
+        None => base,
     }
 }
 
@@ -292,6 +307,14 @@ impl DriverHandle {
         self.inner.respond_subagent(request_id, result);
     }
 
+    pub fn respond_host_tool(
+        &self,
+        request_id: String,
+        response: crate::model::HostToolResponse,
+    ) {
+        self.inner.respond_host_tool(request_id, response);
+    }
+
     /// Read or mutate the provider-persisted thread goal. Outcomes arrive
     /// asynchronously as `DriverEvent::GoalUpdated` or `DriverEvent::Error`.
     pub fn goal(&self, operation: GoalOperation) {
@@ -337,6 +360,9 @@ pub trait DriverControl: Send + Sync {
     /// Answer a `SubagentRequested` event. Only transports that expose the
     /// `subagent` tool implement this.
     fn respond_subagent(&self, _request_id: String, _result: String) {}
+    /// Answer a `HostToolRequested` event. Only transports that expose Raku's
+    /// browser or terminal tools implement this.
+    fn respond_host_tool(&self, _request_id: String, _response: crate::model::HostToolResponse) {}
     /// Providers without persisted goals ignore the request; the UI only
     /// offers goal controls where the provider reports one.
     fn goal(&self, _operation: GoalOperation) {}
@@ -373,6 +399,8 @@ pub struct DriverStartOptions {
     /// Delegation role: which agents this runtime's model may delegate to,
     /// and whether the runtime is itself a subagent.
     pub subagent: crate::model::SubagentLaunch,
+    /// Host tools enabled for this runtime on launch.
+    pub host_tools: crate::model::HostToolLaunch,
     /// The user's system prompt for this provider and model, resolved by the
     /// daemon from its settings. Appended after Raku's own instructions.
     pub custom_instructions: Option<String>,
@@ -418,6 +446,67 @@ pub(crate) fn start_local(
 }
 
 #[cfg(test)]
+pub(crate) fn test_solid_red_png_base64() -> String {
+    use base64::Engine as _;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &byte in data {
+            s1 = (s1 + u32::from(byte)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        (s2 << 16) | s1
+    }
+
+    fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(kind);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    }
+
+    let mut raw = Vec::new();
+    for _ in 0..16 {
+        raw.push(0);
+        for _ in 0..16 {
+            raw.extend_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01, 0x01];
+    let len = raw.len() as u16;
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    chunk(b"IHDR", &ihdr, &mut png);
+    chunk(b"IDAT", &zlib, &mut png);
+    chunk(b"IEND", &[], &mut png);
+    base64::engine::general_purpose::STANDARD.encode(&png)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -428,20 +517,28 @@ mod tests {
             group_member: true,
             ..Default::default()
         };
+        let no_host_tools = crate::model::HostToolLaunch::default();
         assert_eq!(
-            system_instructions(true, &member, None),
+            system_instructions(true, &member, &no_host_tools, None),
             GROUP_MEMBER_READ_ONLY_INSTRUCTIONS
         );
         assert_eq!(
-            system_instructions(false, &member, None),
+            system_instructions(false, &member, &no_host_tools, None),
             GROUP_MEMBER_INSTRUCTIONS
         );
+        let with_host_tools = crate::model::HostToolLaunch {
+            enabled_tools: vec![crate::model::HostToolKind::BrowserInspect],
+        };
+        let group_with_tools = system_instructions(true, &member, &with_host_tools, None);
+        assert!(group_with_tools.starts_with(GROUP_MEMBER_READ_ONLY_INSTRUCTIONS));
+        assert!(group_with_tools.contains(HOST_TOOLS_INSTRUCTIONS));
+
         let subagent = crate::model::SubagentLaunch {
             child: true,
             ..Default::default()
         };
         assert_eq!(
-            system_instructions(false, &subagent, None),
+            system_instructions(false, &subagent, &no_host_tools, None),
             SUBAGENT_INSTRUCTIONS
         );
     }
@@ -449,13 +546,33 @@ mod tests {
     #[test]
     fn custom_instructions_follow_raku_s_own() {
         let launch = crate::model::SubagentLaunch::default();
+        let no_host_tools = crate::model::HostToolLaunch::default();
         assert_eq!(
-            system_instructions(false, &launch, Some("  \n ")),
+            system_instructions(false, &launch, &no_host_tools, Some("  \n ")),
             USER_RUN_INSTRUCTIONS
         );
-        let text = system_instructions(false, &launch, Some("  Answer in French.\n"));
+        let text = system_instructions(
+            false,
+            &launch,
+            &no_host_tools,
+            Some("  Answer in French.\n"),
+        );
         assert!(text.starts_with(USER_RUN_INSTRUCTIONS));
         assert!(text.ends_with(&format!(
+            "\n\n{CUSTOM_INSTRUCTIONS_HEADER}\n\nAnswer in French."
+        )));
+
+        let with_tools = crate::model::HostToolLaunch {
+            enabled_tools: vec![crate::model::HostToolKind::BrowserInspect],
+        };
+        let text_with_tools = system_instructions(
+            false,
+            &launch,
+            &with_tools,
+            Some("Answer in French."),
+        );
+        assert!(text_with_tools.contains(HOST_TOOLS_INSTRUCTIONS));
+        assert!(text_with_tools.ends_with(&format!(
             "\n\n{CUSTOM_INSTRUCTIONS_HEADER}\n\nAnswer in French."
         )));
     }
@@ -480,6 +597,7 @@ mod tests {
                     provider_cursor: None,
                     read_only: false,
                     subagent: Default::default(),
+                    host_tools: Default::default(),
                     custom_instructions: None,
                 },
                 events,

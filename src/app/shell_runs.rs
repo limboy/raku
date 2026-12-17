@@ -14,7 +14,7 @@ use crate::terminal::{TerminalCommandFinished, TerminalView};
 use super::*;
 
 /// Terminal text sent to the agent: the tail, so a chatty build stays small.
-const REPORT_TAIL_CHARS: usize = 16 * 1024;
+pub(super) const REPORT_TAIL_CHARS: usize = crate::model::SURFACE_REPORT_TAIL_CHARS;
 
 struct BlockRun {
     session_id: Uuid,
@@ -249,7 +249,7 @@ fn shell_run_report(code: &str, exit: Option<i32>, output: &str) -> String {
         cut += 1;
     }
     let tail = &output[cut..];
-    let fence = "`".repeat(longest_backtick_run(&format!("{code}\n{tail}")).max(2) + 1);
+    let fence = "`".repeat(crate::model::longest_backtick_run(&format!("{code}\n{tail}")).max(2) + 1);
     let status = match exit {
         Some(code) => format!("exit code {code}"),
         None => "terminated by a signal".to_owned(),
@@ -267,20 +267,6 @@ fn shell_run_report(code: &str, exit: Option<i32>, output: &str) -> String {
         report.push_str(&format!("{fence}text\n{tail}\n{fence}"));
     }
     report
-}
-
-fn longest_backtick_run(text: &str) -> usize {
-    let mut longest = 0;
-    let mut current = 0;
-    for character in text.chars() {
-        if character == '`' {
-            current += 1;
-            longest = longest.max(current);
-        } else {
-            current = 0;
-        }
-    }
-    longest
 }
 
 #[cfg(test)]

@@ -70,8 +70,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
   "NSImageRep",
   "NSMenu",
   "NSMenuItem",
+  "NSOpenPanel",
+  "NSPanel",
   "NSResponder",
   "NSRunningApplication",
+  "NSSavePanel",
   "NSView",
   "NSVisualEffectView",
   "NSWindow",
@@ -90,11 +93,18 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
   "NSFileManager",
   "NSGeometry",
   "NSKeyValueObserving",
+  "NSKeyValueCoding",
   "NSLocale",
+  "NSObject",
   "NSProcessInfo",
   "NSString",
   "NSURL",
+  "NSURLRequest",
+  "NSURLResponse",
+  "NSValue",
+  "objc2-core-foundation",
 ] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = [
   "std",
   "block2",
@@ -108,10 +118,27 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
   "std",
   "block2",
   "objc2-app-kit",
+  "objc2-core-foundation",
+  "WKContentWorld",
+  "WKDownload",
+  "WKDownloadDelegate",
+  "WKFrameInfo",
   "WKNavigation",
+  "WKNavigationAction",
   "WKNavigationDelegate",
-  "WKWebView",
+  "WKNavigationResponse",
+  "WKOpenPanelParameters",
+  "WKPreferences",
+  "WKSecurityOrigin",
   "WKSnapshotConfiguration",
+  "WKUIDelegate",
+  "WKUserContentController",
+  "WKUserScript",
+  "WKWebView",
+  "WKWebViewConfiguration",
+  "WKWebsiteDataStore",
+  "WKWebpagePreferences",
+  "WKWindowFeatures",
 ] }
 parking_lot = "0.12"
 # CJK-friendly emphasis is upstream but not yet in the 0.13 release line.
@@ -131,7 +158,6 @@ unicode-linebreak = "0.1.5"
 unicode-segmentation = "1.12"
 url = "2"
 uuid = { version = "1.18", features = ["v4", "serde"] }
-wry = { version = "0.56", default-features = false, features = ["devtools"] }
 
 [dependencies]
 anyhow = { workspace = true }

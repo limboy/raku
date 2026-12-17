@@ -32,9 +32,9 @@ impl Raku {
             .iter()
             .filter_map(|(id, runtime)| {
                 runtime
-                    .pending_permission
-                    .as_ref()
-                    .map(|_| (runtime.permission_at, *id))
+                    .pending_approvals
+                    .front()
+                    .map(|approval| (approval.requested_at, *id))
             })
             .filter(|(_, id)| self.approval_owner_of(*id) == Some(owner))
             .collect::<Vec<_>>();
@@ -47,7 +47,7 @@ impl Raku {
     pub(super) fn awaits_child_approval(&self, owner: Uuid) -> bool {
         self.runtimes.iter().any(|(id, runtime)| {
             *id != owner
-                && runtime.pending_permission.is_some()
+                && !runtime.pending_approvals.is_empty()
                 && self.approval_owner_of(*id) == Some(owner)
         })
     }
@@ -56,7 +56,7 @@ impl Raku {
     pub(super) fn awaits_approval(&self, session: Uuid) -> bool {
         self.runtimes
             .get(&session)
-            .is_some_and(|runtime| runtime.pending_permission.is_some())
+            .is_some_and(|runtime| !runtime.pending_approvals.is_empty())
     }
 
     pub(super) fn approval_owner_of(&self, session_id: Uuid) -> Option<Uuid> {

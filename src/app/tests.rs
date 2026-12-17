@@ -2816,19 +2816,25 @@ fn compact_command_only_matches_exact_command_and_keeps_focus_instructions() {
 
 #[test]
 fn request_resolved_clears_matching_prompt_and_restores_session_status() {
+    use super::host_tools::{PendingApproval, PendingApprovalKind};
     use super::streaming::resolve_pending_request;
     use raku_protocol::model::PendingPermission;
+    use std::collections::VecDeque;
+    use std::time::Instant;
 
     let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
     session.begin_turn("Test");
     session.status = SessionStatus::Waiting;
 
-    let mut permission = Some(PendingPermission {
-        request_id: "perm-1".into(),
-        title: "Approval".into(),
-        detail: "ls".into(),
-        options: Vec::new(),
-    });
+    let mut approvals = VecDeque::from([PendingApproval {
+        requested_at: Instant::now(),
+        kind: PendingApprovalKind::Provider(PendingPermission {
+            request_id: "perm-1".into(),
+            title: "Approval".into(),
+            detail: "ls".into(),
+            options: Vec::new(),
+        }),
+    }]);
     let mut user_input = Some(PendingUserInput::new(
         "input-1".into(),
         vec![UserInputQuestion {
@@ -2850,7 +2856,7 @@ fn request_resolved_clears_matching_prompt_and_restores_session_status() {
 
     // Unrelated ID leaves both prompts and Waiting status untouched.
     let (cleared_input, status_changed) = resolve_pending_request(
-        &mut permission,
+        &mut approvals,
         &mut user_input,
         false,
         Some(&mut session),
@@ -2858,13 +2864,13 @@ fn request_resolved_clears_matching_prompt_and_restores_session_status() {
     );
     assert!(!cleared_input);
     assert!(!status_changed);
-    assert!(permission.is_some());
+    assert!(!approvals.is_empty());
     assert!(user_input.is_some());
     assert_eq!(session.status, SessionStatus::Waiting);
 
     // Resolving permission while user_input remains open keeps Waiting status.
     let (cleared_input, status_changed) = resolve_pending_request(
-        &mut permission,
+        &mut approvals,
         &mut user_input,
         false,
         Some(&mut session),
@@ -2872,13 +2878,13 @@ fn request_resolved_clears_matching_prompt_and_restores_session_status() {
     );
     assert!(!cleared_input);
     assert!(!status_changed);
-    assert!(permission.is_none());
+    assert!(approvals.is_empty());
     assert!(user_input.is_some());
     assert_eq!(session.status, SessionStatus::Waiting);
 
     // Resolving remaining user_input restores Working because turn is active.
     let (cleared_input, status_changed) = resolve_pending_request(
-        &mut permission,
+        &mut approvals,
         &mut user_input,
         false,
         Some(&mut session),
@@ -2910,7 +2916,7 @@ fn request_resolved_clears_matching_prompt_and_restores_session_status() {
         UserInputDelivery::Message,
     ));
     let (cleared_input, status_changed) = resolve_pending_request(
-        &mut permission,
+        &mut approvals,
         &mut async_input,
         false,
         Some(&mut session),

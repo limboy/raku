@@ -6,19 +6,23 @@ description = "Embedded native browser surface for Raku"
 license = "GPL-3.0-only"
 
 [dependencies]
+anyhow = { workspace = true }
 gpui = { workspace = true }
 raku-input = { path = "../raku-input" }
 raku-protocol = { path = "../raku-protocol" }
 raku-ui = { path = "../raku-ui" }
+smol = { workspace = true }
 url = { workspace = true }
+base64 = { workspace = true }
 block2 = { workspace = true }
 dirs = { workspace = true }
 image = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
+objc2-core-foundation = { workspace = true }
 objc2-foundation = { workspace = true }
 objc2-web-kit = { workspace = true }
-wry = { workspace = true }
-
-[dev-dependencies]
+raw-window-handle = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 uuid = { workspace = true }
