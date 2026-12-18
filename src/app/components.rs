@@ -1,5 +1,6 @@
 use super::*;
 use crate::ui::ActivationExt;
+use crate::ui::image::fixed_height_image;
 
 use chrono::{Datelike, Days};
 use gpui::RenderOnce;
@@ -1109,6 +1110,11 @@ pub(super) fn pasted_text_view_id(reference: Option<&str>, text: &str) -> Uuid {
         })
 }
 
+/// Sent image attachments share one height and take their width from the
+/// image's own ratio; only an unusually wide image is cropped to the cap.
+const SENT_IMAGE_ATTACHMENT_HEIGHT: f32 = 200.0;
+const SENT_IMAGE_ATTACHMENT_MAX_WIDTH: f32 = 360.0;
+
 fn render_sent_message_attachments(
     message_id: Uuid,
     attachments: &[MessageAttachment],
@@ -1240,8 +1246,6 @@ fn render_sent_message_attachments(
             .id(SharedString::from(format!(
                 "message-{message_id}-attachment-{index}"
             )))
-            .w(px(96.0))
-            .h(px(80.0))
             .rounded(px(9.0))
             .overflow_hidden()
             .border_1()
@@ -1249,64 +1253,82 @@ fn render_sent_message_attachments(
             .bg(theme.inset)
             .track_focus(menu.trigger_focus_handle())
             .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent))
-            .tooltip(Tooltip::text(if preview_file.is_some() {
-                tr!("attachments.open_preview", name = attachment.name)
-            } else {
-                attachment.name.clone()
-            }));
+            .focus_visible(|style| style.border_color(theme.accent));
         if attachment.is_image {
             let key_menu = menu.clone();
             if let Some(attachment_image) = attachment_image.as_ref() {
+                // Show the whole image at its own ratio. The image itself is
+                // the affordance, so it carries no filename tooltip.
+                let source_path = can_reveal.then(|| attachment.path.clone());
                 let preview_raku = raku.clone();
                 let key_raku = raku.clone();
                 let preview_image = attachment_image.clone();
                 let key_image = attachment_image.clone();
+                let preview_path = source_path.clone();
+                let key_path = source_path.clone();
                 let preview_name = SharedString::from(attachment.name.clone());
                 let key_name = preview_name.clone();
-                tile = tile.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "message-{message_id}-attachment-{index}-preview"
-                        )))
-                        .size_full()
-                        .cursor_default()
-                        .on_click(move |_, window, cx| {
-                            let _ = preview_raku.update(cx, |this, cx| {
-                                this.open_image_preview(
-                                    preview_image.clone(),
-                                    preview_name.clone(),
-                                    window,
-                                    cx,
-                                );
-                            });
-                            cx.stop_propagation();
-                        })
-                        .child(
-                            img(attachment_image.clone())
-                                .size_full()
-                                .object_fit(ObjectFit::Cover),
-                        ),
-                );
-                tile = tile.on_key_down(move |event: &KeyDownEvent, window, cx| {
-                    let key = event.keystroke.key.as_str();
-                    if matches!(key, "enter" | "space") {
-                        let _ = key_raku.update(cx, |this, cx| {
+                let menu_image = attachment_image.clone();
+                let menu_raku = raku.clone();
+                let tile = tile
+                    .flex_none()
+                    .cursor_zoom_in()
+                    .hover(|style| style.border_color(theme.border_strong))
+                    .on_click(move |_, window, cx| {
+                        let _ = preview_raku.update(cx, |this, cx| {
                             this.open_image_preview(
-                                key_image.clone(),
-                                key_name.clone(),
+                                preview_image.clone(),
+                                preview_name.clone(),
+                                preview_path.clone(),
                                 window,
                                 cx,
                             );
                         });
                         cx.stop_propagation();
-                    } else if key == "f10" && event.keystroke.modifiers.shift {
-                        key_menu.open_context_menu(window, cx);
-                        cx.stop_propagation();
-                    }
-                });
+                    })
+                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                        let key = event.keystroke.key.as_str();
+                        if !event.keystroke.modifiers.modified()
+                            && matches!(key, "enter" | "space")
+                        {
+                            let _ = key_raku.update(cx, |this, cx| {
+                                this.open_image_preview(
+                                    key_image.clone(),
+                                    key_name.clone(),
+                                    key_path.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                            cx.stop_propagation();
+                        } else if key == "f10" && event.keystroke.modifiers.shift {
+                            key_menu.open_context_menu(window, cx);
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(fixed_height_image(
+                        attachment_image.clone(),
+                        px(SENT_IMAGE_ATTACHMENT_HEIGHT),
+                        px(SENT_IMAGE_ATTACHMENT_MAX_WIDTH),
+                        px(8.0),
+                    ));
+                row = row.child(context_menu(
+                    tile,
+                    SharedString::from(format!("message-{message_id}-attachment-{index}-menu")),
+                    menu,
+                    move |_| {
+                        image_preview::image_menu_items(
+                            &menu_image,
+                            source_path.clone(),
+                            &menu_raku,
+                        )
+                    },
+                ));
+                continue;
             } else {
                 tile = tile
+                    .w(px(96.0))
+                    .h(px(80.0))
                     .child(
                         div()
                             .size_full()
@@ -1324,6 +1346,14 @@ fn render_sent_message_attachments(
             }
         } else {
             let key_menu = menu.clone();
+            tile = tile
+                .w(px(96.0))
+                .h(px(80.0))
+                .tooltip(Tooltip::text(if preview_file.is_some() {
+                    tr!("attachments.open_preview", name = attachment.name)
+                } else {
+                    attachment.name.clone()
+                }));
             if let Some(preview_file) = preview_file.clone() {
                 let click_raku = raku.clone();
                 tile = tile

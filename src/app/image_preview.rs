@@ -307,7 +307,7 @@ fn image_from_bytes(bytes: Vec<u8>, format: Option<gpui::ImageFormat>) -> Option
     Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
 }
 
-fn image_menu_items(
+pub(super) fn image_menu_items(
     image: &Arc<gpui::Image>,
     source_path: Option<PathBuf>,
     raku: &gpui::WeakEntity<Raku>,
@@ -719,19 +719,25 @@ impl Raku {
                 })
                 .tooltip(Tooltip::text(label))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_image_preview(click_image.clone(), name.clone(), window, cx);
-                    if let Some(preview) = this.image_preview.as_mut() {
-                        preview.source_path = click_path.clone();
-                    }
+                    this.open_image_preview(
+                        click_image.clone(),
+                        name.clone(),
+                        click_path.clone(),
+                        window,
+                        cx,
+                    );
                     cx.stop_propagation();
                 }))
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
                     if !event.keystroke.modifiers.modified() && matches!(key, "enter" | "space") {
-                        this.open_image_preview(key_image.clone(), key_name.clone(), window, cx);
-                        if let Some(preview) = this.image_preview.as_mut() {
-                            preview.source_path = key_path.clone();
-                        }
+                        this.open_image_preview(
+                            key_image.clone(),
+                            key_name.clone(),
+                            key_path.clone(),
+                            window,
+                            cx,
+                        );
                         cx.stop_propagation();
                     } else if key == "f10" && event.keystroke.modifiers.shift {
                         key_menu.open_context_menu(window, cx);
@@ -767,10 +773,13 @@ impl Raku {
         tile.into_any_element()
     }
 
+    /// Open the full-window preview. Pass the image's file when it has one,
+    /// so the preview's Reveal action lands on it instead of a blob copy.
     pub(super) fn open_image_preview(
         &mut self,
         image: Arc<gpui::Image>,
         name: SharedString,
+        source_path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -779,7 +788,7 @@ impl Raku {
         let focus = cx.focus_handle();
         self.image_preview = Some(ImagePreviewState {
             image,
-            source_path: None,
+            source_path,
             name,
             focus: focus.clone(),
             close_focus: cx.focus_handle(),
