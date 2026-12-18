@@ -1486,6 +1486,214 @@ impl RightPanel {
         )
     }
 
+    fn look_up_file_at(
+        &self,
+        display_path: &str,
+        editor_path: &str,
+        attachment: bool,
+        markdown_preview: bool,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        let editor = self.file_editors.get(editor_path)?;
+        if editor.reading {
+            return None;
+        }
+        let is_markdown = editor::file_highlighter_language(display_path) == "markdown";
+        let is_image = !attachment && is_image_file(display_path);
+        let is_pdf = super::artifacts::is_pdf_file(display_path);
+        let is_html = super::artifacts::is_html_file(display_path);
+        let is_tabular = super::artifacts::is_tabular_file(display_path);
+        let preview = if is_pdf {
+            true
+        } else if is_image || is_html || is_tabular {
+            editor.preview
+        } else {
+            is_markdown && markdown_preview
+        };
+        if preview {
+            if is_pdf || is_html || is_image {
+                return None;
+            }
+            if is_tabular {
+                return editor
+                    .csv_view
+                    .as_ref()
+                    .and_then(|view| view.filter.read(cx).look_up_request_at(position))
+                    .map(|(req, _)| req);
+            }
+            return md::render::look_up_at(&self.file_preview_selection, position)
+                .map(|(req, _)| req);
+        }
+        self.file_search_look_up_at(editor.writable, position, cx)
+            .or_else(|| {
+                editor
+                    .state
+                    .read(cx)
+                    .look_up_request_at(position)
+                    .map(|(req, _)| req)
+            })
+    }
+
+    fn look_up_file_selection(
+        &self,
+        display_path: &str,
+        editor_path: &str,
+        attachment: bool,
+        markdown_preview: bool,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        let editor = self.file_editors.get(editor_path)?;
+        if editor.reading {
+            return None;
+        }
+        let is_markdown = editor::file_highlighter_language(display_path) == "markdown";
+        let is_image = !attachment && is_image_file(display_path);
+        let is_pdf = super::artifacts::is_pdf_file(display_path);
+        let is_html = super::artifacts::is_html_file(display_path);
+        let is_tabular = super::artifacts::is_tabular_file(display_path);
+        let preview = if is_pdf {
+            true
+        } else if is_image || is_html || is_tabular {
+            editor.preview
+        } else {
+            is_markdown && markdown_preview
+        };
+        if preview {
+            if is_pdf || is_html || is_image {
+                return None;
+            }
+            if is_tabular {
+                return editor
+                    .csv_view
+                    .as_ref()
+                    .and_then(|view| {
+                        crate::app::components::look_up_text_inputs_selection(
+                            &[&view.filter],
+                            window,
+                            cx,
+                        )
+                    });
+            }
+            return md::render::look_up_selection(&self.file_preview_selection)
+                .map(|(req, _)| req);
+        }
+        self.file_search_look_up_selection(editor.writable, window, cx)
+            .or_else(|| {
+                crate::app::components::look_up_text_inputs_selection(
+                    &[&editor.state],
+                    window,
+                    cx,
+                )
+            })
+    }
+
+    pub(super) fn look_up_at(
+        &self,
+        position: Point<Pixels>,
+        markdown_preview: bool,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        match self.active_surface()? {
+            RightPanelSurface::Diff => {
+                crate::app::components::look_up_text_inputs_at(&[&self.diff_filter], position, cx)
+                    .or_else(|| {
+                        md::render::look_up_at(&self.diff_selection, position).map(|(req, _)| req)
+                    })
+            }
+            RightPanelSurface::Files => {
+                crate::app::components::look_up_text_inputs_at(&[&self.files_filter], position, cx)
+                    .or_else(|| {
+                        let path = self.files_selected_path.as_deref()?;
+                        self.look_up_file_at(path, path, false, markdown_preview, position, cx)
+                    })
+            }
+            RightPanelSurface::File(path) => {
+                self.look_up_file_at(path, path, false, markdown_preview, position, cx)
+            }
+            RightPanelSurface::AttachmentFile(attachment) => self.look_up_file_at(
+                &attachment.name,
+                &attachment.editor_path(),
+                true,
+                markdown_preview,
+                position,
+                cx,
+            ),
+            RightPanelSurface::PastedText { id, .. } => {
+                if self.pasted_text_plain.contains(id) {
+                    self.pasted_text_views
+                        .get(id)
+                        .and_then(|input| input.read(cx).look_up_request_at(position))
+                        .map(|(req, _)| req)
+                } else {
+                    md::render::look_up_at(&self.file_preview_selection, position)
+                        .map(|(req, _)| req)
+                }
+            }
+            RightPanelSurface::Browser(_)
+            | RightPanelSurface::Terminal(_)
+            | RightPanelSurface::BackgroundWork { .. }
+            | RightPanelSurface::Context
+            | RightPanelSurface::SideChat { .. } => None,
+        }
+    }
+
+    pub(super) fn look_up_selection(
+        &self,
+        markdown_preview: bool,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        match self.active_surface()? {
+            RightPanelSurface::Diff => crate::app::components::look_up_text_inputs_selection(
+                &[&self.diff_filter],
+                window,
+                cx,
+            )
+            .or_else(|| md::render::look_up_selection(&self.diff_selection).map(|(req, _)| req)),
+            RightPanelSurface::Files => crate::app::components::look_up_text_inputs_selection(
+                &[&self.files_filter],
+                window,
+                cx,
+            )
+            .or_else(|| {
+                let path = self.files_selected_path.as_deref()?;
+                self.look_up_file_selection(path, path, false, markdown_preview, window, cx)
+            }),
+            RightPanelSurface::File(path) => {
+                self.look_up_file_selection(path, path, false, markdown_preview, window, cx)
+            }
+            RightPanelSurface::AttachmentFile(attachment) => self.look_up_file_selection(
+                &attachment.name,
+                &attachment.editor_path(),
+                true,
+                markdown_preview,
+                window,
+                cx,
+            ),
+            RightPanelSurface::PastedText { id, .. } => {
+                if self.pasted_text_plain.contains(id) {
+                    self.pasted_text_views.get(id).and_then(|input| {
+                        crate::app::components::look_up_text_inputs_selection(
+                            &[input],
+                            window,
+                            cx,
+                        )
+                    })
+                } else {
+                    md::render::look_up_selection(&self.file_preview_selection)
+                        .map(|(req, _)| req)
+                }
+            }
+            RightPanelSurface::Browser(_)
+            | RightPanelSurface::Terminal(_)
+            | RightPanelSurface::BackgroundWork { .. }
+            | RightPanelSurface::Context
+            | RightPanelSurface::SideChat { .. } => None,
+        }
+    }
+
     pub(super) fn file_is_dirty(&self, relative_path: &str) -> bool {
         self.file_editors
             .get(relative_path)

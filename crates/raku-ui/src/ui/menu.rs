@@ -260,6 +260,8 @@ pub struct ContextMenuHandle {
     trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// A flyout sits outside the main card's hitbox but belongs to its menu.
     submenu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Pointer position where the currently open context menu was invoked.
+    context_position: Rc<Cell<Option<Point<Pixels>>>>,
     /// A left press landed on the dropdown trigger and has not been released
     /// yet; the toggle fires on the matching release, like a native button.
     trigger_pressed: Rc<Cell<bool>>,
@@ -280,6 +282,7 @@ impl ContextMenuHandle {
             focus: cx.focus_handle(),
             trigger_bounds: Rc::new(Cell::new(None)),
             submenu_bounds: Rc::new(Cell::new(None)),
+            context_position: Rc::new(Cell::new(None)),
             trigger_pressed: Rc::new(Cell::new(false)),
             trigger_interactive: Rc::new(Cell::new(true)),
             on_toggle: Rc::new(Vec::new()),
@@ -326,6 +329,11 @@ impl ContextMenuHandle {
         &self.trigger_focus
     }
 
+    /// Pointer position where this context menu was invoked, if open or opening.
+    pub fn context_position(&self) -> Option<Point<Pixels>> {
+        self.context_position.get()
+    }
+
     /// Opens a context menu from its trigger instead of a pointer event. The
     /// card begins just under the row, avoiding an overlap with its focus ring.
     pub fn open_context_menu(&self, window: &mut Window, cx: &mut App) {
@@ -334,6 +342,7 @@ impl ContextMenuHandle {
             .get()
             .map(|bounds| Point::new(bounds.left() + px(8.0), bounds.bottom()))
             .unwrap_or_else(|| window.mouse_position());
+        self.context_position.set(Some(position));
         open_menu(self, position, SurfaceFocus::Card, false, window, cx);
     }
 
@@ -341,11 +350,13 @@ impl ContextMenuHandle {
     /// for triggers such as a grid cell that are smaller than the menu's
     /// recorded trigger bounds.
     pub fn open_context_menu_at(&self, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        self.context_position.set(Some(position));
         open_menu(self, position, SurfaceFocus::Card, false, window, cx);
     }
 
     pub fn close(&self, window: &mut Window, cx: &mut App) {
         self.submenu_bounds.set(None);
+        self.context_position.set(None);
         let was_open = {
             let mut state = self.state.borrow_mut();
             let was_open = state.open.is_some();
@@ -1373,6 +1384,7 @@ where
         .on_mouse_down(
             MouseButton::Right,
             move |event: &MouseDownEvent, window, cx| {
+                handle_for_down.context_position.set(Some(event.position));
                 if handle_for_down
                     .state
                     .borrow()
@@ -1380,6 +1392,7 @@ where
                     .is_empty()
                     && items_for_down(cx).is_empty()
                 {
+                    handle_for_down.context_position.set(None);
                     return;
                 }
                 open_menu(

@@ -1,6 +1,6 @@
 use super::*;
 
-fn should_render_empty_state(session: Option<&AgentSession>) -> bool {
+pub(super) fn should_render_empty_state(session: Option<&AgentSession>) -> bool {
     // Turns count as content even before any message exists: a
     // provider-initiated turn (Codex goal continuation) reasons for a while
     // before its first text delta, and the transcript's working indicator —
@@ -323,6 +323,7 @@ impl Render for Raku {
             .on_action(cx.listener(Self::cancel_turn_action))
             .on_action(cx.listener(Self::copy_selection_action))
             .on_action(cx.listener(Self::copy_input_action))
+            .on_action(cx.listener(Self::look_up_action))
             .on_action(cx.listener(Self::open_find_action))
             .on_action(cx.listener(Self::open_find_replace_action))
             .on_action(cx.listener(Self::close_find_action))
@@ -349,6 +350,7 @@ impl Render for Raku {
                 }),
             )
             .capture_any_mouse_up(cx.listener(Self::finish_panel_resize))
+            .on_mouse_pressure(cx.listener(Self::mouse_pressure_look_up))
             .size_full()
             .relative()
             .flex()

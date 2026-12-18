@@ -275,6 +275,9 @@ common.copy_to_composer: 复制到输入框
 common.copy_code: 复制代码
 common.add_to_chat: 添加到对话
 common.copy_image: 复制图片
+common.copy_link: 复制链接
+common.look_up: 查询
+common.look_up_text: "查询“%{text}”"
 code_run.run_tooltip: 在终端中运行，并将输出发送给智能体
 code_run.running: 正在终端中运行…
 code_run.queued_output: 终端输出

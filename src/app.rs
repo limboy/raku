@@ -12,8 +12,9 @@ use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, Div,
     Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, ObjectFit, PathPromptOptions, Pixels, Render, ScrollHandle,
-    SharedString, Stateful, StyleRefinement, TextRun, WeakEntity, Window, WindowBounds, canvas,
+    MouseUpEvent, NavigationDirection, ObjectFit, PathPromptOptions, Pixels, Point, Render,
+    ScrollHandle, SharedString, Stateful, StyleRefinement, TextRun, WeakEntity, Window,
+    WindowBounds, canvas,
     div, ease_out_quint, fill, img, linear_color_stop, linear_gradient, list, point, prelude::*,
     pulsating_between, px, rgb,
 };
@@ -72,7 +73,7 @@ use crate::ui::{
 };
 use crate::{
     CancelTaskSwitch, CancelTurn, CloseFind, CloseWindow, ConfirmTaskSwitch, CopySelection,
-    FindNext, FindPrevious, FocusComposer, NavigateBack, NavigateForward, NewGroupChat, NewProject,
+    FindNext, FindPrevious, FocusComposer, LookUp, NavigateBack, NavigateForward, NewGroupChat, NewProject,
     NewSession, OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings, ReplaceAllMatches,
     SaveFile, SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward,
     ToggleCommandPalette, ToggleFindCaseSensitive, ToggleFindRegex, ToggleFindWholeWord,
@@ -1663,6 +1664,7 @@ pub struct Raku {
     /// of the transcript registry prevents an overlay from joining a drag to
     /// whatever happens to be painted beneath it.
     toast_selection: TranscriptSelection,
+    prev_pressure_stage: Option<gpui::PressureStage>,
     transcript_scrollbar: Rc<ScrollbarState>,
     /// Every menu site in the app, keyed by a stable id. Handles are created on
     /// first use and live as long as the window. Shared with [`RightPanel`] so
@@ -3065,6 +3067,7 @@ impl Raku {
                 transcript_search: None,
                 message_reveal: None,
                 toast_selection: TranscriptSelection::default(),
+                prev_pressure_stage: None,
                 transcript_scrollbar: ScrollbarState::new(),
                 menus,
                 orphaned_menus: RefCell::new(Vec::new()),
@@ -3086,6 +3089,12 @@ impl Raku {
             pane.update(cx, |pane, cx| pane.bind(&entity, cx));
         }
         right_panel.update(cx, |panel, cx| panel.bind(&entity, cx));
+        let quick_look_raku = entity.downgrade();
+        crate::platform::install_quick_look_handler(window, cx, move |position, _window, cx| {
+            quick_look_raku
+                .upgrade()
+                .and_then(|entity| entity.read(cx).resolve_look_up_at(position, cx))
+        });
         let initial_row_count = entity.read(cx).transcript_row_count();
         entity.read(cx).reset_transcript_rows(initial_row_count);
         // Everything launch needs from `git` or the filesystem, started now

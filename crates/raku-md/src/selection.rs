@@ -17,6 +17,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Stable identity for one painted text element. `row` scopes it to a
 /// transcript row so ids survive virtualized remounts; `index` orders elements
@@ -36,6 +37,34 @@ impl TextKey {
     }
 }
 
+/// Separator inserted before a span when joining copied text across elements.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SpanBreak {
+    #[default]
+    Line,
+    Paragraph,
+    Tab,
+}
+
+impl SpanBreak {
+    pub fn from_block_break(block_break: bool) -> Self {
+        if block_break {
+            Self::Paragraph
+        } else {
+            Self::Line
+        }
+    }
+}
+
+/// How an active selection snaps when dragged.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SelectionGranularity {
+    #[default]
+    Character,
+    Word,
+    Line,
+}
+
 /// One element's slice of the selection, in document order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Span<T = Rc<str>> {
@@ -45,9 +74,8 @@ pub struct Span<T = Rc<str>> {
     /// The element's full flat text. Snapshotted when the drag resolves, so
     /// copy still works after the element scrolls out of the registry.
     pub text: T,
-    /// True when this element starts a new block, so joined copy inserts a
-    /// paragraph break rather than a single newline.
-    pub block_break: bool,
+    /// Separator inserted before this span when copying multiple elements.
+    pub separator: SpanBreak,
 }
 
 /// The selection state for one transcript.
@@ -55,8 +83,10 @@ pub struct Span<T = Rc<str>> {
 pub struct Selection<T = Rc<str>> {
     /// Element that owns the drag: where the mouse went down.
     anchor: Option<TextKey>,
-    /// Byte offset of the anchor within its element.
-    anchor_offset: usize,
+    /// Anchor byte range within `anchor` (zero-width for character drag,
+    /// initial word/line for double/triple-click drag).
+    anchor_range: Range<usize>,
+    granularity: SelectionGranularity,
     dragging: bool,
     /// Resolved spans in document order. Empty until a drag moves.
     spans: Vec<Span<T>>,
@@ -66,7 +96,8 @@ impl<T> Default for Selection<T> {
     fn default() -> Self {
         Self {
             anchor: None,
-            anchor_offset: 0,
+            anchor_range: 0..0,
+            granularity: SelectionGranularity::Character,
             dragging: false,
             spans: Vec::new(),
         }
@@ -81,27 +112,40 @@ impl<T> Selection<T> {
     /// Begin a drag anchored at `offset` in `key`.
     pub fn begin(&mut self, key: TextKey, offset: usize) {
         self.anchor = Some(key);
-        self.anchor_offset = offset;
+        self.anchor_range = offset..offset;
+        self.granularity = SelectionGranularity::Character;
         self.dragging = true;
         self.spans.clear();
     }
 
     /// Begin with an immediate span: double- or triple-click in one element.
     pub fn begin_with_span(&mut self, key: TextKey, text: T, range: Range<usize>) {
+        self.begin_with_granularity(key, text, range, SelectionGranularity::Character);
+    }
+
+    /// Begin with an immediate span and anchor granularity for follow-up dragging.
+    pub fn begin_with_granularity(
+        &mut self,
+        key: TextKey,
+        text: T,
+        range: Range<usize>,
+        granularity: SelectionGranularity,
+    ) {
         self.anchor = Some(key.clone());
-        self.anchor_offset = range.start;
+        self.anchor_range = range.clone();
+        self.granularity = granularity;
         self.dragging = true;
         self.spans = vec![Span {
             key,
             range,
             text,
-            block_break: false,
+            separator: SpanBreak::Line,
         }];
     }
 
     /// The live drag's anchor offset, if `key` owns the drag.
     pub fn drag_anchor(&self, key: &TextKey) -> Option<usize> {
-        (self.dragging && self.anchor.as_ref() == Some(key)).then_some(self.anchor_offset)
+        (self.dragging && self.anchor.as_ref() == Some(key)).then_some(self.anchor_range.start)
     }
 
     pub fn anchor(&self) -> Option<&TextKey> {
@@ -120,10 +164,80 @@ impl<T: PartialEq> Selection<T> {
     }
 }
 
+impl<T: Clone + AsRef<str> + PartialEq> Selection<T> {
+    /// Extend an active drag to `head` `(element index, byte offset)`, honoring
+    /// the drag's granularity. Returns true when spans changed.
+    pub fn extend_to<G>(
+        &mut self,
+        registry: &SelectionRegistry<G, T>,
+        head: (usize, usize),
+    ) -> bool {
+        if !self.dragging || registry.entries().is_empty() {
+            return false;
+        }
+        let Some(anchor_index) = self
+            .anchor
+            .as_ref()
+            .and_then(|key| registry.position(key))
+        else {
+            return false;
+        };
+        let head_index = head.0.min(registry.entries().len() - 1);
+        let head_text = registry.entries()[head_index].text.as_ref();
+        let anchor_start = (anchor_index, self.anchor_range.start);
+        let anchor_end = (anchor_index, self.anchor_range.end);
+        let (start, end) = match self.granularity {
+            SelectionGranularity::Character => {
+                let head_pt = (head_index, head.1);
+                (anchor_start.min(head_pt), anchor_end.max(head_pt))
+            }
+            SelectionGranularity::Word => {
+                let head_word = word_range(head_text, head.1);
+                (
+                    anchor_start.min((head_index, head_word.start)),
+                    anchor_end.max((head_index, head_word.end)),
+                )
+            }
+            SelectionGranularity::Line => {
+                let head_line = line_range(head_text, head.1);
+                (
+                    anchor_start.min((head_index, head_line.start)),
+                    anchor_end.max((head_index, head_line.end)),
+                )
+            }
+        };
+        self.set_spans(registry.resolve(start, end))
+    }
+
+    /// Shift+Click from a settled non-empty selection: re-arms drag from the
+    /// existing anchor and extends to `head`.
+    pub fn start_shift_extend<G>(
+        &mut self,
+        registry: &SelectionRegistry<G, T>,
+        head: (usize, usize),
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let Some(_) = self
+            .anchor
+            .as_ref()
+            .and_then(|key| registry.position(key))
+        else {
+            return false;
+        };
+        self.dragging = true;
+        self.granularity = SelectionGranularity::Character;
+        self.extend_to(registry, head);
+        true
+    }
+}
+
 impl<T> Selection<T> {
     pub fn clear(&mut self) {
         self.anchor = None;
-        self.anchor_offset = 0;
+        self.anchor_range = 0..0;
+        self.granularity = SelectionGranularity::Character;
         self.dragging = false;
         self.spans.clear();
     }
@@ -167,9 +281,10 @@ impl<T: AsRef<str>> Selection<T> {
         let mut has_span = false;
         for span in &self.spans {
             if has_span {
-                out.push('\n');
-                if span.block_break {
-                    out.push('\n');
+                match span.separator {
+                    SpanBreak::Line => out.push('\n'),
+                    SpanBreak::Paragraph => out.push_str("\n\n"),
+                    SpanBreak::Tab => out.push('\t'),
                 }
             }
             out.push_str(&span.text.as_ref()[span.range.clone()]);
@@ -186,8 +301,8 @@ impl<T: AsRef<str>> Selection<T> {
 pub struct RegisteredText<G = (), T = Rc<str>> {
     pub key: TextKey,
     pub text: T,
-    /// True when this element begins a markdown block, for copy spacing.
-    pub block_break: bool,
+    /// Separator inserted before this element when copying across elements.
+    pub separator: SpanBreak,
     pub geometry: G,
 }
 
@@ -252,11 +367,16 @@ impl<G, T: Clone + AsRef<str>> SelectionRegistry<G, T> {
             // but keeping its span preserves the blank line when copying.
             let crossed_empty = text.is_empty() && index > start.0 && index < end.0;
             if from < to || crossed_empty {
+                let separator = if spans.is_empty() {
+                    SpanBreak::Line
+                } else {
+                    entry.separator
+                };
                 spans.push(Span {
                     key: entry.key.clone(),
                     range: from..to,
                     text: entry.text.clone(),
-                    block_break: entry.block_break && !spans.is_empty(),
+                    separator,
                 });
             }
         }
@@ -306,32 +426,37 @@ impl<G, T> SelectionState<G, T> {
     }
 }
 
-/// Byte range around `offset` for a double click: a word-ish run, or the
-/// single non-space character under the cursor.
+/// Byte range around `offset` for a double click: a Unicode UAX #29 word
+/// boundary segment (with trailing-edge word preference across spaces).
 pub fn word_range(text: &str, offset: usize) -> Range<usize> {
     let offset = clamp_boundary(text, offset);
-    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
-    let before = text[..offset].chars().next_back();
-    let at = text[offset..].chars().next();
-
-    if !at.is_some_and(is_word) && !before.is_some_and(is_word) {
-        return match at {
-            Some(ch) if !ch.is_whitespace() => offset..offset + ch.len_utf8(),
-            _ => offset..offset,
-        };
+    let is_word_segment = |segment: &str| {
+        segment
+            .chars()
+            .any(|ch| ch.is_alphanumeric() || ch == '_')
+    };
+    let mut prev: Option<(usize, &str)> = None;
+    for (index, segment) in text.split_word_bound_indices() {
+        let end = index + segment.len();
+        if offset < end {
+            if segment.chars().all(char::is_whitespace)
+                && let Some((prev_index, prev_segment)) = prev
+                && prev_index + prev_segment.len() == offset
+                && is_word_segment(prev_segment)
+            {
+                return prev_index..offset;
+            }
+            return index..end;
+        }
+        prev = Some((index, segment));
     }
-    let start = text[..offset]
-        .char_indices()
-        .rev()
-        .take_while(|(_, ch)| is_word(*ch))
-        .last()
-        .map_or(offset, |(index, _)| index);
-    let end = text[offset..]
-        .char_indices()
-        .take_while(|(_, ch)| is_word(*ch))
-        .last()
-        .map_or(offset, |(index, ch)| offset + index + ch.len_utf8());
-    start..end
+    if let Some((prev_index, prev_segment)) = prev
+        && prev_index + prev_segment.len() == offset
+        && is_word_segment(prev_segment)
+    {
+        return prev_index..offset;
+    }
+    offset..offset
 }
 
 /// Byte range of the logical line containing `offset`, for a triple click.
@@ -355,7 +480,7 @@ mod tests {
             registry.push(RegisteredText {
                 key: TextKey::new(*row, index),
                 text: Rc::from(*text),
-                block_break: index > 0,
+                separator: SpanBreak::from_block_break(index > 0),
                 geometry: (),
             });
         }
@@ -459,7 +584,7 @@ mod tests {
         // The fixture marks later elements as block starts; Review overrides
         // that flag because every registered element is one logical code line.
         for span in &mut selection.spans {
-            span.block_break = false;
+            span.separator = SpanBreak::Line;
         }
         assert_eq!(selection.text(), "one\n\ntwo");
     }
@@ -513,7 +638,7 @@ mod tests {
         registry.push(RegisteredText {
             key: TextKey::new("row-a", 0),
             text: Rc::from("a"),
-            block_break: false,
+            separator: SpanBreak::Line,
             geometry: (),
         });
         assert_eq!(registry.position(&TextKey::new("row-a", 0)), Some(0));
@@ -530,12 +655,88 @@ mod tests {
         registry.push(RegisteredText {
             key: TextKey::new("row-a", 0),
             text: handle.clone(),
-            block_break: false,
+            separator: SpanBreak::Line,
             geometry: (),
         });
 
         let spans = registry.resolve((0, 0), (0, 6));
         assert_eq!(spans.len(), 1);
         assert!(Rc::ptr_eq(&spans[0].text, &handle));
+    }
+
+    #[test]
+    fn table_copy_uses_tabs_within_rows_and_newlines_across_rows_and_paragraphs() {
+        let mut registry = SelectionRegistry::default();
+        let cells = [
+            ("t1", "Header A", SpanBreak::Paragraph),
+            ("t1", "Header B", SpanBreak::Tab),
+            ("t1", "Cell 1", SpanBreak::Line),
+            ("t1", "Cell 2", SpanBreak::Tab),
+            ("after", "Following paragraph", SpanBreak::Paragraph),
+        ];
+        for (index, (row, text, separator)) in cells.iter().enumerate() {
+            registry.push(RegisteredText {
+                key: TextKey::new(*row, index),
+                text: Rc::from(*text),
+                separator: *separator,
+                geometry: (),
+            });
+        }
+        let mut selection = Selection::default();
+        selection.set_spans(registry.resolve((0, 0), (4, 9)));
+        assert_eq!(
+            selection.text(),
+            "Header A\tHeader B\nCell 1\tCell 2\n\nFollowing"
+        );
+    }
+
+    #[test]
+    fn word_and_line_granularity_extend_forwards_and_backwards_keeping_anchor() {
+        let registry = registry(&[("r1", "alpha beta gamma"), ("r2", "delta epsilon")]);
+        let mut selection = Selection::default();
+        let r1 = TextKey::new("r1", 0);
+
+        selection.begin_with_granularity(
+            r1.clone(),
+            Rc::from("alpha beta gamma"),
+            6..10,
+            SelectionGranularity::Word,
+        );
+        // Extend forward into the next block's second word ("epsilon", ending at 13).
+        assert!(selection.extend_to(&registry, (1, 10)));
+        assert_eq!(selection.text(), "beta gamma\n\ndelta epsilon");
+
+        // Reverse backwards before anchor ("alpha", starting at 0); anchor word "beta" stays included.
+        assert!(selection.extend_to(&registry, (0, 2)));
+        assert_eq!(selection.text(), "alpha beta");
+
+        // Returning over the anchor snaps back cleanly to the anchor word.
+        assert!(selection.extend_to(&registry, (0, 8)));
+        assert_eq!(selection.text(), "beta");
+
+        // Line granularity includes full logical lines across paragraphs.
+        selection.clear();
+        selection.begin_with_granularity(
+            TextKey::new("r2", 1),
+            Rc::from("delta epsilon"),
+            0..13,
+            SelectionGranularity::Line,
+        );
+        assert!(selection.extend_to(&registry, (0, 12)));
+        assert_eq!(selection.text(), "alpha beta gamma\n\ndelta epsilon");
+    }
+
+    #[test]
+    fn word_range_supports_cjk_contractions_and_trailing_edge() {
+        let text = "don't stop 世界こんにちは";
+        // "don't" is kept together as one UAX #29 word, including trailing edge.
+        assert_eq!(&text[word_range(text, 1)], "don't");
+        assert_eq!(&text[word_range(text, 5)], "don't");
+        // Trailing edge after "stop" picks "stop", not the space after it.
+        assert_eq!(&text[word_range(text, 10)], "stop");
+        // Non-empty CJK segment selected rather than panicking or merging everything.
+        let cjk_offset = text.find('世').unwrap();
+        let cjk_word = word_range(text, cjk_offset);
+        assert!(text[cjk_word.clone()].contains('世'));
     }
 }

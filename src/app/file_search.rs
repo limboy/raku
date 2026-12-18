@@ -230,6 +230,42 @@ impl RightPanel {
         self.file_search.as_ref().is_some_and(|search| search.open)
     }
 
+    pub(super) fn file_search_look_up_at(
+        &self,
+        writable: bool,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        let search = self.file_search.as_ref().filter(|search| search.open)?;
+        if search.replace_visible && writable {
+            crate::app::components::look_up_text_inputs_at(
+                &[&search.query, &search.replace],
+                position,
+                cx,
+            )
+        } else {
+            crate::app::components::look_up_text_inputs_at(&[&search.query], position, cx)
+        }
+    }
+
+    pub(super) fn file_search_look_up_selection(
+        &self,
+        writable: bool,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        let search = self.file_search.as_ref().filter(|search| search.open)?;
+        if search.replace_visible && writable {
+            crate::app::components::look_up_text_inputs_selection(
+                &[&search.query, &search.replace],
+                window,
+                cx,
+            )
+        } else {
+            crate::app::components::look_up_text_inputs_selection(&[&search.query], window, cx)
+        }
+    }
+
     pub(super) fn file_search_target_focused(&self, window: &Window, cx: &App) -> bool {
         if self.file_search.as_ref().is_some_and(|search| {
             search.open

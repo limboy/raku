@@ -566,6 +566,10 @@ impl BackgroundWorkRegistry {
         self.selection.selection.borrow().selected_text()
     }
 
+    pub(super) fn selection(&self) -> &TranscriptSelection {
+        &self.selection
+    }
+
     fn refresh_output_cache(&mut self) -> bool {
         if self.dirty_output.is_empty()
             || self

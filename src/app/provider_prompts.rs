@@ -58,6 +58,42 @@ impl ProviderPromptEditor {
             dirty: false,
         }
     }
+
+    pub(super) fn look_up_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        if self.model.is_some() {
+            crate::app::components::look_up_text_inputs_at(
+                &[&self.provider_text, &self.model_text],
+                position,
+                cx,
+            )
+        } else {
+            crate::app::components::look_up_text_inputs_at(&[&self.provider_text], position, cx)
+        }
+    }
+
+    pub(super) fn look_up_selection(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        if self.model.is_some() {
+            crate::app::components::look_up_text_inputs_selection(
+                &[&self.provider_text, &self.model_text],
+                window,
+                cx,
+            )
+        } else {
+            crate::app::components::look_up_text_inputs_selection(
+                &[&self.provider_text],
+                window,
+                cx,
+            )
+        }
+    }
 }
 
 fn prompt_input(window: &mut Window, cx: &mut Context<TextInput>) -> TextInput {

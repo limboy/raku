@@ -1680,6 +1680,74 @@ fn markdown_preview_menu_items_include_copy_add_to_chat_and_conditional_side_cha
     );
 }
 
+#[gpui::test]
+fn markdown_preview_menu_items_prepend_look_up_when_selection_is_painted(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::md::render::{
+        Ctx as MarkdownCtx, MarkdownView, Metrics as MarkdownMetrics, Palette as MarkdownPalette,
+        frame_reset, markdown,
+    };
+
+    struct PreviewMenuHarness {
+        markdown: MarkdownView,
+        selection: TranscriptSelection,
+    }
+
+    impl Render for PreviewMenuHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::current(cx);
+            let palette = MarkdownPalette::from_theme(&theme);
+            let ctx = MarkdownCtx::new(
+                "file-preview-docs/plan.md",
+                &palette,
+                MarkdownMetrics::BODY,
+                self.selection.clone(),
+            );
+            div()
+                .w(px(400.0))
+                .child(frame_reset(self.selection.clone()))
+                .children(markdown(&self.markdown, &ctx))
+        }
+    }
+
+    let mut view = MarkdownView::new();
+    view.set_text("Key takeaway", false);
+    let selection = TranscriptSelection::default();
+    let (_harness, cx) = cx.add_window_view(|_, _| PreviewMenuHarness {
+        markdown: view,
+        selection: selection.clone(),
+    });
+    cx.run_until_parked();
+
+    {
+        let reg = selection.registry.borrow();
+        let entry = &reg.entries()[0];
+        selection
+            .selection
+            .borrow_mut()
+            .begin_with_span(entry.key.clone(), entry.text.clone(), 0..3);
+    }
+
+    let items = markdown_preview_menu_items(
+        "docs/plan.md".into(),
+        "Key".into(),
+        true,
+        selection,
+        WeakEntity::new_invalid(),
+    );
+    assert_eq!(
+        menu_item_labels(&items),
+        vec![
+            Some(crate::platform::look_up_label("Key")),
+            Some(tr!("menu.copy")),
+            None,
+            Some(tr!("common.add_to_chat")),
+            Some(tr!("side_chat.menu_item")),
+        ]
+    );
+}
+
 #[test]
 fn csv_visible_columns_cover_only_the_viewport_plus_overscan() {
     let offsets = csv_column_offsets(&[100.0; 128]);

@@ -50,6 +50,28 @@ struct TranscriptSearchTarget {
 }
 
 impl TranscriptSearch {
+    pub(super) fn look_up_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        if !self.open {
+            return None;
+        }
+        crate::app::components::look_up_text_inputs_at(&[&self.query], position, cx)
+    }
+
+    pub(super) fn look_up_selection(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        if !self.open {
+            return None;
+        }
+        crate::app::components::look_up_text_inputs_selection(&[&self.query], window, cx)
+    }
+
     fn target(&self) -> Option<TranscriptSearchTarget> {
         let current = self.current?;
         let found = self.matches.get(current)?;

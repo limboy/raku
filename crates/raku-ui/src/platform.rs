@@ -244,6 +244,301 @@ pub fn set_window_appearance(window: &Window, dark: Option<bool>) {
     native_window.setAppearance(appearance.as_deref());
 }
 
+/// Request to display the native macOS Look Up / dictionary definition popover.
+#[derive(Clone)]
+pub struct LookUpRequest {
+    /// Text context passed to AppKit (`NSAttributedString`).
+    pub text: String,
+    /// Target UTF-16 range inside `text`. A zero-length range lets macOS
+    /// auto-detect the word or phrase around that offset.
+    pub target_utf16: std::ops::Range<usize>,
+    /// Font size in points matching the rendered text.
+    pub font_size: f32,
+    /// Maps an adjusted UTF-16 range inside `text` to the GPUI window-local
+    /// baseline origin `(x, baseline_y)` of its first character.
+    pub baseline_origin: std::rc::Rc<dyn Fn(std::ops::Range<usize>) -> gpui::Point<gpui::Pixels>>,
+}
+
+/// Convert a UTF-8 byte offset (clamped to a char boundary) into a UTF-16 code unit offset.
+pub fn utf8_offset_to_utf16(text: &str, byte_offset: usize) -> usize {
+    let mut clamped = byte_offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    text[..clamped].encode_utf16().count()
+}
+
+/// Convert a UTF-16 code unit offset into a UTF-8 byte offset (clamped to `text.len()`).
+pub fn utf16_offset_to_utf8(text: &str, utf16_offset: usize) -> usize {
+    let mut utf16 = 0;
+    for (byte_ix, ch) in text.char_indices() {
+        let next_utf16 = utf16 + ch.len_utf16();
+        if utf16_offset < next_utf16 {
+            return byte_ix;
+        }
+        utf16 = next_utf16;
+    }
+    text.len()
+}
+
+/// Format a localized `Look Up “…”` menu label for `preview`.
+pub fn look_up_label(preview: &str) -> String {
+    const MAX_PREVIEW_CHARS: usize = 24;
+    let collapsed = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return tr!("common.look_up");
+    }
+    let truncated = if collapsed.chars().count() > MAX_PREVIEW_CHARS {
+        let head = collapsed
+            .chars()
+            .take(MAX_PREVIEW_CHARS)
+            .collect::<String>();
+        format!("{head}…")
+    } else {
+        collapsed
+    };
+    tr!("common.look_up_text", text = truncated)
+}
+
+fn native_ns_view(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        static NSApp: *const std::ffi::c_void;
+    }
+
+    let _main_thread = MainThreadMarker::new()?;
+    if unsafe { NSApp.is_null() } {
+        return None;
+    }
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: `ns_view` is a valid AppKit `NSView` owned by GPUI on the main thread.
+    unsafe { objc2::rc::Retained::retain(handle.ns_view.cast::<NSView>().as_ptr()) }
+}
+
+type QuickLookResolver = dyn Fn(gpui::Point<gpui::Pixels>, &mut Window, &mut gpui::App) -> Option<LookUpRequest>;
+
+struct QuickLookEntry {
+    window_cx: gpui::AsyncWindowContext,
+    resolver: std::rc::Rc<QuickLookResolver>,
+}
+
+impl Clone for QuickLookEntry {
+    fn clone(&self) -> Self {
+        Self {
+            window_cx: self.window_cx.clone(),
+            resolver: self.resolver.clone(),
+        }
+    }
+}
+
+std::thread_local! {
+    static QUICK_LOOK_HANDLERS: std::cell::RefCell<std::collections::HashMap<usize, QuickLookEntry>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static LAST_QUICK_LOOK_AT: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Show the native macOS Look Up overlay / dictionary popup for `request`.
+pub fn show_definition(window: &Window, request: LookUpRequest) {
+    let Some(ns_view) = native_ns_view(window) else {
+        return;
+    };
+    show_definition_on_view(&ns_view, request);
+}
+
+fn show_definition_on_view(ns_view: &objc2_app_kit::NSView, request: LookUpRequest) {
+    use block2::RcBlock;
+    use objc2::AnyThread;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{NSFont, NSFontAttributeName};
+    use objc2_foundation::{
+        NSAttributedString, NSDictionary, NSNotFound, NSPoint, NSRange, NSString,
+    };
+
+    let ns_string = NSString::from_str(&request.text);
+    let total_utf16 = ns_string.length();
+    if total_utf16 == 0 {
+        return;
+    }
+    let start = request.target_utf16.start.min(total_utf16);
+    let end = request.target_utf16.end.clamp(start, total_utf16);
+    let target_range = NSRange::new(start, end - start);
+
+    let ns_font = NSFont::systemFontOfSize(f64::from(request.font_size.max(9.0)));
+    let font_key = unsafe { NSFontAttributeName };
+    let font_obj: &AnyObject = ns_font.as_ref();
+    let attrs = NSDictionary::from_slices(&[font_key], &[font_obj]);
+    let attr_string = unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &ns_string,
+            Some(&attrs),
+        )
+    };
+
+    let view_height = ns_view.bounds().size.height;
+    let baseline_origin = request.baseline_origin;
+    let origin_provider = RcBlock::new(move |adjusted: NSRange| -> NSPoint {
+        let adjusted_range = if adjusted.location == NSNotFound as usize {
+            start..end
+        } else {
+            let s = adjusted.location.min(total_utf16);
+            let e = s.saturating_add(adjusted.length).min(total_utf16);
+            s..e
+        };
+        let gpui_point = baseline_origin(adjusted_range);
+        NSPoint::new(
+            f64::from(f32::from(gpui_point.x)),
+            view_height - f64::from(f32::from(gpui_point.y)),
+        )
+    });
+
+    unsafe {
+        ns_view.showDefinitionForAttributedString_range_options_baselineOriginProvider(
+            Some(&attr_string),
+            target_range,
+            None,
+            Some(&*origin_provider),
+        );
+    }
+}
+
+/// Register a window-level handler for macOS Quick Look / Look Up gestures
+/// (such as trackpad 3-finger tap) on the native GPUI view.
+pub fn install_quick_look_handler(
+    window: &Window,
+    cx: &gpui::App,
+    resolver: impl Fn(gpui::Point<gpui::Pixels>, &mut Window, &mut gpui::App) -> Option<LookUpRequest>
+    + 'static,
+) {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use std::sync::Once;
+
+    let Some(ns_view) = native_ns_view(window) else {
+        return;
+    };
+
+    unsafe extern "C-unwind" fn quick_look_with_event(
+        this: *mut AnyObject,
+        _sel: Sel,
+        event: *mut objc2_app_kit::NSEvent,
+    ) {
+        use objc2::ClassType;
+        use objc2_app_kit::NSView;
+
+        if this.is_null() || event.is_null() {
+            return;
+        }
+        let view_key = this as usize;
+        let entry = QUICK_LOOK_HANDLERS.with(|handlers| handlers.borrow().get(&view_key).cloned());
+        let ns_view = unsafe { &*(this as *const NSView) };
+        let ns_event = unsafe { &*event };
+
+        if let Some(mut entry) = entry {
+            let loc_in_window = ns_event.locationInWindow();
+            let loc_in_view = ns_view.convertPoint_fromView(loc_in_window, None);
+            let bounds = ns_view.bounds();
+            let gpui_point = gpui::point(
+                gpui::px(loc_in_view.x as f32),
+                gpui::px((bounds.size.height - loc_in_view.y) as f32),
+            );
+            match entry
+                .window_cx
+                .update(|window, cx| (entry.resolver)(gpui_point, window, cx))
+            {
+                Ok(Some(request)) => {
+                    LAST_QUICK_LOOK_AT.with(|at| at.set(Some(std::time::Instant::now())));
+                    show_definition_on_view(ns_view, request);
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    QUICK_LOOK_HANDLERS.with(|handlers| {
+                        handlers.borrow_mut().remove(&view_key);
+                    });
+                }
+            }
+        }
+
+        unsafe {
+            let _: () = objc2::msg_send![super(&*this, NSView::class()), quickLookWithEvent: ns_event];
+        }
+    }
+
+    static REGISTER_QUICK_LOOK: Once = Once::new();
+    REGISTER_QUICK_LOOK.call_once(|| unsafe {
+        let cls = objc2::ffi::object_getClass(Retained::as_ptr(&ns_view).cast()) as *mut AnyClass;
+        if !cls.is_null() {
+            let imp: Imp = std::mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut objc2_app_kit::NSEvent),
+                Imp,
+            >(quick_look_with_event);
+            let _ = objc2::ffi::class_addMethod(
+                cls,
+                objc2::sel!(quickLookWithEvent:),
+                imp,
+                c"v@:@".as_ptr(),
+            );
+        }
+    });
+
+    let view_key = Retained::as_ptr(&ns_view) as usize;
+    let entry = QuickLookEntry {
+        window_cx: window.to_async(cx),
+        resolver: std::rc::Rc::new(resolver),
+    };
+    QUICK_LOOK_HANDLERS.with(|handlers| {
+        handlers.borrow_mut().insert(view_key, entry);
+    });
+}
+
+/// True when `quickLookWithEvent:` just handled a Look Up gesture, avoiding
+/// duplicate triggers from `MousePressureEvent` during a Force Click.
+pub fn recently_handled_quick_look() -> bool {
+    LAST_QUICK_LOOK_AT.with(|at| {
+        at.get()
+            .is_some_and(|instant| instant.elapsed() < std::time::Duration::from_millis(300))
+    })
+}
+
+/// True when macOS trackpad preferences permit Force Click Look Up.
+pub fn force_click_look_up_enabled() -> bool {
+    use objc2_foundation::{NSNumber, NSString, NSUserDefaults};
+
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let force_click_key = NSString::from_str("com.apple.trackpad.forceClick");
+    if let Some(val) = defaults.objectForKey(&force_click_key)
+        && let Some(num) = val.downcast_ref::<NSNumber>()
+        && !num.boolValue()
+    {
+        return false;
+    }
+
+    let tap_key = NSString::from_str("TrackpadThreeFingerTapGesture");
+    for domain_name in [
+        "com.apple.AppleMultitouchTrackpad",
+        "com.apple.driver.AppleBluetoothMultitouch.trackpad",
+    ] {
+        let domain_ns = NSString::from_str(domain_name);
+        if let Some(domain) = defaults.persistentDomainForName(&domain_ns)
+            && let Some(val) = domain.objectForKey(&tap_key)
+            && let Some(num) = val.downcast_ref::<NSNumber>()
+            && num.integerValue() == 2
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod mouse_tracking_tests {
     use super::configure_window_mouse_tracking;

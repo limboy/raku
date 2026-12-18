@@ -91,6 +91,22 @@ impl CommitDialogState {
         !self.snapshot_loading && self.snapshot.can_push
     }
 
+    pub(super) fn look_up_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        crate::app::components::look_up_text_inputs_at(&[&self.message], position, cx)
+    }
+
+    pub(super) fn look_up_selection(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        crate::app::components::look_up_text_inputs_selection(&[&self.message], window, cx)
+    }
+
     fn displayed_counts(&self) -> (u64, u64) {
         if self.include_unstaged {
             (self.snapshot.additions, self.snapshot.deletions)

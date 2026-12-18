@@ -1820,6 +1820,12 @@ pub(super) fn render_message(
                                     .tab_group()
                                     .tab_index(0)
                                     .focus_visible(|style| style.border_color(theme.accent))
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
+                                    .on_mouse_down(MouseButton::Right, |_, window, _| {
+                                        window.prevent_default();
+                                    })
                                     .on_key_down(move |event: &KeyDownEvent, window, cx| {
                                         if event.keystroke.key == "f10"
                                             && event.keystroke.modifiers.shift
@@ -2012,25 +2018,107 @@ pub(super) fn render_message(
                 theme.accent,
             )))
         });
+    let menu_for_items = menu.clone();
     context_menu(
         element,
         SharedString::from(format!("message-menu-{message_id}")),
         &menu,
-        move |_cx| selection_menu_items(message_id, &selection, &raku),
+        move |_cx| selection_menu_items(message_id, &selection, &menu_for_items, &raku),
     )
+}
+
+pub(super) fn look_up_menu_item(
+    request: crate::platform::LookUpRequest,
+    preview: &str,
+) -> MenuItem {
+    MenuItem::new(
+        crate::platform::look_up_label(preview),
+        move |window, cx| {
+            let req = request.clone();
+            window.defer(cx, move |window, _| {
+                crate::platform::show_definition(window, req);
+            });
+        },
+    )
+    .icon("icons/ant/search.svg")
+}
+
+pub(super) fn copy_text_menu_item(text: String) -> MenuItem {
+    MenuItem::new(tr!("menu.copy"), move |_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    })
+    .icon("icons/copy.svg")
+}
+
+pub(super) fn look_up_text_inputs_at(
+    inputs: &[&Entity<TextInput>],
+    position: Point<Pixels>,
+    cx: &App,
+) -> Option<crate::platform::LookUpRequest> {
+    inputs
+        .iter()
+        .find_map(|input| input.read(cx).look_up_request_at(position))
+        .map(|(request, _)| request)
+}
+
+pub(super) fn look_up_text_inputs_selection(
+    inputs: &[&Entity<TextInput>],
+    window: &Window,
+    cx: &App,
+) -> Option<crate::platform::LookUpRequest> {
+    inputs
+        .iter()
+        .find_map(|input| {
+            let field = input.read(cx);
+            field
+                .focus()
+                .is_focused(window)
+                .then(|| field.look_up_request_at_selection())
+                .flatten()
+        })
+        .map(|(request, _)| request)
+}
+
+pub(super) fn unselected_text_menu_items(
+    selection: &TranscriptSelection,
+    position: Point<Pixels>,
+) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    if let Some((request, preview)) = md::render::look_up_at(selection, position) {
+        items.push(look_up_menu_item(request, &preview));
+    }
+    if let Some(url) = md::render::link_at(selection, position) {
+        items.push(
+            MenuItem::new(tr!("common.copy_link"), move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+            })
+            .icon("icons/ant/link.svg"),
+        );
+    }
+    items
 }
 
 fn selection_menu_items(
     message_id: Uuid,
     selection: &TranscriptSelection,
+    menu: &ContextMenuHandle,
     raku: &gpui::WeakEntity<Raku>,
 ) -> Vec<MenuItem> {
     let Some(selected) = selection.selection.borrow().selected_text() else {
-        return Vec::new();
+        return menu
+            .context_position()
+            .map(|pos| unselected_text_menu_items(selection, pos))
+            .unwrap_or_default();
     };
     let add_raku = raku.clone();
     let side_raku = raku.clone();
-    vec![
+    let mut items = Vec::new();
+    if let Some((request, preview)) = md::render::look_up_selection(selection) {
+        items.push(look_up_menu_item(request, &preview));
+    }
+    items.push(copy_text_menu_item(selected.clone()));
+    items.push(MenuItem::Separator);
+    items.push(
         MenuItem::new(tr!("common.add_to_chat"), move |window, cx| {
             let text = selected.clone();
             let _ = add_raku.update(cx, |this, cx| {
@@ -2040,13 +2128,16 @@ fn selection_menu_items(
             });
         })
         .icon("icons/plus.svg"),
+    );
+    items.push(
         MenuItem::new(tr!("side_chat.menu_item"), move |window, cx| {
             let _ = side_raku.update(cx, |this, cx| {
                 this.start_side_chat_from_selection(message_id, window, cx);
             });
         })
         .icon("icons/ant/message-plus.svg"),
-    ]
+    );
+    items
 }
 
 pub(super) fn activity_summary(activities: &[ActivityItem]) -> String {

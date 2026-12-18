@@ -55,6 +55,32 @@ pub(super) struct GoalDialogState {
     clear_focus: FocusHandle,
 }
 
+impl GoalDialogState {
+    pub(super) fn look_up_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        self.objective
+            .read(cx)
+            .look_up_request_at(position)
+            .map(|(req, _)| req)
+    }
+
+    pub(super) fn look_up_selection(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        let objective = self.objective.read(cx);
+        objective
+            .focus()
+            .is_focused(window)
+            .then(|| objective.look_up_request_at_selection().map(|(req, _)| req))
+            .flatten()
+    }
+}
+
 impl Raku {
     /// Stage the goal dialog for `session_id`; the next frame builds it.
     pub(super) fn request_goal_dialog(

@@ -70,6 +70,40 @@ impl SubagentSettingsState {
             shift_started: None,
         }
     }
+
+    pub(in crate::app) fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    pub(in crate::app) fn look_up_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        if !self.is_editing() {
+            return None;
+        }
+        crate::app::components::look_up_text_inputs_at(
+            &[&self.name, &self.description, &self.instructions],
+            position,
+            cx,
+        )
+    }
+
+    pub(in crate::app) fn look_up_selection(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        if !self.is_editing() {
+            return None;
+        }
+        crate::app::components::look_up_text_inputs_selection(
+            &[&self.name, &self.description, &self.instructions],
+            window,
+            cx,
+        )
+    }
 }
 
 /// A name no other agent uses: `agent`, then `agent-2`, `agent-3`, …

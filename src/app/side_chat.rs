@@ -1320,10 +1320,15 @@ impl Raku {
                 .child(scrollbar::vertical(&list_state, &self.side_chat.scrollbar))
                 .child({
                     let selection = self.side_chat.selection.clone();
+                    let focus = self.transcript_focus.clone();
                     canvas(
                         |_, _, _| (),
                         move |_, _, window, _| {
-                            md::render::install_selection_input(window, &selection)
+                            md::render::install_selection_input_with_focus(
+                                window,
+                                &selection,
+                                Some(focus.clone()),
+                            )
                         },
                     )
                     .absolute()
@@ -1589,6 +1594,7 @@ impl Raku {
                     } else {
                         MarkdownMetrics::BODY
                     });
+                let msg_menu = self.menu_handle(format!("side-chat-msg-menu-{}", message.id), cx);
                 let ctx = MarkdownCtx::new(
                     format!("side-chat-{id}-message-{}", message.id),
                     &palette,
@@ -1598,6 +1604,7 @@ impl Raku {
                 .with_font_family(self.fonts.transcript.clone())
                 .with_font_fallbacks(self.fonts.fallbacks())
                 .with_math_enabled(self.state.render_math)
+                .with_context_menu(msg_menu.clone())
                 .with_link_handler(self.markdown_link_handler.clone())
                 .with_image_renderer(self.side_chat_markdown_image_renderer.clone())
                 .with_file_links(self.markdown_file_links.clone())
@@ -1651,7 +1658,7 @@ impl Raku {
                             .map(|anchor| (anchor.quote.clone(), anchor.source_path.clone()))
                     })
                     .flatten();
-                match message.role {
+                let message_element = match message.role {
                     MessageRole::User => div()
                         .w_full()
                         .flex()
@@ -1695,7 +1702,34 @@ impl Raku {
                         .text_color(theme.text_tertiary)
                         .child(body)
                         .into_any_element(),
-                }
+                };
+                let menu_selection = self.side_chat.selection.clone();
+                let menu_for_items = msg_menu.clone();
+                context_menu(
+                    div().w_full().child(message_element),
+                    SharedString::from(format!("side-chat-menu-{}", message.id)),
+                    &msg_menu,
+                    move |_| {
+                        if let Some(selected) = menu_selection.selection.borrow().selected_text() {
+                            let mut items = Vec::new();
+                            if let Some((request, preview)) =
+                                md::render::look_up_selection(&menu_selection)
+                            {
+                                items.push(super::components::look_up_menu_item(
+                                    request, &preview,
+                                ));
+                            }
+                            items.push(super::components::copy_text_menu_item(selected));
+                            return items;
+                        }
+                        menu_for_items
+                            .context_position()
+                            .map(|pos| {
+                                super::components::unselected_text_menu_items(&menu_selection, pos)
+                            })
+                            .unwrap_or_default()
+                    },
+                )
             }
         };
         let _ = window;

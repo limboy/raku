@@ -141,6 +141,30 @@ impl RoutineDialogState {
                 .any(|option| option.name == self.runner && option.available)
     }
 
+    pub(super) fn look_up_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        crate::app::components::look_up_text_inputs_at(
+            &[&self.prompt, &self.interval],
+            position,
+            cx,
+        )
+    }
+
+    pub(super) fn look_up_selection(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        crate::app::components::look_up_text_inputs_selection(
+            &[&self.prompt, &self.interval],
+            window,
+            cx,
+        )
+    }
+
     /// The interval in minutes, or `None` while the typed count is not a
     /// whole number reaching [`ROUTINE_MIN_INTERVAL_MINUTES`].
     fn interval_minutes(&self, cx: &App) -> Option<u32> {

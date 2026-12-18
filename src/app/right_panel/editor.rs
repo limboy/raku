@@ -466,14 +466,16 @@ pub(super) fn markdown_preview_menu_items(
     selection: TranscriptSelection,
     raku: WeakEntity<Raku>,
 ) -> Vec<MenuItem> {
-    let copy_text = selected.clone();
-    let mut items = vec![
-        MenuItem::new(tr!("menu.copy"), move |_, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-        })
-        .icon("icons/copy.svg"),
-        MenuItem::Separator,
-    ];
+    let mut items = Vec::new();
+    if let Some((request, preview)) = md::render::look_up_selection(&selection) {
+        items.push(super::super::components::look_up_menu_item(
+            request, &preview,
+        ));
+    }
+    items.push(super::super::components::copy_text_menu_item(
+        selected.clone(),
+    ));
+    items.push(MenuItem::Separator);
     items.extend(file_excerpt_chat_menu_items(
         display_path,
         selected,
@@ -2643,21 +2645,27 @@ impl RightPanel {
                     .text_color(theme.text)
                     .children(document),
             );
+        let preview_menu_for_items = preview_menu.clone();
         let preview = context_menu(
             div().size_full().child(scroll),
             SharedString::from(format!("file-preview-menu-{relative_path}")),
             &preview_menu,
             move |_| {
-                let Some(selected) = menu_selection.selection.borrow().selected_text() else {
-                    return Vec::new();
-                };
-                markdown_preview_menu_items(
-                    menu_display_path.clone(),
-                    selected,
-                    can_side_chat,
-                    menu_selection.clone(),
-                    menu_raku.clone(),
-                )
+                if let Some(selected) = menu_selection.selection.borrow().selected_text() {
+                    return markdown_preview_menu_items(
+                        menu_display_path.clone(),
+                        selected,
+                        can_side_chat,
+                        menu_selection.clone(),
+                        menu_raku.clone(),
+                    );
+                }
+                preview_menu_for_items
+                    .context_position()
+                    .map(|pos| {
+                        super::super::components::unselected_text_menu_items(&menu_selection, pos)
+                    })
+                    .unwrap_or_default()
             },
         );
 

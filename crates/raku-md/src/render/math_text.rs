@@ -104,7 +104,13 @@ struct Flow {
 }
 
 #[derive(Clone, Default)]
-pub struct Geometry(Rc<RefCell<Option<(Bounds<Pixels>, Rc<Flow>)>>>);
+pub struct Geometry(
+    Rc<RefCell<Option<(Bounds<Pixels>, Rc<Flow>)>>>,
+    Rc<Cell<Option<Bounds<Pixels>>>>,
+    Rc<Cell<Option<Bounds<Pixels>>>>,
+    Rc<Cell<f32>>,
+    Option<Rc<[(Range<usize>, String)]>>,
+);
 
 impl Geometry {
     pub fn is_missing(&self) -> bool {
@@ -116,6 +122,55 @@ impl Geometry {
             .borrow()
             .as_ref()
             .map_or_else(Bounds::default, |(bounds, _)| *bounds)
+    }
+
+    pub(super) fn set_hit_bounds(&self, bounds: Bounds<Pixels>) {
+        self.1.set(Some(bounds));
+    }
+
+    pub fn visible_hit_bounds(&self) -> Option<Bounds<Pixels>> {
+        let hit = self.1.get().unwrap_or_else(|| self.bounds());
+        intersect_non_empty(hit, self.2.get())
+    }
+
+    pub fn visible_text_bounds(&self) -> Option<Bounds<Pixels>> {
+        intersect_non_empty(self.bounds(), self.2.get())
+    }
+
+    pub fn link_at_offset(&self, offset: usize) -> Option<&str> {
+        self.4
+            .as_deref()?
+            .iter()
+            .find(|(range, _)| range.contains(&offset))
+            .map(|(_, url)| url.as_str())
+    }
+
+    pub fn baseline_origin_for_index(&self, index: usize) -> Option<(Point<Pixels>, f32)> {
+        let frame = self.0.borrow();
+        let (bounds, flow) = frame.as_ref()?;
+        let font_size = if self.3.get() > 0.0 {
+            self.3.get()
+        } else {
+            14.0
+        };
+        let end = flow.fragments.last().map_or(0, |f| f.token.range.end);
+        let index = index.min(end);
+        let fragment = flow
+            .fragments
+            .iter()
+            .find(|fragment| index >= fragment.token.range.start && index < fragment.token.range.end)
+            .or_else(|| flow.fragments.last())?;
+        let x = match &fragment.token.content {
+            Content::Text(line) => {
+                let local = index
+                    .saturating_sub(fragment.token.range.start)
+                    .min(line.len());
+                fragment.origin.x + line.x_for_index(local)
+            }
+            Content::Formula(_) | Content::Break => fragment.origin.x,
+        };
+        let baseline_y = bounds.top() + fragment.origin.y + px(fragment.token.ascent);
+        Some((point(bounds.left() + x, baseline_y), font_size))
     }
 
     fn formula_at(&self, position: Point<Pixels>) -> Option<usize> {
@@ -150,6 +205,39 @@ impl Geometry {
                 })
                 .collect()
         })
+    }
+
+    pub fn char_index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
+        let frame = self.0.borrow();
+        let Some((bounds, flow)) = frame.as_ref() else {
+            return Err(0);
+        };
+        let local = position - bounds.origin;
+        let y = f32::from(local.y);
+        for fragment in &flow.fragments {
+            if y < fragment.row_top || y > fragment.row_top + fragment.row_height {
+                continue;
+            }
+            let x = f32::from(local.x - fragment.origin.x);
+            if x < 0.0 || x >= fragment.token.width {
+                continue;
+            }
+            let range = &fragment.token.range;
+            return match &fragment.token.content {
+                Content::Text(line) => match line.index_for_x(px(x)) {
+                    Some(offset) => Ok(range.start + offset),
+                    None => Err(range.end),
+                },
+                Content::Formula(_) | Content::Break => Err(range.start),
+            };
+        }
+        Err(self.index_for_position(position).unwrap_or_else(|o| o))
+    }
+
+    pub fn caret_index_for_position(&self, position: Point<Pixels>) -> usize {
+        match self.index_for_position(position) {
+            Ok(offset) | Err(offset) => offset,
+        }
     }
 
     pub fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
@@ -223,14 +311,55 @@ impl Geometry {
     }
 }
 
-pub(super) fn element(flat: Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
-    let geometry = Geometry::default();
+pub(super) fn element(
+    flat: Rc<FlatText>,
+    key: TextKey,
+    ctx: &Ctx,
+    cell_padding: Option<(f32, f32)>,
+) -> AnyElement {
+    let links_slice = (!flat.links.is_empty()).then(|| Rc::from(flat.links.as_slice()));
+    let geometry = Geometry(
+        Rc::default(),
+        Rc::default(),
+        Rc::default(),
+        Rc::default(),
+        links_slice,
+    );
     let mut wrapper = div()
         .relative()
         .w_full()
         .min_w_0()
         .cursor(CursorStyle::IBeam);
-    if !flat.links.is_empty() {
+    if let Some((pad_x, pad_y)) = cell_padding {
+        let hit_geo = geometry.clone();
+        wrapper = wrapper
+            .flex_auto()
+            .flex()
+            .flex_col()
+            .px(px(pad_x))
+            .py(px(pad_y))
+            .child(
+                canvas(|_, _, _| (), move |bounds, _, _, _| hit_geo.set_hit_bounds(bounds))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            );
+    }
+    let has_links = !flat.links.is_empty();
+    let has_menu = ctx.math_menu.is_some();
+    if has_links || has_menu {
+        // Keep focus on the transcript rather than stealing it onto the
+        // paragraph during click/drag selection (otherwise Cmd+C flashes focus).
+        wrapper = wrapper
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
+            .on_mouse_down(MouseButton::Right, |_, window, _| {
+                window.prevent_default();
+            });
+    }
+    if has_links {
         // Keep link activation in source coordinates, exactly like selection.
         // A focused paragraph cycles its links with arrows and opens with Enter.
         let links = flat.links.clone();
@@ -260,13 +389,12 @@ pub(super) fn element(flat: Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement
         });
         wrapper = wrapper.on_key_down(link_key_handler(&flat, ctx.link_handler.clone()));
     }
-    let has_links = !flat.links.is_empty();
-    let has_menu = ctx.math_menu.is_some();
     if let Some(menu) = &ctx.math_menu {
         let data = flat.math.as_ref().unwrap().clone();
         let hit = geometry.clone();
         let menu = menu.clone();
-        wrapper = wrapper.on_mouse_down(MouseButton::Right, move |event, _, _| {
+        wrapper = wrapper.on_mouse_down(MouseButton::Right, move |event, window, _| {
+            window.prevent_default();
             if let Some(index) = hit.formula_at(event.position) {
                 menu.set_context_items(vec![copy_expression_item(
                     data.spans[index].latex.clone(),
@@ -317,7 +445,8 @@ pub(super) fn element(flat: Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement
         selection: ctx.selection.clone(),
         search: ctx.search.clone(),
         palette: *ctx.palette,
-        block_break: ctx.take_block_break(),
+        separator: ctx.take_separator(),
+        tracks_hit_bounds: cell_padding.is_none(),
     };
     wrapper
         .id(SharedString::from(format!(
@@ -356,7 +485,8 @@ struct MathText {
     selection: TranscriptSelection,
     search: Option<SearchHighlights>,
     palette: Palette,
-    block_break: bool,
+    separator: SpanBreak,
+    tracks_hit_bounds: bool,
 }
 
 impl IntoElement for MathText {
@@ -392,6 +522,7 @@ impl Element for MathText {
                 .to_pixels(px(font_size).into(), window.rem_size()),
         );
         let scale = window.scale_factor();
+        self.geometry.3.set(font_size);
         let data = self.flat.math.as_ref().unwrap();
         let mut cache = data.cache.borrow_mut();
         if cache.style != Some((font_size, line_height, scale)) {
@@ -481,6 +612,10 @@ impl Element for MathText {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.tracks_hit_bounds {
+            self.geometry.set_hit_bounds(bounds);
+        }
+        self.geometry.2.set(Some(window.content_mask().bounds));
         let wash = |rect: Bounds<Pixels>, color: Hsla, radius: f32, window: &mut Window| {
             window.paint_quad(quad(
                 rect,
@@ -575,7 +710,7 @@ impl Element for MathText {
         self.selection.registry.borrow_mut().push(RegisteredText {
             key: self.key.clone(),
             text: self.flat.text.clone(),
-            block_break: self.block_break,
+            separator: self.separator,
             geometry: TextGeometry::Math(self.geometry.clone()),
         });
     }

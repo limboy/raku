@@ -79,6 +79,7 @@ actions!(
         SaveFile,
         CancelTurn,
         CopySelection,
+        LookUp,
         OpenFind,
         OpenFindReplace,
         CloseFind,
@@ -276,6 +277,7 @@ fn run() {
                 KeyBinding::new("secondary-s", SaveFile, None),
                 KeyBinding::new("escape", CancelTurn, Some("Raku")),
                 KeyBinding::new("secondary-c", CopySelection, Some("Raku")),
+                KeyBinding::new("ctrl-secondary-d", LookUp, Some("Raku")),
                 // Find and replace in the right panel's file editor, on the
                 // conventional VS Code bindings. The primary shortcut + G cycles matches from
                 // the editor without moving focus to the bar.

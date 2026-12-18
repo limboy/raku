@@ -676,6 +676,43 @@ impl CommandPaletteUi {
     pub(super) fn is_open(&self) -> bool {
         self.open
     }
+
+    pub(super) fn look_up_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        if !self.open {
+            return None;
+        }
+        if let Some((request, _)) = self.search.read(cx).look_up_request_at(position) {
+            return Some(request);
+        }
+        if self.view == CommandPaletteView::Search {
+            return md::render::look_up_at(self.panel.selection(), position).map(|(req, _)| req);
+        }
+        None
+    }
+
+    pub(super) fn look_up_selection(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        if !self.open {
+            return None;
+        }
+        let search = self.search.read(cx);
+        if search.focus().is_focused(window)
+            && let Some((request, _)) = search.look_up_request_at_selection()
+        {
+            return Some(request);
+        }
+        if self.view == CommandPaletteView::Search {
+            return md::render::look_up_selection(self.panel.selection()).map(|(req, _)| req);
+        }
+        None
+    }
 }
 
 impl Raku {

@@ -509,14 +509,273 @@ impl Raku {
         }
     }
 
+    pub(super) fn resolve_look_up_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        if self.image_preview.is_some() || self.task_switcher.is_open() {
+            return None;
+        }
+        if let Some(dialog) = &self.group_chat.dialog {
+            return dialog.look_up_at(position, cx);
+        }
+        if let Some(dialog) = &self.routine_dialog {
+            return dialog.look_up_at(position, cx);
+        }
+        if let Some(dialog) = &self.goal_dialog {
+            return dialog.look_up_at(position, cx);
+        }
+        if let Some(dialog) = &self.commit_dialog {
+            return dialog.look_up_at(position, cx);
+        }
+        if self.command_palette.is_open() {
+            return self.command_palette.look_up_at(position, cx);
+        }
+        if self.toast.is_some()
+            && let Some((request, _)) = md::render::look_up_at(&self.toast_selection, position)
+        {
+            return Some(request);
+        }
+        if let Some(page) = self.settings_page {
+            return match page {
+                SettingsPage::Skills => {
+                    md::render::look_up_at(&self.skills_selection, position).map(|(req, _)| req)
+                }
+                SettingsPage::Subagents => self.subagents.settings.look_up_at(position, cx),
+                SettingsPage::Providers if self.expanded_provider_settings.is_some() => {
+                    self.provider_prompts.look_up_at(position, cx)
+                }
+                _ => None,
+            };
+        }
+        if self.right_panel_visible {
+            let right_panel = self.right_panel.read(cx);
+            let right_hit = match right_panel.active_surface() {
+                Some(right_panel::RightPanelSurface::BackgroundWork { .. }) => self
+                    .state
+                    .selected_session
+                    .and_then(|id| self.background_work.get(&id))
+                    .and_then(|registry| md::render::look_up_at(registry.selection(), position))
+                    .map(|(req, _)| req),
+                Some(right_panel::RightPanelSurface::SideChat { id, .. }) => self
+                    .side_chat
+                    .composer_target
+                    .filter(|target| target == id)
+                    .and_then(|_| self.side_chat.composer.read(cx).look_up_request_at(position, cx))
+                    .or_else(|| md::render::look_up_at(&self.side_chat.selection, position))
+                    .map(|(req, _)| req),
+                _ => right_panel.look_up_at(position, self.state.markdown_preview, cx),
+            };
+            if let Some(request) = right_hit {
+                return Some(request);
+            }
+        }
+        if self.session_rename.is_some()
+            && let Some((request, _)) = self
+                .session_rename_input
+                .read(cx)
+                .look_up_request_at(position)
+        {
+            return Some(request);
+        }
+        if let Some(search) = &self.transcript_search
+            && let Some(request) = search.look_up_at(position, cx)
+        {
+            return Some(request);
+        }
+        if let Some(edit) = &self.message_edit
+            && let Some((request, _)) = edit.input.read(cx).look_up_request_at(position, cx)
+        {
+            return Some(request);
+        }
+        if self.selected_project().is_some()
+            && let Some((request, _)) = self.composer.read(cx).look_up_request_at(position, cx)
+        {
+            return Some(request);
+        }
+        if !render::should_render_empty_state(self.selected_session())
+            && let Some((request, _)) =
+                md::render::look_up_at(&self.transcript_selection, position)
+        {
+            return Some(request);
+        }
+        None
+    }
+
+    fn resolve_look_up_selection(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        if self.image_preview.is_some() || self.task_switcher.is_open() {
+            return None;
+        }
+        if let Some(dialog) = &self.group_chat.dialog {
+            return dialog.look_up_selection(window, cx);
+        }
+        if let Some(dialog) = &self.routine_dialog {
+            return dialog.look_up_selection(window, cx);
+        }
+        if let Some(dialog) = &self.goal_dialog {
+            return dialog.look_up_selection(window, cx);
+        }
+        if let Some(dialog) = &self.commit_dialog {
+            return dialog.look_up_selection(window, cx);
+        }
+        if self.command_palette.is_open() {
+            return self.command_palette.look_up_selection(window, cx);
+        }
+        if self.toast.is_some()
+            && let Some((request, _)) = md::render::look_up_selection(&self.toast_selection)
+        {
+            return Some(request);
+        }
+        if let Some(page) = self.settings_page {
+            return match page {
+                SettingsPage::Skills => {
+                    md::render::look_up_selection(&self.skills_selection).map(|(req, _)| req)
+                }
+                SettingsPage::Subagents => self.subagents.settings.look_up_selection(window, cx),
+                SettingsPage::Providers if self.expanded_provider_settings.is_some() => {
+                    self.provider_prompts.look_up_selection(window, cx)
+                }
+                _ => None,
+            };
+        }
+        if self.session_rename.is_some() {
+            let rename = self.session_rename_input.read(cx);
+            if rename.focus().is_focused(window)
+                && let Some((request, _)) = rename.look_up_request_at_selection()
+            {
+                return Some(request);
+            }
+        }
+        if let Some(search) = &self.transcript_search
+            && let Some(request) = search.look_up_selection(window, cx)
+        {
+            return Some(request);
+        }
+        if let Some(edit) = &self.message_edit {
+            let input = edit.input.read(cx);
+            if input.focus().is_focused(window)
+                && let Some((request, _)) = input.look_up_request_at_selection(cx)
+            {
+                return Some(request);
+            }
+        }
+        if self.right_panel_visible {
+            let right_panel = self.right_panel.read(cx);
+            let right_selection = match right_panel.active_surface() {
+                Some(right_panel::RightPanelSurface::BackgroundWork { .. }) => self
+                    .state
+                    .selected_session
+                    .and_then(|id| self.background_work.get(&id))
+                    .and_then(|registry| md::render::look_up_selection(registry.selection()))
+                    .map(|(req, _)| req),
+                Some(right_panel::RightPanelSurface::SideChat { id, .. }) => {
+                    let composer_active = self.side_chat.composer_target == Some(*id)
+                        && self.side_chat.composer.read(cx).focus().is_focused(window);
+                    if composer_active && self.side_chat.composer.read(cx).has_selection(cx) {
+                        self.side_chat
+                            .composer
+                            .read(cx)
+                            .look_up_request_at_selection(cx)
+                            .map(|(req, _)| req)
+                    } else {
+                        md::render::look_up_selection(&self.side_chat.selection)
+                            .map(|(req, _)| req)
+                            .or_else(|| {
+                                composer_active
+                                    .then(|| {
+                                        self.side_chat
+                                            .composer
+                                            .read(cx)
+                                            .look_up_request_at_selection(cx)
+                                            .map(|(req, _)| req)
+                                    })
+                                    .flatten()
+                            })
+                    }
+                }
+                _ => right_panel.look_up_selection(self.state.markdown_preview, window, cx),
+            };
+            if let Some(request) = right_selection {
+                return Some(request);
+            }
+        }
+        let composer = self.composer.read(cx);
+        let composer_focused = self.selected_project().is_some() && composer.focus().is_focused(window);
+        if composer_focused
+            && composer.has_selection(cx)
+            && let Some((request, _)) = composer.look_up_request_at_selection(cx)
+        {
+            return Some(request);
+        }
+        if !render::should_render_empty_state(self.selected_session())
+            && let Some((request, _)) = md::render::look_up_selection(&self.transcript_selection)
+        {
+            return Some(request);
+        }
+        if composer_focused
+            && let Some((request, _)) = composer.look_up_request_at_selection(cx)
+        {
+            return Some(request);
+        }
+        None
+    }
+
+    pub(super) fn look_up_action(
+        &mut self,
+        _: &LookUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self
+            .resolve_look_up_at(window.mouse_position(), cx)
+            .or_else(|| self.resolve_look_up_selection(window, cx))
+        else {
+            return;
+        };
+        crate::platform::show_definition(window, request);
+    }
+
+    pub(super) fn mouse_pressure_look_up(
+        &mut self,
+        event: &gpui::MousePressureEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entered_deep = event.stage == gpui::PressureStage::Force
+            && self.prev_pressure_stage != Some(gpui::PressureStage::Force);
+        self.prev_pressure_stage = Some(event.stage);
+        if !entered_deep
+            || crate::platform::recently_handled_quick_look()
+            || !crate::platform::force_click_look_up_enabled()
+        {
+            return;
+        }
+        let Some(request) = self.resolve_look_up_at(event.position, cx) else {
+            return;
+        };
+        crate::platform::show_definition(window, request);
+    }
+
     /// A zero-size canvas that installs the frame's selection mouse listeners.
     /// One set for the whole transcript: the registry already knows every
     /// painted element's geometry, so per-element listeners would be redundant.
     fn transcript_selection_input(&self) -> impl IntoElement {
         let selection = self.transcript_selection.clone();
+        let focus = self.transcript_focus.clone();
         canvas(
             |_, _, _| (),
-            move |_, _, window, _| md::render::install_selection_input(window, &selection),
+            move |_, _, window, _| {
+                md::render::install_selection_input_with_focus(
+                    window,
+                    &selection,
+                    Some(focus.clone()),
+                )
+            },
         )
         .absolute()
         .w(px(0.0))

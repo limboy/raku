@@ -27,13 +27,14 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, BorderStyle, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Font,
-    FontFallbacks, FontStyle, FontWeight, Hsla, InteractiveText, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    SharedString, StrikethroughStyle, StyledText, TextLayout, TextRun, UnderlineStyle, Window,
-    canvas, div, font, point, prelude::*, px, quad, relative, size,
+    AnyElement, BorderStyle, Bounds, ClipboardItem, CursorStyle, DispatchPhase, FocusHandle, Font,
+    FontFallbacks, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, SharedString,
+    StrikethroughStyle, StyledText, TextAlign, TextLayout, TextRun, UnderlineStyle, Window, canvas,
+    div, font, point, prelude::*, px, quad, relative, size,
 };
 use raku_protocol::composer::PromptToken;
+use raku_ui::platform::{LookUpRequest, utf16_offset_to_utf8, utf8_offset_to_utf16};
 use regex::Regex;
 
 use super::file_links::FileLinks;
@@ -41,7 +42,8 @@ use super::highlight::{self, Lang, TokenClass};
 use super::mend::PENDING_LINK_URL;
 use super::parser::{Block, IncrementalParser, InlineRun, ListItem, TableAlign, TopBlock};
 use super::selection::{
-    RegisteredText, SelectionRegistry, SelectionState, TextKey, line_range, word_range,
+    RegisteredText, SelectionGranularity, SelectionRegistry, SelectionState, SpanBreak, TextKey,
+    line_range, word_range,
 };
 use super::veil::{RowVeil, apply_veil};
 use raku_ui::theme::{DEFAULT_FONT_WEIGHT, SMALL_UI_FONT_SIZE, Theme, sp};
@@ -50,38 +52,277 @@ use raku_ui::ui::tooltip::Tooltip;
 
 mod math_text;
 
+fn intersect_non_empty(
+    bounds: Bounds<Pixels>,
+    clip: Option<Bounds<Pixels>>,
+) -> Option<Bounds<Pixels>> {
+    let visible = match clip {
+        Some(clip) => bounds.intersect(&clip),
+        None => bounds,
+    };
+    (visible.size.width > px(0.0) && visible.size.height > px(0.0)).then_some(visible)
+}
+
+/// Laid-out `TextLayout` paired with the alignment, hit-test box, clip mask,
+/// and link ranges recorded during paint.
+#[derive(Clone)]
+pub struct AlignedTextLayout {
+    layout: TextLayout,
+    align: Rc<Cell<TextAlign>>,
+    hit_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    clip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    links: Option<Rc<[(Range<usize>, String)]>>,
+}
+
+impl AlignedTextLayout {
+    fn new(layout: TextLayout, links: Option<Rc<[(Range<usize>, String)]>>) -> Self {
+        Self {
+            layout,
+            align: Rc::new(Cell::new(TextAlign::Left)),
+            hit_bounds: Rc::new(Cell::new(None)),
+            clip_bounds: Rc::new(Cell::new(None)),
+            links,
+        }
+    }
+
+    fn set_paint_metrics(
+        &self,
+        align: TextAlign,
+        hit_bounds: Bounds<Pixels>,
+        clip_bounds: Bounds<Pixels>,
+    ) {
+        self.align.set(align);
+        self.hit_bounds.set(Some(hit_bounds));
+        self.clip_bounds.set(Some(clip_bounds));
+    }
+
+    fn is_missing(&self) -> bool {
+        layout_missing(&self.layout)
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        if self.is_missing() {
+            Bounds::default()
+        } else {
+            self.layout.bounds()
+        }
+    }
+
+    fn visible_hit_bounds(&self) -> Option<Bounds<Pixels>> {
+        let hit = self.hit_bounds.get().unwrap_or_else(|| self.bounds());
+        intersect_non_empty(hit, self.clip_bounds.get())
+    }
+
+    fn visible_text_bounds(&self) -> Option<Bounds<Pixels>> {
+        intersect_non_empty(self.bounds(), self.clip_bounds.get())
+    }
+
+    fn range_rects(&self, range: &Range<usize>, pad_x: f32, inset_y: f32) -> Vec<Bounds<Pixels>> {
+        range_rects_aligned(&self.layout, self.align.get(), range, pad_x, inset_y)
+    }
+
+    fn index_for_position(&self, position: Point<Pixels>, closest: bool) -> Result<usize, usize> {
+        if self.is_missing() {
+            return Err(0);
+        }
+        let bounds = self.layout.bounds();
+        let len = self.layout.len();
+        if position.y < bounds.top() {
+            return Err(0);
+        }
+        if position.y > bounds.bottom() {
+            return Err(len);
+        }
+
+        let align = self.align.get();
+        let line_height = self.layout.line_height();
+        let lines = self.layout.line_layouts();
+        let mut row_top = bounds.top();
+        let mut line_start = 0;
+
+        for (line_ix, line) in lines.iter().enumerate() {
+            let line_end = line_start + line.len();
+            let unwrapped = &line.unwrapped_layout;
+            let is_last_line = line_ix + 1 == lines.len();
+            let wrap_boundaries = line.wrap_boundaries();
+            let row_count = wrap_boundaries.len() + 1;
+            let mut row_start = line_start;
+            let mut row_start_x = Pixels::ZERO;
+
+            for row_ix in 0..row_count {
+                let (row_end, row_end_x) = if let Some(boundary) = wrap_boundaries.get(row_ix) {
+                    let glyph = &unwrapped.runs[boundary.run_ix].glyphs[boundary.glyph_ix];
+                    (line_start + glyph.index, glyph.position.x)
+                } else {
+                    (line_end, unwrapped.width)
+                };
+                let row_bottom = row_top + line_height;
+                let is_last_row = is_last_line && row_ix + 1 == row_count;
+                if position.y < row_bottom || (is_last_row && position.y <= bounds.bottom()) {
+                    let row_width = row_end_x - row_start_x;
+                    let row_origin_x = aligned_row_origin_x(&bounds, align, row_width);
+                    let local_x = position.x - row_origin_x;
+                    if local_x < Pixels::ZERO {
+                        return Err(row_start);
+                    }
+                    if local_x >= row_width {
+                        return Err(row_end);
+                    }
+                    let unwrapped_x = row_start_x + local_x;
+                    let local_start = row_start - line_start;
+                    let local_end = row_end - line_start;
+                    return if closest {
+                        let idx = unwrapped
+                            .closest_index_for_x(unwrapped_x)
+                            .clamp(local_start, local_end);
+                        Ok(line_start + idx)
+                    } else {
+                        let idx = unwrapped
+                            .index_for_x(unwrapped_x)
+                            .unwrap_or(local_end)
+                            .clamp(local_start, local_end);
+                        Ok(line_start + idx)
+                    };
+                }
+                row_start = row_end;
+                row_start_x = row_end_x;
+                row_top = row_bottom;
+            }
+            line_start = line_end + 1;
+        }
+        Err(len)
+    }
+
+    fn baseline_origin_for_index(&self, index: usize) -> Option<(Point<Pixels>, f32)> {
+        if self.is_missing() {
+            return None;
+        }
+        let bounds = self.layout.bounds();
+        let align = self.align.get();
+        let line_height = self.layout.line_height();
+        let lines = self.layout.line_layouts();
+        let index = index.min(self.layout.len());
+        let mut row_top = bounds.top();
+        let mut line_start = 0;
+
+        for (line_ix, line) in lines.iter().enumerate() {
+            let line_end = line_start + line.len();
+            let unwrapped = &line.unwrapped_layout;
+            let wrap_boundaries = line.wrap_boundaries();
+            let row_count = wrap_boundaries.len() + 1;
+            let mut row_start = line_start;
+            let mut row_start_x = Pixels::ZERO;
+
+            if index <= line_end || line_ix + 1 == lines.len() {
+                for row_ix in 0..row_count {
+                    let (row_end, row_end_x) = if let Some(boundary) = wrap_boundaries.get(row_ix) {
+                        let glyph = &unwrapped.runs[boundary.run_ix].glyphs[boundary.glyph_ix];
+                        (line_start + glyph.index, glyph.position.x)
+                    } else {
+                        (line_end, unwrapped.width)
+                    };
+                    let is_last_row_of_line = row_ix + 1 == row_count;
+                    if index < row_end || is_last_row_of_line {
+                        let clamped = index.clamp(row_start, row_end);
+                        let row_width = row_end_x - row_start_x;
+                        let row_origin_x = aligned_row_origin_x(&bounds, align, row_width);
+                        let x = row_origin_x + unwrapped.x_for_index(clamped - line_start)
+                            - row_start_x;
+                        let padding_top = (line_height - unwrapped.ascent - unwrapped.descent) / 2.0;
+                        let baseline_y = row_top + padding_top + unwrapped.ascent;
+                        return Some((point(x, baseline_y), f32::from(unwrapped.font_size)));
+                    }
+                    row_start = row_end;
+                    row_start_x = row_end_x;
+                    row_top += line_height;
+                }
+            } else {
+                row_top += line_height * row_count as f32;
+            }
+            line_start = line_end + 1;
+        }
+        None
+    }
+}
+
 /// Selection geometry: the laid-out text handle for one painted element.
 #[derive(Clone)]
 pub enum TextGeometry {
-    Text(TextLayout),
+    Text(AlignedTextLayout),
     Math(math_text::Geometry),
 }
 
 impl TextGeometry {
-    fn bounds(&self) -> Bounds<Pixels> {
+    pub fn bounds(&self) -> Bounds<Pixels> {
         match self {
             Self::Text(layout) => layout.bounds(),
             Self::Math(layout) => layout.bounds(),
         }
     }
 
-    fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
+    pub fn visible_hit_bounds(&self) -> Option<Bounds<Pixels>> {
         match self {
-            Self::Text(layout) => layout.index_for_position(position),
-            Self::Math(layout) => layout.index_for_position(position),
+            Self::Text(layout) => layout.visible_hit_bounds(),
+            Self::Math(layout) => layout.visible_hit_bounds(),
+        }
+    }
+
+    pub fn visible_text_bounds(&self) -> Option<Bounds<Pixels>> {
+        match self {
+            Self::Text(layout) => layout.visible_text_bounds(),
+            Self::Math(layout) => layout.visible_text_bounds(),
+        }
+    }
+
+    pub fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
+        self.char_index_for_position(position)
+    }
+
+    pub fn char_index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
+        match self {
+            Self::Text(layout) => layout.index_for_position(position, false),
+            Self::Math(layout) => layout.char_index_for_position(position),
+        }
+    }
+
+    pub fn caret_index_for_position(&self, position: Point<Pixels>) -> usize {
+        match self {
+            Self::Text(layout) => match layout.index_for_position(position, true) {
+                Ok(offset) | Err(offset) => offset,
+            },
+            Self::Math(layout) => layout.caret_index_for_position(position),
+        }
+    }
+
+    pub fn baseline_origin_for_index(&self, index: usize) -> Option<(Point<Pixels>, f32)> {
+        match self {
+            Self::Text(layout) => layout.baseline_origin_for_index(index),
+            Self::Math(layout) => layout.baseline_origin_for_index(index),
+        }
+    }
+
+    pub fn link_at_offset(&self, offset: usize) -> Option<&str> {
+        match self {
+            Self::Text(layout) => layout
+                .links
+                .as_deref()?
+                .iter()
+                .find(|(range, _)| range.contains(&offset))
+                .map(|(_, url)| url.as_str()),
+            Self::Math(layout) => layout.link_at_offset(offset),
         }
     }
 
     fn is_missing(&self) -> bool {
         match self {
-            Self::Text(layout) => layout_missing(layout),
+            Self::Text(layout) => layout.is_missing(),
             Self::Math(layout) => layout.is_missing(),
         }
     }
 
     fn range_rects(&self, range: &Range<usize>, pad_x: f32, inset_y: f32) -> Vec<Bounds<Pixels>> {
         match self {
-            Self::Text(layout) => range_rects(layout, range, pad_x, inset_y),
+            Self::Text(layout) => layout.range_rects(range, pad_x, inset_y),
             Self::Math(layout) => layout.range_rects(range),
         }
     }
@@ -787,8 +1028,8 @@ pub struct Ctx<'a> {
     /// Cross-frame flatten cache, when this render has one to consult.
     cache: Option<&'a MarkdownView>,
     next_ordinal: Cell<usize>,
-    /// Set while rendering the first element of a block, for copy spacing.
-    starts_block: Cell<bool>,
+    /// Separator inserted before the next element when copying across elements.
+    next_separator: Cell<SpanBreak>,
     animate_streaming: bool,
     math_enabled: bool,
     math_menu: Option<ContextMenuHandle>,
@@ -823,7 +1064,7 @@ impl<'a> Ctx<'a> {
             file_links: None,
             cache: None,
             next_ordinal: Cell::new(0),
-            starts_block: Cell::new(true),
+            next_separator: Cell::new(SpanBreak::Paragraph),
             animate_streaming: true,
             math_enabled: true,
             math_menu: None,
@@ -921,7 +1162,7 @@ impl<'a> Ctx<'a> {
             file_links: self.file_links.clone(),
             cache: Some(view),
             next_ordinal: Cell::new(self.next_ordinal.get()),
-            starts_block: Cell::new(self.starts_block.get()),
+            next_separator: Cell::new(self.next_separator.get()),
             animate_streaming: self.animate_streaming,
             math_enabled: self.math_enabled,
             math_menu: self.math_menu.clone(),
@@ -937,8 +1178,8 @@ impl<'a> Ctx<'a> {
         TextKey::new(self.row.clone(), ordinal)
     }
 
-    fn take_block_break(&self) -> bool {
-        self.starts_block.replace(false)
+    fn take_separator(&self) -> SpanBreak {
+        self.next_separator.replace(SpanBreak::Line)
     }
 
     /// Flatten through the cache when one is wired: a settled block reuses its
@@ -1006,12 +1247,171 @@ fn link_key_handler(
     }
 }
 
+fn link_index_at(
+    geometry: &AlignedTextLayout,
+    links: &[(Range<usize>, String)],
+    position: Point<Pixels>,
+) -> Option<usize> {
+    let offset = geometry.index_for_position(position, false).ok()?;
+    links
+        .iter()
+        .position(|(range, _)| range.contains(&offset))
+}
+
+#[derive(IntoElement)]
+struct LinkableTextElement {
+    id: SharedString,
+    styled: StyledText,
+    underlay: AnyElement,
+    geometry: AlignedTextLayout,
+    links: Rc<[(Range<usize>, String)]>,
+    active_link: Rc<Cell<Option<usize>>>,
+    link_handler: Option<LinkHandler>,
+    selection: TranscriptSelection,
+    cell_padding: Option<(f32, f32)>,
+    link_focus: Rc<RefCell<Option<FocusHandle>>>,
+}
+
+impl gpui::RenderOnce for LinkableTextElement {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| {
+            (
+                cx.focus_handle().tab_index(0).tab_stop(true),
+                Rc::new(Cell::new(None::<usize>)),
+                Rc::new(Cell::new(false)),
+            )
+        });
+        let (focus, down_link, hovered_link) = state.read(cx).clone();
+        *self.link_focus.borrow_mut() = Some(focus.clone());
+
+        let links_for_key = self.links.clone();
+        let active_for_key = self.active_link.clone();
+        let handler_for_key = self.link_handler.clone();
+
+        let geometry_for_move = self.geometry.clone();
+        let links_for_move = self.links.clone();
+        let hovered_for_move = hovered_link.clone();
+
+        let hovered_for_exit = hovered_link.clone();
+
+        let geometry_for_down = self.geometry.clone();
+        let links_for_down = self.links.clone();
+        let down_for_down = down_link.clone();
+
+        let geometry_for_up = self.geometry;
+        let links_for_up = self.links;
+        let down_for_up = down_link;
+        let selection_for_up = self.selection;
+        let handler_for_up = self.link_handler;
+
+        let mut wrapper = div().relative().w_full().min_w_0();
+        if let Some((pad_x, pad_y)) = self.cell_padding {
+            wrapper = wrapper
+                .flex_auto()
+                .flex()
+                .flex_col()
+                .px(px(pad_x))
+                .py(px(pad_y));
+        }
+
+        wrapper
+            .id(self.id)
+            .track_focus(&focus)
+            .tab_group()
+            .tab_index(0)
+            .tab_stop(true)
+            .cursor(if hovered_link.get() {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
+            .on_key_down(move |event, window, cx| {
+                if links_for_key.is_empty() || event.keystroke.modifiers != Default::default() {
+                    return;
+                }
+                let current = active_for_key
+                    .get()
+                    .filter(|index| *index < links_for_key.len());
+                match event.keystroke.key.as_str() {
+                    "right" | "down" => active_for_key.set(Some(
+                        current.map_or(0, |index| (index + 1) % links_for_key.len()),
+                    )),
+                    "left" | "up" => active_for_key.set(Some(
+                        current.map_or(links_for_key.len() - 1, |index| {
+                            (index + links_for_key.len() - 1) % links_for_key.len()
+                        }),
+                    )),
+                    "home" => active_for_key.set(Some(0)),
+                    "end" => active_for_key.set(Some(links_for_key.len() - 1)),
+                    "escape" => active_for_key.set(None),
+                    "enter" | "space" => {
+                        let url = &links_for_key[current.unwrap_or(0)].1;
+                        if let Some(handler) = &handler_for_key {
+                            handler(url, window, cx);
+                        } else {
+                            cx.open_url(url);
+                        }
+                    }
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                window.refresh();
+            })
+            .on_hover(move |hovered, window, _| {
+                if !hovered && hovered_for_exit.replace(false) {
+                    window.refresh();
+                }
+            })
+            .on_mouse_move(move |event, window, _| {
+                let over = link_index_at(&geometry_for_move, &links_for_move, event.position)
+                    .is_some();
+                if hovered_for_move.replace(over) != over {
+                    window.refresh();
+                }
+            })
+            .on_mouse_down(MouseButton::Left, move |event, window, _| {
+                // Suppress GPUI's automatic mouse-down focus transfer so
+                // selecting text and pressing Cmd+C/Ctrl+C never activates
+                // keyboard focus treatment on the paragraph.
+                window.prevent_default();
+                down_for_down.set(link_index_at(
+                    &geometry_for_down,
+                    &links_for_down,
+                    event.position,
+                ));
+            })
+            .on_mouse_down(MouseButton::Right, |_, window, _| {
+                window.prevent_default();
+            })
+            .on_mouse_up(MouseButton::Left, move |event, window, cx| {
+                let pressed = down_for_up.take();
+                if !selection_for_up.selection.borrow().is_empty() {
+                    return;
+                }
+                if let Some(index) = pressed
+                    && link_index_at(&geometry_for_up, &links_for_up, event.position) == Some(index)
+                {
+                    let url = &links_for_up[index].1;
+                    if let Some(handler) = &handler_for_up {
+                        handler(url, window, cx);
+                    } else {
+                        cx.open_url(url);
+                    }
+                }
+            })
+            .child(self.underlay)
+            .child(self.styled)
+    }
+}
+
 /// One selectable, decorated text element.
 ///
 /// The `canvas` underlay is an *earlier sibling* than the text, so GPUI paints
 /// it first — underneath the glyphs — while the text's prepaint has already
 /// filled in the shared [`TextLayout`]. That ordering is what lets a pure-paint
 /// pass read real glyph geometry without a second layout pass.
+#[allow(clippy::too_many_arguments)]
 fn text_element_with_selection(
     flat: &FlatText,
     runs: Vec<TextRun>,
@@ -1024,48 +1424,33 @@ fn text_element_with_selection(
     search_match_wash: Hsla,
     active_search_match_wash: Hsla,
     link_focus_color: Hsla,
-    block_break: bool,
+    separator: SpanBreak,
     dashed: Vec<Range<usize>>,
     dashed_color: Hsla,
+    cell_padding: Option<(f32, f32)>,
 ) -> AnyElement {
     let styled = StyledText::new(flat.text.clone()).with_runs(runs);
-    let geometry = TextGeometry::Text(styled.layout().clone());
-
-    let body: AnyElement = if flat.links.is_empty() {
-        styled.into_any_element()
-    } else {
-        let (ranges, urls): (Vec<_>, Vec<_>) = flat
-            .links
-            .iter()
-            .map(|(range, url)| (range.clone(), url.clone()))
-            .unzip();
-        let id = SharedString::from(format!("{}-t{}", key.row, key.index));
-        let handler = link_handler.clone();
-        let selection = selection.clone();
-        InteractiveText::new(id, styled)
-            .on_click(ranges, move |clicked, window, cx| {
-                if !selection.selection.borrow().is_empty() {
-                    return;
-                }
-                if let Some(url) = urls.get(clicked) {
-                    if let Some(handler) = &handler {
-                        handler(url, window, cx);
-                    } else {
-                        cx.open_url(url);
-                    }
-                }
-            })
-            .into_any_element()
-    };
+    let links_rc: Option<Rc<[(Range<usize>, String)]>> =
+        (!flat.links.is_empty()).then(|| Rc::from(flat.links.as_slice()));
+    let aligned = AlignedTextLayout::new(styled.layout().clone(), links_rc.clone());
+    let link_focus: Rc<RefCell<Option<FocusHandle>>> = Rc::new(RefCell::new(None));
 
     let underlay = canvas(|_, _, _| (), {
         let text = flat.text.clone();
         let code_ranges = flat.code_ranges.clone();
-        let geometry = geometry.clone();
+        let aligned = aligned.clone();
+        let geometry = TextGeometry::Text(aligned.clone());
         let key = key.clone();
         let links = flat.links.clone();
         let active_link = flat.active_link.clone();
-        move |_, _, window, _| {
+        let link_focus = link_focus.clone();
+        let selection = selection.clone();
+        move |bounds, _, window, _| {
+            aligned.set_paint_metrics(
+                window.text_style().text_align,
+                bounds,
+                window.content_mask().bounds,
+            );
             for range in &code_ranges {
                 for rect in geometry.range_rects(range, CODE_WASH_PAD_X, CODE_WASH_INSET_Y) {
                     window.paint_quad(quad(
@@ -1120,7 +1505,20 @@ fn text_element_with_selection(
                     ));
                 }
             }
-            if let Some(index) = active_link.as_ref().and_then(|active| active.get())
+            let keyboard_link_index = link_focus
+                .borrow()
+                .as_ref()
+                .filter(|focus| focus.is_focused(window) && window.last_input_was_keyboard())
+                .map(|_| {
+                    active_link
+                        .as_ref()
+                        .and_then(|active| active.get())
+                        .filter(|index| *index < links.len())
+                        .unwrap_or(0)
+                });
+            let active_index = keyboard_link_index
+                .or_else(|| active_link.as_ref().and_then(|active| active.get()));
+            if let Some(index) = active_index
                 && let Some((range, _)) = links.get(index)
             {
                 for rect in geometry.range_rects(range, 1.0, 0.0) {
@@ -1139,43 +1537,61 @@ fn text_element_with_selection(
             selection.registry.borrow_mut().push(RegisteredText {
                 key: key.clone(),
                 text: text.clone(),
-                block_break,
+                separator,
                 geometry: geometry.clone(),
             });
         }
     })
     .absolute()
-    .size_full();
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element();
 
-    let wrapper = div()
-        .relative()
-        .w_full()
-        .min_w_0()
+    if let Some(links) = links_rc {
+        return LinkableTextElement {
+            id: SharedString::from(format!("links-{}-{}", key.row, key.index)),
+            styled,
+            underlay,
+            geometry: aligned,
+            links,
+            active_link: flat.active_link.clone().unwrap_or_default(),
+            link_handler,
+            selection,
+            cell_padding,
+            link_focus,
+        }
+        .into_any_element();
+    }
+
+    let mut wrapper = div().relative().w_full().min_w_0();
+    if let Some((pad_x, pad_y)) = cell_padding {
+        wrapper = wrapper
+            .flex_auto()
+            .flex()
+            .flex_col()
+            .px(px(pad_x))
+            .py(px(pad_y));
+    }
+    wrapper
         .cursor(CursorStyle::IBeam)
         .child(underlay)
-        .child(body);
-    if flat.links.is_empty() {
-        wrapper.into_any_element()
-    } else {
-        // GPUI retains an internal focus handle for this stable element ID
-        // when tab_index makes it focusable.
-        wrapper
-            .id(SharedString::from(format!(
-                "links-{}-{}",
-                key.row, key.index
-            )))
-            .tab_group()
-            .tab_index(0)
-            .tab_stop(true)
-            .focus_visible(|style| style.bg(selection_wash))
-            .on_key_down(link_key_handler(flat, link_handler))
-            .into_any_element()
-    }
+        .child(styled)
+        .into_any_element()
 }
 
 fn text_element(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
+    text_element_with_padding(flat, key, ctx, None)
+}
+
+fn text_element_with_padding(
+    flat: &Rc<FlatText>,
+    key: TextKey,
+    ctx: &Ctx,
+    cell_padding: Option<(f32, f32)>,
+) -> AnyElement {
     if ctx.math_enabled && flat.math.is_some() {
-        return math_text::element(flat.clone(), key, ctx);
+        return math_text::element(flat.clone(), key, ctx, cell_padding);
     }
     let runs = match ctx
         .cache
@@ -1238,9 +1654,10 @@ fn text_element(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
         ctx.palette.search_match,
         ctx.palette.active_search_match,
         ctx.palette.accent,
-        ctx.take_block_break(),
+        ctx.take_separator(),
         dashed,
         ctx.palette.accent,
+        cell_padding,
     )
 }
 
@@ -1287,9 +1704,10 @@ pub fn selectable_flat_text(
         gpui::transparent_black(),
         gpui::transparent_black(),
         selection_wash,
-        block_break,
+        SpanBreak::from_block_break(block_break),
         Vec::new(),
         gpui::transparent_black(),
+        None,
     )
 }
 
@@ -1362,12 +1780,30 @@ pub fn frame_reset(selection: TranscriptSelection) -> impl IntoElement {
 
 // ── Selection geometry and input ───────────────────────────────────────────
 
+fn aligned_row_origin_x(bounds: &Bounds<Pixels>, align: TextAlign, row_width: Pixels) -> Pixels {
+    match align {
+        TextAlign::Left => bounds.left(),
+        TextAlign::Center => bounds.left() + (bounds.size.width - row_width) / 2.0,
+        TextAlign::Right => bounds.left() + bounds.size.width - row_width,
+    }
+}
+
 /// Wash boxes for one byte range: one box per visual row the range covers, in
 /// window coordinates, from the laid-out text's own geometry. `pad_x` overhangs
 /// horizontally (inline code) and `inset_y` shrinks vertically; a selection
 /// wash passes zero for both so its boxes tile seamlessly across wrapped rows.
 pub fn range_rects(
     layout: &TextLayout,
+    range: &Range<usize>,
+    pad_x: f32,
+    inset_y: f32,
+) -> Vec<Bounds<Pixels>> {
+    range_rects_aligned(layout, TextAlign::Left, range, pad_x, inset_y)
+}
+
+fn range_rects_aligned(
+    layout: &TextLayout,
+    align: TextAlign,
     range: &Range<usize>,
     pad_x: f32,
     inset_y: f32,
@@ -1406,8 +1842,10 @@ pub fn range_rects(
             let selected_start = range.start.max(row_start);
             let selected_end = range.end.min(row_end);
             if selected_start < selected_end {
-                let x_for_index =
-                    |index| bounds.left() + unwrapped.x_for_index(index - line_start) - row_start_x;
+                let row_origin_x = aligned_row_origin_x(&bounds, align, row_end_x - row_start_x);
+                let x_for_index = |index| {
+                    row_origin_x + unwrapped.x_for_index(index - line_start) - row_start_x
+                };
                 let start_x = x_for_index(selected_start);
                 let end_x = x_for_index(selected_end);
                 if end_x > start_x {
@@ -1449,39 +1887,51 @@ fn layout_missing(layout: &TextLayout) -> bool {
     layout.line_layouts().is_empty()
 }
 
-/// The registry entry containing `position`, else the nearest by vertical
-/// distance so a drag through a gutter or between blocks clamps sensibly.
+fn point_to_bounds_distance(bounds: Bounds<Pixels>, position: Point<Pixels>) -> (f32, f32) {
+    let dy = if position.y < bounds.top() {
+        f32::from(bounds.top() - position.y)
+    } else if position.y > bounds.bottom() {
+        f32::from(position.y - bounds.bottom())
+    } else {
+        0.0
+    };
+    let dx = if position.x < bounds.left() {
+        f32::from(bounds.left() - position.x)
+    } else if position.x > bounds.right() {
+        f32::from(position.x - bounds.right())
+    } else {
+        0.0
+    };
+    (dy, dx)
+}
+
+/// The registry entry containing `position`, else the nearest by 2D distance
+/// `(dy, dx)` so a drag through a gutter or across table columns tracks the
+/// column under the pointer.
 fn registry_point(
     registry: &SelectionRegistry<TextGeometry, SharedString>,
     position: Point<Pixels>,
 ) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, f32)> = None;
+    let mut best: Option<(usize, (f32, f32))> = None;
     for (index, entry) in registry.entries().iter().enumerate() {
         if entry.geometry.is_missing() {
             continue;
         }
-        let bounds = entry.geometry.bounds();
-        let distance = if position.y < bounds.top() {
-            f32::from(bounds.top() - position.y)
-        } else if position.y > bounds.bottom() {
-            f32::from(position.y - bounds.bottom())
-        } else {
-            0.0
+        let Some(bounds) = entry.geometry.visible_hit_bounds() else {
+            continue;
         };
+        if bounds.contains(&position) {
+            return Some((index, entry.geometry.caret_index_for_position(position)));
+        }
+        let distance = point_to_bounds_distance(bounds, position);
         if best.is_none_or(|(_, best)| distance < best) {
             best = Some((index, distance));
         }
-        if distance == 0.0 {
-            break;
-        }
     }
     let (index, _) = best?;
-    let offset = match registry.entries()[index]
+    let offset = registry.entries()[index]
         .geometry
-        .index_for_position(position)
-    {
-        Ok(offset) | Err(offset) => offset,
-    };
+        .caret_index_for_position(position);
     Some((index, offset))
 }
 
@@ -1492,34 +1942,83 @@ fn registry_point(
 /// so three closures replace three-per-element and a mouse move costs one
 /// registry scan instead of one dispatch per visible paragraph.
 pub fn install_selection_input(window: &mut Window, state: &TranscriptSelection) {
+    install_selection_input_with_focus(window, state, None);
+}
+
+/// Variant of [`install_selection_input`] that moves window focus to `focus`
+/// whenever a left press starts or extends selection on registered text.
+pub fn install_selection_input_with_focus(
+    window: &mut Window,
+    state: &TranscriptSelection,
+    focus: Option<FocusHandle>,
+) {
     window.on_mouse_event({
         let state = state.clone();
-        move |event: &MouseDownEvent, phase, window, _| {
+        move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
             }
             let registry = state.registry.borrow();
             let hit = registry.entries().iter().enumerate().find(|(_, entry)| {
-                !entry.geometry.is_missing() && entry.geometry.bounds().contains(&event.position)
+                !entry.geometry.is_missing()
+                    && entry
+                        .geometry
+                        .visible_hit_bounds()
+                        .is_some_and(|bounds| bounds.contains(&event.position))
             });
             let mut selection = state.selection.borrow_mut();
+            if event.modifiers.shift && !selection.is_empty() {
+                let shift_head = hit
+                    .as_ref()
+                    .map(|(index, entry)| {
+                        (*index, entry.geometry.caret_index_for_position(event.position))
+                    })
+                    .or_else(|| {
+                        let candidate = registry_point(&registry, event.position)?;
+                        let bounds = registry.entries()[candidate.0].geometry.visible_hit_bounds()?;
+                        let (dy, dx) = point_to_bounds_distance(bounds, event.position);
+                        (dy <= 16.0 && dx <= 24.0).then_some(candidate)
+                    });
+                if let Some(head) = shift_head
+                    && selection.start_shift_extend(&registry, head)
+                {
+                    if let Some(focus) = &focus {
+                        window.focus(focus, cx);
+                    }
+                    drop(selection);
+                    drop(registry);
+                    window.refresh();
+                    return;
+                }
+            }
             match hit {
                 Some((_, entry)) => {
-                    let offset = match entry.geometry.index_for_position(event.position) {
-                        Ok(offset) | Err(offset) => offset,
-                    };
+                    if let Some(focus) = &focus {
+                        window.focus(focus, cx);
+                    }
                     match event.click_count {
-                        2 => selection.begin_with_span(
-                            entry.key.clone(),
-                            entry.text.clone(),
-                            word_range(&entry.text, offset),
-                        ),
-                        count if count >= 3 => selection.begin_with_span(
-                            entry.key.clone(),
-                            entry.text.clone(),
-                            line_range(&entry.text, offset),
-                        ),
-                        _ => selection.begin(entry.key.clone(), offset),
+                        2 => match entry.geometry.char_index_for_position(event.position) {
+                            Ok(offset) => selection.begin_with_granularity(
+                                entry.key.clone(),
+                                entry.text.clone(),
+                                word_range(&entry.text, offset),
+                                SelectionGranularity::Word,
+                            ),
+                            Err(offset) => selection.begin(entry.key.clone(), offset),
+                        },
+                        count if count >= 3 => {
+                            let offset = entry.geometry.caret_index_for_position(event.position);
+                            selection.begin_with_granularity(
+                                entry.key.clone(),
+                                entry.text.clone(),
+                                line_range(&entry.text, offset),
+                                SelectionGranularity::Line,
+                            );
+                        }
+                        _ => {
+                            let offset = entry.geometry.caret_index_for_position(event.position);
+                            selection.begin(entry.key.clone(), offset);
+                        }
                     }
                     drop(selection);
                     drop(registry);
@@ -1545,25 +2044,12 @@ pub fn install_selection_input(window: &mut Window, state: &TranscriptSelection)
                 return;
             }
             let registry = state.registry.borrow();
-            let anchor = {
-                let selection = state.selection.borrow();
-                selection
-                    .anchor()
-                    .cloned()
-                    .and_then(|key| selection.drag_anchor(&key).map(|offset| (key, offset)))
-                    .and_then(|(key, offset)| registry.position(&key).map(|index| (index, offset)))
-            };
-            // The anchor scrolling out of the frame keeps the existing spans
-            // rather than collapsing the selection.
-            let Some((anchor_index, anchor_offset)) = anchor else {
-                return;
-            };
             let Some(head) = registry_point(&registry, event.position) else {
                 return;
             };
-            let spans = registry.resolve((anchor_index, anchor_offset), head);
+            let changed = state.selection.borrow_mut().extend_to(&registry, head);
             drop(registry);
-            if state.selection.borrow_mut().set_spans(spans) {
+            if changed {
                 window.refresh();
             }
         }
@@ -1581,6 +2067,231 @@ pub fn install_selection_input(window: &mut Window, state: &TranscriptSelection)
             }
         }
     });
+}
+
+fn clamp_char_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn clamp_char_boundary_up(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset < text.len() && !text.is_char_boundary(offset) {
+        offset += 1;
+    }
+    offset
+}
+
+fn build_look_up_range(
+    text: &str,
+    geometry: &TextGeometry,
+    raw_range: Range<usize>,
+) -> Option<(LookUpRequest, String)> {
+    const MAX_SLICE_BYTES: usize = 512;
+    let start = clamp_char_boundary(text, raw_range.start);
+    let mut end = clamp_char_boundary(text, raw_range.end);
+    if start >= end || text[start..end].trim().is_empty() {
+        return None;
+    }
+    if end - start > MAX_SLICE_BYTES {
+        end = clamp_char_boundary(text, start + MAX_SLICE_BYTES);
+        if start >= end {
+            return None;
+        }
+    }
+    let preview = text[start..end].to_owned();
+    let line = line_range(text, start);
+    let (slice_start, slice_end) = if end <= line.end {
+        let s = clamp_char_boundary(
+            text,
+            start
+                .saturating_sub(MAX_SLICE_BYTES / 2)
+                .max(line.start),
+        );
+        let e = clamp_char_boundary_up(
+            text,
+            end.saturating_add(MAX_SLICE_BYTES / 2).min(line.end),
+        );
+        (s.min(start), e.max(end))
+    } else {
+        (start, end)
+    };
+    let slice_text = text[slice_start..slice_end].to_owned();
+    let target_start = utf8_offset_to_utf16(&slice_text, start - slice_start);
+    let target_end = utf8_offset_to_utf16(&slice_text, end - slice_start);
+    let font_size = geometry
+        .baseline_origin_for_index(start)
+        .map_or(14.0, |(_, size)| size);
+    let geometry_clone = geometry.clone();
+    let slice_clone = slice_text.clone();
+    let baseline_origin = Rc::new(move |adjusted_utf16: Range<usize>| {
+        let local_byte = utf16_offset_to_utf8(&slice_clone, adjusted_utf16.start);
+        let full_byte = (slice_start + local_byte).min(slice_end);
+        geometry_clone
+            .baseline_origin_for_index(full_byte)
+            .map_or_else(|| geometry_clone.bounds().origin, |(pt, _)| pt)
+    });
+    Some((
+        LookUpRequest {
+            text: slice_text,
+            target_utf16: target_start..target_end,
+            font_size,
+            baseline_origin,
+        },
+        preview,
+    ))
+}
+
+/// Resolve a macOS Look Up request + preview word/phrase under `position` in a
+/// markdown or plain-text selection surface.
+pub fn look_up_at(
+    selection: &TranscriptSelection,
+    position: Point<Pixels>,
+) -> Option<(LookUpRequest, String)> {
+    const CONTEXT_RADIUS_BYTES: usize = 256;
+    let registry = selection.registry.borrow();
+    let (entry, offset) = registry.entries().iter().rev().find_map(|entry| {
+        if entry.geometry.is_missing() {
+            return None;
+        }
+        let bounds = entry.geometry.visible_text_bounds()?;
+        if !bounds.contains(&position) {
+            return None;
+        }
+        let offset = entry.geometry.char_index_for_position(position).ok()?;
+        Some((entry, offset))
+    })?;
+
+    if let Some(sel_range) = selection.selection.borrow().wash_range(&entry.key)
+        && sel_range.start <= offset
+        && offset < sel_range.end
+    {
+        return build_look_up_range(&entry.text, &entry.geometry, sel_range);
+    }
+
+    let word = word_range(&entry.text, offset);
+    if word.is_empty() || entry.text[word.clone()].trim().is_empty() {
+        return None;
+    }
+    let line = line_range(&entry.text, offset);
+    let slice_start = clamp_char_boundary(
+        &entry.text,
+        offset
+            .saturating_sub(CONTEXT_RADIUS_BYTES)
+            .max(line.start),
+    )
+    .min(word.start);
+    let slice_end = clamp_char_boundary_up(
+        &entry.text,
+        offset
+            .saturating_add(CONTEXT_RADIUS_BYTES)
+            .min(line.end),
+    )
+    .max(word.end);
+    let slice_text = entry.text[slice_start..slice_end].to_owned();
+    let utf16_pos = utf8_offset_to_utf16(&slice_text, offset - slice_start);
+    let font_size = entry
+        .geometry
+        .baseline_origin_for_index(offset)
+        .map_or(14.0, |(_, size)| size);
+    let geometry_clone = entry.geometry.clone();
+    let slice_clone = slice_text.clone();
+    let baseline_origin = Rc::new(move |adjusted_utf16: Range<usize>| {
+        let local_byte = utf16_offset_to_utf8(&slice_clone, adjusted_utf16.start);
+        let full_byte = (slice_start + local_byte).min(slice_end);
+        geometry_clone
+            .baseline_origin_for_index(full_byte)
+            .map_or_else(|| geometry_clone.bounds().origin, |(pt, _)| pt)
+    });
+    Some((
+        LookUpRequest {
+            text: slice_text,
+            target_utf16: utf16_pos..utf16_pos,
+            font_size,
+            baseline_origin,
+        },
+        entry.text[word].to_owned(),
+    ))
+}
+
+/// Resolve a macOS Look Up request + preview string for the current active
+/// selection in `selection`, anchored to its first visible span.
+pub fn look_up_selection(selection: &TranscriptSelection) -> Option<(LookUpRequest, String)> {
+    const MAX_SELECTION_BYTES: usize = 512;
+    let sel = selection.selection.borrow();
+    if sel.is_empty() {
+        return None;
+    }
+    let registry = selection.registry.borrow();
+    let non_empty_spans = sel
+        .spans()
+        .iter()
+        .filter(|span| !span.range.is_empty())
+        .collect::<Vec<_>>();
+    let first_visible = non_empty_spans.iter().find_map(|span| {
+        let ix = registry.position(&span.key)?;
+        let entry = &registry.entries()[ix];
+        if entry.geometry.is_missing() {
+            return None;
+        }
+        entry.geometry.visible_text_bounds()?;
+        Some((span, entry))
+    })?;
+    if non_empty_spans.len() == 1 {
+        let (span, entry) = first_visible;
+        return build_look_up_range(&entry.text, &entry.geometry, span.range.clone());
+    }
+    let full = sel.selected_text()?;
+    if full.trim().is_empty() {
+        return None;
+    }
+    let end = clamp_char_boundary(&full, MAX_SELECTION_BYTES);
+    let preview = full[..end].to_owned();
+    let target_end = utf8_offset_to_utf16(&preview, preview.len());
+    let (span, entry) = first_visible;
+    let span_start = clamp_char_boundary(&entry.text, span.range.start);
+    let span_end = clamp_char_boundary(&entry.text, span.range.end);
+    let font_size = entry
+        .geometry
+        .baseline_origin_for_index(span_start)
+        .map_or(14.0, |(_, size)| size);
+    let geometry_clone = entry.geometry.clone();
+    let preview_clone = preview.clone();
+    let baseline_origin = Rc::new(move |adjusted_utf16: Range<usize>| {
+        let local_byte = utf16_offset_to_utf8(&preview_clone, adjusted_utf16.start);
+        let full_byte = (span_start + local_byte).min(span_end);
+        geometry_clone
+            .baseline_origin_for_index(full_byte)
+            .map_or_else(|| geometry_clone.bounds().origin, |(pt, _)| pt)
+    });
+    Some((
+        LookUpRequest {
+            text: preview.clone(),
+            target_utf16: 0..target_end,
+            font_size,
+            baseline_origin,
+        },
+        preview,
+    ))
+}
+
+/// Return the link URL under `position` in a rendered markdown surface, if any.
+pub fn link_at(selection: &TranscriptSelection, position: Point<Pixels>) -> Option<String> {
+    let registry = selection.registry.borrow();
+    registry.entries().iter().rev().find_map(|entry| {
+        if entry.geometry.is_missing() {
+            return None;
+        }
+        let bounds = entry.geometry.visible_text_bounds()?;
+        if !bounds.contains(&position) {
+            return None;
+        }
+        let offset = entry.geometry.char_index_for_position(position).ok()?;
+        entry.geometry.link_at_offset(offset).map(str::to_owned)
+    })
 }
 
 // ── Blocks ─────────────────────────────────────────────────────────────────
@@ -1797,7 +2508,7 @@ fn markdown_capped<'a>(
 }
 
 fn render_block(block: &Block, ctx: &Ctx) -> AnyElement {
-    ctx.starts_block.set(true);
+    ctx.next_separator.set(SpanBreak::Paragraph);
     match block {
         Block::Paragraph { runs } => {
             let key = ctx.next_key();
@@ -2523,11 +3234,21 @@ fn render_table(
         .flex()
         .flex_col();
 
+    let mut first_row = true;
     if !header.is_empty() {
         table = table.child(
-            table_row(header, &widths, align, ctx, FontWeight::SEMIBOLD, true)
-                .bg(ctx.palette.overlay),
+            table_row(
+                header,
+                &widths,
+                align,
+                ctx,
+                FontWeight::SEMIBOLD,
+                true,
+                first_row,
+            )
+            .bg(ctx.palette.overlay),
         );
+        first_row = false;
     }
     for (index, row) in rows.iter().enumerate() {
         table = table.child(table_row(
@@ -2537,7 +3258,9 @@ fn render_table(
             ctx,
             DEFAULT_FONT_WEIGHT,
             index + 1 < rows.len(),
+            first_row,
         ));
+        first_row = false;
     }
     table.into_any_element()
 }
@@ -2549,16 +3272,22 @@ fn table_row(
     ctx: &Ctx,
     weight: FontWeight,
     divider: bool,
+    first_row: bool,
 ) -> gpui::Div {
     let mut row = div()
         .w_full()
         .min_w_0()
         .flex()
-        .items_start()
+        .items_stretch()
         .when(divider, |element| {
             element.border_b_1().border_color(ctx.palette.border)
         });
     for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            ctx.next_separator.set(SpanBreak::Tab);
+        } else if !first_row {
+            ctx.next_separator.set(SpanBreak::Line);
+        }
         let key = ctx.next_key();
         let flat = ctx.flat(key.index, || {
             flatten(
@@ -2574,16 +3303,16 @@ fn table_row(
             div()
                 .w(relative(widths.get(index).copied().unwrap_or(0.0)))
                 .min_w_0()
-                .px(px(9.0))
-                .py(px(6.0))
+                .flex()
+                .flex_col()
                 .text_size(px((ctx.metrics.text_size - 0.5).max(12.5)))
                 .line_height(px(ctx.metrics.line_height - 2.0))
                 .map(|element| match alignment {
                     TableAlign::Left => element,
-                    TableAlign::Center => element.items_center().text_center(),
-                    TableAlign::Right => element.items_end().text_right(),
+                    TableAlign::Center => element.text_center(),
+                    TableAlign::Right => element.text_right(),
                 })
-                .child(text_element(&flat, key, ctx)),
+                .child(text_element_with_padding(&flat, key, ctx, Some((9.0, 6.0)))),
         );
     }
     row
@@ -3602,5 +4331,416 @@ mod tests {
         // An empty table falls back to even columns.
         let even = column_widths(&[], &[], 3);
         assert!(even.iter().all(|width| (width - 1.0 / 3.0).abs() < 1e-6));
+    }
+
+    #[gpui::test]
+    fn table_column_selection_alignment_and_tsv_copy(cx: &mut TestAppContext) {
+        struct TableHarness {
+            markdown: MarkdownView,
+            selection: TranscriptSelection,
+        }
+
+        impl gpui::Render for TableHarness {
+            fn render(&mut self, window: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let palette = palette();
+                let ctx = Ctx::new(
+                    "table-test",
+                    &palette,
+                    Metrics::BODY,
+                    self.selection.clone(),
+                );
+                let sel = self.selection.clone();
+                div()
+                    .w(px(600.0))
+                    .h(px(300.0))
+                    .child(frame_reset(self.selection.clone()))
+                    .children(markdown(&self.markdown, &ctx))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| install_selection_input(window, &sel),
+                        )
+                        .absolute()
+                        .size(px(0.0)),
+                    )
+                    .map(|d| {
+                        let _ = window;
+                        d
+                    })
+            }
+        }
+
+        let mut view = MarkdownView::new();
+        view.set_text(
+            "| Left | Center | Right |\n| :--- | :---: | ---: |\n| alpha | beta | gamma |\n| one | two | three |",
+            false,
+        );
+        let selection = TranscriptSelection::default();
+        let (_harness, cx) = cx.add_window_view(|_, _| TableHarness {
+            markdown: view,
+            selection: selection.clone(),
+        });
+        cx.run_until_parked();
+
+        let (beta_entry, beta_bounds, beta_rect, gamma_rect, three_rect) = {
+            let reg = selection.registry.borrow();
+            assert_eq!(reg.entries().len(), 9);
+            let beta = &reg.entries()[4];
+            let gamma = &reg.entries()[5];
+            let three = &reg.entries()[8];
+            assert_eq!(beta.text.as_ref(), "beta");
+            assert_eq!(gamma.text.as_ref(), "gamma");
+            assert_eq!(three.text.as_ref(), "three");
+            let beta_rects = beta.geometry.range_rects(&(0..beta.text.len()), 0.0, 0.0);
+            let gamma_rects = gamma.geometry.range_rects(&(0..gamma.text.len()), 0.0, 0.0);
+            let three_rects = three.geometry.range_rects(&(0..three.text.len()), 0.0, 0.0);
+            (
+                beta.geometry.bounds(),
+                beta.geometry.visible_hit_bounds().unwrap(),
+                beta_rects[0],
+                gamma_rects[0],
+                three_rects[0],
+            )
+        };
+        assert!(
+            beta_rect.left() > beta_entry.left(),
+            "center-aligned cell wash must shift rightward from cell left edge: {beta_rect:?} vs {beta_entry:?}"
+        );
+        assert!(
+            gamma_rect.right() > gamma_rect.center().x && beta_bounds.contains(&beta_rect.center()),
+            "aligned rects must track glyph origin"
+        );
+
+        // Selecting within column 2 ("beta") stays strictly inside column 2.
+        let start = point(beta_rect.left() + px(1.0), beta_rect.center().y);
+        let mid = point(beta_rect.right() - px(1.0), beta_rect.center().y);
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(mid, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(mid, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            selection.selection.borrow().selected_text().as_deref(),
+            Some("beta")
+        );
+
+        // Dragging from row 1 col 2 ("beta") into row 2 col 3 ("three") joins columns with \t and rows with \n.
+        let end = point(three_rect.right() + px(2.0), three_rect.center().y);
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            selection.selection.borrow().selected_text().as_deref(),
+            Some("beta\tgamma\none\ttwo\tthree")
+        );
+    }
+
+    #[gpui::test]
+    fn linked_paragraph_selection_and_right_click_preserve_container_focus(
+        cx: &mut TestAppContext,
+    ) {
+        struct LinkHarness {
+            markdown: MarkdownView,
+            selection: TranscriptSelection,
+            container_focus: FocusHandle,
+            other_focus: FocusHandle,
+            opened: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl gpui::Render for LinkHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let palette = palette();
+                let opened = self.opened.clone();
+                let ctx = Ctx::new(
+                    "link-focus",
+                    &palette,
+                    Metrics::BODY,
+                    self.selection.clone(),
+                )
+                .with_link_handler(Rc::new(move |url, _, _| {
+                    opened.borrow_mut().push(url.to_owned());
+                }));
+                let sel = self.selection.clone();
+                let focus = self.container_focus.clone();
+                div()
+                    .w(px(400.0))
+                    .h(px(200.0))
+                    .track_focus(&self.container_focus)
+                    .child(div().h(px(10.0)).track_focus(&self.other_focus))
+                    .child(frame_reset(self.selection.clone()))
+                    .children(markdown(&self.markdown, &ctx))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                install_selection_input_with_focus(window, &sel, Some(focus.clone()))
+                            },
+                        )
+                        .absolute()
+                        .size(px(0.0)),
+                    )
+            }
+        }
+
+        let mut view = MarkdownView::new();
+        view.set_text("Click [docs](https://example.com) now", false);
+        let selection = TranscriptSelection::default();
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let (harness, cx) = cx.add_window_view(|_, cx| LinkHarness {
+            markdown: view,
+            selection: selection.clone(),
+            container_focus: cx.focus_handle(),
+            other_focus: cx.focus_handle(),
+            opened: opened.clone(),
+        });
+        cx.run_until_parked();
+
+        // Start focused on sibling `other_focus`.
+        cx.update(|window, cx| {
+            let other = harness.read(cx).other_focus.clone();
+            window.focus(&other, cx);
+        });
+        cx.run_until_parked();
+
+        let (start_pt, link_pt, end_pt) = {
+            let reg = selection.registry.borrow();
+            let entry = &reg.entries()[0];
+            let click_rect = entry.geometry.range_rects(&(0..5), 0.0, 0.0)[0];
+            let link_rect = entry.geometry.range_rects(&(6..10), 0.0, 0.0)[0];
+            (
+                point(click_rect.left() + px(1.0), click_rect.center().y),
+                link_rect.center(),
+                point(link_rect.left() + px(6.0), link_rect.center().y),
+            )
+        };
+
+        // Drag across text into the link: selects partially, moves focus to container_focus, does not open link.
+        cx.simulate_mouse_down(start_pt, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(end_pt, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(end_pt, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            selection
+                .selection
+                .borrow()
+                .selected_text()
+                .is_some_and(|text| text.starts_with("Click")),
+            "partial drag selection expected"
+        );
+        assert!(opened.borrow().is_empty());
+        cx.update(|window, cx| {
+            let harness = harness.read(cx);
+            assert!(
+                harness.container_focus.is_focused(window),
+                "selection must move focus to container_focus rather than paragraph or sibling"
+            );
+        });
+
+        // Pressing secondary-c / ctrl-c keeps focus on container_focus (does not highlight link paragraph).
+        cx.simulate_keystrokes("secondary-c");
+        cx.simulate_keystrokes("ctrl-c");
+        cx.update(|window, cx| {
+            let harness = harness.read(cx);
+            assert!(harness.container_focus.is_focused(window));
+        });
+
+        // Right-click over the link resolves link_at and does not open the URL.
+        assert_eq!(
+            link_at(&selection, link_pt).as_deref(),
+            Some("https://example.com")
+        );
+        cx.simulate_mouse_down(link_pt, MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(link_pt, MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(opened.borrow().is_empty());
+        cx.update(|window, cx| {
+            let harness = harness.read(cx);
+            assert!(harness.container_focus.is_focused(window));
+        });
+
+        // Keyboard Tab + Enter focuses the link and opens its URL.
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(opened.borrow().as_slice(), ["https://example.com"]);
+    }
+
+    #[gpui::test]
+    fn shift_click_extends_existing_selection(cx: &mut TestAppContext) {
+        struct ShiftHarness {
+            markdown: MarkdownView,
+            selection: TranscriptSelection,
+        }
+
+        impl gpui::Render for ShiftHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let palette = palette();
+                let ctx = Ctx::new(
+                    "shift-click",
+                    &palette,
+                    Metrics::BODY,
+                    self.selection.clone(),
+                );
+                let sel = self.selection.clone();
+                div()
+                    .w(px(400.0))
+                    .child(frame_reset(self.selection.clone()))
+                    .children(markdown(&self.markdown, &ctx))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| install_selection_input(window, &sel),
+                        )
+                        .absolute()
+                        .size(px(0.0)),
+                    )
+            }
+        }
+
+        let mut view = MarkdownView::new();
+        view.set_text("alpha beta gamma delta", false);
+        let selection = TranscriptSelection::default();
+        let (_harness, cx) = cx.add_window_view(|_, _| ShiftHarness {
+            markdown: view,
+            selection: selection.clone(),
+        });
+        cx.run_until_parked();
+
+        let (alpha_left, alpha_right, delta_right) = {
+            let reg = selection.registry.borrow();
+            let entry = &reg.entries()[0];
+            let alpha_rect = entry.geometry.range_rects(&(0..5), 0.0, 0.0)[0];
+            let delta_rect = entry.geometry.range_rects(&(17..22), 0.0, 0.0)[0];
+            (
+                point(alpha_rect.left(), alpha_rect.center().y),
+                point(alpha_rect.right(), alpha_rect.center().y),
+                point(delta_rect.right(), delta_rect.center().y),
+            )
+        };
+
+        cx.simulate_mouse_down(alpha_left, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(alpha_right, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(alpha_right, MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(
+            selection.selection.borrow().selected_text().as_deref(),
+            Some("alpha")
+        );
+
+        cx.simulate_mouse_down(delta_right, MouseButton::Left, gpui::Modifiers::shift());
+        cx.simulate_mouse_up(delta_right, MouseButton::Left, gpui::Modifiers::shift());
+        assert_eq!(
+            selection.selection.borrow().selected_text().as_deref(),
+            Some("alpha beta gamma delta")
+        );
+    }
+
+    #[gpui::test]
+    fn look_up_resolves_unicode_selections_and_ignores_formulas_whitespace_and_clipped_rows(
+        cx: &mut TestAppContext,
+    ) {
+        struct LookUpHarness {
+            top: MarkdownView,
+            bottom: MarkdownView,
+            selection: TranscriptSelection,
+        }
+
+        impl gpui::Render for LookUpHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let palette = palette();
+                let ctx = Ctx::new(
+                    "lookup-test",
+                    &palette,
+                    Metrics::BODY,
+                    self.selection.clone(),
+                );
+                div()
+                    .w(px(500.0))
+                    .child(frame_reset(self.selection.clone()))
+                    .children(markdown(&self.top, &ctx))
+                    .child(
+                        div()
+                            .w(px(500.0))
+                            .h(px(12.0))
+                            .overflow_hidden()
+                            .child(div().pt(px(80.0)).children(markdown(&self.bottom, &ctx))),
+                    )
+            }
+        }
+
+        let mut top = MarkdownView::new();
+        top.set_text("hello 世界 😀 $x^2$ end", false);
+        let mut bottom = MarkdownView::new();
+        bottom.set_text("clipped paragraph", false);
+        let selection = TranscriptSelection::default();
+
+        let (_harness, cx) = cx.add_window_view(|_, _| LookUpHarness {
+            top,
+            bottom,
+            selection: selection.clone(),
+        });
+        cx.run_until_parked();
+
+        let (hello_pos, cjk_pos, emoji_pos, math_pos, bounds, clipped_pos, top_key, top_text) = {
+            let reg = selection.registry.borrow();
+            let entry = &reg.entries()[0];
+            let text = entry.text.as_ref();
+            let hello_rect = entry.geometry.range_rects(&(0..5), 0.0, 0.0)[0];
+            let cjk_start = text.find('世').unwrap();
+            let cjk_end = cjk_start + '世'.len_utf8();
+            let cjk_rect = entry.geometry.range_rects(&(cjk_start..cjk_end), 0.0, 0.0)[0];
+            let emoji_start = text.find('😀').unwrap();
+            let emoji_rect = entry
+                .geometry
+                .range_rects(&(emoji_start..emoji_start + '😀'.len_utf8()), 0.0, 0.0)[0];
+            let math_start = text.find("x^2").unwrap_or_else(|| text.find('x').unwrap());
+            let math_rect = entry.geometry.range_rects(&(math_start..math_start + 1), 0.0, 0.0)[0];
+            let clipped = reg.entries().last().unwrap();
+            assert!(clipped.geometry.visible_text_bounds().is_none());
+            (
+                hello_rect.center(),
+                cjk_rect.center(),
+                emoji_rect.center(),
+                math_rect.center(),
+                entry.geometry.bounds(),
+                clipped.geometry.bounds().center(),
+                entry.key.clone(),
+                entry.text.clone(),
+            )
+        };
+
+        let (hello_req, hello_preview) =
+            look_up_at(&selection, hello_pos).expect("ASCII word lookup");
+        assert_eq!(hello_preview, "hello");
+        let hello_origin = (hello_req.baseline_origin)(hello_req.target_utf16);
+        assert!(f32::from(hello_origin.x).is_finite() && bounds.contains(&hello_origin));
+
+        let (cjk_req, cjk_preview) = look_up_at(&selection, cjk_pos).expect("CJK lookup");
+        assert!(cjk_preview.contains('世'));
+        let cjk_origin = (cjk_req.baseline_origin)(cjk_req.target_utf16);
+        assert!(f32::from(cjk_origin.x).is_finite() && bounds.contains(&cjk_origin));
+
+        if let Some((emoji_req, _)) = look_up_at(&selection, emoji_pos) {
+            let emoji_origin = (emoji_req.baseline_origin)(emoji_req.target_utf16);
+            assert!(f32::from(emoji_origin.x).is_finite());
+        }
+
+        assert!(
+            look_up_at(&selection, math_pos).is_none(),
+            "inline formula glyphs must not trigger raw LaTeX lookup"
+        );
+        assert!(look_up_at(&selection, clipped_pos).is_none());
+        assert!(look_up_at(&selection, point(px(999.0), px(999.0))).is_none());
+
+        // Selected phrase overrides single-word detection and works with look_up_selection.
+        let sel_end = top_text.find(" 😀").unwrap();
+        selection
+            .selection
+            .borrow_mut()
+            .begin_with_span(top_key, top_text, 0..sel_end);
+        let (_, sel_preview) = look_up_selection(&selection).expect("selection lookup");
+        assert_eq!(sel_preview, "hello 世界");
+        let (_, ptr_sel_preview) =
+            look_up_at(&selection, cjk_pos).expect("pointer inside active selection");
+        assert_eq!(ptr_sel_preview, "hello 世界");
     }
 }

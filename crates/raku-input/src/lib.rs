@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 use raku_client::composer_complete::PromptToken;
 use raku_md::highlight::{self, Lang, TokenClass};
+use raku_md::selection::{SelectionGranularity, word_range as md_word_range};
+use raku_ui::platform::{
+    LookUpRequest, look_up_label, show_definition, utf16_offset_to_utf8, utf8_offset_to_utf16,
+};
 use raku_ui::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
 use raku_ui::ui::scrollbar::{self, ScrollbarState};
 use gpui::{
@@ -772,12 +776,14 @@ pub struct TextInput {
     /// caret itself next moves.
     caret_reconciled: Option<(usize, usize, Pixels)>,
     last_layout: Option<TextLayout>,
+    last_clip_bounds: Option<Bounds<Pixels>>,
     /// Horizontal goal and soft-wrap affinity for consecutive Up/Down
     /// presses. A byte offset at a wrap boundary can mean either the end of
     /// one visual row or the start of the next, so the offset alone is not
     /// enough to reproduce native textarea movement or paint its caret.
     vertical_navigation: Option<VerticalNavigation>,
     is_selecting: bool,
+    selection_granularity: SelectionGranularity,
     selected_word_range: Option<Range<usize>>,
     history: EditHistory,
     external_context_menu_focus_holds: usize,
@@ -871,8 +877,10 @@ impl TextInput {
             padding_x: px(0.),
             caret_reconciled: None,
             last_layout: None,
+            last_clip_bounds: None,
             vertical_navigation: None,
             is_selecting: false,
+            selection_granularity: SelectionGranularity::Character,
             selected_word_range: None,
             history: EditHistory::default(),
             external_context_menu_focus_holds: 0,
@@ -2277,6 +2285,7 @@ impl TextInput {
         self.vertical_navigation = None;
         self.is_selecting = true;
         self.selected_word_range = None;
+        self.selection_granularity = SelectionGranularity::Character;
         // A plain click that is also the focusing click arms select-all for
         // its release. This handler runs before gpui's focus-on-mouse-down
         // transfer (user listeners dispatch first in the bubble phase), so
@@ -2285,27 +2294,36 @@ impl TextInput {
             && event.click_count == 1
             && !event.modifiers.shift
             && !self.is_visually_focused(window);
-        let offset = self.index_for_mouse_position(event.position);
 
         if event.click_count >= 3 {
-            self.selected_range = 0..self.content.len();
+            let offset = self.caret_index_for_mouse_position(event.position);
+            let range = if self.mode == FieldMode::MultiLine {
+                self.snap_selection(logical_line_range(&self.content, offset))
+            } else {
+                0..self.content.len()
+            };
+            self.selected_range = range.clone();
             self.selection_reversed = false;
-            self.selected_word_range = Some(self.selected_range.clone());
+            self.selection_granularity = SelectionGranularity::Line;
+            self.selected_word_range = Some(range);
             self.pause_blink_cursor(cx);
             cx.notify();
             return;
         }
 
         if event.click_count == 2 {
+            let offset = self.index_for_mouse_position(event.position);
             let range = self.snap_selection(word_range_at(&self.content, offset));
             self.selected_range = range.clone();
             self.selection_reversed = false;
+            self.selection_granularity = SelectionGranularity::Word;
             self.selected_word_range = (!range.is_empty()).then_some(range);
             self.pause_blink_cursor(cx);
             cx.notify();
             return;
         }
 
+        let offset = self.caret_index_for_mouse_position(event.position);
         if event.modifiers.shift {
             self.select_to(offset, cx);
         } else {
@@ -2326,6 +2344,7 @@ impl TextInput {
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = false;
         self.selected_word_range = None;
+        self.selection_granularity = SelectionGranularity::Character;
         if self.focus_click_select_all {
             self.focus_click_select_all = false;
             self.select_all_text(cx);
@@ -2334,7 +2353,7 @@ impl TextInput {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
+            self.select_to(self.caret_index_for_mouse_position(event.position), cx);
             // Growing a real drag-selection turns the focusing click into a
             // range selection; releasing must keep it.
             if !self.selected_range.is_empty() {
@@ -2373,6 +2392,234 @@ impl TextInput {
         self.display_offset_to_content(display_index)
     }
 
+    fn exact_display_index_for_position(&self, position: Point<Pixels>) -> Option<usize> {
+        let layout = self.last_layout.as_ref()?;
+        let lines = layout.line_layouts();
+        if lines.is_empty() {
+            return None;
+        }
+        let bounds = layout.bounds();
+        if !bounds.contains(&position) {
+            return None;
+        }
+        let line_height = layout.line_height();
+        let mut line_origin = bounds.origin;
+        let mut line_start_ix = 0;
+        for (line_ix, line) in lines.iter().enumerate() {
+            let line_height_total = line.size(line_height).height;
+            let line_bottom = line_origin.y + line_height_total;
+            let is_last = line_ix + 1 == lines.len();
+            if position.y < line_bottom || (is_last && position.y <= bounds.bottom()) {
+                let local_y = (position.y - line_origin.y)
+                    .clamp(px(0.0), (line_height_total - px(0.001)).max(px(0.0)));
+                let local_pos = point(position.x - line_origin.x, local_y);
+                return line
+                    .index_for_position(local_pos, line_height)
+                    .ok()
+                    .map(|idx| line_start_ix + idx);
+            }
+            line_origin.y = line_bottom;
+            line_start_ix += line.len() + 1;
+        }
+        None
+    }
+
+    fn caret_index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
+        if self.content.is_empty() {
+            return 0;
+        }
+        let Some(layout) = self.last_layout.as_ref() else {
+            return 0;
+        };
+        let lines = layout.line_layouts();
+        if lines.is_empty() {
+            return 0;
+        }
+        let bounds = layout.bounds();
+        if position.y < bounds.top() {
+            return 0;
+        }
+        if position.y > bounds.bottom() {
+            return self.content.len();
+        }
+        let line_height = layout.line_height();
+        let mut line_origin = bounds.origin;
+        let mut line_start_ix = 0;
+        for (line_ix, line) in lines.iter().enumerate() {
+            let line_height_total = line.size(line_height).height;
+            let line_bottom = line_origin.y + line_height_total;
+            let is_last = line_ix + 1 == lines.len();
+            if position.y < line_bottom || (is_last && position.y <= bounds.bottom()) {
+                let local_y = (position.y - line_origin.y)
+                    .clamp(px(0.0), (line_height_total - px(0.001)).max(px(0.0)));
+                let local_pos = point(position.x - line_origin.x, local_y);
+                let display_ix = line_start_ix
+                    + line
+                        .closest_index_for_position(local_pos, line_height)
+                        .unwrap_or_else(|index| index);
+                return self.display_offset_to_content(display_ix);
+            }
+            line_origin.y = line_bottom;
+            line_start_ix += line.len() + 1;
+        }
+        self.content.len()
+    }
+
+    fn visible_text_bounds(&self) -> Option<Bounds<Pixels>> {
+        let layout = self.last_layout.as_ref()?;
+        if layout.line_layouts().is_empty() {
+            return None;
+        }
+        let bounds = layout.bounds();
+        let visible = match self.last_clip_bounds {
+            Some(clip) => bounds.intersect(&clip),
+            None => bounds,
+        };
+        (visible.size.width > px(0.0) && visible.size.height > px(0.0)).then_some(visible)
+    }
+
+    fn look_up_range(&self, raw_range: Range<usize>) -> Option<(LookUpRequest, String)> {
+        const MAX_SLICE_BYTES: usize = 512;
+        if self.masked || self.content.is_empty() {
+            return None;
+        }
+        let layout = self.last_layout.as_ref()?.clone();
+        if layout.line_layouts().is_empty() {
+            return None;
+        }
+        let start = clamp_char_boundary(&self.content, raw_range.start);
+        let mut end = clamp_char_boundary(&self.content, raw_range.end);
+        if start >= end || self.content[start..end].trim().is_empty() {
+            return None;
+        }
+        if end - start > MAX_SLICE_BYTES {
+            end = clamp_char_boundary(&self.content, start + MAX_SLICE_BYTES);
+            if start >= end {
+                return None;
+            }
+        }
+        let preview = self.content[start..end].to_owned();
+        let line = logical_line_range(&self.content, start);
+        let (slice_start, slice_end) = if end <= line.end {
+            let s = clamp_char_boundary(
+                &self.content,
+                start
+                    .saturating_sub(MAX_SLICE_BYTES / 2)
+                    .max(line.start),
+            );
+            let mut e = end.saturating_add(MAX_SLICE_BYTES / 2).min(line.end);
+            while e < line.end && !self.content.is_char_boundary(e) {
+                e += 1;
+            }
+            (s.min(start), e.max(end))
+        } else {
+            (start, end)
+        };
+        let slice_text = self.content[slice_start..slice_end].to_owned();
+        let target_start = utf8_offset_to_utf16(&slice_text, start - slice_start);
+        let target_end = utf8_offset_to_utf16(&slice_text, end - slice_start);
+        let display_start = self.content_offset_to_display(start);
+        let font_size = baseline_origin_for_display_index(&layout, display_start)
+            .map_or(13.5, |(_, size)| size);
+        let slice_clone = slice_text.clone();
+        let content_clone = self.content.clone();
+        let atoms_clone = self.atoms.clone();
+        let baseline_origin = Rc::new(move |adjusted_utf16: Range<usize>| {
+            let local_byte = utf16_offset_to_utf8(&slice_clone, adjusted_utf16.start);
+            let content_byte = snap_atom_offset(&atoms_clone, (slice_start + local_byte).min(slice_end));
+            let display_byte = clamp_char_boundary(&content_clone, content_byte);
+            baseline_origin_for_display_index(&layout, display_byte)
+                .map_or_else(|| layout.bounds().origin, |(pt, _)| pt)
+        });
+        Some((
+            LookUpRequest {
+                text: slice_text,
+                target_utf16: target_start..target_end,
+                font_size,
+                baseline_origin,
+            },
+            preview,
+        ))
+    }
+
+    /// Resolve a macOS Look Up request under `position` (in window coordinates).
+    pub fn look_up_request_at(&self, position: Point<Pixels>) -> Option<(LookUpRequest, String)> {
+        const CONTEXT_RADIUS_BYTES: usize = 256;
+        if self.masked || self.content.is_empty() {
+            return None;
+        }
+        let visible = self.visible_text_bounds()?;
+        if !visible.contains(&position) {
+            return None;
+        }
+        let display_index = self.exact_display_index_for_position(position)?;
+        let offset = self.display_offset_to_content(display_index);
+        if !self.selected_range.is_empty()
+            && self.selected_range.start <= offset
+            && offset < self.selected_range.end
+        {
+            return self.look_up_range(self.selected_range.clone());
+        }
+        let word = self.snap_selection(word_range_at(&self.content, offset));
+        if word.is_empty() || self.content[word.clone()].trim().is_empty() {
+            return None;
+        }
+        let layout = self.last_layout.as_ref()?.clone();
+        let line = logical_line_range(&self.content, offset);
+        let slice_start = clamp_char_boundary(
+            &self.content,
+            offset
+                .saturating_sub(CONTEXT_RADIUS_BYTES)
+                .max(line.start),
+        )
+        .min(word.start);
+        let mut slice_end = offset
+            .saturating_add(CONTEXT_RADIUS_BYTES)
+            .min(line.end)
+            .max(word.end);
+        while slice_end < line.end && !self.content.is_char_boundary(slice_end) {
+            slice_end += 1;
+        }
+        let slice_text = self.content[slice_start..slice_end].to_owned();
+        let utf16_pos = utf8_offset_to_utf16(&slice_text, offset - slice_start);
+        let display_offset = self.content_offset_to_display(offset);
+        let font_size = baseline_origin_for_display_index(&layout, display_offset)
+            .map_or(13.5, |(_, size)| size);
+        let slice_clone = slice_text.clone();
+        let content_clone = self.content.clone();
+        let atoms_clone = self.atoms.clone();
+        let baseline_origin = Rc::new(move |adjusted_utf16: Range<usize>| {
+            let local_byte = utf16_offset_to_utf8(&slice_clone, adjusted_utf16.start);
+            let content_byte =
+                snap_atom_offset(&atoms_clone, (slice_start + local_byte).min(slice_end));
+            let display_byte = clamp_char_boundary(&content_clone, content_byte);
+            baseline_origin_for_display_index(&layout, display_byte)
+                .map_or_else(|| layout.bounds().origin, |(pt, _)| pt)
+        });
+        Some((
+            LookUpRequest {
+                text: slice_text,
+                target_utf16: utf16_pos..utf16_pos,
+                font_size,
+                baseline_origin,
+            },
+            self.content[word].to_owned(),
+        ))
+    }
+
+    /// Resolve a macOS Look Up request for the active selection or word at caret.
+    pub fn look_up_request_at_selection(&self) -> Option<(LookUpRequest, String)> {
+        if self.masked || self.content.is_empty() {
+            return None;
+        }
+        if !self.selected_range.is_empty() {
+            return self.look_up_range(self.selected_range.clone());
+        }
+        let cursor = self.cursor_offset();
+        let word = self.snap_selection(md_word_range(&self.content, cursor));
+        self.look_up_range(word)
+    }
+
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.vertical_navigation = None;
         self.extend_selection_to(offset);
@@ -2384,18 +2631,63 @@ impl TextInput {
     /// affinity for callers that track a row themselves.
     fn extend_selection_to(&mut self, offset: usize) {
         let offset = self.snap_caret(offset, self.cursor_offset());
-        if self.selection_reversed {
-            self.selected_range.start = offset;
-        } else {
-            self.selected_range.end = offset;
-        }
-        if self.selected_range.end < self.selected_range.start {
-            self.selection_reversed = !self.selection_reversed;
-            self.selected_range = self.selected_range.end..self.selected_range.start;
-        }
-        if let Some(word_range) = self.selected_word_range.as_ref() {
-            self.selected_range.start = self.selected_range.start.min(word_range.start);
-            self.selected_range.end = self.selected_range.end.max(word_range.end);
+        match self.selection_granularity {
+            SelectionGranularity::Character => {
+                if self.selection_reversed {
+                    self.selected_range.start = offset;
+                } else {
+                    self.selected_range.end = offset;
+                }
+                if self.selected_range.end < self.selected_range.start {
+                    self.selection_reversed = !self.selection_reversed;
+                    self.selected_range = self.selected_range.end..self.selected_range.start;
+                }
+                if let Some(word_range) = self.selected_word_range.as_ref() {
+                    self.selected_range.start = self.selected_range.start.min(word_range.start);
+                    self.selected_range.end = self.selected_range.end.max(word_range.end);
+                }
+            }
+            SelectionGranularity::Word => {
+                let anchor = self
+                    .selected_word_range
+                    .clone()
+                    .unwrap_or(offset..offset);
+                let head = self.snap_selection(word_range_at(&self.content, offset));
+                let head_start = if head.is_empty() { offset } else { head.start };
+                let head_end = if head.is_empty() { offset } else { head.end };
+                if offset < anchor.start {
+                    self.selected_range = head_start.min(anchor.start)..anchor.end;
+                    self.selection_reversed = true;
+                } else if offset >= anchor.end {
+                    self.selected_range = anchor.start..head_end.max(anchor.end);
+                    self.selection_reversed = false;
+                } else {
+                    self.selected_range = anchor;
+                    self.selection_reversed = false;
+                }
+            }
+            SelectionGranularity::Line => {
+                if self.mode == FieldMode::SingleLine {
+                    self.selected_range = 0..self.content.len();
+                    self.selection_reversed = false;
+                } else {
+                    let anchor = self
+                        .selected_word_range
+                        .clone()
+                        .unwrap_or(offset..offset);
+                    let head = self.snap_selection(logical_line_range(&self.content, offset));
+                    if offset < anchor.start {
+                        self.selected_range = head.start..anchor.end;
+                        self.selection_reversed = true;
+                    } else if offset > anchor.end {
+                        self.selected_range = anchor.start..head.end;
+                        self.selection_reversed = false;
+                    } else {
+                        self.selected_range = anchor;
+                        self.selection_reversed = false;
+                    }
+                }
+            }
         }
         self.selected_range = self.snap_selection(self.selected_range.clone());
     }
@@ -2580,6 +2872,73 @@ fn next_word_boundary(content: &str, offset: usize) -> usize {
         .find(|(_, segment)| !segment.chars().all(char::is_whitespace))
         .map(|(index, segment)| offset + index + segment.len())
         .unwrap_or(content.len())
+}
+
+fn logical_line_range(content: &str, offset: usize) -> Range<usize> {
+    let offset = clamp_char_boundary(content, offset);
+    let start = content[..offset].rfind('\n').map_or(0, |index| index + 1);
+    let end = content[offset..]
+        .find('\n')
+        .map_or(content.len(), |index| offset + index);
+    start..end
+}
+
+fn snap_atom_offset(atoms: &[PromptToken], offset: usize) -> usize {
+    atoms
+        .iter()
+        .find(|atom| atom.start < offset && offset < atom.end)
+        .map_or(offset, |atom| atom.start)
+}
+
+fn baseline_origin_for_display_index(
+    layout: &TextLayout,
+    display_index: usize,
+) -> Option<(Point<Pixels>, f32)> {
+    let lines = layout.line_layouts();
+    if lines.is_empty() {
+        return None;
+    }
+    let bounds = layout.bounds();
+    let line_height = layout.line_height();
+    let index = display_index.min(layout.len());
+    let mut row_top = bounds.top();
+    let mut line_start = 0;
+
+    for (line_ix, line) in lines.iter().enumerate() {
+        let line_end = line_start + line.len();
+        let unwrapped = &line.unwrapped_layout;
+        let wrap_boundaries = line.wrap_boundaries();
+        let row_count = wrap_boundaries.len() + 1;
+        let mut row_start = line_start;
+        let mut row_start_x = Pixels::ZERO;
+
+        if index <= line_end || line_ix + 1 == lines.len() {
+            for row_ix in 0..row_count {
+                let (row_end, row_end_x) = if let Some(boundary) = wrap_boundaries.get(row_ix) {
+                    let glyph = &unwrapped.runs[boundary.run_ix].glyphs[boundary.glyph_ix];
+                    (line_start + glyph.index, glyph.position.x)
+                } else {
+                    (line_end, unwrapped.width)
+                };
+                let is_last_row_of_line = row_ix + 1 == row_count;
+                if index < row_end || is_last_row_of_line {
+                    let clamped = index.clamp(row_start, row_end);
+                    let x = bounds.left() + unwrapped.x_for_index(clamped - line_start)
+                        - row_start_x;
+                    let padding_top = (line_height - unwrapped.ascent - unwrapped.descent) / 2.0;
+                    let baseline_y = row_top + padding_top + unwrapped.ascent;
+                    return Some((point(x, baseline_y), f32::from(unwrapped.font_size)));
+                }
+                row_start = row_end;
+                row_start_x = row_end_x;
+                row_top += line_height;
+            }
+        } else {
+            row_top += line_height * row_count as f32;
+        }
+        line_start = line_end + 1;
+    }
+    None
 }
 
 fn word_range_at(content: &str, offset: usize) -> Range<usize> {
@@ -2778,6 +3137,9 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let layout = self.last_layout.as_ref()?;
+        if layout.line_layouts().is_empty() || !layout.bounds().contains(&point) {
+            return None;
+        }
         let display_index = layout
             .index_for_position(point)
             .unwrap_or_else(|index| index);
@@ -3428,8 +3790,10 @@ impl Element for InputElement {
         if visually_focused && let Some(cursor) = prepaint.cursor.take() {
             window.paint_quad(cursor);
         }
+        let clip_bounds = window.content_mask().bounds;
         self.input.update(cx, |input, _| {
             input.last_layout = Some(text_layout);
+            input.last_clip_bounds = Some(clip_bounds);
         });
     }
 }
@@ -3532,13 +3896,26 @@ impl Render for TextInput {
             "composer-context-menu",
             &self.context_menu,
             move |cx| {
-                let (has_selection, has_content, all_selected, read_only, masked, extras) = {
+                let (has_selection, has_content, all_selected, read_only, masked, look_up, extras) = {
                     let input = context_menu_input.read(cx);
                     let has_selection = !input.selected_range.is_empty();
                     let has_content = !input.content.is_empty();
                     let all_selected = has_content
                         && input.selected_range.start == 0
                         && input.selected_range.end == input.content.len();
+                    let look_up = if input.masked {
+                        None
+                    } else {
+                        input
+                            .context_menu
+                            .context_position()
+                            .and_then(|pos| input.look_up_request_at(pos))
+                            .or_else(|| {
+                                has_selection
+                                    .then(|| input.look_up_request_at_selection())
+                                    .flatten()
+                            })
+                    };
                     let extras = input
                         .context_menu_extras
                         .clone()
@@ -3555,6 +3932,7 @@ impl Render for TextInput {
                         all_selected,
                         input.read_only,
                         input.masked,
+                        look_up,
                         extras,
                     )
                 };
@@ -3581,6 +3959,16 @@ impl Render for TextInput {
                 };
 
                 let mut items = Vec::new();
+                if let Some((request, preview)) = look_up {
+                    items.push(
+                        MenuItem::new(look_up_label(&preview), move |window, cx| {
+                            let req = request.clone();
+                            window.defer(cx, move |window, _| show_definition(window, req));
+                        })
+                        .icon("icons/ant/search.svg"),
+                    );
+                    items.push(MenuItem::Separator);
+                }
                 // A read-only field cannot cut or paste; offering the entries
                 // disabled would only advertise edits it never takes.
                 // A masked secret field never leaks characters through cut or copy.
@@ -3887,6 +4275,25 @@ impl ComposerInput {
         self.input.update(cx, |input, cx| {
             input.insert_pasted_text_snippet(text, window, cx);
         });
+    }
+
+    /// Whether the embedded field currently has a non-empty selection.
+    pub fn has_selection(&self, cx: &App) -> bool {
+        !self.input.read(cx).selected_range().is_empty()
+    }
+
+    /// Resolve a macOS Look Up request under `position` (in window coordinates).
+    pub fn look_up_request_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<(LookUpRequest, String)> {
+        self.input.read(cx).look_up_request_at(position)
+    }
+
+    /// Resolve a macOS Look Up request for the active selection or word at caret.
+    pub fn look_up_request_at_selection(&self, cx: &App) -> Option<(LookUpRequest, String)> {
+        self.input.read(cx).look_up_request_at_selection()
     }
 }
 
@@ -5397,6 +5804,135 @@ mod tests {
 
         cx.read_entity(&input, |input, _| {
             assert_eq!(input.content(), "haZello👋");
+        });
+    }
+
+    #[gpui::test]
+    fn character_index_and_look_up_respect_bounds_clip_mask_and_masking(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Bounds, EntityInputHandler, point, size};
+
+        let (input, cx) = setup_input(cx, "hello 世界\nclipped line", px(200.));
+        let (bounds, char_pos) = cx.read_entity(&input, |input, _| {
+            let layout = input.last_layout.as_ref().unwrap();
+            let rect_x = layout.bounds().left() + px(8.0);
+            let rect_y = layout.bounds().top() + px(8.0);
+            (layout.bounds(), point(rect_x, rect_y))
+        });
+
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                assert!(
+                    EntityInputHandler::character_index_for_point(
+                        input,
+                        point(bounds.right() + px(40.0), bounds.center().y),
+                        window,
+                        cx,
+                    )
+                    .is_none(),
+                    "points outside input bounds must return None"
+                );
+            });
+        });
+
+        cx.read_entity(&input, |input, _| {
+            let (req, preview) = input
+                .look_up_request_at(char_pos)
+                .expect("point inside visible input text resolves word");
+            assert_eq!(preview, "hello");
+            let origin = (req.baseline_origin)(req.target_utf16);
+            assert!(bounds.contains(&origin));
+        });
+
+        // When pointer sits inside an active selection, look_up_request_at returns the whole selection.
+        input.update(cx, |input, cx| input.select_range(0..12, cx));
+        cx.read_entity(&input, |input, _| {
+            let (_, preview) = input.look_up_request_at(char_pos).expect("selection lookup");
+            assert_eq!(preview, "hello 世界");
+        });
+
+        // Points clipped beyond `last_clip_bounds` return None even if inside layout bounds.
+        input.update(cx, |input, _| {
+            input.last_clip_bounds = Some(Bounds::new(bounds.origin, size(px(4.0), px(4.0))));
+        });
+        cx.read_entity(&input, |input, _| {
+            assert!(input.look_up_request_at(char_pos).is_none());
+        });
+
+        // Masked fields never expose characters to Look Up.
+        input.update(cx, |input, cx| {
+            input.last_clip_bounds = Some(bounds);
+            input.set_masked(true, cx);
+        });
+        cx.run_until_parked();
+        cx.read_entity(&input, |input, _| {
+            assert!(input.look_up_request_at(char_pos).is_none());
+            assert!(input.look_up_request_at_selection().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn multiline_triple_click_selects_logical_line_and_double_click_drag_snaps_words(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point};
+
+        let content = "alpha beta\ngamma delta\nepsilon";
+        let (input, cx) = setup_input(cx, content, px(300.));
+        let (beta_pt, delta_pt, alpha_pt, gamma_pt) = cx.read_entity(&input, |input, _| {
+            let layout = input.last_layout.as_ref().unwrap();
+            let pos = |byte_offset: usize| {
+                let pt = layout.position_for_index(byte_offset).unwrap();
+                point(pt.x + px(4.0), pt.y + px(8.0))
+            };
+            (pos(7), pos(18), pos(1), pos(12))
+        });
+
+        // Triple-click on line 2 selects only "gamma delta" (logical line, not whole content).
+        cx.simulate_event(MouseDownEvent {
+            position: delta_pt,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: delta_pt,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 3,
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(&input.content()[input.selected_range()], "gamma delta");
+        });
+
+        // Double-click "beta" then drag forward to "gamma" and backward to "alpha": word boundaries snap cleanly.
+        cx.simulate_event(MouseDownEvent {
+            position: beta_pt,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(&input.content()[input.selected_range()], "beta");
+        });
+
+        cx.simulate_mouse_move(gamma_pt, MouseButton::Left, Modifiers::none());
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(&input.content()[input.selected_range()], "beta\ngamma");
+        });
+
+        cx.simulate_mouse_move(alpha_pt, MouseButton::Left, Modifiers::none());
+        cx.simulate_event(MouseUpEvent {
+            position: alpha_pt,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(&input.content()[input.selected_range()], "alpha beta");
         });
     }
 }

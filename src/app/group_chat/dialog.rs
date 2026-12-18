@@ -91,6 +91,22 @@ impl GroupDialogState {
         self.editing == Some(group_id)
     }
 
+    pub(in crate::app) fn look_up_at(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        crate::app::components::look_up_text_inputs_at(&[&self.name], position, cx)
+    }
+
+    pub(in crate::app) fn look_up_selection(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::platform::LookUpRequest> {
+        crate::app::components::look_up_text_inputs_selection(&[&self.name], window, cx)
+    }
+
     fn selected_count(&self) -> usize {
         self.options.iter().filter(|option| option.selected).count()
     }

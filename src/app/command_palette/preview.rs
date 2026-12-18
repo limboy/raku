@@ -95,6 +95,10 @@ impl SearchPanel {
         self.project_options = Rc::new(project_filter_options(projects, root));
     }
 
+    pub(super) fn selection(&self) -> &TranscriptSelection {
+        &self.selection
+    }
+
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.key = None;
