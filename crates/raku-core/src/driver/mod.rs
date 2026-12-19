@@ -327,6 +327,17 @@ impl DriverHandle {
         self.inner.context_breakdown(detail);
     }
 
+    /// Ask a demand-driven prediction provider (Codex) to sample the user's
+    /// likely next prompt for the specified settled completion token.
+    pub fn request_prompt_suggestion(&self, completion_token: u64) {
+        self.inner.request_prompt_suggestion(completion_token);
+    }
+
+    /// Cancel any in-flight prompt suggestion sample for `completion_token`.
+    pub fn cancel_prompt_suggestion(&self, completion_token: u64) {
+        self.inner.cancel_prompt_suggestion(completion_token);
+    }
+
     pub fn apply_options(&self, options: SessionOptions) -> bool {
         self.inner.apply_options(options)
     }
@@ -369,6 +380,10 @@ pub trait DriverControl: Send + Sync {
     /// Answer with `DriverEvent::ContextBreakdownUpdated` or
     /// `ContextBreakdownFailed`; never blocks the caller on the provider.
     fn context_breakdown(&self, detail: ContextDetail);
+    /// No-op for drivers that do not support demand-driven prompt suggestions.
+    fn request_prompt_suggestion(&self, _completion_token: u64) {}
+    /// No-op for drivers that do not support demand-driven prompt suggestions.
+    fn cancel_prompt_suggestion(&self, _completion_token: u64) {}
     /// Applies changed turn options to the live session, returning whether the
     /// transport could do it without being restarted. A `false` answer is the
     /// driver asking to be torn down and recreated with the new options.
@@ -404,6 +419,9 @@ pub struct DriverStartOptions {
     /// The user's system prompt for this provider and model, resolved by the
     /// daemon from its settings. Appended after Raku's own instructions.
     pub custom_instructions: Option<String>,
+    /// Daemon setting resolved at launch for provider-pushed prompt
+    /// suggestions (Claude `--prompt-suggestions`).
+    pub composer_predictions_enabled: bool,
 }
 
 /// The subset of `DriverStartOptions` a user can change without starting a new
@@ -599,6 +617,7 @@ mod tests {
                     subagent: Default::default(),
                     host_tools: Default::default(),
                     custom_instructions: None,
+                    composer_predictions_enabled: false,
                 },
                 events,
             );

@@ -16,6 +16,10 @@ pub struct DaemonSettings {
     /// additions. Appended after Raku's own instructions at launch.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub provider_system_prompts: HashMap<ProviderKind, ProviderSystemPrompt>,
+    /// Opt-in post-turn, empty-composer next-prompt ghost text. Each
+    /// prediction issues an extra background request against the session's
+    /// prompt cache.
+    pub composer_predictions_enabled: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -26,6 +30,7 @@ impl Default for DaemonSettings {
             disabled_providers: Vec::new(),
             provider_binary_overrides: HashMap::new(),
             provider_system_prompts: HashMap::new(),
+            composer_predictions_enabled: false,
             extra: BTreeMap::new(),
         }
     }

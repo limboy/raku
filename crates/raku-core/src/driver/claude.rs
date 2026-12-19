@@ -122,10 +122,11 @@ fn claude_raku_allowed_tools(
 const INITIALIZE_REQUEST_ID: &str = "raku-initialize";
 const FLAG_SETTINGS_PROBE_ID: &str = "raku-flag-settings-probe";
 const EFFORT_REQUEST_PREFIX: &str = "raku-effort-";
+const PROMPT_SUGGESTION_ENV: &str = "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION";
 
 /// Initialize every session, including ones without an SDK MCP server, so
 /// metadata and capabilities are available before the first model call.
-fn initialize_request(has_raku_mcp: bool) -> Value {
+fn initialize_request(has_raku_mcp: bool, prompt_suggestions: bool) -> Value {
     let mut value = json!({
         "type": "control_request",
         "request_id": INITIALIZE_REQUEST_ID,
@@ -133,6 +134,9 @@ fn initialize_request(has_raku_mcp: bool) -> Value {
     });
     if has_raku_mcp {
         value["request"]["sdkMcpServers"] = json!([crate::model::RAKU_MCP_SERVER]);
+    }
+    if prompt_suggestions {
+        value["request"]["promptSuggestions"] = json!(true);
     }
     value
 }
@@ -890,6 +894,7 @@ impl ClaudeDriver {
             subagent,
             host_tools,
             custom_instructions,
+            composer_predictions_enabled,
         } = options;
         let enabled_host_tools: Vec<crate::model::HostToolKind> = host_tools
             .enabled_tools
@@ -938,8 +943,23 @@ impl ClaudeDriver {
         } else {
             configure_stream_command(&mut command, mode, plan_mode, &instructions);
         }
-        if crate::claude_cli::features(&binary).forward_subagent_text {
+        let cli_features = crate::claude_cli::features(&binary);
+        if cli_features.forward_subagent_text {
             command.arg("--forward-subagent-text");
+        }
+        // Launch gating: interactive root sessions only, never read-only side
+        // chats, subagents, or group members. Claude 2.1.341+ requires
+        // `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` alongside
+        // `--prompt-suggestions` (and `initialize.promptSuggestions`) in
+        // stream-json print mode.
+        let enable_prompt_suggestions = composer_predictions_enabled
+            && !read_only
+            && !subagent.child
+            && !subagent.group_member
+            && cli_features.prompt_suggestions;
+        if enable_prompt_suggestions {
+            command.arg("--prompt-suggestions");
+            command.env(PROMPT_SUGGESTION_ENV, "true");
         }
         let launch_model = wire_model(model.as_deref(), context_window.as_deref());
         if let Some(model) = launch_model.as_deref() {
@@ -1021,10 +1041,14 @@ impl ClaudeDriver {
         let applied_effort = Arc::new(Mutex::new(reasoning_effort));
         let pending_effort_requests =
             Arc::new(Mutex::new(HashMap::<String, (Option<String>, Option<String>)>::new()));
+        let prompt_prediction = Arc::new(Mutex::new(ClaudePromptPredictionState::default()));
         // Both requests are queued ahead of every prompt. The empty settings
         // overlay probes the actual control handler without changing settings;
         // an older CLI's error leaves live effort updates disabled.
-        let _ = commands.send(CommandMessage::Raw(initialize_request(has_raku_mcp)));
+        let _ = commands.send(CommandMessage::Raw(initialize_request(
+            has_raku_mcp,
+            enable_prompt_suggestions,
+        )));
         let _ = commands.send(CommandMessage::Raw(flag_settings_request(
             FLAG_SETTINGS_PROBE_ID,
             json!({}),
@@ -1051,6 +1075,8 @@ impl ClaudeDriver {
         let reader_reasoning_effort = shared_reasoning_effort.clone();
         let reader_applied_effort = applied_effort.clone();
         let reader_pending_effort_requests = pending_effort_requests.clone();
+        let reader_prompt_prediction = prompt_prediction.clone();
+        let writer_prompt_prediction = prompt_prediction;
         let reader_subagent_agents = if delegates {
             subagent.agents.clone()
         } else {
@@ -1075,6 +1101,7 @@ impl ClaudeDriver {
                     reasoning_effort: reader_reasoning_effort,
                     applied_effort: reader_applied_effort,
                     pending_effort_requests: reader_pending_effort_requests,
+                    prompt_prediction: reader_prompt_prediction,
                     manual_compaction: reader_compaction,
                     compaction_cancelled: reader_compaction_cancelled,
                     task_list: ClaudeTaskList {
@@ -1123,6 +1150,11 @@ impl ClaudeDriver {
                 while let Ok(message) = command_rx.recv() {
                     let written = match message {
                         CommandMessage::Compact(request) => {
+                            {
+                                let mut pred = writer_prompt_prediction.lock();
+                                pred.armed_completion_token = None;
+                                pred.user_initiated_turn = false;
+                            }
                             compaction_cancelled.store(false, Ordering::Release);
                             let item = ContextCompaction::new(request.id, Some(CompactionTrigger::Manual), unix_time_millis());
                             *writer_compaction.lock() = Some(item.clone());
@@ -1135,6 +1167,12 @@ impl ClaudeDriver {
                             writer_result_error.store(false, Ordering::Release);
                             task_list_turn.fetch_add(1, Ordering::Relaxed);
                             compaction_cancelled.store(false, Ordering::Release);
+                            {
+                                let mut pred = writer_prompt_prediction.lock();
+                                pred.armed_completion_token = None;
+                                pred.user_initiated_turn = true;
+                                pred.last_user_prompt = Some(text.clone());
+                            }
                             *writer_turn.lock() = true;
                             if track_title {
                                 start_claude_title_refresh(
@@ -1163,6 +1201,9 @@ impl ClaudeDriver {
                             written
                         }
                         CommandMessage::Steer(text) => {
+                            // Disarm any pending prompt suggestion before the
+                            // steer joins the turn.
+                            writer_prompt_prediction.lock().armed_completion_token = None;
                             // A mid-turn user message is held by the CLI and
                             // folded into the running turn at the next model
                             // call — one `result` settles everything, and the
@@ -1205,6 +1246,11 @@ impl ClaudeDriver {
                         }
                         CommandMessage::Cancel => {
                             compaction_cancelled.store(true, Ordering::Release);
+                            {
+                                let mut pred = writer_prompt_prediction.lock();
+                                pred.armed_completion_token = None;
+                                pred.user_initiated_turn = false;
+                            }
                             if let Some(item) = writer_compaction.lock().as_mut() {
                                 item.finish(CompactionStatus::Interrupted, unix_time_millis());
                                 let _ = writer_events.send(DriverEvent::CompactionUpdated(item.clone()));
@@ -1391,12 +1437,17 @@ impl ClaudeDriver {
                         )));
                         // Nothing will settle a turn whose prompt never landed.
                         if std::mem::take(&mut *writer_turn.lock()) {
+                            let mut pred = writer_prompt_prediction.lock();
+                            pred.armed_completion_token = None;
+                            pred.user_initiated_turn = false;
+                            drop(pred);
                             let _ = writer_events.send(DriverEvent::TurnFinished {
                                 success: false,
                                 summary: Some(tr!(
                                     "errors.provider_receive_prompt",
                                     provider = "Claude"
                                 )),
+                                completion_token: None,
                             });
                         }
                         break;
@@ -1654,6 +1705,14 @@ struct PendingClaudeTool {
 }
 
 #[derive(Default)]
+struct ClaudePromptPredictionState {
+    next_completion_token: u64,
+    armed_completion_token: Option<u64>,
+    user_initiated_turn: bool,
+    last_user_prompt: Option<String>,
+}
+
+#[derive(Default)]
 struct ClaudeStreamState {
     reported_result_error: Arc<AtomicBool>,
     permission: Arc<Mutex<ClaudePermissionState>>,
@@ -1661,6 +1720,7 @@ struct ClaudeStreamState {
     reasoning_effort: Arc<Mutex<Option<String>>>,
     applied_effort: Arc<Mutex<Option<String>>>,
     pending_effort_requests: Arc<Mutex<HashMap<String, (Option<String>, Option<String>)>>>,
+    prompt_prediction: Arc<Mutex<ClaudePromptPredictionState>>,
     pending_permissions: Arc<Mutex<HashMap<String, Value>>>,
     initialization: Option<Value>,
     capabilities: HashSet<String>,
@@ -2769,6 +2829,11 @@ fn begin_unprompted_turn(
     }
     if !*active {
         state.task_list.begin_turn();
+        let mut pred = state.prompt_prediction.lock();
+        pred.armed_completion_token = None;
+        pred.user_initiated_turn = false;
+    } else {
+        state.prompt_prediction.lock().armed_completion_token = None;
     }
     *active = true;
     state.parked = false;
@@ -3497,10 +3562,44 @@ fn handle_message(
             state.pending_user_inputs.lock().clear();
             state.pending_plans.lock().clear();
             *turn_active.lock() = false;
+            let completion_token = {
+                let mut pred = state.prompt_prediction.lock();
+                let user_initiated = std::mem::take(&mut pred.user_initiated_turn);
+                if !failed && user_initiated {
+                    pred.next_completion_token = pred.next_completion_token.saturating_add(1);
+                    let token = pred.next_completion_token;
+                    pred.armed_completion_token = Some(token);
+                    Some(token)
+                } else {
+                    pred.armed_completion_token = None;
+                    None
+                }
+            };
             let _ = events.send(DriverEvent::TurnFinished {
                 success: !failed,
                 summary: None,
+                completion_token,
             });
+        }
+        Some("prompt_suggestion") => {
+            let (armed, previous_prompt) = {
+                let mut pred = state.prompt_prediction.lock();
+                (pred.armed_completion_token.take(), pred.last_user_prompt.clone())
+            };
+            let Some(completion_token) = armed else {
+                return;
+            };
+            let Some(raw) = value.get("suggestion").and_then(Value::as_str) else {
+                return;
+            };
+            if let Some(text) =
+                crate::composer_prediction::sanitize(raw, previous_prompt.as_deref())
+            {
+                let _ = events.send(DriverEvent::PromptSuggestionUpdated {
+                    completion_token,
+                    text: Some(text),
+                });
+            }
         }
         // Quota needles, not transcript content. Every model response carries
         // them, so the plan meter works even when the usage endpoint refuses
@@ -3969,6 +4068,7 @@ mod tests {
                     subagent: Default::default(),
                     host_tools: Default::default(),
                     custom_instructions: None,
+                composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -4389,6 +4489,7 @@ mod tests {
                 },
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -4483,6 +4584,7 @@ mod tests {
                 },
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -4549,6 +4651,7 @@ mod tests {
                 subagent: Default::default(),
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -4621,6 +4724,7 @@ mod tests {
                 subagent: Default::default(),
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -6375,6 +6479,7 @@ mod permission_policy_tests {
                         ],
                     },
                     custom_instructions: None,
+                composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -6413,7 +6518,7 @@ mod permission_policy_tests {
                         );
                     }
                     DriverEvent::TextDelta(text) => reply.push_str(&text),
-                    DriverEvent::TurnFinished { success, summary } => {
+                    DriverEvent::TurnFinished { success, summary, .. } => {
                         assert!(success, "Claude probe failed (read_only={read_only}): {summary:?}");
                         finished = true;
                         break;
@@ -6429,5 +6534,121 @@ mod permission_policy_tests {
                 "unexpected Claude reply (read_only={read_only}): {reply}"
             );
         }
+    }
+
+    #[test]
+    fn prompt_suggestion_arms_only_for_user_initiated_clean_settlements() {
+        let (events, rx) = crate::driver::test_event_channel();
+        let (commands, _cmd_rx) = unbounded();
+        let turn_active = Mutex::new(true);
+        let mut state = ClaudeStreamState::default();
+
+        // User-initiated turn settles cleanly -> arms token 1.
+        {
+            let mut pred = state.prompt_prediction.lock();
+            pred.user_initiated_turn = true;
+            pred.last_user_prompt = Some("implement feature".to_owned());
+        }
+        handle_message(
+            &json!({ "type": "result", "subtype": "success", "is_error": false }),
+            "sess-1",
+            &events,
+            &commands,
+            &turn_active,
+            PermissionPolicy::Ask,
+            &mut state,
+        );
+        let Some(DriverEvent::TurnFinished {
+            success: true,
+            completion_token: Some(token),
+            ..
+        }) = rx.try_iter().last()
+        else {
+            panic!("expected TurnFinished with completion_token");
+        };
+
+        // First prompt_suggestion frame is sanitized and delivered with token 1.
+        handle_message(
+            &json!({ "type": "prompt_suggestion", "suggestion": "  add unit tests  " }),
+            "sess-1",
+            &events,
+            &commands,
+            &turn_active,
+            PermissionPolicy::Ask,
+            &mut state,
+        );
+        assert!(matches!(
+            rx.try_iter().collect::<Vec<_>>().as_slice(),
+            [DriverEvent::PromptSuggestionUpdated {
+                completion_token: emitted,
+                text: Some(text),
+            }] if *emitted == token && text == "add unit tests"
+        ));
+
+        // Second (duplicate/late) frame is dropped silently.
+        handle_message(
+            &json!({ "type": "prompt_suggestion", "suggestion": "another suggestion" }),
+            "sess-1",
+            &events,
+            &commands,
+            &turn_active,
+            PermissionPolicy::Ask,
+            &mut state,
+        );
+        assert!(rx.try_iter().next().is_none());
+
+        // Unprompted background wake never arms a token.
+        begin_unprompted_turn(&turn_active, &mut state, &events);
+        handle_message(
+            &json!({ "type": "result", "subtype": "success", "is_error": false }),
+            "sess-1",
+            &events,
+            &commands,
+            &turn_active,
+            PermissionPolicy::Ask,
+            &mut state,
+        );
+        assert!(matches!(
+            rx.try_iter().last(),
+            Some(DriverEvent::TurnFinished {
+                success: true,
+                completion_token: None,
+                ..
+            })
+        ));
+        handle_message(
+            &json!({ "type": "prompt_suggestion", "suggestion": "late wake suggestion" }),
+            "sess-1",
+            &events,
+            &commands,
+            &turn_active,
+            PermissionPolicy::Ask,
+            &mut state,
+        );
+        assert!(rx.try_iter().next().is_none());
+
+        // Command-like suggestions (e.g. /compact) are rejected by the shared sanitizer.
+        *turn_active.lock() = true;
+        state.prompt_prediction.lock().user_initiated_turn = true;
+        handle_message(
+            &json!({ "type": "result", "subtype": "success", "is_error": false }),
+            "sess-1",
+            &events,
+            &commands,
+            &turn_active,
+            PermissionPolicy::Ask,
+            &mut state,
+        );
+        let _ = rx.try_iter().count();
+        handle_message(
+            &json!({ "type": "prompt_suggestion", "suggestion": "/compact" }),
+            "sess-1",
+            &events,
+            &commands,
+            &turn_active,
+            PermissionPolicy::Ask,
+            &mut state,
+        );
+        assert!(rx.try_iter().next().is_none());
     }
 }

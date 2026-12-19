@@ -24,12 +24,23 @@ impl ConversationCapabilities {
     }
 }
 
+/// How a provider produces post-turn empty-composer prompt predictions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComposerPredictionSupport {
+    None,
+    /// Runtime pushes suggestions automatically after settled turns (Claude).
+    NativePush,
+    /// Desktop requests a sample after settlement checks complete (Codex).
+    NativeSample,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProviderCapabilities {
     /// Interactive session modes, in menu order.
     pub access_modes: &'static [RuntimeMode],
     pub conversation: ConversationCapabilities,
     pub compaction: CompactionCapabilities,
+    pub composer_prediction: ComposerPredictionSupport,
     pub model_discovery: bool,
     pub goals: bool,
     /// A native plan mode Raku can toggle within a session (Claude's `plan`
@@ -90,6 +101,7 @@ impl ProviderKind {
                     lifecycle: true,
                     summary: false,
                 },
+                composer_prediction: ComposerPredictionSupport::NativePush,
                 model_discovery: true,
                 goals: false,
                 plan_mode: true,
@@ -106,6 +118,7 @@ impl ProviderKind {
                     lifecycle: true,
                     summary: false,
                 },
+                composer_prediction: ComposerPredictionSupport::NativeSample,
                 model_discovery: true,
                 goals: true,
                 plan_mode: true,
@@ -123,6 +136,7 @@ impl ProviderKind {
                     lifecycle: true,
                     summary: true,
                 },
+                composer_prediction: ComposerPredictionSupport::None,
                 model_discovery: true,
                 goals: false,
                 plan_mode: false,
@@ -142,6 +156,7 @@ impl ProviderKind {
                     lifecycle: false,
                     summary: false,
                 },
+                composer_prediction: ComposerPredictionSupport::None,
                 model_discovery: true,
                 goals: false,
                 plan_mode: true,
@@ -231,6 +246,22 @@ mod tests {
         assert!(agy.side_chat);
         assert!(agy.subagent_target);
         assert!(!agy.text_generation);
+        assert_eq!(
+            ProviderKind::Claude.capabilities().composer_prediction,
+            ComposerPredictionSupport::NativePush
+        );
+        assert_eq!(
+            ProviderKind::Codex.capabilities().composer_prediction,
+            ComposerPredictionSupport::NativeSample
+        );
+        assert_eq!(
+            ProviderKind::Pi.capabilities().composer_prediction,
+            ComposerPredictionSupport::None
+        );
+        assert_eq!(
+            ProviderKind::Antigravity.capabilities().composer_prediction,
+            ComposerPredictionSupport::None
+        );
         for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Pi] {
             assert!(provider.capabilities().side_chat);
             assert!(provider.capabilities().subagent_target);

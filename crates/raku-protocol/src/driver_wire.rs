@@ -161,9 +161,27 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::ContextBreakdownFailed(error) => {
             ("contextBreakdownFailed", Value::String(error))
         }
-        DriverEvent::TurnFinished { success, summary } => (
+        DriverEvent::PromptSuggestionUpdated {
+            completion_token,
+            text,
+        } => (
+            "promptSuggestionUpdated",
+            json!({
+                "completionToken": completion_token,
+                "text": text,
+            }),
+        ),
+        DriverEvent::TurnFinished {
+            success,
+            summary,
+            completion_token,
+        } => (
             "turnFinished",
-            json!({ "success": success, "summary": summary }),
+            json!({
+                "success": success,
+                "summary": summary,
+                "completionToken": completion_token,
+            }),
         ),
         DriverEvent::Error(error) => ("error", Value::String(error)),
         DriverEvent::ProcessExited => ("processExited", Value::Null),
@@ -311,11 +329,19 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
         "contextBreakdownFailed" => {
             DriverEvent::ContextBreakdownFailed(serde_json::from_value(payload)?)
         }
+        "promptSuggestionUpdated" => {
+            let suggestion: PromptSuggestionWire = serde_json::from_value(payload)?;
+            DriverEvent::PromptSuggestionUpdated {
+                completion_token: suggestion.completion_token,
+                text: suggestion.text,
+            }
+        }
         "turnFinished" => {
             let finished: TurnFinishedWire = serde_json::from_value(payload)?;
             DriverEvent::TurnFinished {
                 success: finished.success,
                 summary: finished.summary,
+                completion_token: finished.completion_token,
             }
         }
         "error" => DriverEvent::Error(serde_json::from_value(payload)?),
@@ -406,9 +432,20 @@ struct UsageWire {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptSuggestionWire {
+    completion_token: u64,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TurnFinishedWire {
     success: bool,
     summary: Option<String>,
+    #[serde(default)]
+    completion_token: Option<u64>,
 }
 
 #[cfg(test)]
@@ -642,5 +679,46 @@ mod tests {
         assert_eq!(decoded.call_id, req.call_id);
         assert_eq!(decoded.tool, req.tool);
         assert_eq!(decoded.arguments, req.arguments);
+    }
+
+    #[test]
+    fn prompt_suggestion_and_turn_finished_token_round_trip() {
+        for text in [Some("run the unit tests".to_owned()), None] {
+            let wire = event_to_wire(DriverEvent::PromptSuggestionUpdated {
+                completion_token: 7,
+                text: text.clone(),
+            })
+            .unwrap();
+            assert_eq!(wire.kind, "promptSuggestionUpdated");
+            assert_eq!(wire.payload["completionToken"], 7);
+            let DriverEvent::PromptSuggestionUpdated {
+                completion_token,
+                text: decoded,
+            } = event_from_wire(wire).unwrap()
+            else {
+                panic!("expected PromptSuggestionUpdated");
+            };
+            assert_eq!(completion_token, 7);
+            assert_eq!(decoded, text);
+        }
+
+        let finished = event_to_wire(DriverEvent::TurnFinished {
+            success: true,
+            summary: None,
+            completion_token: Some(12),
+        })
+        .unwrap();
+        assert_eq!(finished.payload["completionToken"], 12);
+        let DriverEvent::TurnFinished {
+            success,
+            summary,
+            completion_token,
+        } = event_from_wire(finished).unwrap()
+        else {
+            panic!("expected TurnFinished");
+        };
+        assert!(success);
+        assert!(summary.is_none());
+        assert_eq!(completion_token, Some(12));
     }
 }

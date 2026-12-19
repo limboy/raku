@@ -367,6 +367,7 @@ impl AgyDriver {
             subagent,
             host_tools,
             custom_instructions,
+            composer_predictions_enabled: _,
         } = options;
 
         let caps = ProviderKind::Antigravity.capabilities();
@@ -644,6 +645,7 @@ impl AgyDriver {
                                         "errors.provider_rejected_prompt",
                                         provider = ProviderKind::Antigravity.display_name()
                                     )),
+                                    completion_token: None,
                                 });
                                 break;
                             }
@@ -1579,6 +1581,7 @@ fn handle_prompt_response(
             let _ = events.send(DriverEvent::TurnFinished {
                 success: false,
                 summary: None,
+                completion_token: None,
             });
             return;
         }
@@ -1594,6 +1597,7 @@ fn handle_prompt_response(
         let _ = events.send(DriverEvent::TurnFinished {
             success: false,
             summary: None,
+            completion_token: None,
         });
         return;
     }
@@ -1621,6 +1625,7 @@ fn handle_prompt_response(
         let _ = events.send(DriverEvent::TurnFinished {
             success: false,
             summary: Some(tr!("errors.provider_complete_turn", provider = provider)),
+            completion_token: None,
         });
         return;
     }
@@ -1637,6 +1642,7 @@ fn handle_prompt_response(
                 provider = ProviderKind::Antigravity.display_name(),
                 tool = tool
             )),
+            completion_token: None,
         });
         return;
     }
@@ -1647,6 +1653,7 @@ fn handle_prompt_response(
         let _ = events.send(DriverEvent::TurnFinished {
             success: true,
             summary: None,
+            completion_token: None,
         });
     } else {
         let summary = if stop_reason.is_empty() {
@@ -1660,6 +1667,7 @@ fn handle_prompt_response(
         let _ = events.send(DriverEvent::TurnFinished {
             success: false,
             summary: Some(summary),
+            completion_token: None,
         });
     }
 }
@@ -2989,7 +2997,8 @@ mod tests {
             e,
             DriverEvent::TurnFinished {
                 success: true,
-                summary: None
+                summary: None,
+                ..
             }
         )));
     }
@@ -3247,7 +3256,8 @@ mod tests {
                 DriverEvent::PlanProposed { request_id: None },
                 DriverEvent::TurnFinished {
                     success: true,
-                    summary: None
+                    summary: None,
+                    ..
                 }
             ]
         ));
@@ -3269,7 +3279,8 @@ mod tests {
             emitted.as_slice(),
             [DriverEvent::TurnFinished {
                 success: false,
-                summary: Some(_)
+                summary: Some(_),
+                ..
             }]
         ));
     }
@@ -3318,7 +3329,8 @@ mod tests {
                 DriverEvent::Error(error),
                 DriverEvent::TurnFinished {
                     success: false,
-                    summary: Some(_)
+                    summary: Some(_),
+                    ..
                 }
             ] if error.contains("NOT_FOUND (code 404)")
         ));
@@ -3356,7 +3368,8 @@ mod tests {
             emitted.as_slice(),
             [DriverEvent::TurnFinished {
                 success: false,
-                summary: Some(summary)
+                summary: Some(summary),
+                ..
             }] if summary.contains("leo --help")
         ));
 
@@ -3370,7 +3383,8 @@ mod tests {
             emitted.as_slice(),
             [DriverEvent::TurnFinished {
                 success: true,
-                summary: None
+                summary: None,
+                ..
             }]
         ));
     }
@@ -3621,6 +3635,7 @@ done
                 subagent: Default::default(),
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -3733,6 +3748,7 @@ done
                 subagent: Default::default(),
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -3817,6 +3833,7 @@ done
                 },
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -3888,6 +3905,7 @@ done
                 subagent: Default::default(),
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -3916,7 +3934,7 @@ done
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(250)) {
                 match ev {
                     DriverEvent::TextDelta(delta) => text.push_str(&delta),
-                    DriverEvent::TurnFinished { success, summary } => {
+                    DriverEvent::TurnFinished { success, summary, .. } => {
                         assert!(success, "turn failed: {summary:?}");
                         finished = true;
                         break;
@@ -4228,6 +4246,7 @@ for line in sys.stdin:
                 },
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -4286,7 +4305,7 @@ for line in sys.stdin:
                         );
                     }
                     DriverEvent::TextDelta(delta) => reply_text.push_str(&delta),
-                    DriverEvent::TurnFinished { success, summary } => {
+                    DriverEvent::TurnFinished { success, summary, .. } => {
                         assert!(success, "turn failed: {summary:?}");
                         finished = true;
                     }
@@ -4333,6 +4352,7 @@ for line in sys.stdin:
                 },
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -4385,7 +4405,7 @@ for line in sys.stdin:
                         );
                     }
                     DriverEvent::TextDelta(delta) => text.push_str(&delta),
-                    DriverEvent::TurnFinished { success, summary } => {
+                    DriverEvent::TurnFinished { success, summary, .. } => {
                         assert!(success, "turn failed: {summary:?}");
                         finished = true;
                         break;
@@ -4727,6 +4747,7 @@ for line in sys.stdin:
                 subagent: Default::default(),
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -4776,6 +4797,7 @@ for line in sys.stdin:
                 },
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -4972,6 +4994,7 @@ for line in sys.stdin:
                     ],
                 },
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -5076,6 +5099,7 @@ for line in sys.stdin:
                     enabled_tools: vec![HostToolKind::BrowserInspect, HostToolKind::TerminalRead],
                 },
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -5133,7 +5157,7 @@ for line in sys.stdin:
                         );
                     }
                     DriverEvent::TextDelta(delta) => reply.push_str(&delta),
-                    DriverEvent::TurnFinished { success, summary } => {
+                    DriverEvent::TurnFinished { success, summary, .. } => {
                         assert!(success, "agy probe failed: {summary:?}");
                         finished = true;
                     }

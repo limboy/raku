@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 pub(crate) struct Features {
     pub safe_mode: bool,
     pub forward_subagent_text: bool,
+    pub prompt_suggestions: bool,
 }
 
 impl Features {
@@ -20,6 +21,7 @@ impl Features {
         Self {
             safe_mode: has("--safe-mode"),
             forward_subagent_text: has("--forward-subagent-text"),
+            prompt_suggestions: has("--prompt-suggestions"),
         }
     }
 }
@@ -80,12 +82,16 @@ mod tests {
 
     #[test]
     fn optional_flags_require_an_exact_help_entry() {
-        let old = Features::from_help("--print --safe-mode-extra --no-forward-subagent-text");
-        assert!(!old.safe_mode && !old.forward_subagent_text);
-        let current = Features::from_help(
-            "  --safe-mode  Skip customizations\n  --forward-subagent-text  Forward text",
+        let old = Features::from_help(
+            "--print --safe-mode-extra --no-forward-subagent-text --prompt-suggestions-beta",
         );
-        assert!(current.safe_mode && current.forward_subagent_text);
+        assert!(!old.safe_mode && !old.forward_subagent_text && !old.prompt_suggestions);
+        let current = Features::from_help(
+            "  --safe-mode  Skip customizations\n  --forward-subagent-text  Forward text\n  --prompt-suggestions  Emit suggestions",
+        );
+        assert!(
+            current.safe_mode && current.forward_subagent_text && current.prompt_suggestions
+        );
     }
 
     #[test]

@@ -2359,6 +2359,12 @@ text_generation.off:
   en: "Off"
 text_generation.description:
   en: "This model writes session titles when you select Generate title, commit messages left blank, and short headlines when the agent finishes thinking. Turned off, thinking rows show the thought's opening line. Thoughts from before a model was chosen keep their opening line."
+composer_predictions.settings_title:
+  en: "Prompt Predictions"
+composer_predictions.description:
+  en: "Shows next-prompt ghost text in an empty composer after a completed turn (Claude Code and Codex CLI only). Press Tab or Right to insert without sending, or Escape to dismiss. Each prediction issues an extra background request against the session's prompt cache. Turning this off hides predictions immediately; for Claude Code, provider-side generation stops on the next session launch."
+composer_predictions.tab_badge:
+  en: "Tab"
 errors.start_agent_headline:
   en: "Could not start %{provider}"
 errors.provider_stopped_before_response:

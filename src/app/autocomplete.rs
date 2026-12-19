@@ -236,6 +236,12 @@ impl AutocompleteUi {
     pub(super) fn card_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
         self.card_bounds.clone()
     }
+
+    /// Whether an autocomplete trigger (actionable or loading) is active and
+    /// not dismissed.
+    pub(super) fn is_open(&self) -> bool {
+        self.token.borrow().is_some() && !self.dismissed.get()
+    }
 }
 
 impl Raku {

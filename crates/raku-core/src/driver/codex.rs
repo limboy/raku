@@ -86,6 +86,16 @@ enum CommandMessage {
     ReadThreadTurns,
     RetryWithoutAudio(PendingAudioRequest),
     RefreshSkills,
+    RequestPromptSuggestion {
+        completion_token: u64,
+    },
+    CancelPromptSuggestion {
+        completion_token: u64,
+    },
+    TimeoutPromptSuggestion {
+        rpc_id: u64,
+        completion_token: u64,
+    },
     Raw(Value),
     GeneratedTitle(String),
     Shutdown,
@@ -144,6 +154,12 @@ struct BackgroundRpcState {
     pending_audio_turns: HashMap<u64, PendingAudioRequest>,
     skills_list_rpcs: HashSet<u64>,
     quiet_rpcs: HashSet<u64>,
+    prompt_samples: HashMap<u64, PendingPromptSample>,
+    next_completion_token: u64,
+    latest_completion: Option<(u64, String)>,
+    last_sampled_token: Option<u64>,
+    in_flight_prompt_sample: Option<(u64, u64)>,
+    last_user_prompt: Option<String>,
     pending_approvals: HashMap<String, PendingCodexApproval>,
     pending_elicitations: HashMap<String, Value>,
     enabled_host_tools: Vec<crate::model::HostToolKind>,
@@ -167,6 +183,71 @@ enum PendingBackgroundRpc {
     ReadThreadTurns,
     SkillsList,
     Quiet,
+    PromptSample {
+        id: u64,
+        sample: PendingPromptSample,
+    },
+}
+
+const MAX_GLOBAL_PROMPT_SAMPLES: usize = 4;
+const PROMPT_SAMPLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+static GLOBAL_PROMPT_SAMPLES_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct PromptSampleSlotGuard;
+
+impl PromptSampleSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut current =
+            GLOBAL_PROMPT_SAMPLES_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            if current >= MAX_GLOBAL_PROMPT_SAMPLES {
+                return None;
+            }
+            match GLOBAL_PROMPT_SAMPLES_IN_FLIGHT.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => current = next,
+            }
+        }
+    }
+}
+
+impl Drop for PromptSampleSlotGuard {
+    fn drop(&mut self) {
+        GLOBAL_PROMPT_SAMPLES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+struct PendingPromptSample {
+    completion_token: u64,
+    expected_turn_id: String,
+    previous_user_prompt: Option<String>,
+    cancelled: bool,
+    _slot: Option<PromptSampleSlotGuard>,
+}
+
+fn cancel_prompt_sample_in_state(state: &mut BackgroundRpcState) -> Option<u64> {
+    let (rpc_id, _) = state.in_flight_prompt_sample.take()?;
+    if let Some(sample) = state.prompt_samples.get_mut(&rpc_id) {
+        sample.cancelled = true;
+    }
+    Some(rpc_id)
+}
+
+fn prompt_sample_cancel_message(cancel_rpc_id: u64, sample_rpc_id: u64) -> Value {
+    json!({
+        "method": "thread/sample/cancel",
+        "id": cancel_rpc_id,
+        "params": {
+            "requestId": sample_rpc_id,
+        },
+    })
 }
 
 /// Raku-originated `thread/goal/*` requests awaiting their responses, plus
@@ -212,6 +293,8 @@ impl BackgroundRpcState {
             Some(PendingBackgroundRpc::SkillsList)
         } else if self.quiet_rpcs.remove(&id) {
             Some(PendingBackgroundRpc::Quiet)
+        } else if let Some(sample) = self.prompt_samples.remove(&id) {
+            Some(PendingBackgroundRpc::PromptSample { id, sample })
         } else {
             self.stops.remove(&id).map(PendingBackgroundRpc::Stop)
         }
@@ -262,6 +345,7 @@ impl CodexDriver {
             subagent,
             host_tools,
             custom_instructions,
+            composer_predictions_enabled: _,
         } = options;
         // A subagent cannot delegate further, and a read-only launch has no
         // tools beyond reading. Codex fixes a thread's tools at
@@ -362,6 +446,7 @@ impl CodexDriver {
         let writer_goal_rpcs = goal_rpcs.clone();
         let writer_title_generation = title_generation.clone();
         let writer_events = events.clone();
+        let writer_commands = commands.clone();
         let writer_cwd = cwd.clone();
         let cwd_string = cwd.display().to_string();
         thread::Builder::new()
@@ -525,6 +610,19 @@ impl CodexDriver {
                     let mut tools_after_write = None;
                     let message = match command {
                         CommandMessage::Compact(request) => {
+                            let cancelled_sample = {
+                                let mut bg = writer_background_rpcs.lock();
+                                bg.latest_completion = None;
+                                cancel_prompt_sample_in_state(&mut bg)
+                            };
+                            if let Some(sample_rpc_id) = cancelled_sample {
+                                next_request_id += 1;
+                                writer_background_rpcs.lock().quiet_rpcs.insert(next_request_id);
+                                let _ = write_json_line(
+                                    &mut stdin,
+                                    &prompt_sample_cancel_message(next_request_id, sample_rpc_id),
+                                );
+                            }
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
                                 let mut item = ContextCompaction::new(request.id, Some(CompactionTrigger::Manual), unix_time_millis());
                                 item.error = Some(tr!("errors.codex_thread_open_incomplete"));
@@ -550,6 +648,20 @@ impl CodexDriver {
                         }
 
                         CommandMessage::Prompt(text) => {
+                            let cancelled_sample = {
+                                let mut bg = writer_background_rpcs.lock();
+                                bg.latest_completion = None;
+                                bg.last_user_prompt = Some(text.clone());
+                                cancel_prompt_sample_in_state(&mut bg)
+                            };
+                            if let Some(sample_rpc_id) = cancelled_sample {
+                                next_request_id += 1;
+                                writer_background_rpcs.lock().quiet_rpcs.insert(next_request_id);
+                                let _ = write_json_line(
+                                    &mut stdin,
+                                    &prompt_sample_cancel_message(next_request_id, sample_rpc_id),
+                                );
+                            }
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
                                 let _ = writer_events.send(DriverEvent::Error(tr!(
                                     "errors.codex_thread_open_incomplete"
@@ -625,6 +737,19 @@ impl CodexDriver {
                             })
                         }
                         CommandMessage::Steer(text) => {
+                            let cancelled_sample = {
+                                let mut bg = writer_background_rpcs.lock();
+                                bg.latest_completion = None;
+                                cancel_prompt_sample_in_state(&mut bg)
+                            };
+                            if let Some(sample_rpc_id) = cancelled_sample {
+                                next_request_id += 1;
+                                writer_background_rpcs.lock().quiet_rpcs.insert(next_request_id);
+                                let _ = write_json_line(
+                                    &mut stdin,
+                                    &prompt_sample_cancel_message(next_request_id, sample_rpc_id),
+                                );
+                            }
                             let (thread_id, active_turn_id) = (
                                 writer_thread_id.lock().clone(),
                                 writer_turn_id.lock().clone(),
@@ -687,6 +812,19 @@ impl CodexDriver {
                             continue;
                         }
                         CommandMessage::Cancel => {
+                            let cancelled_sample = {
+                                let mut bg = writer_background_rpcs.lock();
+                                bg.latest_completion = None;
+                                cancel_prompt_sample_in_state(&mut bg)
+                            };
+                            if let Some(sample_rpc_id) = cancelled_sample {
+                                next_request_id += 1;
+                                writer_background_rpcs.lock().quiet_rpcs.insert(next_request_id);
+                                let _ = write_json_line(
+                                    &mut stdin,
+                                    &prompt_sample_cancel_message(next_request_id, sample_rpc_id),
+                                );
+                            }
                             let (Some(thread_id), Some(turn_id)) = (
                                 writer_thread_id.lock().clone(),
                                 writer_turn_id.lock().clone(),
@@ -1177,6 +1315,120 @@ impl CodexDriver {
                                     "itemsView": "summary"
                                 }
                             })
+                        }
+                        CommandMessage::RequestPromptSuggestion { completion_token } => {
+                            let Some(thread_id) = writer_thread_id.lock().clone() else {
+                                continue;
+                            };
+                            let (expected_turn_id, previous_user_prompt, cancelled_sample) = {
+                                let mut bg = writer_background_rpcs.lock();
+                                let Some((latest_token, turn_id)) = bg.latest_completion.clone()
+                                else {
+                                    continue;
+                                };
+                                if latest_token != completion_token
+                                    || bg.last_sampled_token == Some(completion_token)
+                                {
+                                    continue;
+                                }
+                                let cancelled_sample = cancel_prompt_sample_in_state(&mut bg);
+                                (turn_id, bg.last_user_prompt.clone(), cancelled_sample)
+                            };
+                            if let Some(sample_rpc_id) = cancelled_sample {
+                                next_request_id += 1;
+                                writer_background_rpcs.lock().quiet_rpcs.insert(next_request_id);
+                                let _ = write_json_line(
+                                    &mut stdin,
+                                    &prompt_sample_cancel_message(next_request_id, sample_rpc_id),
+                                );
+                            }
+                            let Some(slot) = PromptSampleSlotGuard::try_acquire() else {
+                                continue;
+                            };
+                            next_request_id += 1;
+                            let sample_rpc_id = next_request_id;
+                            {
+                                let mut bg = writer_background_rpcs.lock();
+                                bg.last_sampled_token = Some(completion_token);
+                                bg.in_flight_prompt_sample = Some((sample_rpc_id, completion_token));
+                                bg.prompt_samples.insert(
+                                    sample_rpc_id,
+                                    PendingPromptSample {
+                                        completion_token,
+                                        expected_turn_id: expected_turn_id.clone(),
+                                        previous_user_prompt,
+                                        cancelled: false,
+                                        _slot: Some(slot),
+                                    },
+                                );
+                            }
+                            let timeout_tx = writer_commands.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("raku-codex-sample-timeout".into())
+                                .spawn(move || {
+                                    std::thread::sleep(PROMPT_SAMPLE_TIMEOUT);
+                                    let _ = timeout_tx.send(CommandMessage::TimeoutPromptSuggestion {
+                                        rpc_id: sample_rpc_id,
+                                        completion_token,
+                                    });
+                                });
+                            json!({
+                                "method": "thread/sample",
+                                "id": sample_rpc_id,
+                                "params": {
+                                    "threadId": thread_id,
+                                    "expectedTurnId": expected_turn_id,
+                                    "prompt": crate::composer_prediction::CODEX_SAMPLE_PROMPT,
+                                    "turnTrigger": "composer_predictions",
+                                    "disableMcp": true,
+                                    "effort": "low",
+                                },
+                            })
+                        }
+                        CommandMessage::CancelPromptSuggestion { completion_token } => {
+                            let cancelled_sample = {
+                                let mut bg = writer_background_rpcs.lock();
+                                if bg
+                                    .latest_completion
+                                    .as_ref()
+                                    .is_some_and(|(token, _)| *token == completion_token)
+                                {
+                                    bg.latest_completion = None;
+                                }
+                                if bg
+                                    .in_flight_prompt_sample
+                                    .is_some_and(|(_, token)| token == completion_token)
+                                {
+                                    cancel_prompt_sample_in_state(&mut bg)
+                                } else {
+                                    None
+                                }
+                            };
+                            let Some(sample_rpc_id) = cancelled_sample else {
+                                continue;
+                            };
+                            next_request_id += 1;
+                            writer_background_rpcs.lock().quiet_rpcs.insert(next_request_id);
+                            prompt_sample_cancel_message(next_request_id, sample_rpc_id)
+                        }
+                        CommandMessage::TimeoutPromptSuggestion {
+                            rpc_id,
+                            completion_token,
+                        } => {
+                            let cancelled_sample = {
+                                let mut bg = writer_background_rpcs.lock();
+                                if bg.in_flight_prompt_sample == Some((rpc_id, completion_token)) {
+                                    cancel_prompt_sample_in_state(&mut bg)
+                                } else {
+                                    None
+                                }
+                            };
+                            let Some(sample_rpc_id) = cancelled_sample else {
+                                continue;
+                            };
+                            next_request_id += 1;
+                            writer_background_rpcs.lock().quiet_rpcs.insert(next_request_id);
+                            prompt_sample_cancel_message(next_request_id, sample_rpc_id)
                         }
                         CommandMessage::ReadThreadTurns => {
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
@@ -1690,6 +1942,18 @@ impl DriverControl for CodexDriver {
 
     fn goal(&self, operation: GoalOperation) {
         let _ = self.commands.send(CommandMessage::Goal(operation));
+    }
+
+    fn request_prompt_suggestion(&self, completion_token: u64) {
+        let _ = self
+            .commands
+            .send(CommandMessage::RequestPromptSuggestion { completion_token });
+    }
+
+    fn cancel_prompt_suggestion(&self, completion_token: u64) {
+        let _ = self
+            .commands
+            .send(CommandMessage::CancelPromptSuggestion { completion_token });
     }
 
     fn apply_options(&self, options: SessionOptions) -> bool {
@@ -2708,6 +2972,63 @@ fn handle_codex_message(
                 }
             }
             PendingBackgroundRpc::Quiet => {}
+            PendingBackgroundRpc::PromptSample { id, sample } => {
+                {
+                    let mut bg = background_rpcs.lock();
+                    if bg
+                        .in_flight_prompt_sample
+                        .is_some_and(|(rpc_id, _)| rpc_id == id)
+                    {
+                        bg.in_flight_prompt_sample = None;
+                    }
+                }
+                if sample.cancelled {
+                    return;
+                }
+                if value.pointer("/error").is_some_and(|e| !e.is_null()) {
+                    return;
+                }
+                let Some(result) = value.get("result") else {
+                    return;
+                };
+                if result.get("sourceTurnId").and_then(Value::as_str)
+                    != Some(sample.expected_turn_id.as_str())
+                {
+                    return;
+                }
+                #[cfg(debug_assertions)]
+                if let (Some(cached), Some(input)) = (
+                    result.get("cachedInputTokens").and_then(Value::as_u64),
+                    result.get("inputTokens").and_then(Value::as_u64),
+                ) && input > 0
+                {
+                    let ratio = cached as f64 / input as f64;
+                    eprintln!(
+                        "codex prompt sample cache ratio: {cached}/{input} ({:.1}%)",
+                        ratio * 100.0
+                    );
+                }
+                let Some(raw_text) = result.get("text").and_then(Value::as_str) else {
+                    return;
+                };
+                let still_current = background_rpcs
+                    .lock()
+                    .latest_completion
+                    .as_ref()
+                    .is_some_and(|(token, _)| *token == sample.completion_token);
+                if !still_current {
+                    return;
+                }
+                if let Some(text) = crate::composer_prediction::sanitize(
+                    raw_text,
+                    sample.previous_user_prompt.as_deref(),
+                ) {
+                    let _ = events.send(DriverEvent::PromptSuggestionUpdated {
+                        completion_token: sample.completion_token,
+                        text: Some(text),
+                    });
+                }
+            }
         }
         return;
     }
@@ -2916,6 +3237,11 @@ fn handle_codex_message(
         "turn/started" => {
             stream_state.begin_turn();
             stream_state.maintenance_turn = background_rpcs.lock().manual_compaction.is_some();
+            {
+                let mut bg = background_rpcs.lock();
+                bg.latest_completion = None;
+                let _ = cancel_prompt_sample_in_state(&mut bg);
+            }
             if let Some(id) = params.pointer("/turn/id").and_then(Value::as_str) {
                 *turn_id.lock() = Some(id.to_owned());
                 let mut turn_ids = turn_ids.lock();
@@ -3205,11 +3531,15 @@ fn handle_codex_message(
         }
         "turn/completed" => {
             stream_state.citation_buffer.clear();
-            *turn_id.lock() = None;
-            let status = params
-                .pointer("/turn/status")
+            let completed_turn_id = params
+                .pointer("/turn/id")
                 .and_then(Value::as_str)
-                .unwrap_or("completed");
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .or_else(|| turn_id.lock().clone());
+            *turn_id.lock() = None;
+            let explicit_status = params.pointer("/turn/status").and_then(Value::as_str);
+            let status = explicit_status.unwrap_or("completed");
             if let Some(item) = stream_state.retry.settle(status == "failed") {
                 let _ = events.send(DriverEvent::RichActivity(item));
             }
@@ -3238,9 +3568,24 @@ fn handle_codex_message(
                 background_rpcs.lock().manual_compaction = None;
                 return;
             }
+            let completion_token = if explicit_status == Some("completed") {
+                if let Some(native_turn_id) = completed_turn_id {
+                    let mut bg = background_rpcs.lock();
+                    bg.next_completion_token = bg.next_completion_token.saturating_add(1);
+                    let token = bg.next_completion_token;
+                    bg.latest_completion = Some((token, native_turn_id));
+                    Some(token)
+                } else {
+                    None
+                }
+            } else {
+                background_rpcs.lock().latest_completion = None;
+                None
+            };
             let _ = events.send(DriverEvent::TurnFinished {
                 success: status == "completed",
                 summary: error,
+                completion_token,
             });
         }
         "thread/name/updated" => {
@@ -4985,6 +5330,7 @@ mod tests {
                     },
                     host_tools: Default::default(),
                     custom_instructions: None,
+                composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -5086,6 +5432,7 @@ mod tests {
                 subagent: Default::default(),
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -5158,6 +5505,7 @@ mod tests {
                     subagent: Default::default(),
                     host_tools: Default::default(),
                     custom_instructions: None,
+                composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -5251,6 +5599,7 @@ mod tests {
                     subagent: Default::default(),
                     host_tools: Default::default(),
                     custom_instructions: None,
+                composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -5272,7 +5621,7 @@ mod tests {
                         eprintln!("live fork test cursor: {provider_cursor:?}");
                     }
                     DriverEvent::TextDelta(delta) => text.push_str(&delta),
-                    DriverEvent::TurnFinished { success, summary } => {
+                    DriverEvent::TurnFinished { success, summary, .. } => {
                         assert!(success, "Codex failed: {summary:?}");
                         return text;
                     }
@@ -5700,6 +6049,7 @@ mod tests {
                     },
                     host_tools: Default::default(),
                     custom_instructions: None,
+                composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -5732,7 +6082,7 @@ mod tests {
                             ),
                         );
                     }
-                    DriverEvent::TurnFinished { success, summary } => {
+                    DriverEvent::TurnFinished { success, summary, .. } => {
                         assert!(success, "Codex failed: {summary:?}");
                         return (cursor, asked);
                     }
@@ -5803,6 +6153,7 @@ mod tests {
                 },
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -5840,7 +6191,7 @@ mod tests {
                     panic!("the dynamic tool should not need approval, but asked: {title}")
                 }
                 DriverEvent::TextDelta(delta) => reply.push_str(&delta),
-                DriverEvent::TurnFinished { success, summary } => {
+                DriverEvent::TurnFinished { success, summary, .. } => {
                     assert!(success, "Codex failed: {summary:?}");
                     break;
                 }
@@ -7466,7 +7817,7 @@ mod tests {
             DriverEvent::RichActivity(item) if item.source_id.as_deref() == Some("mcp1") && item.detail.as_deref() == Some("Fetching rows...")
         )));
 
-        assert!(events.iter().any(|e| matches!(e, DriverEvent::TurnFinished { success: false, summary: Some(s) } if s.contains("HTTP 502"))));
+        assert!(events.iter().any(|e| matches!(e, DriverEvent::TurnFinished { success: false, summary: Some(s), .. } if s.contains("HTTP 502"))));
         assert!(events.iter().any(|e| matches!(e, DriverEvent::ExtensionNotice { level: NoticeLevel::Warning, message } if message.contains("PreToolUse"))));
         assert!(events.iter().any(|e| matches!(e, DriverEvent::ExtensionNotice { level: NoticeLevel::Warning, message } if message.contains("linear"))));
         assert!(events.iter().any(|e| matches!(e, DriverEvent::ExtensionNotice { level: NoticeLevel::Info, message } if message.contains("gpt-6-luna"))));
@@ -7569,7 +7920,7 @@ mod tests {
         assert!(!events.iter().any(|e| matches!(e, DriverEvent::Error(_))));
         assert!(events.iter().any(|e| matches!(
             e,
-            DriverEvent::TurnFinished { success: false, summary: Some(s) } if s == "boom"
+            DriverEvent::TurnFinished { success: false, summary: Some(s), .. } if s == "boom"
         )));
 
         let legacy = feed_codex_messages(vec![json!({
@@ -7853,6 +8204,7 @@ mod tests {
                     ],
                 },
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -7890,7 +8242,7 @@ mod tests {
                     );
                 }
                 DriverEvent::TextDelta(delta) => reply.push_str(&delta),
-                DriverEvent::TurnFinished { success, summary } => {
+                DriverEvent::TurnFinished { success, summary, .. } => {
                     assert!(success, "Codex probe failed: {summary:?}");
                     finished = true;
                     break;
@@ -7907,5 +8259,203 @@ mod tests {
         );
         drop(driver);
         let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn prompt_sample_isolates_errors_cancels_and_mismatched_source_turn_ids() {
+        let (events, rx) = crate::driver::test_event_channel();
+        let (commands, _cmd_rx) = unbounded();
+        let thread_id = Mutex::new(Some("thread-1".to_owned()));
+        let turn_id = Mutex::new(Some("turn-1".to_owned()));
+        let turn_ids = Mutex::new(vec!["turn-1".to_owned()]);
+        let pending_rollbacks = Mutex::new(HashMap::new());
+        let pending_steers = Mutex::new(HashMap::new());
+        let background_rpcs = Mutex::new(BackgroundRpcState::default());
+        let goal_rpcs = Mutex::new(GoalRpcState::default());
+        let mut stream_state = CodexStreamState::default();
+
+        // 1. turn/completed with explicit status == "completed" captures native turn id and issues a token.
+        handle_codex_message(
+            json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thread-1",
+                    "turn": { "id": "turn-1", "status": "completed" }
+                }
+            }),
+            &thread_id,
+            &turn_id,
+            &turn_ids,
+            &pending_rollbacks,
+            &pending_steers,
+            &background_rpcs,
+            &goal_rpcs,
+            &commands,
+            &events,
+            &mut stream_state,
+        );
+        let emitted: Vec<_> = rx.try_iter().collect();
+        let Some(DriverEvent::TurnFinished {
+            success: true,
+            completion_token: Some(token),
+            ..
+        }) = emitted.last()
+        else {
+            panic!("expected TurnFinished with completion_token, got {emitted:?}");
+        };
+        let token = *token;
+        assert_eq!(
+            background_rpcs.lock().latest_completion.as_ref(),
+            Some(&(token, "turn-1".to_owned()))
+        );
+
+        // 2. Failed sample RPC must be consumed silently (no DriverEvent::Error).
+        background_rpcs.lock().prompt_samples.insert(
+            41,
+            PendingPromptSample {
+                completion_token: token,
+                expected_turn_id: "turn-1".to_owned(),
+                previous_user_prompt: None,
+                cancelled: false,
+                _slot: None,
+            },
+        );
+        handle_codex_message(
+            json!({ "id": 41, "error": { "code": -32601, "message": "method not found" } }),
+            &thread_id,
+            &turn_id,
+            &turn_ids,
+            &pending_rollbacks,
+            &pending_steers,
+            &background_rpcs,
+            &goal_rpcs,
+            &commands,
+            &events,
+            &mut stream_state,
+        );
+        assert!(rx.try_iter().next().is_none());
+
+        // 3. Mismatched sourceTurnId is dropped silently.
+        background_rpcs.lock().prompt_samples.insert(
+            42,
+            PendingPromptSample {
+                completion_token: token,
+                expected_turn_id: "turn-1".to_owned(),
+                previous_user_prompt: None,
+                cancelled: false,
+                _slot: None,
+            },
+        );
+        handle_codex_message(
+            json!({
+                "id": 42,
+                "result": { "sourceTurnId": "turn-0", "text": "run the tests" }
+            }),
+            &thread_id,
+            &turn_id,
+            &turn_ids,
+            &pending_rollbacks,
+            &pending_steers,
+            &background_rpcs,
+            &goal_rpcs,
+            &commands,
+            &events,
+            &mut stream_state,
+        );
+        assert!(rx.try_iter().next().is_none());
+
+        // 4. Cancelled late reply is dropped silently.
+        background_rpcs.lock().prompt_samples.insert(
+            43,
+            PendingPromptSample {
+                completion_token: token,
+                expected_turn_id: "turn-1".to_owned(),
+                previous_user_prompt: None,
+                cancelled: true,
+                _slot: None,
+            },
+        );
+        handle_codex_message(
+            json!({
+                "id": 43,
+                "result": { "sourceTurnId": "turn-1", "text": "run the tests" }
+            }),
+            &thread_id,
+            &turn_id,
+            &turn_ids,
+            &pending_rollbacks,
+            &pending_steers,
+            &background_rpcs,
+            &goal_rpcs,
+            &commands,
+            &events,
+            &mut stream_state,
+        );
+        assert!(rx.try_iter().next().is_none());
+
+        // 5. Valid matching reply is sanitized and emitted ephemerally with completion_token.
+        background_rpcs.lock().prompt_samples.insert(
+            44,
+            PendingPromptSample {
+                completion_token: token,
+                expected_turn_id: "turn-1".to_owned(),
+                previous_user_prompt: Some("fix the bug".to_owned()),
+                cancelled: false,
+                _slot: None,
+            },
+        );
+        handle_codex_message(
+            json!({
+                "id": 44,
+                "result": { "sourceTurnId": "turn-1", "text": "  \"run the unit tests\" " }
+            }),
+            &thread_id,
+            &turn_id,
+            &turn_ids,
+            &pending_rollbacks,
+            &pending_steers,
+            &background_rpcs,
+            &goal_rpcs,
+            &commands,
+            &events,
+            &mut stream_state,
+        );
+        let emitted: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            emitted.as_slice(),
+            [DriverEvent::PromptSuggestionUpdated {
+                completion_token: emitted_token,
+                text: Some(text),
+            }] if *emitted_token == token && text == "run the unit tests"
+        ));
+
+        // 6. Missing explicit turn status never assigns a completion token.
+        handle_codex_message(
+            json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thread-1",
+                    "turn": { "id": "turn-2" }
+                }
+            }),
+            &thread_id,
+            &turn_id,
+            &turn_ids,
+            &pending_rollbacks,
+            &pending_steers,
+            &background_rpcs,
+            &goal_rpcs,
+            &commands,
+            &events,
+            &mut stream_state,
+        );
+        assert!(matches!(
+            rx.try_iter().last(),
+            Some(DriverEvent::TurnFinished {
+                success: true,
+                completion_token: None,
+                ..
+            })
+        ));
     }
 }

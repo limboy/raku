@@ -1,4 +1,7 @@
 use super::composer_history::{HistoryNext, HistoryPrevious};
+use super::composer_prediction::{
+    AcceptPrediction, DismissPrediction, composer_card_key_context,
+};
 use super::*;
 
 use crate::ui::ActivationExt as _;
@@ -3636,6 +3639,19 @@ impl Raku {
         };
         let history_available = !autocomplete_actionable && self.composer_history_available(cx);
         let autocomplete_loading = autocomplete.is_some() && !autocomplete_actionable;
+        let prediction_text = self
+            .active_composer_prediction(autocomplete.is_some(), cx)
+            .map(|(_, text)| SharedString::from(text.to_owned()));
+        let prediction_available = prediction_text.is_some();
+        let composer_key_context = composer_card_key_context(
+            autocomplete_actionable,
+            autocomplete_loading,
+            history_available,
+            prediction_available,
+        );
+        self.composer.update(cx, |input, cx| {
+            input.set_prediction(prediction_text.clone(), cx);
+        });
         // Files dragged in from the OS light the card up as a drop target and
         // stage as attachment chips. The wash arrives pre-blended because a
         // drag-over refinement replaces the card's fill rather than
@@ -3666,39 +3682,45 @@ impl Raku {
                 .child(super::autocomplete::composer_card_bounds_probe(
                     self.composer_autocomplete.card_bounds_cell(),
                 ))
+                .when_some(composer_key_context, |card, context| card.key_context(context))
                 // Only while the popup has selectable rows: the key context
                 // routes arrows, `enter`, `tab` and `escape` here as actions,
                 // out from under the focused field. The loading state takes
                 // only Escape, so it can dismiss without swallowing input.
                 .when(autocomplete_actionable, |card| {
-                    card.key_context("ComposerAutocomplete")
-                        .on_action(cx.listener(|this, _: &SelectNextEntry, window, cx| {
-                            this.move_autocomplete_highlight("down", window, cx);
-                        }))
-                        .on_action(cx.listener(|this, _: &SelectPreviousEntry, window, cx| {
-                            this.move_autocomplete_highlight("up", window, cx);
-                        }))
-                        .on_action(cx.listener(|this, _: &ConfirmEntry, window, cx| {
-                            this.accept_autocomplete(None, window, cx);
-                        }))
-                        .on_action(cx.listener(|this, _: &DismissMenu, _, cx| {
-                            this.dismiss_autocomplete(cx);
-                        }))
+                    card.on_action(cx.listener(|this, _: &SelectNextEntry, window, cx| {
+                        this.move_autocomplete_highlight("down", window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &SelectPreviousEntry, window, cx| {
+                        this.move_autocomplete_highlight("up", window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &ConfirmEntry, window, cx| {
+                        this.accept_autocomplete(None, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &DismissMenu, _, cx| {
+                        this.dismiss_autocomplete(cx);
+                    }))
                 })
                 .when(autocomplete_loading, |card| {
-                    card.key_context("ComposerAutocompleteLoading")
-                        .on_action(cx.listener(|this, _: &DismissMenu, _, cx| {
-                            this.dismiss_autocomplete(cx);
-                        }))
+                    card.on_action(cx.listener(|this, _: &DismissMenu, _, cx| {
+                        this.dismiss_autocomplete(cx);
+                    }))
                 })
                 .when(history_available && !autocomplete_loading, |card| {
-                    card.key_context("ComposerHistory")
-                        .on_action(cx.listener(|this, _: &HistoryPrevious, _, cx| {
-                            this.navigate_composer_history(true, cx);
-                        }))
-                        .on_action(cx.listener(|this, _: &HistoryNext, _, cx| {
-                            this.navigate_composer_history(false, cx);
-                        }))
+                    card.on_action(cx.listener(|this, _: &HistoryPrevious, _, cx| {
+                        this.navigate_composer_history(true, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &HistoryNext, _, cx| {
+                        this.navigate_composer_history(false, cx);
+                    }))
+                })
+                .when(prediction_available && autocomplete.is_none(), |card| {
+                    card.on_action(cx.listener(|this, _: &AcceptPrediction, _, cx| {
+                        this.accept_composer_prediction(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &DismissPrediction, _, cx| {
+                        this.dismiss_composer_prediction(cx);
+                    }))
                 })
                 .children(autocomplete)
                 .children(history_position.map(|(current, total)| {
@@ -3718,7 +3740,41 @@ impl Raku {
                 .when(!self.composer_attachments.is_empty(), |card| {
                     card.child(self.render_composer_attachments(cx))
                 })
-                .child(div().pt(px(2.0)).child(self.composer.clone()))
+                .child(
+                    div()
+                        .relative()
+                        .pt(px(2.0))
+                        .child(self.composer.clone())
+                        .when(prediction_available, |row| {
+                            row.child(
+                                div()
+                                    .id("composer-prediction-tab-badge")
+                                    .absolute()
+                                    .right(px(12.0))
+                                    .top(px(3.0))
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .bg(theme.raised)
+                                    .text_size(sp(10.5))
+                                    .line_height(sp(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(theme.text))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.accept_composer_prediction(cx);
+                                        }),
+                                    )
+                                    .child(tr!("composer_predictions.tab_badge")),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .mt(px(8.0))

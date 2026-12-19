@@ -2994,6 +2994,7 @@ impl Raku {
                 pending_events: VecDeque::new(),
                 pending_steers: VecDeque::new(),
                 extension_status: Vec::new(),
+                composer_prediction: None,
                 stream_phase: None,
                 park_announced: false,
                 stream_remeasure_pending: false,
@@ -3883,6 +3884,7 @@ impl Raku {
         let mut persisted_state_changed = false;
         let mut force_save = false;
         let mut selected_changed = false;
+        let mut settled_prediction_sessions = Vec::new();
         for session_id in session_ids {
             let Some(mut runtime) = self.runtimes.remove(&session_id) else {
                 continue;
@@ -3904,6 +3906,16 @@ impl Raku {
                     break;
                 };
                 let background_event = matches!(event, DriverEvent::BackgroundWork(_));
+                let prediction_event =
+                    matches!(event, DriverEvent::PromptSuggestionUpdated { .. });
+                let settled_with_token = matches!(
+                    event,
+                    DriverEvent::TurnFinished {
+                        success: true,
+                        completion_token: Some(_),
+                        ..
+                    }
+                );
                 let background_output_delta = matches!(
                     event,
                     DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { .. })
@@ -3943,12 +3955,22 @@ impl Raku {
                     // The registry batches log text into SharedString at 10Hz;
                     // repainting and saving for every provider chunk would
                     // turn a noisy command into UI-thread work.
+                } else if prediction_event {
+                    // Presentation-only ephemeral update: repaint the selected
+                    // session without saving, scanning headlines, or
+                    // remeasuring transcript rows.
+                    if self.state.selected_session == Some(session_id) {
+                        changed = true;
+                    }
                 } else if background_event {
                     background_changed = true;
                 } else {
                     runtime_changed = true;
                 }
                 keep_runtime &= self.handle_driver_event(session_id, &mut runtime, event, true, cx);
+                if settled_with_token && keep_runtime {
+                    settled_prediction_sessions.push(session_id);
+                }
                 if !keep_runtime {
                     break;
                 }
@@ -3981,6 +4003,11 @@ impl Raku {
                 }
             }
             changed = true;
+        }
+        // Trigger demand-driven Codex prompt suggestions only after the
+        // completion batch and queue transitions have settled.
+        for session_id in settled_prediction_sessions {
+            self.maybe_request_prompt_suggestion(session_id, cx);
         }
 
         // Every runtime is back in place, so a delegation can reach both its

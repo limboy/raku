@@ -528,6 +528,42 @@ impl Raku {
                     .whitespace_normal()
                     .child(tr!("text_generation.description")),
             )
+            .child(
+                div()
+                    .mt(px(12.0))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(13.0))
+                    .overflow_hidden()
+                    .bg(theme.raised)
+                    .child(row(
+                        tr!("composer_predictions.settings_title"),
+                        toggle_switch(
+                            "composer-predictions-toggle",
+                            self.state.composer_predictions_enabled,
+                            false,
+                            theme,
+                            cx,
+                            |this, _, cx| {
+                                let next = !this.state.composer_predictions_enabled;
+                                this.set_composer_predictions_enabled(next, cx);
+                            },
+                        )
+                        .into_any_element(),
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(4.0))
+                    .text_size(sp(SMALL_UI_FONT_SIZE))
+                    .line_height(sp(18.0))
+                    .text_color(theme.text_secondary)
+                    .whitespace_normal()
+                    .child(tr!("composer_predictions.description")),
+            )
             .into_any_element()
     }
 

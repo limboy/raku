@@ -1203,6 +1203,9 @@ side_chat.read_only_description: "サイドチャットはプロジェクトの�
 text_generation.settings_title: テキスト生成
 text_generation.off: オフ
 text_generation.description: "このモデルは「タイトルを生成」を選ぶとセッションのタイトルを作成し、空欄のコミットメッセージを書き、エージェントの思考が終わるたびに短い見出しを書きます。オフの場合、思考の行には最初の一文が表示されます。モデルを選ぶ前の思考は最初の一文のままです。"
+composer_predictions.settings_title: "プロンプト予測"
+composer_predictions.description: "ターン完了後の空の入力欄に、次のプロンプト候補をゴーストテキストとして表示します（Claude Code と Codex CLI のみ）。Tab または右矢印で送信せずに入力し、Escape で閉じます。各予測はセッションのプロンプトキャッシュに対して追加のバックグラウンドリクエストを送信します。オフにすると表示はすぐに消えますが、Claude Code では次回のセッション起動時に生成が停止します。"
+composer_predictions.tab_badge: "Tab"
 errors.start_agent_headline: "%{provider} を起動できませんでした"
 errors.provider_stopped_before_response: "%{provider} が応答前に停止しました"
 message_error.details: "詳細"

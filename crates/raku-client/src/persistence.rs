@@ -619,6 +619,9 @@ pub struct PersistedState {
     /// settings. Daemon-owned, like the binary overrides.
     #[serde(default)]
     pub provider_system_prompts: HashMap<ProviderKind, raku_protocol::ProviderSystemPrompt>,
+    /// Opt-in post-turn, empty-composer next-prompt ghost text. Daemon-owned.
+    #[serde(default)]
+    pub composer_predictions_enabled: bool,
     #[serde(skip)]
     daemon_settings_extra: BTreeMap<String, serde_json::Value>,
     #[serde(skip)]
@@ -692,6 +695,7 @@ impl PersistedState {
             disabled_providers: Vec::new(),
             provider_binary_overrides: HashMap::new(),
             provider_system_prompts: HashMap::new(),
+            composer_predictions_enabled: false,
             daemon_settings_extra: BTreeMap::new(),
             dirty_sessions: HashSet::new(),
         }
@@ -895,6 +899,7 @@ impl PersistedState {
             disabled_providers: self.disabled_providers.clone(),
             provider_binary_overrides: self.provider_binary_overrides.clone(),
             provider_system_prompts: self.provider_system_prompts.clone(),
+            composer_predictions_enabled: self.composer_predictions_enabled,
             extra: self.daemon_settings_extra.clone(),
         }
     }
@@ -903,6 +908,7 @@ impl PersistedState {
         self.disabled_providers = settings.disabled_providers;
         self.provider_binary_overrides = settings.provider_binary_overrides;
         self.provider_system_prompts = settings.provider_system_prompts;
+        self.composer_predictions_enabled = settings.composer_predictions_enabled;
         self.daemon_settings_extra = settings.extra;
     }
 

@@ -20,8 +20,9 @@ use crate::skills::SkillsCatalog;
 use crate::usage::PlanUsage;
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-// v28 adds owner-routed host tool calls, OwnerCapabilities, and ServerMessage::OwnerRequest.
-pub const PROTOCOL_VERSION: u32 = 28;
+// v29 adds composer prediction capabilities, ephemeral promptSuggestionUpdated,
+// TurnFinished completion_token, and demand-driven sample/cancel commands.
+pub const PROTOCOL_VERSION: u32 = 29;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 /// Limit on messages before the daemon has authenticated the client,
 /// including the hello and its replay cursors.
@@ -171,6 +172,15 @@ pub enum Command {
     /// `contextBreakdownFailed` driver event.
     FetchContextBreakdown {
         detail: crate::context_inspection::ContextDetail,
+    },
+    /// Ask a demand-driven prediction provider (Codex) to sample the user's
+    /// likely next prompt for the specified settled completion token.
+    RequestPromptSuggestion {
+        completion_token: u64,
+    },
+    /// Cancel any in-flight prompt suggestion sample for `completion_token`.
+    CancelPromptSuggestion {
+        completion_token: u64,
     },
     ApplyOptions {
         options: WireSessionOptions,

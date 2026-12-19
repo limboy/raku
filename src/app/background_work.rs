@@ -963,6 +963,7 @@ impl Raku {
                 DriverEvent::TurnFinished {
                     success: true,
                     summary: None,
+                    completion_token: None,
                 },
                 true,
                 cx,

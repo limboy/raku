@@ -347,6 +347,7 @@ impl Raku {
                 }
             }
             DriverEvent::ConversationReset => {
+                runtime.composer_prediction = None;
                 runtime.pending_approvals.clear();
                 self.cancel_host_tools_for_caller(
                     session_id,
@@ -376,6 +377,12 @@ impl Raku {
                 }
             }
             DriverEvent::TurnStarted => {
+                if let Some(pred) = runtime.composer_prediction.as_mut()
+                    && !pred.consumed
+                {
+                    pred.consumed = true;
+                    pred.text = None;
+                }
                 runtime.last_driver_error = None;
                 let turn_options = self
                     .state
@@ -948,7 +955,22 @@ impl Raku {
                     self.state.mark_session_dirty(session_id);
                 }
             }
-            DriverEvent::TurnFinished { success, summary } => {
+            DriverEvent::PromptSuggestionUpdated {
+                completion_token,
+                text,
+            } => {
+                if let Some(pred) = runtime.composer_prediction.as_mut()
+                    && pred.completion_token == completion_token
+                    && !pred.consumed
+                {
+                    pred.text = text;
+                }
+            }
+            DriverEvent::TurnFinished {
+                success,
+                summary,
+                completion_token,
+            } => {
                 self.settle_foreground_work(
                     session_id,
                     if success {
@@ -1084,6 +1106,16 @@ impl Raku {
                         &body,
                     );
                 }
+                // Arm/suppress ephemeral composer prediction state only for a
+                // clean, user-initiated settlement carrying a completion token.
+                runtime.composer_prediction = if success && !compaction_only {
+                    completion_token.map(|token| {
+                        let suppressed = self.latest_assistant_has_follow_up(session_id);
+                        composer_prediction::ComposerPredictionState::new(token, suppressed)
+                    })
+                } else {
+                    None
+                };
             }
             DriverEvent::Error(error) => {
                 let error = compact_driver_error(&error);

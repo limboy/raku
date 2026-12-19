@@ -858,6 +858,9 @@ struct SessionRuntime {
     /// belong to the extension instances in this process, so they live and
     /// die with the runtime; an in-process rewind keeps them, as Pi does.
     extension_status: Vec<(String, String)>,
+    /// Ephemeral post-turn ghost prediction state for the latest settled turn.
+    /// Runtime-only: cleared on disconnect, runtime replacement, or reconnect.
+    composer_prediction: Option<composer_prediction::ComposerPredictionState>,
     stream_phase: Option<StreamPhase>,
     /// The parked-turn notification has fired for the turn in flight, so a
     /// wake that parks again does not repeat it. Cleared when the turn ends.
@@ -1714,6 +1717,7 @@ mod compaction;
 mod components;
 mod composer;
 mod composer_history;
+mod composer_prediction;
 mod context_inspector;
 mod drafts;
 mod file_search;
@@ -1756,6 +1760,7 @@ pub use command_palette::init as init_command_palette;
 pub use commit_dialog::init as init_commit_dialog_keys;
 use components::*;
 pub use composer_history::init as init_composer_history;
+pub use composer_prediction::init as init_composer_prediction;
 pub use goal_dialog::init as init_goal_dialog_keys;
 pub use group_chat::dialog::init as init_group_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
@@ -2448,6 +2453,9 @@ impl Raku {
                         }
                     }
                     ComposerEvent::Edited => {
+                        if let Some(session_id) = this.state.selected_session {
+                            this.invalidate_composer_prediction(session_id, cx);
+                        }
                         this.schedule_composer_draft_save(cx);
                         this.sync_composer_argument_hint(cx);
                         cx.notify();

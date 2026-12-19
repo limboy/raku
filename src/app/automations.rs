@@ -750,7 +750,9 @@ fn execute_automation_run(
             };
             match event_rx.recv_timeout(remaining.min(Duration::from_millis(500))) {
                 Ok(DriverEvent::TextDelta(delta)) => response_text.push_str(&delta),
-                Ok(DriverEvent::TurnFinished { success, summary }) => {
+                Ok(DriverEvent::TurnFinished {
+                    success, summary, ..
+                }) => {
                     finished = true;
                     if !success {
                         last_error = summary.or(last_error).or_else(|| {

@@ -400,6 +400,7 @@ mod tests {
                     subagent: Default::default(),
                     host_tools: Default::default(),
                     custom_instructions: None,
+                    composer_predictions_enabled: false,
                 },
                 events,
             )

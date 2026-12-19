@@ -870,6 +870,7 @@ impl PiDriver {
             subagent,
             host_tools,
             custom_instructions,
+            composer_predictions_enabled: _,
         } = options;
         let enabled_host_tools: Vec<crate::model::HostToolKind> = host_tools
             .enabled_tools
@@ -1170,6 +1171,7 @@ impl PiDriver {
                                 "errors.provider_initialize_session",
                                 provider = flavor.display_name()
                             )),
+                            completion_token: None,
                         });
                         return;
                     }
@@ -1185,6 +1187,7 @@ impl PiDriver {
                             "errors.provider_initialize_session",
                             provider = flavor.display_name()
                         )),
+                        completion_token: None,
                     });
                     return;
                 };
@@ -1358,6 +1361,7 @@ impl PiDriver {
                                         "errors.provider_rejected_prompt",
                                         provider = flavor.display_name()
                                     )),
+                                    completion_token: None,
                                 });
                             }
                         }
@@ -2252,6 +2256,7 @@ fn handle_pi_message(
             let _ = events.send(DriverEvent::TurnFinished {
                 success,
                 summary: error,
+                completion_token: None,
             });
             state.reset_turn();
             return;
@@ -2334,6 +2339,7 @@ fn handle_pi_message(
                         provider = flavor.display_name()
                     )
                 }),
+                completion_token: None,
             });
         }
         state.reset_turn();
@@ -2409,6 +2415,7 @@ fn handle_pi_message(
                     let _ = events.send(DriverEvent::TurnFinished {
                         success: true,
                         summary: None,
+                        completion_token: None,
                     });
                 } else if was_idle {
                     state.run_started = true;
@@ -3506,6 +3513,7 @@ mod tests {
                 subagent: Default::default(),
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -3984,6 +3992,7 @@ mod tests {
                 },
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -4078,6 +4087,7 @@ mod tests {
                 },
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -4302,6 +4312,7 @@ done
                 subagent: Default::default(),
                 host_tools: Default::default(),
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -5485,6 +5496,7 @@ mod launch_tests {
                     ],
                 },
                 custom_instructions: None,
+                composer_predictions_enabled: false,
             },
             events,
         )
@@ -5521,7 +5533,7 @@ mod launch_tests {
                     );
                 }
                 DriverEvent::TextDelta(text) => reply.push_str(&text),
-                DriverEvent::TurnFinished { success, summary } => {
+                DriverEvent::TurnFinished { success, summary, .. } => {
                     assert!(success, "Pi probe failed: {summary:?}");
                     finished = true;
                     break;

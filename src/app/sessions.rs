@@ -1609,6 +1609,7 @@ impl Raku {
         if self.submission_preparations.contains(&session_id) {
             return;
         }
+        self.invalidate_composer_prediction(session_id, cx);
         let retain_runtime = self
             .state
             .sessions

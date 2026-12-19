@@ -760,6 +760,9 @@ pub struct TextInput {
     accepts_atoms: bool,
     content: SharedString,
     placeholder: SharedString,
+    /// Post-turn ghost prediction painted as a single-line ellipsized overlay
+    /// when `content` is empty, without entering the auto-sizing text layout.
+    prediction: Option<SharedString>,
     /// Ghost usage text drawn after the content, such as a slash command's
     /// argument hint. Drawn only while `content` still equals the text it was
     /// computed for, so an edit the owner has not reconciled yet can never
@@ -884,6 +887,7 @@ impl TextInput {
             accepts_atoms: false,
             content: "".into(),
             placeholder: "".into(),
+            prediction: None,
             trailing_hint: None,
             selected_range: 0..0,
             selection_reversed: false,
@@ -992,6 +996,19 @@ impl TextInput {
         let placeholder = placeholder.into();
         if self.placeholder != placeholder {
             self.placeholder = placeholder;
+            cx.notify();
+        }
+    }
+
+    /// Show or clear an empty-composer ghost prediction without mutating the
+    /// placeholder or resizing the composer.
+    pub fn set_prediction(
+        &mut self,
+        prediction: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prediction != prediction {
+            self.prediction = prediction;
             cx.notify();
         }
     }
@@ -3444,6 +3461,51 @@ fn ghost_text_color(theme: &Theme) -> Hsla {
     }
 }
 
+/// Paint a single-line ellipsized post-turn prediction inside an empty
+/// composer without affecting its text layout height. Reserves trailing room
+/// for the `Tab` badge.
+fn paint_prediction(
+    prediction: SharedString,
+    layout: &TextLayout,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    const TAB_BADGE_RESERVED_PX: f32 = 48.0;
+    let style = window.text_style();
+    let font = style.font();
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let available = bounds.size.width - px(TAB_BADGE_RESERVED_PX);
+    if available < font_size * 2.0 {
+        return;
+    }
+    let run = TextRun {
+        len: prediction.len(),
+        font: font.clone(),
+        color: ghost_text_color(&Theme::current(cx)),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let runs = [run];
+    let (text, runs) = window
+        .text_system()
+        .line_wrapper(font, font_size)
+        .truncate_line(prediction, available, "…", &runs, gpui::TruncateFrom::End);
+    let line = window
+        .text_system()
+        .shape_line(text, font_size, &runs, None);
+    let line_height = layout.line_height().max(window.line_height());
+    let _ = line.paint(
+        bounds.origin,
+        line_height,
+        gpui::TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
 /// Paint `hint` as ghost text where the content ends, truncated with an
 /// ellipsis to the room left on that row. Shaping goes through the window's
 /// line cache, so a steady hint costs no reshaping frame to frame.
@@ -3659,12 +3721,13 @@ impl Element for InputElement {
         let code_editor = input.code_editor;
         let code_theme = raku_md::code_theme::CodeTheme::from_theme(&theme);
         let (display_text, text_color, selected_range, marked_range) = if content_is_empty {
-            (
-                input.placeholder.clone(),
-                ghost_text_color(&theme),
-                None,
-                None,
-            )
+            if input.prediction.is_some() {
+                // Keep one transparent space in layout so caret index 0 and
+                // line height remain valid without resizing for long predictions.
+                (SharedString::from(" "), gpui::transparent_black(), None, None)
+            } else {
+                (input.placeholder.clone(), ghost_text_color(&theme), None, None)
+            }
         } else if masked {
             (
                 SharedString::from(masked_display_text(&content)),
@@ -3836,6 +3899,9 @@ impl Element for InputElement {
         let focus_handle = input.focus_handle.clone();
         let visually_focused = input.is_visually_focused(window);
         let content_len = input.display_len();
+        let prediction = (input.content.is_empty() && !input.masked)
+            .then(|| input.prediction.clone())
+            .flatten();
         let trailing_hint = (!input.masked)
             .then(|| {
                 input
@@ -3938,6 +4004,9 @@ impl Element for InputElement {
             window,
             cx,
         );
+        if let Some(prediction) = prediction {
+            paint_prediction(prediction, &text_layout, bounds, window, cx);
+        }
         if let Some(hint) = trailing_hint {
             paint_trailing_hint(hint, content_len, &text_layout, bounds, window, cx);
         }
@@ -4326,6 +4395,21 @@ impl ComposerInput {
     ) {
         self.input
             .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+    }
+
+    /// Forwarded [`TextInput::set_prediction`].
+    pub fn set_prediction(
+        &mut self,
+        prediction: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.input
+            .update(cx, |input, cx| input.set_prediction(prediction, cx));
+    }
+
+    /// Whether an IME composition marked range is currently active.
+    pub fn has_marked_text(&self, cx: &App) -> bool {
+        self.input.read(cx).marked_range.is_some()
     }
 
     /// Forwarded [`TextInput::set_trailing_hint`].

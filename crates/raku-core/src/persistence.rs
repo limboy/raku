@@ -551,6 +551,7 @@ impl PersistedState {
             disabled_providers: self.disabled_providers.clone(),
             provider_binary_overrides: self.provider_binary_overrides.clone(),
             provider_system_prompts: self.provider_system_prompts.clone(),
+            composer_predictions_enabled: false,
             extra: self.daemon_settings_extra.clone(),
         }
     }

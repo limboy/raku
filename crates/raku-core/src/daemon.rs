@@ -905,10 +905,10 @@ impl Backend for RakuBackend {
                 }
                 let previous = self.sessions.lock().remove(&session_id);
                 drop(previous);
-                let custom_instructions = self
-                    .settings
-                    .get()
-                    .custom_instructions(provider, options.model.as_deref());
+                let daemon_settings = self.settings.get();
+                let custom_instructions =
+                    daemon_settings.custom_instructions(provider, options.model.as_deref());
+                let composer_predictions_enabled = daemon_settings.composer_predictions_enabled;
                 let options = DriverStartOptions {
                     binary: options.binary,
                     cwd: options.cwd,
@@ -928,6 +928,7 @@ impl Backend for RakuBackend {
                     subagent: options.subagent,
                     host_tools: options.host_tools,
                     custom_instructions,
+                    composer_predictions_enabled,
                 };
                 let (wake, _wake_events) = smol::channel::bounded(1);
                 let (event_sender, event_receiver) = driver::event_channel(wake);
@@ -960,6 +961,8 @@ impl Backend for RakuBackend {
                                 crate::image_generation::externalize(activity, &blobs);
                             }
                             let exited = matches!(event, DriverEvent::ProcessExited);
+                            let ephemeral =
+                                matches!(event, DriverEvent::PromptSuggestionUpdated { .. });
                             let wire = event_to_wire(event).unwrap_or_else(|error| {
                                 WireDriverEvent::new(
                                     "error",
@@ -968,7 +971,11 @@ impl Backend for RakuBackend {
                                     )),
                                 )
                             });
-                            let sent = events.send(wire);
+                            let sent = if ephemeral {
+                                events.send_ephemeral(wire)
+                            } else {
+                                events.send(wire)
+                            };
                             if exited {
                                 hub_for_events.clear_runtime_owner_requests(session_id, runtime_id);
                                 evict_exited_session();
@@ -1567,6 +1574,7 @@ impl RakuBackend {
                     .settings
                     .get()
                     .custom_instructions(source.provider, source.model.as_deref()),
+                composer_predictions_enabled: false,
             },
             event_sender,
         )?;
@@ -1656,6 +1664,7 @@ impl RakuBackend {
                     .settings
                     .get()
                     .custom_instructions(source.provider, source.model.as_deref()),
+                composer_predictions_enabled: false,
             },
             event_sender,
         )?;
@@ -1879,6 +1888,12 @@ fn handle_driver_command(
             driver.goal(operation);
         }
         Command::FetchContextBreakdown { detail } => driver.context_breakdown(detail),
+        Command::RequestPromptSuggestion { completion_token } => {
+            driver.request_prompt_suggestion(completion_token);
+        }
+        Command::CancelPromptSuggestion { completion_token } => {
+            driver.cancel_prompt_suggestion(completion_token);
+        }
         Command::ApplyOptions { options } => {
             let mode = decode_enum(&options.mode)?;
             driver.provider().validate_access_mode(mode)?;

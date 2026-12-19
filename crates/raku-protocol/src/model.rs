@@ -3370,9 +3370,21 @@ pub enum DriverEvent {
     ContextBreakdownUpdated(Box<crate::context_inspection::ContextBreakdown>),
     /// A `FetchContextBreakdown` command could not be answered.
     ContextBreakdownFailed(String),
+    /// Ephemeral post-turn ghost prompt suggestion for an empty composer.
+    /// Never stored in the replay journal or persisted.
+    PromptSuggestionUpdated {
+        /// Mandatory per-runtime monotonic completion token mapped to the local
+        /// turn UUID at settlement.
+        completion_token: u64,
+        /// Filtered single-line suggestion, or `None` to clear.
+        text: Option<String>,
+    },
     TurnFinished {
         success: bool,
         summary: Option<String>,
+        /// Monotonic per-runtime token assigned only when a genuine,
+        /// successful, user-initiated turn settles cleanly.
+        completion_token: Option<u64>,
     },
     Error(String),
     ProcessExited,

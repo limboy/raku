@@ -20,6 +20,7 @@ mod codex_cli;
 pub mod codex_session;
 pub mod command_env;
 pub mod composer_complete;
+pub mod composer_prediction;
 pub mod daemon;
 pub mod driver;
 mod frontmatter;

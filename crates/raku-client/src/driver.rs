@@ -108,6 +108,17 @@ impl DriverHandle {
         self.inner.context_breakdown(detail);
     }
 
+    /// Ask a demand-driven prediction provider (Codex) to sample the user's
+    /// likely next prompt for `completion_token`.
+    pub fn request_prompt_suggestion(&self, completion_token: u64) {
+        self.inner.request_prompt_suggestion(completion_token);
+    }
+
+    /// Cancel any in-flight prompt suggestion sample for `completion_token`.
+    pub fn cancel_prompt_suggestion(&self, completion_token: u64) {
+        self.inner.cancel_prompt_suggestion(completion_token);
+    }
+
     pub fn apply_options(&self, options: SessionOptions) -> bool {
         self.inner.apply_options(options)
     }
@@ -143,6 +154,8 @@ pub trait DriverControl: Send + Sync {
     fn respond_host_tool(&self, _request_id: String, _response: HostToolResponse) {}
     fn goal(&self, _operation: GoalOperation) {}
     fn context_breakdown(&self, _detail: ContextDetail) {}
+    fn request_prompt_suggestion(&self, _completion_token: u64) {}
+    fn cancel_prompt_suggestion(&self, _completion_token: u64) {}
     fn apply_options(&self, _options: SessionOptions) -> bool {
         false
     }
@@ -490,6 +503,14 @@ impl DriverControl for RemoteDriverControl {
 
     fn context_breakdown(&self, detail: ContextDetail) {
         self.notify(crate::Command::FetchContextBreakdown { detail });
+    }
+
+    fn request_prompt_suggestion(&self, completion_token: u64) {
+        self.notify(crate::Command::RequestPromptSuggestion { completion_token });
+    }
+
+    fn cancel_prompt_suggestion(&self, completion_token: u64) {
+        self.notify(crate::Command::CancelPromptSuggestion { completion_token });
     }
 
     fn apply_options(&self, options: SessionOptions) -> bool {

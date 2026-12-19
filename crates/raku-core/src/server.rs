@@ -1564,6 +1564,8 @@ fn command_targets_runtime(command: &Command) -> bool {
             | Command::Compact { .. }
             | Command::Goal { .. }
             | Command::FetchContextBreakdown { .. }
+            | Command::RequestPromptSuggestion { .. }
+            | Command::CancelPromptSuggestion { .. }
             | Command::RefreshBackgroundWork
             | Command::StopBackgroundWork { .. }
             | Command::Respond { .. }
@@ -2880,6 +2882,12 @@ mod tests {
         }));
         assert!(command_targets_runtime(&Command::FetchContextBreakdown {
             detail: raku_protocol::context_inspection::ContextDetail::Summary,
+        }));
+        assert!(command_targets_runtime(&Command::RequestPromptSuggestion {
+            completion_token: 1,
+        }));
+        assert!(command_targets_runtime(&Command::CancelPromptSuggestion {
+            completion_token: 1,
         }));
     }
 

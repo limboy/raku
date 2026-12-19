@@ -491,6 +491,7 @@ fn live_options_reach_the_same_process_before_its_next_prompt() {
             subagent: Default::default(),
             host_tools: Default::default(),
             custom_instructions: None,
+            composer_predictions_enabled: false,
         },
         events,
     )
@@ -527,7 +528,7 @@ fn live_options_reach_the_same_process_before_its_next_prompt() {
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(requests[0], initialize_request(false));
+    assert_eq!(requests[0], initialize_request(false, false));
     assert_eq!(requests[1].pointer("/request/settings"), Some(&json!({})));
     for (pair, effort) in requests[2..]
         .chunks_exact(2)
