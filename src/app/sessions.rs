@@ -685,7 +685,6 @@ impl Raku {
         if self.right_panel_visible == visible {
             return;
         }
-        self.navigation.show_during_review = false;
         self.right_panel_visible = visible;
         self.right_panel_slide = self.begin_panel_slide(self.right_panel_rendered_width, cx);
         self.persist_panel_layout();

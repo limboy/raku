@@ -334,7 +334,7 @@ pub struct PersistedState {
     pub language: AppLanguage,
     #[serde(default = "default_sidebar_visibility")]
     pub sidebar_visible: bool,
-    /// None follows the window width until the user toggles the project list.
+    /// None defaults to showing the project list until the user toggles it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projects_visible: Option<bool>,
     #[serde(default = "default_right_panel_visibility")]

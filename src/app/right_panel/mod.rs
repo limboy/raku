@@ -4258,7 +4258,6 @@ impl Raku {
     }
 
     pub(super) fn restore_right_panel_state(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        self.navigation.show_during_review = false;
         let host = self.right_panel_context();
         let mut visible = false;
         let effects = self.right_panel.update(cx, |panel, cx| {

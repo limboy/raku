@@ -27,7 +27,6 @@ pub(super) struct ProjectRow {
 pub(super) struct Navigation {
     pub(super) slide: render::ProjectSlide,
     pub(super) global: Option<Filter>,
-    pub(super) show_during_review: bool,
     pub(super) positions: HashMap<Uuid, ListOffset>,
     pub(super) history_offsets: RefCell<HashMap<Filter, ListOffset>>,
     pub(super) names: RefCell<HashMap<Uuid, SharedString>>,
@@ -179,7 +178,6 @@ impl Navigation {
         Self {
             slide: render::ProjectSlide::default(),
             global: None,
-            show_during_review: false,
             positions: HashMap::new(),
             history_offsets: RefCell::default(),
             names: RefCell::default(),
@@ -197,24 +195,12 @@ impl Navigation {
     }
 }
 
-fn project_width(
-    viewport: f32,
-    preference: Option<bool>,
-    sessions_width: f32,
-    right: Option<f32>,
-    show_during_review: bool,
-) -> f32 {
-    // Keep a useful reading width by default. Temporarily hiding projects
-    // during review must never overwrite the user's normal layout.
-    let remaining = viewport - PROJECTS_WIDTH - sessions_width;
-    if !preference.unwrap_or(viewport >= 1080.) && !show_during_review {
+fn project_width(viewport: f32, preference: Option<bool>, right_panel: bool) -> f32 {
+    if preference == Some(false) {
         return 0.;
     }
-    if let Some(width) = right {
-        if remaining - width < 600. && !show_during_review {
-            return 0.;
-        }
-        // Explicitly showing all four columns still honors the panel minima.
+    if right_panel {
+        // Narrow Projects only as needed to fit the other three columns.
         return PROJECTS_WIDTH.min(
             (viewport - MAIN_PANEL_MIN_WIDTH - RIGHT_PANEL_MIN_WIDTH - SIDEBAR_MIN_WIDTH).max(0.),
         );
@@ -607,14 +593,12 @@ impl Raku {
         self.save();
         cx.notify();
     }
+
     pub(super) fn projects_target_width(&self, window: &Window) -> f32 {
-        let right = self.right_panel_visible || self.right_panel_slide.is_some();
         project_width(
             f32::from(window.viewport_size().width),
             self.state.projects_visible,
-            self.sidebar_width,
-            right.then_some(self.right_panel_width),
-            right && self.navigation.show_during_review,
+            self.right_panel_visible || self.right_panel_slide.is_some(),
         )
     }
 
@@ -624,7 +608,7 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let show = self.projects_target_width(window) == 0.;
+        let show = self.state.projects_visible == Some(false);
         if !show {
             if self.navigation.projects_group.contains_focused(window, cx) {
                 window.focus(&self.navigation.projects_toggle, cx);
@@ -640,7 +624,6 @@ impl Raku {
                 menu.close(window, cx);
             }
         }
-        self.navigation.show_during_review = show && self.right_panel_visible;
         self.state.projects_visible = Some(show);
         self.persist_panel_layout();
         cx.notify();
@@ -1174,32 +1157,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn projects_can_collapse_while_sessions_always_fit_during_review() {
-        let width = DEFAULT_SIDEBAR_WIDTH;
-        assert_eq!(
-            project_width(1380., None, width, None, false),
-            PROJECTS_WIDTH
-        );
-        assert_eq!(project_width(980., None, width, None, false), 0.);
-        assert_eq!(project_width(1380., Some(false), width, None, false), 0.);
-        assert_eq!(
-            project_width(980., Some(true), width, None, false),
-            PROJECTS_WIDTH
-        );
-        assert_eq!(
-            project_width(1380., Some(true), width, Some(460.), false),
-            0.
-        );
-        assert_eq!(
-            project_width(1900., None, width, Some(820.), false),
-            PROJECTS_WIDTH
-        );
+    fn projects_stay_visible_until_manually_hidden() {
         for viewport in [980., 1080., 1380., 1920.] {
-            for show in [false, true] {
-                let projects = project_width(viewport, Some(show), 420., Some(820.), show);
+            for preference in [None, Some(true), Some(false)] {
+                let visible = preference != Some(false);
+                assert_eq!(
+                    project_width(viewport, preference, false),
+                    if visible { PROJECTS_WIDTH } else { 0. }
+                );
+                let projects = project_width(viewport, preference, true);
+                assert_eq!(projects > 0., visible);
+                if viewport >= 1080. && visible {
+                    assert_eq!(projects, PROJECTS_WIDTH);
+                }
                 let (history, right) =
                     fitted_panel_widths(viewport - projects, true, true, 420., 820.);
-                assert_eq!(projects > 0., show);
                 assert!(history >= SIDEBAR_MIN_WIDTH);
                 assert!(right >= RIGHT_PANEL_MIN_WIDTH);
                 assert!(viewport - projects - history - right >= MAIN_PANEL_MIN_WIDTH);
