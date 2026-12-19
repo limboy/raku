@@ -1,7 +1,7 @@
 use super::composer::next_picker_highlight;
 use super::*;
 use crate::ui::ActivationExt;
-use raku_client::persistence::TranscriptFontSize;
+use raku_client::persistence::{DEFAULT_CODE_FONT_SIZE, TranscriptFontSize};
 
 gpui::actions!(
     raku_settings,
@@ -468,7 +468,7 @@ impl Raku {
         let transcript_font_size_handle = self.menu_handle("transcript-font-size-selector", cx);
         let transcript_font_size_selector = dropdown_menu(
             MenuChip::new("transcript-font-size-selector")
-                .label(transcript_font_size_label(selected_transcript_font_size))
+                .label(font_size_label(selected_transcript_font_size))
                 .outlined()
                 .selected(transcript_font_size_handle.is_open())
                 .w(px(116.0))
@@ -481,7 +481,7 @@ impl Raku {
                     .into_iter()
                     .map(|size| {
                         let weak = weak.clone();
-                        MenuItem::new(transcript_font_size_label(size), move |_, cx| {
+                        MenuItem::new(font_size_label(size), move |_, cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 this.set_transcript_font_size(size, cx);
                             });
@@ -497,7 +497,7 @@ impl Raku {
         let code_font_size_handle = self.menu_handle("code-font-size-selector", cx);
         let code_font_size_selector = dropdown_menu(
             MenuChip::new("code-font-size-selector")
-                .label(font_size_label(selected_code_font_size))
+                .label(code_font_size_label(selected_code_font_size))
                 .outlined()
                 .selected(code_font_size_handle.is_open())
                 .w(px(116.0))
@@ -506,16 +506,17 @@ impl Raku {
             &code_font_size_handle,
             MenuAlign::BelowRight,
             move |_| {
-                FONT_SIZES
+                TranscriptFontSize::ALL
                     .into_iter()
                     .map(|size| {
                         let weak = weak.clone();
+                        let pixels = code_font_size_px(size);
                         MenuItem::new(font_size_label(size), move |_, cx| {
                             let _ = weak.update(cx, |this, cx| {
-                                this.set_code_font_size(size, cx);
+                                this.set_code_font_size(pixels, cx);
                             });
                         })
-                        .selected(size == selected_code_font_size)
+                        .selected(pixels == selected_code_font_size)
                     })
                     .collect()
             },
@@ -1457,12 +1458,7 @@ impl Raku {
     }
 }
 
-/// Sizes offered by the font-size dropdowns. A hand-edited `app.json` may
-/// hold values outside this list; they render as-is and simply select
-/// nothing here.
-const FONT_SIZES: [f32; 8] = [11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0];
-
-fn transcript_font_size_label(size: TranscriptFontSize) -> String {
+fn font_size_label(size: TranscriptFontSize) -> String {
     match size {
         TranscriptFontSize::Small => tr!("settings.font_size_small"),
         TranscriptFontSize::Medium => tr!("settings.font_size_medium"),
@@ -1471,12 +1467,21 @@ fn transcript_font_size_label(size: TranscriptFontSize) -> String {
     .to_string()
 }
 
-fn font_size_label(size: f32) -> String {
-    if size.fract() == 0.0 {
-        format!("{size:.0} px")
-    } else {
-        format!("{size} px")
+fn code_font_size_px(size: TranscriptFontSize) -> f32 {
+    match size {
+        TranscriptFontSize::Small => DEFAULT_CODE_FONT_SIZE - 1.0,
+        TranscriptFontSize::Medium => DEFAULT_CODE_FONT_SIZE,
+        TranscriptFontSize::Large => DEFAULT_CODE_FONT_SIZE + 1.0,
     }
+}
+
+fn code_font_size_label(pixels: f32) -> String {
+    TranscriptFontSize::ALL
+        .into_iter()
+        .find(|&size| code_font_size_px(size) == pixels)
+        .map(font_size_label)
+        // Older settings can hold sizes outside the three presets.
+        .unwrap_or_else(|| format!("{pixels} px"))
 }
 
 /// "Checked …" caption for the Providers page. Recomputed whenever the page
@@ -1503,8 +1508,26 @@ fn abbreviate_home_path(path: &Path, home: Option<&Path>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::abbreviate_home_path;
+    use super::{
+        TranscriptFontSize, abbreviate_home_path, code_font_size_label, code_font_size_px,
+        font_size_label,
+    };
     use std::path::Path;
+
+    #[test]
+    fn code_font_presets_keep_the_code_default_and_show_legacy_sizes() {
+        assert_eq!(
+            TranscriptFontSize::ALL.map(code_font_size_px),
+            [12.0, 13.0, 14.0]
+        );
+        for size in TranscriptFontSize::ALL {
+            assert_eq!(
+                code_font_size_label(code_font_size_px(size)),
+                font_size_label(size)
+            );
+        }
+        assert_eq!(code_font_size_label(18.0), "18 px");
+    }
 
     #[test]
     fn provider_paths_abbreviate_only_the_home_prefix() {
