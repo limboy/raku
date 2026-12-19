@@ -706,6 +706,8 @@ pub(super) struct RightPanel {
     pub(super) diff_filter: Entity<TextInput>,
     pub(super) diff_list_state: ListState,
     pub(super) diff_scrollbar: Rc<ScrollbarState>,
+    pub(super) diff_layout_width: Cell<f32>,
+    pub(super) diff_hints_known_width: Cell<bool>,
     pub(super) diff_selection: TranscriptSelection,
     pub(super) diff_tree_list_state: ListState,
     pub(super) diff_tree_scrollbar: Rc<ScrollbarState>,
@@ -824,6 +826,8 @@ impl RightPanel {
             diff_filter,
             diff_list_state,
             diff_scrollbar: ScrollbarState::new(),
+            diff_layout_width: Cell::new(0.0),
+            diff_hints_known_width: Cell::new(false),
             diff_selection: TranscriptSelection::default(),
             diff_tree_list_state: ListState::new(0, ListAlignment::Top, px(180.0))
                 .with_uniform_item_height(px(30.0)),
@@ -1184,12 +1188,11 @@ impl RightPanel {
         self.diff_expanded_paths = state.diff_expanded_paths;
         self.diff_tree_cursor = None;
         self.diff_tree_rows.borrow_mut().clear();
+        self.files_scrollbar.reset();
+        self.diff_tree_scrollbar.reset();
         self.diff_tree_list_state.reset(0);
-        let line_count = self
-            .diff_snapshot
-            .as_ref()
-            .map_or(0, |snapshot| snapshot.lines.len());
-        self.diff_list_state.reset(line_count);
+        let code_font_size = self.diff_code_font_size(None);
+        self.reset_diff_list_for_snapshot(code_font_size);
     }
 
     fn reveal_tab(&mut self, index: usize) {
@@ -3099,14 +3102,22 @@ impl RightPanel {
         )
     }
 
-    pub(super) fn remeasure_font_sized_surfaces(&self) {
-        let line_count = self
-            .diff_snapshot
-            .as_ref()
-            .map_or(0, |snapshot| snapshot.lines.len());
-        self.diff_list_state.reset(line_count);
+    pub(super) fn diff_code_font_size(&self, cx: Option<&App>) -> f32 {
+        cx.and_then(|cx| self.host_context(cx))
+            .map(|host| host.code_font_size)
+            .or_else(|| {
+                self.last_root_snapshot
+                    .as_ref()
+                    .map(|snapshot| f32::from_bits(snapshot.code_font_size_bits))
+            })
+            .unwrap_or(raku_client::persistence::DEFAULT_CODE_FONT_SIZE)
+    }
+
+    pub(super) fn remeasure_font_sized_surfaces(&self, code_font_size: f32) {
+        self.reset_diff_list_for_snapshot(code_font_size);
+        self.diff_tree_scrollbar.reset();
         self.diff_tree_list_state
-            .reset(self.diff_tree_rows.borrow().len());
+            .reset_with_uniform_height(self.diff_tree_rows.borrow().len(), px(30.0));
     }
 
     pub(super) fn refresh_localized_text(&mut self, cx: &mut Context<Self>) {

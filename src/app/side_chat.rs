@@ -71,18 +71,11 @@ pub(super) struct SideChatState {
     placeholder: std::cell::Cell<SideChatPlaceholder>,
     drafts: HashMap<Uuid, crate::persistence::ComposerDraft>,
     lists: RefCell<HashMap<Uuid, SideChatList>>,
-    scrollbar: Rc<ScrollbarState>,
     /// Parent and anchor lookups, rebuilt only when side chats change.
     index: RefCell<Option<Rc<SideChatIndex>>>,
 }
 
 impl SideChatState {
-    pub(super) fn remeasure_rows(&self) {
-        for list in self.lists.borrow().values() {
-            list.state.reset(list.rows.len());
-        }
-    }
-
     pub(super) fn new(composer: Entity<ComposerInput>) -> Self {
         Self {
             composer,
@@ -91,7 +84,6 @@ impl SideChatState {
             placeholder: std::cell::Cell::new(SideChatPlaceholder::SideChat),
             drafts: HashMap::new(),
             lists: RefCell::new(HashMap::new()),
-            scrollbar: ScrollbarState::new(),
             index: RefCell::new(None),
         }
     }
@@ -100,10 +92,21 @@ impl SideChatState {
 /// One side chat's virtualized transcript.
 struct SideChatList {
     state: ListState,
+    scrollbar: Rc<ScrollbarState>,
     rows: Rc<[SideChatRow]>,
     /// Byte length of the newest row's text, so a growing reply remeasures
     /// only its own row.
     tail_len: usize,
+}
+
+fn side_chat_estimate_width(list: &ListState) -> f32 {
+    let viewport_width = f32::from(list.viewport_bounds().size.width);
+    (if viewport_width > 0.0 {
+        viewport_width
+    } else {
+        360.0
+    } - 28.0)
+        .max(120.0)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1065,9 +1068,37 @@ impl Raku {
         px(pt + inner + pb)
     }
 
+    pub(super) fn remeasure_side_chat_rows(&self) {
+        for (&id, list) in self.side_chat.lists.borrow().iter() {
+            list.scrollbar.reset();
+            let count = list.rows.len();
+            list.state.reset(count);
+            if count > 0 {
+                let session = self.side_chat_session(id);
+                let content_width = side_chat_estimate_width(&list.state);
+                list.state.set_size_hints(
+                    0..count,
+                    (0..count).map(|index| {
+                        Some(self.estimate_side_chat_row_height(
+                            session,
+                            &list.rows,
+                            index,
+                            content_width,
+                        ))
+                    }),
+                );
+            }
+        }
+    }
+
     /// Bring a side chat's list state in line with its rows. Rows only ever
     /// append or change at the tail, so the splice touches the tail alone.
-    fn sync_side_chat_list(&self, id: Uuid, rows: Vec<SideChatRow>, tail_len: usize) -> ListState {
+    fn sync_side_chat_list(
+        &self,
+        id: Uuid,
+        rows: Vec<SideChatRow>,
+        tail_len: usize,
+    ) -> (ListState, Rc<ScrollbarState>) {
         let session = self.side_chat_session(id);
         let mut lists = self.side_chat.lists.borrow_mut();
         let list = lists.entry(id).or_insert_with(|| {
@@ -1075,6 +1106,7 @@ impl Raku {
             state.set_follow_mode(FollowMode::Tail);
             SideChatList {
                 state,
+                scrollbar: ScrollbarState::new(),
                 rows: Rc::from([]),
                 tail_len: 0,
             }
@@ -1091,13 +1123,7 @@ impl Raku {
                 // becoming a reply), so it is always re-laid out.
                 .min(old.saturating_sub(1));
             list.state.splice(prefix..old, rows.len() - prefix);
-            let viewport_width = f32::from(list.state.viewport_bounds().size.width);
-            let content_width = (if viewport_width > 0.0 {
-                viewport_width
-            } else {
-                360.0
-            } - 28.0)
-                .max(120.0);
+            let content_width = side_chat_estimate_width(&list.state);
             let new_count = rows.len();
             list.state.set_size_hints(
                 prefix..new_count,
@@ -1111,7 +1137,7 @@ impl Raku {
             list.state.remeasure_items(last..last + 1);
         }
         list.tail_len = tail_len;
-        list.state.clone()
+        (list.state.clone(), list.scrollbar.clone())
     }
 
     pub(super) fn render_side_chat_surface(
@@ -1269,7 +1295,7 @@ impl Raku {
                 .content(cx)
                 .trim()
                 .is_empty();
-        let list_state = self.sync_side_chat_list(id, rows, tail_len);
+        let (list_state, scrollbar) = self.sync_side_chat_list(id, rows, tail_len);
         let weak = cx.entity().downgrade();
 
         let body = if empty {
@@ -1317,7 +1343,7 @@ impl Raku {
                     })
                     .size_full(),
                 )
-                .child(scrollbar::vertical(&list_state, &self.side_chat.scrollbar))
+                .child(scrollbar::vertical(&list_state, &scrollbar))
                 .child({
                     let selection = self.side_chat.selection.clone();
                     let focus = self.transcript_focus.clone();

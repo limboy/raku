@@ -1291,6 +1291,7 @@ impl Raku {
         }
         let top = self.sidebar_list_state.logical_scroll_top();
         let anchored_offset = if project_changed {
+            self.sidebar_scrollbar.reset();
             let mut offsets = self.navigation.history_offsets.borrow_mut();
             if let Some(previous) = previous {
                 offsets.insert(previous, top);

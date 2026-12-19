@@ -2691,3 +2691,217 @@ fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
         } if label.as_ref() == tr!("right_panel.badge_agent")
     ));
 }
+
+#[test]
+fn estimate_diff_line_height_handles_all_row_kinds_and_wrapping() {
+    use crate::review_diff::{Line, LineKind, Source, parse_collected};
+
+    let file_header = Line {
+        file_index: 0,
+        old_line: None,
+        new_line: None,
+        kind: LineKind::FileHeader,
+        content: "src/lib.rs".into(),
+        tokens: Vec::new(),
+    };
+    assert_eq!(estimate_diff_line_height(&file_header, 480.0, 13.0), 36.0);
+
+    let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ a
+-b
++c
+";
+    let snapshot = parse_collected(Source::Uncommitted, "1\t1\tsrc/lib.rs\n", patch, false);
+    assert!(
+        snapshot.lines.iter().all(|line| !matches!(line.kind, LineKind::Gap(_))),
+        "expected compact patch fixture without gaps"
+    );
+    let full_patch = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,20 +1,20 @@\n{}\n-old\n+new\n",
+        (1..=19).map(|i| format!(" line {i}")).collect::<Vec<_>>().join("\n"),
+    );
+    let full_snapshot = parse_collected(Source::Uncommitted, "1\t1\tsrc/lib.rs\n", &full_patch, true);
+    let gap = full_snapshot
+        .lines
+        .iter()
+        .find(|line| matches!(line.kind, LineKind::Gap(_)))
+        .expect("expected a collapsed gap row");
+    assert_eq!(estimate_diff_line_height(gap, 480.0, 13.0), 32.0);
+
+    let short_hunk = Line {
+        file_index: 0,
+        old_line: None,
+        new_line: None,
+        kind: LineKind::HunkHeader,
+        content: "@@ -1,3 +1,3 @@".into(),
+        tokens: Vec::new(),
+    };
+    let wrapped_hunk = Line {
+        content: format!("@@ -1,3 +1,3 @@ {}", "fn very_long_symbol_name() ".repeat(8)),
+        ..short_hunk.clone()
+    };
+    assert_eq!(estimate_diff_line_height(&short_hunk, 480.0, 13.0), 24.0);
+    assert!(estimate_diff_line_height(&wrapped_hunk, 360.0, 13.0) > 24.0);
+
+    let short_meta = Line {
+        file_index: 0,
+        old_line: None,
+        new_line: None,
+        kind: LineKind::Meta,
+        content: "Binary files differ".into(),
+        tokens: Vec::new(),
+    };
+    let wrapped_meta = Line {
+        content: "meta information ".repeat(12),
+        ..short_meta.clone()
+    };
+    assert_eq!(estimate_diff_line_height(&short_meta, 480.0, 13.0), 24.0);
+    assert!(estimate_diff_line_height(&wrapped_meta, 360.0, 13.0) > 24.0);
+
+    let short_context = Line {
+        file_index: 0,
+        old_line: Some(1),
+        new_line: Some(1),
+        kind: LineKind::Context,
+        content: "let x = 1;".into(),
+        tokens: Vec::new(),
+    };
+    let short_add = Line {
+        kind: LineKind::Addition,
+        ..short_context.clone()
+    };
+    let short_del = Line {
+        kind: LineKind::Deletion,
+        ..short_context.clone()
+    };
+    let row_13 = (13.0f32 * 1.5).round();
+    let row_16 = (16.0f32 * 1.5).round();
+    assert_eq!(estimate_diff_line_height(&short_context, 480.0, 13.0), row_13);
+    assert_eq!(estimate_diff_line_height(&short_add, 480.0, 13.0), row_13);
+    assert_eq!(estimate_diff_line_height(&short_del, 480.0, 13.0), row_13);
+    assert_eq!(estimate_diff_line_height(&short_context, 480.0, 16.0), row_16);
+
+    let long_code = Line {
+        content: "let value = compute_something(arg_one, arg_two, arg_three); ".repeat(4),
+        ..short_add
+    };
+    let wide_h = estimate_diff_line_height(&long_code, 900.0, 13.0);
+    let narrow_h = estimate_diff_line_height(&long_code, 300.0, 13.0);
+    let larger_font_h = estimate_diff_line_height(&long_code, 300.0, 16.0);
+    assert!(narrow_h > wide_h);
+    assert!(larger_font_h > narrow_h);
+}
+
+#[gpui::test]
+fn diff_list_size_hints_report_full_extent_and_update_on_gap_splice(cx: &mut gpui::TestAppContext) {
+    struct DiffHintHarness {
+        list_state: ListState,
+        row_heights: Vec<f32>,
+    }
+
+    impl Render for DiffHintHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let heights = self.row_heights.clone();
+            div().w(px(480.0)).h(px(300.0)).child(
+                list(self.list_state.clone(), move |index, _, _| {
+                    let h = heights.get(index).copied().unwrap_or(20.0);
+                    div().w_full().h(px(h)).into_any_element()
+                })
+                .size_full(),
+            )
+        }
+    }
+
+    let lines = (0..220)
+        .map(|i| {
+            let (kind, content) = match i {
+                0 => (crate::review_diff::LineKind::FileHeader, "src/big.rs".into()),
+                1 => (
+                    crate::review_diff::LineKind::HunkHeader,
+                    "@@ -1,220 +1,220 @@".into(),
+                ),
+                _ => (
+                    crate::review_diff::LineKind::Context,
+                    format!("let line_{i} = {i};"),
+                ),
+            };
+            crate::review_diff::Line {
+                file_index: 0,
+                old_line: Some(i as u32),
+                new_line: Some(i as u32),
+                kind,
+                content,
+                tokens: Vec::new(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut row_heights = lines
+        .iter()
+        .map(|line| estimate_diff_line_height(line, 480.0, 13.0))
+        .collect::<Vec<_>>();
+    let expected_total: f32 = row_heights.iter().sum();
+
+    let list_state = ListState::new(0, ListAlignment::Top, px(512.0));
+    list_state.reset(lines.len());
+    list_state.set_size_hints(
+        0..lines.len(),
+        row_heights.iter().map(|h| Some(px(*h))),
+    );
+
+    let (harness, cx) = cx.add_window_view(|_, _| DiffHintHarness {
+        list_state: list_state.clone(),
+        row_heights: row_heights.clone(),
+    });
+    cx.run_until_parked();
+
+    let expected_max = px(expected_total - 300.0);
+    assert_eq!(list_state.max_offset_for_scrollbar().y, expected_max);
+    assert!(
+        expected_max > px(1000.0),
+        "expected full extent beyond initial 512px overdraw, got {expected_max:?}"
+    );
+
+    // Simulate expanding a gap row into 40 code rows via splice + set_size_hints.
+    let gap_index = 2;
+    let added = 40;
+    let new_heights = vec![20.0; added];
+    row_heights.splice(gap_index..gap_index + 1, new_heights.iter().copied());
+    harness.update(cx, |view, cx| {
+        view.row_heights = row_heights.clone();
+        view.list_state.splice(gap_index..gap_index + 1, added);
+        view.list_state.set_size_hints(
+            gap_index..gap_index + added,
+            new_heights.iter().map(|h| Some(px(*h))),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let expected_after_splice = px(row_heights.iter().sum::<f32>() - 300.0);
+    assert_eq!(
+        list_state.max_offset_for_scrollbar().y,
+        expected_after_splice
+    );
+
+    // Diff tree list keeps uniform 30px hints across remeasure reset.
+    let tree_list = ListState::new(0, ListAlignment::Top, px(180.0))
+        .with_uniform_item_height(px(30.0));
+    tree_list.reset_with_uniform_height(50, px(30.0));
+    let (tree_harness, cx) = cx.add_window_view(|_, _| DiffHintHarness {
+        list_state: tree_list.clone(),
+        row_heights: vec![30.0; 50],
+    });
+    cx.run_until_parked();
+    assert_eq!(tree_list.max_offset_for_scrollbar().y, px(50.0 * 30.0 - 300.0));
+    tree_harness.update(cx, |view, cx| {
+        view.list_state.reset_with_uniform_height(50, px(30.0));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(tree_list.max_offset_for_scrollbar().y, px(50.0 * 30.0 - 300.0));
+}

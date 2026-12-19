@@ -681,10 +681,28 @@ impl Raku {
         *cached = rows.to_vec();
         if old_count == 0 {
             self.skills_list_state.reset(rows.len());
+            self.skills_list_state.set_size_hints(
+                0..rows.len(),
+                (0..rows.len()).map(|index| Some(skills_row_height_hint(rows, index))),
+            );
         } else {
             self.skills_list_state
                 .splice(prefix..old_count, rows.len() - prefix);
+            self.skills_list_state.set_size_hints(
+                prefix..rows.len(),
+                (prefix..rows.len()).map(|index| Some(skills_row_height_hint(rows, index))),
+            );
         }
+    }
+
+    pub(super) fn remeasure_skills_list(&self) {
+        let rows = self.skills_rows.borrow();
+        self.skills_scrollbar.reset();
+        self.skills_list_state.reset(rows.len());
+        self.skills_list_state.set_size_hints(
+            0..rows.len(),
+            (0..rows.len()).map(|index| Some(skills_row_height_hint(&rows, index))),
+        );
     }
 
     /// One list row, built only while visible. Reads the per-frame row cache;
@@ -1400,6 +1418,13 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 /// Bare relative time for the Updated row. Precision beyond the day is noise.
+fn skills_row_height_hint(rows: &[SkillsRow], index: usize) -> Pixels {
+    match rows.get(index) {
+        Some(SkillsRow::Section { .. }) => px(if index == 0 { 31.0 } else { 39.0 }),
+        Some(SkillsRow::Skill { .. }) | None => px(51.0),
+    }
+}
+
 fn updated_label(elapsed_seconds: u64) -> String {
     if elapsed_seconds < 90 {
         tr!("skills.updated_just_now")
@@ -1421,5 +1446,70 @@ mod tests {
         assert_eq!(format_bytes(412), "412 B");
         assert_eq!(format_bytes(3_300), "3.2 KB");
         assert_eq!(format_bytes(1_200_000), "1.1 MB");
+    }
+
+    #[gpui::test]
+    fn skills_list_size_hints_report_full_extent_before_scrolling(cx: &mut gpui::TestAppContext) {
+        struct SkillsListHarness {
+            list_state: ListState,
+            rows: Vec<SkillsRow>,
+        }
+
+        impl Render for SkillsListHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = self.rows.clone();
+                div().w(px(260.0)).h(px(300.0)).child(
+                    list(self.list_state.clone(), move |index, _, _| {
+                        let height = skills_row_height_hint(&rows, index);
+                        div().w_full().h(height).into_any_element()
+                    })
+                    .size_full(),
+                )
+            }
+        }
+
+        let mut rows = vec![SkillsRow::Section {
+            label: "User".into(),
+            count: 30,
+        }];
+        for i in 0..30 {
+            rows.push(SkillsRow::Skill {
+                index: i,
+                row_key: i as u64,
+                selected: i == 0,
+            });
+        }
+        rows.push(SkillsRow::Section {
+            label: "Project".into(),
+            count: 30,
+        });
+        for i in 30..60 {
+            rows.push(SkillsRow::Skill {
+                index: i,
+                row_key: i as u64,
+                selected: false,
+            });
+        }
+
+        let expected_total: f32 = (0..rows.len())
+            .map(|i| f32::from(skills_row_height_hint(&rows, i)))
+            .sum();
+        let list_state = ListState::new(0, ListAlignment::Top, px(512.0));
+        list_state.reset(rows.len());
+        list_state.set_size_hints(
+            0..rows.len(),
+            (0..rows.len()).map(|index| Some(skills_row_height_hint(&rows, index))),
+        );
+
+        let (_harness, cx) = cx.add_window_view(|_, _| SkillsListHarness {
+            list_state: list_state.clone(),
+            rows,
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            list_state.max_offset_for_scrollbar().y,
+            px(expected_total - 300.0)
+        );
     }
 }

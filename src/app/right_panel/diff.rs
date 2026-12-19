@@ -4,6 +4,79 @@ use super::files::file_icon_for_path;
 use super::*;
 
 const REVIEW_DIFF_FILE_HEADER_HEIGHT: f32 = 36.0;
+const REVIEW_DIFF_GAP_HEIGHT: f32 = 32.0;
+const REVIEW_DIFF_CHROME_MIN_HEIGHT: f32 = 24.0;
+const REVIEW_DIFF_CHROME_LINE_HEIGHT: f32 = 16.0;
+const REVIEW_DIFF_CHROME_PAD_Y: f32 = 8.0;
+const REVIEW_DIFF_FALLBACK_WIDTH: f32 = 480.0;
+
+fn estimate_mono_wrapped_lines(text: &str, max_width: f32, font_size: f32) -> usize {
+    let ascii_advance = font_size * 0.60;
+    let wide_advance = font_size * 1.15;
+    let available = max_width.max(wide_advance.max(1.0));
+    if text.is_empty() || (text.len() as f32 * wide_advance) <= available {
+        return 1;
+    }
+    if text.is_ascii() {
+        return ((text.len() as f32 * ascii_advance) / available)
+            .ceil()
+            .max(1.0) as usize;
+    }
+    let total: f32 = text
+        .chars()
+        .map(|ch| {
+            if (ch as u32) >= 0x1100 {
+                wide_advance
+            } else {
+                ascii_advance
+            }
+        })
+        .sum();
+    (total / available).ceil().max(1.0) as usize
+}
+
+pub(super) fn estimate_diff_line_height(
+    line: &crate::review_diff::Line,
+    diff_width: f32,
+    code_font_size: f32,
+) -> f32 {
+    match &line.kind {
+        crate::review_diff::LineKind::FileHeader => REVIEW_DIFF_FILE_HEADER_HEIGHT,
+        crate::review_diff::LineKind::Gap(_) => REVIEW_DIFF_GAP_HEIGHT,
+        crate::review_diff::LineKind::HunkHeader => {
+            let style = DiffRowStyle::review(code_font_size);
+            let text_width = (diff_width - style.gutter_width - 24.0).max(80.0);
+            (REVIEW_DIFF_CHROME_PAD_Y
+                + estimate_mono_wrapped_lines(&line.content, text_width, SMALL_UI_FONT_SIZE) as f32
+                    * REVIEW_DIFF_CHROME_LINE_HEIGHT)
+                .max(REVIEW_DIFF_CHROME_MIN_HEIGHT)
+        }
+        crate::review_diff::LineKind::Meta => {
+            let style = DiffRowStyle::review(code_font_size);
+            let text_width = (diff_width - style.gutter_width - 10.0).max(80.0);
+            (REVIEW_DIFF_CHROME_PAD_Y
+                + estimate_mono_wrapped_lines(&line.content, text_width, SMALL_UI_FONT_SIZE) as f32
+                    * REVIEW_DIFF_CHROME_LINE_HEIGHT)
+                .max(REVIEW_DIFF_CHROME_MIN_HEIGHT)
+        }
+        crate::review_diff::LineKind::Context
+        | crate::review_diff::LineKind::Addition
+        | crate::review_diff::LineKind::Deletion => {
+            let style = DiffRowStyle::review(code_font_size);
+            let border_l = if matches!(
+                line.kind,
+                crate::review_diff::LineKind::Addition | crate::review_diff::LineKind::Deletion
+            ) {
+                2.0
+            } else {
+                0.0
+            };
+            let text_width = (diff_width - border_l - style.gutter_width - 22.0).max(80.0);
+            estimate_mono_wrapped_lines(&line.content, text_width, style.text_size) as f32
+                * style.row_height
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::app) enum ReviewDiffTreeRow {
@@ -344,6 +417,48 @@ fn review_diff_flat_text(line: &crate::review_diff::Line, theme: &Theme) -> md::
 }
 
 impl RightPanel {
+    pub(super) fn seed_diff_row_hints(&self, range: std::ops::Range<usize>, code_font_size: f32) {
+        let Some(snapshot) = self.diff_snapshot.as_ref() else {
+            return;
+        };
+        let count = snapshot.lines.len();
+        let range = range.start.min(count)..range.end.min(count);
+        if range.is_empty() {
+            return;
+        }
+        let stored_width = self.diff_layout_width.get();
+        let known_width = if stored_width > 0.0 {
+            stored_width
+        } else {
+            f32::from(self.diff_list_state.viewport_bounds().size.width)
+        };
+        let width = if known_width > 0.0 {
+            known_width
+        } else {
+            REVIEW_DIFF_FALLBACK_WIDTH
+        };
+        self.diff_list_state.set_size_hints(
+            range.clone(),
+            range
+                .clone()
+                .map(|index| Some(px(estimate_diff_line_height(&snapshot.lines[index], width, code_font_size)))),
+        );
+        if range.start == 0 && range.end == count {
+            self.diff_hints_known_width.set(known_width > 0.0);
+        }
+    }
+
+    pub(super) fn reset_diff_list_for_snapshot(&self, code_font_size: f32) {
+        let line_count = self
+            .diff_snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.lines.len());
+        self.diff_scrollbar.reset();
+        self.diff_list_state.reset(line_count);
+        self.diff_hints_known_width.set(false);
+        self.seed_diff_row_hints(0..line_count, code_font_size);
+    }
+
     pub(super) fn render_right_panel_diff(
         &mut self,
         panel_width: f32,
@@ -353,38 +468,42 @@ impl RightPanel {
     ) -> Div {
         let theme = Theme::current(cx);
         let toolbar = self.render_right_panel_diff_toolbar(host, cx);
+        let tree_width = fitted_file_tree_width(panel_width, self.file_tree_width.max(220.0));
+        let diff_width = (panel_width - tree_width).max(120.0);
+        self.diff_layout_width.set(diff_width);
+        if let Some(snapshot) = self.diff_snapshot.as_ref()
+            && !self.diff_hints_known_width.get()
+        {
+            self.seed_diff_row_hints(0..snapshot.lines.len(), host.code_font_size);
+        }
         let content = match self.diff_snapshot.clone() {
-            Some(snapshot) => {
-                let tree_width =
-                    fitted_file_tree_width(panel_width, self.file_tree_width.max(220.0));
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .child(self.render_right_panel_unified_diff(
-                        snapshot.clone(),
-                        host.code_font_size,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .w(px(tree_width))
-                            .min_w(px(FILE_TREE_MIN_WIDTH))
-                            .h_full()
-                            .flex_none()
-                            .relative()
-                            .border_l_1()
-                            .border_color(theme.border_strong)
-                            .child(self.render_right_panel_diff_tree(window, cx))
-                            .child(self.render_resize_handle(
-                                "right-panel-diff-tree-resize-handle",
-                                PanelResizeTarget::FileTree,
-                                cx,
-                            )),
-                    )
-                    .into_any_element()
-            }
+            Some(snapshot) => div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .child(self.render_right_panel_unified_diff(
+                    snapshot.clone(),
+                    host.code_font_size,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .w(px(tree_width))
+                        .min_w(px(FILE_TREE_MIN_WIDTH))
+                        .h_full()
+                        .flex_none()
+                        .relative()
+                        .border_l_1()
+                        .border_color(theme.border_strong)
+                        .child(self.render_right_panel_diff_tree(window, cx))
+                        .child(self.render_resize_handle(
+                            "right-panel-diff-tree-resize-handle",
+                            PanelResizeTarget::FileTree,
+                            cx,
+                        )),
+                )
+                .into_any_element(),
             None if self.diff_loading => self
                 .render_empty_message(tr!("diff.loading"), tr!("diff.loading_description"), cx)
                 .into_any_element(),
@@ -982,6 +1101,8 @@ impl RightPanel {
         };
         self.diff_list_state
             .splice(line_index..line_index + 1, expansion.replacement_count);
+        let code_font_size = self.diff_code_font_size(Some(cx));
+        self.seed_diff_row_hints(line_index..line_index + expansion.replacement_count, code_font_size);
         cx.notify();
     }
 
@@ -1260,8 +1381,9 @@ impl RightPanel {
             self.diff_expanded_paths.clear();
             self.diff_tree_cursor = None;
             self.diff_tree_rows.borrow_mut().clear();
+            self.diff_tree_scrollbar.reset();
             self.diff_tree_list_state.reset(0);
-            self.diff_list_state.reset(0);
+            self.reset_diff_list_for_snapshot(host.code_font_size);
         }
         self.open_surface(RightPanelSurface::Diff, host, cx)
     }
@@ -1396,10 +1518,9 @@ impl RightPanel {
                             let reveal = panel.diff_reveal_path.take().and_then(|path| {
                                 snapshot.files.iter().position(|file| file.path == path)
                             });
-                            let line_count = snapshot.lines.len();
                             panel.diff_snapshot = Some(Arc::new(snapshot));
                             panel.diff_error = None;
-                            panel.diff_list_state.reset(line_count);
+                            panel.reset_diff_list_for_snapshot(host.code_font_size);
                             if let Some(file_index) = reveal {
                                 panel.select_diff_file(file_index, cx);
                             }

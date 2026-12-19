@@ -843,7 +843,7 @@ impl Raku {
             let (fonts, indexes) = task.await;
             let _ = this.update(cx, |this, cx| {
                 for list in &this.font_menu_lists {
-                    list.reset(fonts.len() + 1);
+                    crate::ui::menu::reset_font_menu_list(list, fonts.len());
                 }
                 this.font_families = Rc::new(fonts);
                 this.font_family_indexes = indexes;
@@ -910,10 +910,11 @@ impl Raku {
     fn remeasure_font_sized_surfaces(&self, cx: &mut App) {
         self.transcript_row_heights.borrow_mut().clear();
         self.reset_transcript_rows(self.transcript_row_count());
-        self.right_panel.read(cx).remeasure_font_sized_surfaces();
-        self.skills_list_state
-            .reset(self.skills_rows.borrow().len());
-        self.side_chat.remeasure_rows();
+        self.right_panel
+            .read(cx)
+            .remeasure_font_sized_surfaces(self.state.code_font_size);
+        self.remeasure_skills_list();
+        self.remeasure_side_chat_rows();
     }
 
     fn render_providers_settings(&self, cx: &mut Context<Self>) -> AnyElement {

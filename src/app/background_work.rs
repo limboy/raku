@@ -1647,7 +1647,13 @@ fn render_background_summary_card(
                     .iter()
                     .map(|row| row.list_focus(&state.environment_focus)),
             );
-            state.list = state.list.clone().with_uniform_item_height(px(34.0));
+            let inserted_end = rows.len() - suffix;
+            state.list.set_size_hints(
+                prefix..inserted_end,
+                rows[prefix..inserted_end]
+                    .iter()
+                    .map(|row| Some(px(row.height()))),
+            );
             state.row_keys = keys;
             state.navigation_focus = None;
             state.navigation_generation = state.navigation_generation.wrapping_add(1);

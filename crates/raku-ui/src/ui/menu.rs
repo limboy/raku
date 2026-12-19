@@ -942,6 +942,23 @@ where
 
 /// A font menu can contain hundreds of families. Keep its rows virtualized and
 /// use the same anchoring, focus, checks, and dismissal as other dropdowns.
+pub fn font_menu_item_height(index: usize) -> f32 {
+    if index == 0 {
+        ROW_HEIGHT + SEPARATOR_HEIGHT
+    } else {
+        ROW_HEIGHT
+    }
+}
+
+pub fn reset_font_menu_list(list: &ListState, family_count: usize) {
+    let count = family_count + 1;
+    list.reset(count);
+    list.set_size_hints(
+        0..count,
+        (0..count).map(|index| Some(px(font_menu_item_height(index)))),
+    );
+}
+
 pub fn font_dropdown_menu<E>(
     trigger: E,
     handle: &ContextMenuHandle,
@@ -2631,5 +2648,60 @@ mod tests {
         assert_eq!(next_highlight(&focusable, Some(0), "end"), Some(3));
         assert_eq!(next_highlight(&focusable, Some(0), "tab"), None);
         assert_eq!(next_highlight(&[], None, "down"), None);
+    }
+
+    #[gpui::test]
+    fn reset_font_menu_list_seeds_exact_heights_and_reveals_offscreen_index(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct FontListHarness {
+            list_state: ListState,
+        }
+
+        impl gpui::Render for FontListHarness {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div().w(px(300.0)).h(px(320.0)).child(
+                    list(self.list_state.clone(), |index, _, _| {
+                        div()
+                            .w_full()
+                            .h(px(font_menu_item_height(index)))
+                            .into_any_element()
+                    })
+                    .size_full(),
+                )
+            }
+        }
+
+        let family_count = 80;
+        let list_state = ListState::new(1, ListAlignment::Top, px(100.0));
+        reset_font_menu_list(&list_state, family_count);
+
+        let (harness, cx) = cx.add_window_view(|_, _| FontListHarness {
+            list_state: list_state.clone(),
+        });
+        cx.run_until_parked();
+
+        let expected_total = font_menu_item_height(0) + family_count as f32 * ROW_HEIGHT;
+        assert_eq!(
+            list_state.max_offset_for_scrollbar().y,
+            px(expected_total - 320.0)
+        );
+
+        let target = 60;
+        harness.update(cx, |view, cx| {
+            view.list_state.scroll_to_reveal_item(target);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let target_bottom = font_menu_item_height(0) + target as f32 * ROW_HEIGHT;
+        assert_eq!(
+            list_state.scroll_px_offset_for_scrollbar().y,
+            -px(target_bottom - 320.0)
+        );
     }
 }
