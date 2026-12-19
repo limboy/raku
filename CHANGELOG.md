@@ -16,6 +16,19 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.9.0] - 2026-12-19
+
+- Add a GitHub-style code theme across the editor, diffs, and code blocks
+- Add Code font and Code font size settings for the editor, diffs, code blocks, and tool output
+- Add a code review findings sheet for Claude Code with a diff walkthrough and fix requests
+- Add macOS Look Up and improve text selection across the transcript and file panels
+- Rename Automations to Scheduled
+- Show running task names in the quit confirmation
+- Keep image attachments at a fixed height with their natural aspect ratio
+- Fix selection autoscroll when dragging past the edge of a scrolling panel
+- Scroll wide Markdown tables horizontally instead of clipping them
+- Normalize sidebar panel toggle icon sizes and update the environment summary icon
+
 ## [3.8.0] - 2026-12-18
 
 - Add a built-in browser powered by native WKWebView, with host tools agents can use
