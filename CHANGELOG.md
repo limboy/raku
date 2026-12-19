@@ -16,6 +16,16 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.10.0] - 2026-12-19
+
+- Add opt-in Prompt Predictions: an empty composer suggests the next prompt after a completed turn for Claude Code and Codex, with Tab or Right to insert and Escape to dismiss
+- Move Settings into its own window
+- Keep the project list visible by default until manually hidden
+- Group the model picker into Favorites and provider sections with Claude Subscription and ChatGPT Subscription headings
+- Rename the Supervised runtime mode to Ask and refine runtime mode icons, descriptions, and Full Access warnings
+- Keep background subagent reports in the turn that delegated them
+- Show sent image attachments as square thumbnails
+
 ## [3.9.0] - 2026-12-19
 
 - Add a GitHub-style code theme across the editor, diffs, and code blocks

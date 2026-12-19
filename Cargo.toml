@@ -1,6 +1,6 @@
 [package]
 name = "raku"
-version = "3.9.0"
+version = "3.10.0"
 edition = "2024"
 description = "A fast, native control plane for local coding agents"
 license = "GPL-3.0-only"
