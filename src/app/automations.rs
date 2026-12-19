@@ -390,7 +390,7 @@ pub(super) fn automation_output_preview(raw: &str) -> String {
 fn parse_always_run_response(raw: &str) -> anyhow::Result<AutomationRunResult> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        anyhow::bail!("automation run returned an empty response");
+        anyhow::bail!("scheduled run returned an empty response");
     }
     let summary = Some(automation_output_preview(trimmed)).filter(|line| !line.is_empty());
     Ok(AutomationRunResult {
@@ -413,7 +413,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 fn parse_change_probe_response(raw: &str) -> anyhow::Result<AutomationRunResult> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        anyhow::bail!("automation check returned an empty response");
+        anyhow::bail!("scheduled check returned an empty response");
     }
 
     let raw_probe = match parse_tagged_probe(trimmed) {
@@ -427,7 +427,7 @@ fn parse_change_probe_response(raw: &str) -> anyhow::Result<AutomationRunResult>
             Err(detail) => {
                 log_unparsed_automation_reply(&detail, trimmed);
                 anyhow::bail!(
-                    "automation check reply has no <has_update> tag or valid JSON: {detail}"
+                    "scheduled check reply has no <has_update> tag or valid JSON: {detail}"
                 );
             }
         },
@@ -474,7 +474,7 @@ fn parse_tagged_probe(text: &str) -> Option<anyhow::Result<RawChangeProbe>> {
         "false" | "no" => false,
         other => {
             return Some(Err(anyhow::anyhow!(
-                "automation check returned an unrecognized <has_update> value: {other}"
+                "scheduled check returned an unrecognized <has_update> value: {other}"
             )));
         }
     };
@@ -727,7 +727,7 @@ fn execute_automation_run(
         };
         if cancel.load(AtomicOrdering::Acquire) {
             stop(&handle);
-            anyhow::bail!("automation run cancelled");
+            anyhow::bail!("scheduled run cancelled");
         }
         handle.prompt(run_prompt);
 
@@ -739,13 +739,13 @@ fn execute_automation_run(
         loop {
             if cancel.load(AtomicOrdering::Acquire) {
                 stop(&handle);
-                anyhow::bail!("automation run cancelled");
+                anyhow::bail!("scheduled run cancelled");
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 stop(&handle);
                 match last_error {
-                    Some(error) => anyhow::bail!("automation run timed out: {error}"),
-                    None => anyhow::bail!("automation run timed out"),
+                    Some(error) => anyhow::bail!("scheduled run timed out: {error}"),
+                    None => anyhow::bail!("scheduled run timed out"),
                 }
             };
             match event_rx.recv_timeout(remaining.min(Duration::from_millis(500))) {
@@ -754,7 +754,7 @@ fn execute_automation_run(
                     finished = true;
                     if !success {
                         last_error = summary.or(last_error).or_else(|| {
-                            Some("provider ended automation run unsuccessfully".to_owned())
+                            Some("provider ended scheduled run unsuccessfully".to_owned())
                         });
                     }
                     break;
@@ -779,13 +779,13 @@ fn execute_automation_run(
                         handle.respond(request_id, reject.id.clone());
                     } else {
                         stop(&handle);
-                        anyhow::bail!("automation run requested interactive permission");
+                        anyhow::bail!("scheduled run requested interactive permission");
                     }
                 }
                 Ok(DriverEvent::UserInputRequested { .. })
                 | Ok(DriverEvent::PlanProposed { .. }) => {
                     stop(&handle);
-                    anyhow::bail!("automation run requested interactive user input");
+                    anyhow::bail!("scheduled run requested interactive user input");
                 }
                 Ok(_) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
@@ -799,7 +799,7 @@ fn execute_automation_run(
         if !finished && response_text.trim().is_empty() {
             anyhow::bail!(
                 "{}",
-                last_error.unwrap_or_else(|| "automation run exited before completing".to_owned())
+                last_error.unwrap_or_else(|| "scheduled run exited before completing".to_owned())
             );
         }
         if let Some(error) = last_error
@@ -1520,7 +1520,7 @@ impl Raku {
                             raku.record_automation_failure(
                                 session_id,
                                 pending.duration_ms,
-                                format!("could not load the automation to deliver an update: {error}"),
+                                format!("could not load the scheduled task to deliver an update: {error}"),
                                 pending.manual,
                                 cx,
                             );
@@ -1706,7 +1706,7 @@ mod tests {
             .expect_err("invalid json")
             .to_string();
         assert!(
-            error.starts_with("automation check reply has no <has_update> tag or valid JSON: ")
+            error.starts_with("scheduled check reply has no <has_update> tag or valid JSON: ")
         );
     }
 

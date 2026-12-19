@@ -2644,19 +2644,19 @@ context_inspector.roster_updates_definition:
   en: "The current roster was sent as an update to this original tool definition."
 
 automation.title:
-  en: "Automations"
+  en: "Scheduled"
 automation.new_tooltip:
-  en: "New automation (%{shortcut})"
+  en: "New scheduled task (%{shortcut})"
 automation.sidebar_empty:
-  en: "No automations yet"
+  en: "No scheduled tasks yet"
 automation.empty_description:
-  en: "Schedule standalone background runs that execute in their own session while Raku is open."
+  en: "Create standalone scheduled tasks that run in their own session while Raku is open."
 automation.new_button:
-  en: "New Automation"
+  en: "New Scheduled Task"
 automation.dialog_new_title:
-  en: "New automation"
+  en: "New scheduled task"
 automation.dialog_edit_title:
-  en: "Edit automation"
+  en: "Edit scheduled task"
 automation.prompt_label:
   en: "Prompt"
 automation.prompt_placeholder:
@@ -2744,11 +2744,11 @@ automation.pause:
 automation.resume:
   en: "Resume"
 automation.delete:
-  en: "Delete automation"
+  en: "Delete scheduled task"
 automation.edit:
   en: "Edit"
 automation.edit_menu:
-  en: "Edit automation…"
+  en: "Edit scheduled task…"
 automation.last_run:
   en: "Last run %{time}"
 automation.next_run:
@@ -2764,39 +2764,39 @@ automation.outcome_failed:
 automation.outcome_skipped_busy:
   en: "Skipped (busy)"
 automation.update_pill:
-  en: "Automation run · %{time}"
+  en: "Scheduled run · %{time}"
 automation.notification_body:
-  en: "New automation output delivered"
+  en: "New scheduled output delivered"
 automation.toast_created:
-  en: "Automation created"
+  en: "Scheduled task created"
 automation.toast_saved:
-  en: "Automation saved"
+  en: "Scheduled task saved"
 automation.toast_paused:
-  en: "Automation paused"
+  en: "Scheduled task paused"
 automation.toast_resumed:
-  en: "Automation resumed"
+  en: "Scheduled task resumed"
 automation.toast_no_update:
   en: "No new progress found"
 automation.toast_updated:
-  en: "Automation delivered new output"
+  en: "Scheduled task delivered new output"
 automation.toast_failed:
-  en: "Automation run failed: %{error}"
+  en: "Scheduled run failed: %{error}"
 automation.toast_auto_paused:
-  en: "Automation paused after repeated failures"
+  en: "Scheduled task paused after repeated failures"
 automation.sidebar_tooltip_active:
-  en: "Scheduled automation (%{schedule})"
+  en: "Scheduled (%{schedule})"
 automation.sidebar_tooltip_running:
-  en: "Running automation…"
+  en: "Running scheduled task…"
 automation.error_banner:
   en: "Last error: %{error}"
 automation.command_open:
-  en: "Open Automations"
+  en: "Open Scheduled"
 automation.command_new:
-  en: "New Automation"
+  en: "New Scheduled Task"
 automation.command_edit:
-  en: "Edit automation"
+  en: "Edit scheduled task"
 automation.command_run_now:
-  en: "Run automation now"
+  en: "Run scheduled task now"
 automation.popover_scheduled:
   en: "Scheduled"
 automation.popover_outputs:

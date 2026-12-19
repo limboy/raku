@@ -464,14 +464,14 @@ pub(super) fn project_snapshot<'a>(
             activity: Activity::default(),
         },
         ProjectRow {
-            filter: Filter::Automations,
-            name: tr!("automation.title").into(),
-            activity: counts.remove(&Filter::Automations).unwrap_or_default(),
-        },
-        ProjectRow {
             filter: Filter::NoProject,
             name: tr!("project.no_project_name").into(),
             activity: counts.remove(&Filter::NoProject).unwrap_or_default(),
+        },
+        ProjectRow {
+            filter: Filter::Automations,
+            name: tr!("automation.title").into(),
+            activity: counts.remove(&Filter::Automations).unwrap_or_default(),
         },
     ];
     visible.extend(project_entries.into_iter().map(|entry| entry.row));
@@ -1003,7 +1003,7 @@ impl Raku {
                             };
                             let sort_menu = sort_menu.clone();
                             let menu_weak = weak.clone();
-                            // "No project" closes the pinned views; the
+                            // "Scheduled" closes the pinned views; the
                             // "Projects" heading and its sort control follow
                             // it, so only sortable projects sit beneath the
                             // heading and it still shows with no projects.
@@ -1011,7 +1011,7 @@ impl Raku {
                                 .w_full()
                                 .pb(px(ROW_GAP))
                                 .child(item)
-                                .when(filter == Filter::NoProject, move |row| {
+                                .when(filter == Filter::Automations, move |row| {
                                     row.child(
                                         div()
                                             .mt(px(6.))
@@ -1298,9 +1298,9 @@ mod tests {
         );
         assert_eq!(snapshot(Filter::NoProject).1, [tasks[4].id]);
         assert_eq!(rows.len(), 5);
-        assert_eq!(rows[1].filter, Filter::Automations);
-        assert_eq!(rows[2].filter, Filter::NoProject);
-        assert_eq!(rows[2].activity.waiting, 1);
+        assert_eq!(rows[1].filter, Filter::NoProject);
+        assert_eq!(rows[1].activity.waiting, 1);
+        assert_eq!(rows[2].filter, Filter::Automations);
         let first_row = rows
             .iter()
             .find(|row| row.filter == Filter::Project(projects[0].id))
@@ -1534,8 +1534,8 @@ mod tests {
                 direction,
             );
             assert_eq!(rows[0].filter, Filter::All);
-            assert_eq!(rows[1].filter, Filter::Automations);
-            assert_eq!(rows[2].filter, Filter::NoProject);
+            assert_eq!(rows[1].filter, Filter::NoProject);
+            assert_eq!(rows[2].filter, Filter::Automations);
             rows[3..]
                 .iter()
                 .map(|row| match row.filter {

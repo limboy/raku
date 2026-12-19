@@ -1329,12 +1329,12 @@ impl Raku {
             ),
             (
                 "automation.command_open",
-                &["automations", "schedule", "timer", "cron"][..],
+                &["scheduled", "automations", "schedule", "timer", "cron"][..],
                 PaletteAction::OpenAutomations,
             ),
             (
                 "automation.command_new",
-                &["new automation", "automation", "schedule", "timer", "cron"][..],
+                &["new scheduled", "scheduled task", "new automation", "automation", "schedule", "timer", "cron"][..],
                 PaletteAction::NewAutomation,
             ),
             (
@@ -1386,7 +1386,7 @@ impl Raku {
             candidates.push(CommandPaletteItem {
                 section: PaletteSection::Commands,
                 search_text: label.clone(),
-                search_aliases: &["automation", "edit", "schedule", "timer", "cron"],
+                search_aliases: &["scheduled", "scheduled task", "automation", "edit", "schedule", "timer", "cron"],
                 label,
                 detail: Some(session.display_title().to_owned()),
                 provider: Some(session.provider),
@@ -1400,7 +1400,7 @@ impl Raku {
                 candidates.push(CommandPaletteItem {
                     section: PaletteSection::Commands,
                     search_text: run_label.clone(),
-                    search_aliases: &["automation", "run now", "run", "schedule"],
+                    search_aliases: &["scheduled", "scheduled task", "automation", "run now", "run", "schedule"],
                     label: run_label,
                     detail: Some(session.display_title().to_owned()),
                     provider: Some(session.provider),
