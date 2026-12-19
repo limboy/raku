@@ -1031,10 +1031,10 @@ fn only_later_user_messages_start_followup_turns() {
         Message::new(MessageRole::User, "follow-up"),
         Message::new(MessageRole::Assistant, "answer"),
     ];
-    assert!(!message_starts_followup_turn(&messages, 0));
-    assert!(!message_starts_followup_turn(&messages, 1));
-    assert!(message_starts_followup_turn(&messages, 2));
-    assert!(!message_starts_followup_turn(&messages, 3));
+    assert!(!message_starts_followup_turn(&messages, &[], 0));
+    assert!(!message_starts_followup_turn(&messages, &[], 1));
+    assert!(message_starts_followup_turn(&messages, &[], 2));
+    assert!(!message_starts_followup_turn(&messages, &[], 3));
 }
 
 #[test]

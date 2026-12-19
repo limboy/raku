@@ -32,6 +32,7 @@ fn foreground_subagent_limit(provider: ProviderKind) -> Option<Duration> {
 
 /// What a new subagent is asked to do, and who is waiting on it.
 struct NewSubagent<'a> {
+    parent_turn: Option<Uuid>,
     description: &'a str,
     /// The parent's tool call id, linking the child to its transcript row.
     call_id: Option<String>,
@@ -45,11 +46,158 @@ struct NewSubagent<'a> {
 /// A subagent still working for its task.
 struct PendingSubagentCall {
     parent: Uuid,
+    /// A tool delegation belongs to one turn, even after promotion. Direct
+    /// slash commands are independent of any turn running at launch.
+    parent_turn: Option<Uuid>,
     runtime_id: Option<Uuid>,
     /// The tool call the parent's model is blocked on. `None` once nothing
     /// is: a background launch, `/agent`, or a call promoted by a steer. Its
     /// result is then delivered to the parent as a message.
     request_id: Option<String>,
+}
+
+impl PendingSubagentCall {
+    fn holds_turn(&self, session: &AgentSession) -> bool {
+        self.parent == session.id
+            && self.parent_turn.is_some()
+            && self.parent_turn == session.active_turn_id()
+            && self.request_id.is_none()
+    }
+}
+
+/// The provider may finish before a delegated report arrives, or vice
+/// versa. Keep reports off the user's follow-up queue in both cases.
+#[derive(Default)]
+pub(super) struct SubagentHandoff {
+    /// Unlike a provider-native park, the driver is idle and needs a prompt.
+    pub(super) parked: bool,
+    /// Reports of the turn's own delegations, waiting for the continuation.
+    pub(super) reports: Vec<ComposerSubmission>,
+    /// Prompts of delegated report steers still in flight. A rejected or
+    /// withdrawn one is retried as the continuation; an `/agent` report is
+    /// independent of the turn and goes back to the follow-up queue.
+    pub(super) delegated_steers: HashSet<String>,
+    /// A continuation prompt was sent; the provider has not started it yet.
+    /// Only a started continuation counts as a native turn.
+    pub(super) continuation_pending: bool,
+}
+
+/// Why [`SubagentHandoff::resume`] sent nothing, with the input it was given
+/// so the caller can still deliver it.
+type UnsentInput = Option<(ComposerSubmission, String)>;
+
+impl SubagentHandoff {
+    /// Called only at a provider finish. The app's turn can settle once
+    /// there are neither outstanding calls nor undelivered reports.
+    pub(super) fn park_on_finish(&mut self, success: bool, outstanding: bool) -> bool {
+        self.parked = success && (outstanding || !self.reports.is_empty());
+        self.parked
+    }
+
+    /// Combine parallel reports into one provider prompt. Each report still
+    /// has its own ordered notice and link in the original turn. A user steer
+    /// can wake the idle model early, before all the reports are in.
+    fn resume(
+        &mut self,
+        session: &mut AgentSession,
+        input: Option<(ComposerSubmission, String)>,
+    ) -> Result<String, UnsentInput> {
+        let resumable = self.parked
+            && (!self.reports.is_empty() || input.is_some())
+            && session.status == SessionStatus::Background
+            && session
+                .turns
+                .last()
+                .is_some_and(|turn| turn.status == TurnStatus::Running);
+        if !resumable {
+            return Err(input);
+        }
+        self.parked = false;
+        self.continuation_pending = true;
+        session.status = SessionStatus::Working;
+        session.updated_at = unix_time();
+        let mut prompt = String::new();
+        for report in self.reports.drain(..) {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(&report.prompt);
+            session.push_user_message_with_presentation(
+                report.prompt,
+                report.display_content,
+                vec![],
+            );
+        }
+        if let Some((submission, provider_prompt)) = input {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(&provider_prompt);
+            session.push_user_message_with_tokens(
+                submission.prompt,
+                submission.display_content,
+                submission.attachments,
+                submission.tokens,
+            );
+        }
+        Ok(prompt)
+    }
+
+    /// The provider started a turn. If it is the continuation sent by
+    /// [`Self::resume`], it now counts as a native turn of the running one,
+    /// which rewind and fork must account for.
+    pub(super) fn confirm_continuation(&mut self, session: &mut AgentSession) -> bool {
+        if !std::mem::take(&mut self.continuation_pending) {
+            return false;
+        }
+        let Some(turn) = session
+            .turns
+            .last_mut()
+            .filter(|turn| turn.status == TurnStatus::Running)
+        else {
+            return false;
+        };
+        turn.provider_continuations += 1;
+        true
+    }
+}
+
+impl ComposerSubmission {
+    pub(super) fn is_subagent_report(&self) -> bool {
+        self.display_content.is_some()
+            && self.prompt.starts_with("<subagent")
+            && crate::model::parse_subagent_result(&self.prompt).is_some()
+    }
+}
+
+impl SessionRuntime {
+    /// Whether a report of this turn's own delegations is still being
+    /// steered in. `/agent` reports do not hold the turn.
+    pub(super) fn has_pending_report_steer(&self) -> bool {
+        self.pending_steers.iter().any(|submission| {
+            self.subagent_handoff
+                .delegated_steers
+                .contains(&submission.prompt)
+        })
+    }
+
+    /// Wake a parked turn with its reports and any user input. Returns the
+    /// input unsent when the turn could not be resumed, so the caller can
+    /// queue it instead of losing it.
+    pub(super) fn resume_subagent_wait(
+        &mut self,
+        session: &mut AgentSession,
+        input: Option<(ComposerSubmission, String)>,
+    ) -> Option<ComposerSubmission> {
+        match self.subagent_handoff.resume(session, input) {
+            Ok(prompt) => {
+                self.last_active_at = Instant::now();
+                self.driver.prompt(prompt);
+                None
+            }
+            Err(input) => input.map(|(submission, _)| submission),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -520,6 +668,7 @@ impl Raku {
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
         let NewSubagent {
+            parent_turn,
             description,
             call_id,
             prompt,
@@ -576,6 +725,7 @@ impl Raku {
             child_id,
             PendingSubagentCall {
                 parent: parent_id,
+                parent_turn,
                 runtime_id,
                 request_id: call,
             },
@@ -622,12 +772,12 @@ impl Raku {
         request: SubagentRequest,
         cx: &mut Context<Self>,
     ) {
-        let Some(parent_provider) = self
+        let Some((parent_provider, parent_turn)) = self
             .state
             .sessions
             .iter()
             .find(|session| session.id == parent_id && !session.is_child())
-            .map(|session| session.provider)
+            .map(|session| (session.provider, session.active_turn_id()))
         else {
             self.reject_subagent_call(
                 parent_id,
@@ -694,6 +844,7 @@ impl Raku {
             parent_id,
             &agent,
             NewSubagent {
+                parent_turn,
                 description: &request.description,
                 call_id: request.call_id,
                 prompt: request.prompt,
@@ -752,6 +903,19 @@ impl Raku {
                 .find(|session| session.id == child)
                 .is_some_and(|session| self.session_can_steer(session));
             if background && can_steer {
+                // The steering turn now owns the report: it must hold open
+                // for it, and delivery must not drop it as a stale turn's.
+                let parent_turn = self
+                    .state
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == parent_id)
+                    .and_then(AgentSession::active_turn_id);
+                if let Some(call) = self.subagents.pending.get_mut(&child) {
+                    call.parent = parent_id;
+                    call.parent_turn = parent_turn;
+                    call.runtime_id = runtime_id;
+                }
                 if let Some(runtime) = self.runtimes.get_mut(&child) {
                     runtime.driver.steer(request.prompt.clone());
                     runtime
@@ -789,10 +953,17 @@ impl Raku {
             origin.background = background;
             origin.delivered = false;
         }
+        let parent_turn = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == parent_id)
+            .and_then(AgentSession::active_turn_id);
         self.subagents.pending.insert(
             child,
             PendingSubagentCall {
                 parent: parent_id,
+                parent_turn,
                 runtime_id,
                 request_id: (!background).then(|| request.request_id.clone()),
             },
@@ -855,6 +1026,7 @@ impl Raku {
             parent.0,
             &agent,
             NewSubagent {
+                parent_turn: None,
                 description: &description,
                 call_id: None,
                 prompt: task.to_owned(),
@@ -993,13 +1165,17 @@ impl Raku {
             .any(|call| call.parent == parent && call.request_id.is_some())
     }
 
-    /// Hand a background subagent's report to its task: steered into a
-    /// running turn when the runtime can, otherwise sent as the next turn,
-    /// which waits in the queue while the task is busy. The message shows as
-    /// a compact notice, not a user bubble.
+    pub(super) fn awaiting_subagent_reports(&self, session: &AgentSession) -> bool {
+        self.subagents
+            .pending
+            .values()
+            .any(|call| call.holds_turn(session))
+    }
+
     fn deliver_subagent_report(
         &mut self,
         parent: Uuid,
+        parent_turn: Option<Uuid>,
         child: Uuid,
         outcome: SubagentOutcome,
         report: &str,
@@ -1030,14 +1206,61 @@ impl Raku {
         else {
             return;
         };
-        if session.is_busy() && self.session_can_steer(session) {
-            if let Some(runtime) = self.runtimes.get_mut(&parent) {
+        if parent_turn.is_some() && (session.active_turn_id() != parent_turn || !session.is_busy())
+        {
+            // A stopped or failed turn cannot be woken by a late report.
+            // The child's transcript remains available from its tool row.
+            return;
+        }
+        let waiting = self.awaiting_subagent_reports(session);
+        let steer = self.session_can_steer(session);
+        if let Some(runtime) = self.runtimes.get_mut(&parent) {
+            let parked = runtime.subagent_handoff.parked;
+            if parent_turn.is_some() {
+                // The turn's own delegation: it continues the turn, either
+                // steered in now or batched into the continuation prompt.
+                if parked || !steer {
+                    runtime.subagent_handoff.reports.push(submission);
+                    if parked
+                        && !waiting
+                        && !runtime.has_pending_report_steer()
+                        && let Some(session) = self.state.session_mut(parent)
+                    {
+                        runtime.resume_subagent_wait(session, None);
+                    }
+                } else {
+                    runtime
+                        .subagent_handoff
+                        .delegated_steers
+                        .insert(submission.prompt.clone());
+                    runtime.driver.steer(submission.prompt.clone());
+                    runtime.pending_steers.push_back(submission);
+                }
+                return;
+            }
+            // An `/agent` report is independent of any turn and never held
+            // for one. A parked turn's model is idle, so the report wakes it
+            // like user input would.
+            if parked {
+                let prompt = submission.prompt.clone();
+                let unsent = match self.state.session_mut(parent) {
+                    Some(session) => {
+                        runtime.resume_subagent_wait(session, Some((submission, prompt)))
+                    }
+                    None => Some(submission),
+                };
+                if let Some(submission) = unsent {
+                    self.enqueue_follow_up_submission(parent, submission, cx);
+                }
+                return;
+            }
+            if steer {
                 runtime.driver.steer(submission.prompt.clone());
                 runtime.pending_steers.push_back(submission);
+                return;
             }
-        } else {
-            self.submit_submission_for_session(parent, submission, cx);
         }
+        self.submit_submission_for_session(parent, submission, cx);
     }
 
     /// Start queued delegations and settle the subagents that finished.
@@ -1118,7 +1341,14 @@ impl Raku {
                 }
                 (None, Some(child)) => {
                     let (outcome, report) = subagent_report(child);
-                    self.deliver_subagent_report(call.parent, child_id, outcome, &report, cx);
+                    self.deliver_subagent_report(
+                        call.parent,
+                        call.parent_turn,
+                        child_id,
+                        outcome,
+                        &report,
+                        cx,
+                    );
                 }
                 (None, None) => {}
             }
@@ -1143,6 +1373,210 @@ pub(super) mod settings_page;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(body: &str) -> ComposerSubmission {
+        ComposerSubmission {
+            display_content: Some("reviewer · Review".into()),
+            ..ComposerSubmission::plain(subagent_result(
+                Some(Uuid::new_v4()),
+                SubagentOutcome::Completed,
+                body,
+            ))
+        }
+    }
+
+    #[test]
+    fn promoted_subagent_resumes_one_response_in_either_finish_order() {
+        use TranscriptRowKind::*;
+
+        for child_first in [false, true] {
+            let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Antigravity);
+            let turn = session.begin_turn("@reviewer review this");
+            session.status = SessionStatus::Working;
+            session.mark_active_turn_provider_started();
+            let mut call = PendingSubagentCall {
+                parent: session.id,
+                parent_turn: Some(turn),
+                runtime_id: None,
+                request_id: Some("foreground".into()),
+            };
+            assert!(!call.holds_turn(&session));
+            // The 165s promotion completes the MCP call while the child runs.
+            call.request_id = None;
+            assert!(call.holds_turn(&session));
+            let tool = ActivityItem::new(
+                Some("call".into()),
+                ActivityKind::Tool,
+                "subagent",
+                None,
+                true,
+            )
+            .with_tool_name(Some("subagent"))
+            .with_output(Some(Raku::running_result(Uuid::new_v4())));
+            push_transcript_activity(&mut session, tool, false);
+            let activities = &session.transcript_blocks[0].activities;
+            assert_eq!(
+                activity_header_title(activities, false, None, true),
+                "Running 1 subagent"
+            );
+            assert_eq!(
+                activity_header_title(activities, false, None, false),
+                "Ran 1 subagent"
+            );
+            session.push_message(MessageRole::Assistant, "Waiting for the review.");
+            let mut handoff = SubagentHandoff::default();
+            let result = report("Findings");
+            if child_first {
+                handoff.reports.push(result.clone());
+                assert!(handoff.resume(&mut session, None).is_err());
+            }
+            assert!(handoff.park_on_finish(true, !child_first && call.holds_turn(&session)));
+            session.status = SessionStatus::Background;
+            let rows = folded_transcript_row_kinds(&session, &HashSet::new());
+            assert_eq!(
+                rows,
+                [Message(0), TurnBlock(0), Message(1), WorkingIndicator]
+            );
+            if !child_first {
+                assert!(handoff.resume(&mut session, None).is_err());
+                handoff.reports.push(result.clone());
+            }
+            assert_eq!(handoff.resume(&mut session, None).ok(), Some(result.prompt));
+            assert!(handoff.resume(&mut session, None).is_err());
+            // Only the provider's start makes the continuation a native turn.
+            assert_eq!(session.provider_turns_after(0), 1);
+            assert!(handoff.confirm_continuation(&mut session));
+            assert!(!handoff.confirm_continuation(&mut session));
+            assert_eq!(session.status, SessionStatus::Working);
+            assert_eq!(session.active_turn_id(), Some(turn));
+            assert!(!message_starts_followup_turn(
+                &session.messages,
+                &session.turns,
+                2
+            ));
+            session.push_message(MessageRole::Assistant, "Final review.");
+            assert!(!handoff.park_on_finish(true, false));
+            session.finish_active_turn(TurnStatus::Completed);
+            session.status = SessionStatus::Idle;
+            assert_eq!(session.turns.len(), 1);
+            assert_eq!(session.provider_turns_after(0), 2);
+            assert_eq!(session.provider_turns_through(1), 2);
+            assert_eq!(session.provider_turns_after(1), 0);
+            let rows = folded_transcript_row_kinds(&session, &HashSet::new());
+            assert_eq!(
+                rows,
+                [
+                    Message(0),
+                    TurnBlock(0),
+                    TurnFold(turn),
+                    Message(3),
+                    ResponseFooter(turn, 3)
+                ]
+            );
+            assert_eq!(
+                assistant_response_footer(&session, 3).as_deref(),
+                Some("Final review.")
+            );
+            let expanded = folded_transcript_row_kinds(&session, &HashSet::from([turn]));
+            assert!(expanded.contains(&Message(2)));
+            let nav = transcript_navigation_turns(&session, &expanded);
+            assert_eq!(nav.len(), 1);
+            assert_eq!(nav[0].response, "Final review.");
+        }
+    }
+
+    #[test]
+    fn parallel_subagent_reports_share_a_wake_and_do_not_revive_stopped_turns() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        let turn = session.begin_turn("Review");
+        session.mark_active_turn_provider_started();
+        let mut handoff = SubagentHandoff::default();
+        handoff.reports = vec![report("one"), report("two")];
+        assert!(!handoff.park_on_finish(false, true));
+        assert!(handoff.park_on_finish(true, false));
+        session.status = SessionStatus::Background;
+        let prompt = handoff.resume(&mut session, None).unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "{}\n\n{}",
+                session.messages[1].content, session.messages[2].content
+            )
+        );
+        assert!(handoff.confirm_continuation(&mut session));
+        assert_eq!(session.provider_turns_after(0), 2);
+        let mut call = PendingSubagentCall {
+            parent: session.id,
+            parent_turn: None,
+            runtime_id: None,
+            request_id: None,
+        };
+        assert!(!call.holds_turn(&session), "independent /agent command");
+        call.parent_turn = Some(turn);
+        assert!(call.holds_turn(&session));
+        session.finish_active_turn(TurnStatus::Interrupted);
+        assert!(!call.holds_turn(&session));
+        session.begin_turn("Different task");
+        assert!(!call.holds_turn(&session));
+    }
+
+    #[test]
+    fn a_parked_turn_that_cannot_resume_hands_the_input_back() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        session.begin_turn("Review");
+        session.mark_active_turn_provider_started();
+        let mut handoff = SubagentHandoff::default();
+        assert!(handoff.park_on_finish(true, true));
+        // Parked, but the session has already left `Background`.
+        session.status = SessionStatus::Waiting;
+        let input = ComposerSubmission::plain("keep me".into());
+        let unsent = handoff
+            .resume(&mut session, Some((input, "keep me".into())))
+            .expect_err("a non-background session cannot resume");
+        assert_eq!(
+            unsent.map(|(submission, _)| submission.prompt).as_deref(),
+            Some("keep me")
+        );
+        assert!(handoff.parked);
+        assert!(!handoff.continuation_pending);
+        assert_eq!(session.messages.len(), 1);
+    }
+
+    #[test]
+    fn a_report_opening_a_provider_started_turn_is_embedded_work() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        session.begin_turn("Start the review in the background");
+        session.push_message(MessageRole::Assistant, "Started.");
+        session.finish_active_turn(TurnStatus::Completed);
+        // Claude re-enters on its own; a report is steered in before any text.
+        session.begin_provider_turn();
+        let steered = report("Findings");
+        session.push_user_message_with_presentation(
+            steered.prompt.clone(),
+            steered.display_content.clone(),
+            vec![],
+        );
+        assert!(is_embedded_report(&session.messages, &session.turns, 2));
+        assert!(!message_starts_followup_turn(
+            &session.messages,
+            &session.turns,
+            2
+        ));
+        session.finish_active_turn(TurnStatus::Completed);
+        // A standalone `/agent` report opens a turn of its own.
+        let standalone = report("Other findings");
+        session.begin_turn_with_presentation(
+            standalone.prompt,
+            standalone.display_content,
+            Vec::new(),
+        );
+        assert!(!is_embedded_report(&session.messages, &session.turns, 3));
+        assert!(message_starts_followup_turn(
+            &session.messages,
+            &session.turns,
+            3
+        ));
+    }
 
     #[test]
     fn a_subagent_never_runs_wider_than_its_task() {

@@ -950,7 +950,10 @@ impl Raku {
                         .sessions
                         .iter()
                         .find(|session| session.id == *session_id)
-                        .is_some_and(|session| session.status == SessionStatus::Background)
+                        .is_some_and(|session| {
+                            session.status == SessionStatus::Background
+                                && !self.awaiting_subagent_reports(session)
+                        })
             })
             .collect::<Vec<_>>();
         for session_id in unparked {

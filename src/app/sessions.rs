@@ -1537,6 +1537,8 @@ impl Raku {
         self.settle_foreground_work(session_id, BackgroundWorkStatus::Stopped);
         if let Some(runtime) = runtime.as_mut() {
             runtime.stream_phase = None;
+            runtime.subagent_handoff = Default::default();
+            runtime.park_announced = false;
             runtime.pending_approvals.clear();
             runtime.pending_user_input = None;
         }

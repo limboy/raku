@@ -858,6 +858,7 @@ struct SessionRuntime {
     /// The parked-turn notification has fired for the turn in flight, so a
     /// wake that parks again does not repeat it. Cleared when the turn ends.
     park_announced: bool,
+    subagent_handoff: subagents::SubagentHandoff,
     stream_remeasure_pending: bool,
     pending_approvals: VecDeque<PendingApproval>,
     pending_user_input: Option<PendingUserInput>,

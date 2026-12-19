@@ -536,6 +536,8 @@ fn provider_session_history_in(
                 turn_count: history.turns.len() + 1,
                 status: TurnStatus::Completed,
                 provider_turn_started: true,
+                provider_continuations: 0,
+                provider_initiated: false,
                 provider_resume_at: native_id.map(str::to_owned),
                 model: None,
                 reasoning_effort: None,

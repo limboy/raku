@@ -1832,12 +1832,7 @@ impl Raku {
                 .filter(|session| session.project_id == project_id)
                 .map(AgentSession::display_title),
         );
-        let provider_turn_count = source
-            .turns
-            .iter()
-            .take(turn_count)
-            .filter(|turn| turn.provider_turn_started)
-            .count();
+        let provider_turn_count = source.provider_turns_through(turn_count);
         let turns_to_remove = source.provider_turns_after(turn_count);
         let driver = self
             .runtimes
@@ -2280,12 +2275,7 @@ impl Raku {
             cx.notify();
             return;
         };
-        let provider_turn_count = source
-            .turns
-            .iter()
-            .take(retained_turn_count)
-            .filter(|turn| turn.provider_turn_started)
-            .count();
+        let provider_turn_count = source.provider_turns_through(retained_turn_count);
         let provider_resume_at = retained_turn_count
             .checked_sub(1)
             .and_then(|index| source.turns.get(index))
@@ -2997,6 +2987,7 @@ impl Raku {
                 composer_prediction: None,
                 stream_phase: None,
                 park_announced: false,
+                subagent_handoff: Default::default(),
                 stream_remeasure_pending: false,
                 pending_approvals: VecDeque::new(),
                 pending_user_input: None,
@@ -3127,8 +3118,23 @@ impl Raku {
             &submission.transport_tokens(),
         );
         if let Some(runtime) = self.runtimes.get_mut(&session.id) {
-            runtime.driver.steer(provider_prompt);
-            runtime.pending_steers.push_back(submission);
+            if runtime.subagent_handoff.parked {
+                // The model is idle. User input can wake this turn before
+                // the children return, including on non-steerable providers.
+                // A turn that can no longer resume keeps the input queued.
+                let unsent = match self.state.session_mut(session_id) {
+                    Some(session) => {
+                        runtime.resume_subagent_wait(session, Some((submission, provider_prompt)))
+                    }
+                    None => Some(submission),
+                };
+                if let Some(submission) = unsent {
+                    self.enqueue_follow_up_submission(session_id, submission, cx);
+                }
+            } else {
+                runtime.driver.steer(provider_prompt);
+                runtime.pending_steers.push_back(submission);
+            }
         } else {
             self.enqueue_follow_up_submission(session.id, submission, cx);
         }
@@ -3149,10 +3155,9 @@ impl Raku {
 
     pub(super) fn session_can_steer(&self, session: &AgentSession) -> bool {
         session_has_active_provider_turn(session)
-            && self
-                .runtimes
-                .get(&session.id)
-                .is_some_and(|runtime| runtime.driver.capabilities().steer)
+            && self.runtimes.get(&session.id).is_some_and(|runtime| {
+                runtime.subagent_handoff.parked || runtime.driver.capabilities().steer
+            })
     }
 
     /// Whether a queued message on `session` can start a fresh turn right now
@@ -3726,6 +3731,8 @@ impl Raku {
                 .pending_events
                 .retain(|event| matches!(event, DriverEvent::BackgroundWork(_)));
             runtime.pending_steers.clear();
+            runtime.subagent_handoff = Default::default();
+            runtime.park_announced = false;
             runtime.stream_remeasure_pending = false;
             runtime.stream_phase = None;
             runtime.pending_approvals.clear();

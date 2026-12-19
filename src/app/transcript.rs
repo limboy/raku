@@ -593,7 +593,11 @@ impl Raku {
                     inline_footer,
                     is_first,
                     is_last,
-                    starts_followup: message_starts_followup_turn(&session.messages, message_index),
+                    starts_followup: message_starts_followup_turn(
+                        &session.messages,
+                        &session.turns,
+                        message_index,
+                    ),
                 })
             }
             TranscriptRowKind::TurnBlock(block_index) => {
@@ -833,6 +837,30 @@ pub(super) struct TranscriptNavigationTurn {
     pub response: String,
 }
 
+/// Reports embedded in an ongoing turn are work, even though providers
+/// receive them as user input. A standalone /agent report opens its own turn;
+/// a turn the provider started on its own has no opening message, so a report
+/// there is embedded even as its first message.
+pub(super) fn is_embedded_report(
+    messages: &[Message],
+    turns: &[crate::model::AgentTurn],
+    index: usize,
+) -> bool {
+    let message = &messages[index];
+    let Some(turn_id) = message.turn_id else {
+        return false;
+    };
+    message.role == MessageRole::User
+        && message.display_content.is_some()
+        && message.content.starts_with("<subagent ")
+        && message.content.ends_with("</subagent>")
+        && ((index > 0 && messages[index - 1].turn_id == Some(turn_id))
+            || turns
+                .iter()
+                .rev()
+                .any(|turn| turn.id == turn_id && turn.provider_initiated))
+}
+
 pub(super) fn transcript_navigation_turns(
     session: &AgentSession,
     row_kinds: &[TranscriptRowKind],
@@ -841,7 +869,11 @@ pub(super) fn transcript_navigation_turns(
         .messages
         .iter()
         .enumerate()
-        .filter_map(|(index, message)| (message.role == MessageRole::User).then_some(index))
+        .filter_map(|(index, message)| {
+            (message.role == MessageRole::User
+                && !is_embedded_report(&session.messages, &session.turns, index))
+            .then_some(index)
+        })
         .collect::<Vec<_>>();
 
     // Message rows keep ascending message order through folding, so one cursor
@@ -1035,6 +1067,7 @@ pub(super) fn assistant_response_footer(
                 | TranscriptRowKind::ChangedFiles(_)
                 | TranscriptRowKind::WorkingIndicator => None,
             })
+            .filter(|part| part.role == MessageRole::Assistant)
             .map(|part| super::follow_up::split_follow_up(&part.content).0)
             .filter(|part| !part.trim().is_empty())
             .collect::<Vec<_>>()
@@ -1236,8 +1269,14 @@ pub(super) fn transcript_rows_fingerprint(
     hash = mix(hash, (session.provider == ProviderKind::Claude) as u64);
 
     hash = mix(hash, session.messages.len() as u64);
-    for message in &session.messages {
+    for (index, message) in session.messages.iter().enumerate() {
         hash = mix(hash, message.role as u64);
+        if message.role == MessageRole::User {
+            hash = mix(
+                hash,
+                is_embedded_report(&session.messages, &session.turns, index) as u64,
+            );
+        }
         hash = mix_turn_id(hash, message.turn_id);
         // The fold counts a blank text part as work, so a part crossing that
         // line moves rows. `trim` stops at the first non-space character, so
@@ -1643,7 +1682,10 @@ fn turn_rows(session: &AgentSession, turn_id: Uuid) -> Vec<TranscriptRowKind> {
         while let Some((_, block_index)) = blocks.next_if(|(anchor, _)| *anchor <= message_index) {
             rows.push(TranscriptRowKind::TurnBlock(block_index));
         }
-        if message.role == MessageRole::Assistant && message.turn_id == Some(turn_id) {
+        if message.turn_id == Some(turn_id)
+            && (message.role == MessageRole::Assistant
+                || is_embedded_report(&session.messages, &session.turns, message_index))
+        {
             rows.push(TranscriptRowKind::Message(message_index));
         }
     }
@@ -1656,7 +1698,9 @@ fn response_footer_message_index_from_rows(
     turn_rows: &[TranscriptRowKind],
 ) -> Option<usize> {
     let message_index = turn_rows.iter().rev().find_map(|row| match *row {
-        TranscriptRowKind::Message(message_index) => Some(message_index),
+        TranscriptRowKind::Message(index) => {
+            (session.messages[index].role == MessageRole::Assistant).then_some(index)
+        }
         TranscriptRowKind::TurnBlock(_)
         | TranscriptRowKind::TurnFold(_)
         | TranscriptRowKind::ResponseFooter(_, _)
@@ -1677,7 +1721,7 @@ fn response_footer_message_index_from_rows(
             | TranscriptRowKind::ChangedFiles(_)
             | TranscriptRowKind::WorkingIndicator => None,
         })
-        .any(|message| !message.content.trim().is_empty())
+        .any(|message| message.role == MessageRole::Assistant && !message.content.trim().is_empty())
         .then_some(message_index)
 }
 
@@ -1690,10 +1734,11 @@ fn response_footer_message_index_from_rows(
 /// no answer, and all of it folds.
 fn turn_answer_start(session: &AgentSession, turn_rows: &[TranscriptRowKind]) -> usize {
     let is_answer_text = |row: &TranscriptRowKind| match *row {
-        TranscriptRowKind::Message(message_index) => session
-            .messages
-            .get(message_index)
-            .is_some_and(|message| !message.content.trim().is_empty()),
+        TranscriptRowKind::Message(message_index) => {
+            session.messages.get(message_index).is_some_and(|message| {
+                message.role == MessageRole::Assistant && !message.content.trim().is_empty()
+            })
+        }
         TranscriptRowKind::TurnBlock(_)
         | TranscriptRowKind::TurnFold(_)
         | TranscriptRowKind::ResponseFooter(_, _)
@@ -1875,10 +1920,15 @@ pub(super) fn failed_latest_turn_opening(
         .map(|(index, _)| index)
 }
 
-pub(super) fn message_starts_followup_turn(messages: &[Message], message_index: usize) -> bool {
+pub(super) fn message_starts_followup_turn(
+    messages: &[Message],
+    turns: &[crate::model::AgentTurn],
+    message_index: usize,
+) -> bool {
     messages
         .get(message_index)
         .is_some_and(|message| message.role == MessageRole::User)
+        && !is_embedded_report(messages, turns, message_index)
         && messages[..message_index]
             .iter()
             .any(|message| message.role == MessageRole::User)
@@ -2290,7 +2340,7 @@ pub(super) fn estimate_row_height_with(inputs: TranscriptRowEstimateInputs<'_>) 
     let starts_followup = matches!(
         kind,
         TranscriptRowKind::Message(message_index)
-            if message_starts_followup_turn(&session.messages, message_index)
+            if message_starts_followup_turn(&session.messages, &session.turns, message_index)
     );
     let pt = if matches!(kind, TranscriptRowKind::ResponseFooter(_, _)) {
         0.0

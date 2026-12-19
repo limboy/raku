@@ -615,6 +615,15 @@ pub struct AgentTurn {
     pub status: TurnStatus,
     #[serde(default)]
     pub provider_turn_started: bool,
+    /// Extra native prompts needed to finish this one logical turn, e.g.
+    /// after a background subagent reported to an idle provider.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub provider_continuations: u64,
+    /// The provider started this turn on its own (a `/goal` pursuit, or
+    /// Claude re-entering after background work settled), so no user
+    /// message opens it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_initiated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_resume_at: Option<String>,
     /// Model and reasoning effort captured for this turn. Missing on older
@@ -627,6 +636,12 @@ pub struct AgentTurn {
     pub completed_at: Option<u64>,
     #[serde(default)]
     pub checkpoint: Option<Checkpoint>,
+}
+
+impl AgentTurn {
+    fn native_turns(&self) -> usize {
+        usize::from(self.provider_turn_started) + self.provider_continuations as usize
+    }
 }
 
 /// How full the provider's context window is, from the latest main-thread
@@ -2576,6 +2591,8 @@ impl AgentSession {
                 turn_count: offset + 1,
                 status: TurnStatus::Completed,
                 provider_turn_started: true,
+                provider_continuations: 0,
+                provider_initiated: false,
                 provider_resume_at: None,
                 model: None,
                 reasoning_effort: None,
@@ -2614,6 +2631,8 @@ impl AgentSession {
             turn_count: self.turns.len() + 1,
             status: TurnStatus::Running,
             provider_turn_started: false,
+            provider_continuations: 0,
+            provider_initiated: false,
             provider_resume_at: None,
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
@@ -2644,6 +2663,8 @@ impl AgentSession {
             turn_count: self.turns.len() + 1,
             status: TurnStatus::Running,
             provider_turn_started: false,
+            provider_continuations: 0,
+            provider_initiated: true,
             provider_resume_at: None,
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
@@ -2742,12 +2763,20 @@ impl AgentSession {
         }
     }
 
+    pub fn provider_turns_through(&self, turn_count: usize) -> usize {
+        self.turns
+            .iter()
+            .take(turn_count)
+            .map(AgentTurn::native_turns)
+            .sum()
+    }
+
     pub fn provider_turns_after(&self, turn_count: usize) -> usize {
         self.turns
             .iter()
             .skip(turn_count)
-            .filter(|turn| turn.provider_turn_started)
-            .count()
+            .map(AgentTurn::native_turns)
+            .sum()
     }
 
     pub fn finish_active_turn(&mut self, status: TurnStatus) -> Option<(Uuid, usize)> {
@@ -7486,6 +7515,8 @@ mod tests {
             turn_count: 1,
             status: TurnStatus::Completed,
             provider_turn_started: true,
+            provider_continuations: 0,
+            provider_initiated: false,
             provider_resume_at: None,
             model: Some("gpt-5.4".into()),
             reasoning_effort: None,

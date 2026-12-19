@@ -2119,13 +2119,19 @@ fn selection_menu_items(
 }
 
 pub(super) fn activity_summary(activities: &[ActivityItem]) -> String {
-    summarize_activities(activities.iter())
+    summarize_activities(
+        activities.iter(),
+        activities.iter().any(|item| !item.complete),
+    )
 }
 
-fn summarize_activities<'a>(activities: impl Iterator<Item = &'a ActivityItem> + Clone) -> String {
+fn summarize_activities<'a>(
+    activities: impl Iterator<Item = &'a ActivityItem>,
+    running: bool,
+) -> String {
     // Subagent calls are tool calls, but are counted as what they are.
     let mut counts: Vec<((crate::model::ActivityKind, bool), usize)> = Vec::new();
-    for activity in activities.clone() {
+    for activity in activities {
         let key = (activity.kind, activity.is_subagent());
         if let Some(entry) = counts.iter_mut().find(|(candidate, _)| *candidate == key) {
             entry.1 += 1;
@@ -2148,7 +2154,6 @@ fn summarize_activities<'a>(activities: impl Iterator<Item = &'a ActivityItem> +
             )
         })
         .collect::<Vec<_>>();
-    let running = activities.clone().any(|activity| !activity.complete);
     if running {
         tr!("activity.running", activities = parts.join(" · "))
     } else {
@@ -2240,6 +2245,7 @@ pub(super) fn activity_header_title(
     activities: &[ActivityItem],
     live_group: bool,
     live_reasoning_id: Option<Uuid>,
+    group_running: bool,
 ) -> String {
     if live_group && let Some(activity) = activities.last() {
         return activity.reasoning.as_ref().map_or_else(
@@ -2255,7 +2261,7 @@ pub(super) fn activity_header_title(
         .iter()
         .filter(|activity| activity.kind != crate::model::ActivityKind::Reasoning);
     if work.clone().next().is_some() {
-        return summarize_activities(work);
+        return summarize_activities(work, group_running);
     }
     if let [activity] = activities
         && let Some(reasoning) = activity.reasoning.as_ref()
@@ -3599,23 +3605,23 @@ mod message_time_tests {
         let mut activities = vec![reasoning, command];
 
         assert_eq!(
-            activity_header_title(&activities, true, None),
+            activity_header_title(&activities, true, None, !activities[1].complete),
             "Running git log --oneline -15"
         );
         assert!(activity_group_is_live(true, true, 1, 1));
         activities[1].complete = true;
         assert_eq!(
-            activity_header_title(&activities, true, None),
+            activity_header_title(&activities, true, None, !activities[1].complete),
             "Ran git log --oneline -15"
         );
         assert!(!activity_group_is_live(true, true, 1, 2));
         assert_eq!(
-            activity_header_title(&activities, false, None),
+            activity_header_title(&activities, false, None, false),
             "Ran 1 command"
         );
         assert_eq!(activity_summary(&activities), "Ran 1 thought · 1 command");
         assert_eq!(
-            activity_header_title(&activities[..1], false, None),
+            activity_header_title(&activities[..1], false, None, false),
             reasoning_activity_title(activities[0].reasoning.as_ref().unwrap(), false)
         );
         assert_eq!(

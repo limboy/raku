@@ -487,6 +487,8 @@ fn history_from_session(session: &ParsedSession) -> ProviderSessionHistory {
                 turn_count: history.turns.len() + 1,
                 status: TurnStatus::Interrupted,
                 provider_turn_started: true,
+                provider_continuations: 0,
+                provider_initiated: false,
                 provider_resume_at: None,
                 model: None,
                 reasoning_effort: None,

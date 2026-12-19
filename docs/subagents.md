@@ -243,19 +243,27 @@ addition; Settings is the only source for now.
   background and the model responds to the user at once. Enter steers rather
   than queues here, as it does for a parked task: a queued message would wait
   on the very calls it should interrupt.
-- **Delivery.** When a background child settles, its report reaches the task
-  once (`SubagentOrigin::delivered`): steered into a running turn when the
-  runtime can, otherwise sent as the next turn, which waits in the follow-up
-  queue while the task is busy and starts at once when it is idle. The
-  message's content is the `<subagent>` result; the transcript draws it as a
-  compact notice — outcome icon and word, `agent · description`, an open
-  button — not as an editable bubble. A background child keeps running when
-  its task is stopped; the work menu stops it.
+- **Delivery.** A background tool call belongs to the turn that launched
+  it. Raku steers its report into that turn when the provider accepts live
+  input. If the provider finishes first, the task waits in Background with
+  its turn and checkpoint open. If a report arrives first and steering is
+  unavailable or rejected, Raku holds it until the provider finishes.
+  Once all outstanding reports are in, one prompt resumes the idle provider.
+  A user steer can wake it earlier. Only the final reply settles the turn,
+  sends a completion notification and drains queued follow-ups. Rewind and
+  fork count the extra native prompts in that turn.
+- **Stop.** A background child can keep running after its task stops. Its
+  report remains in the child panel and cannot restart a stopped or failed
+  turn. The work menu can stop the child directly.
+- **Direct commands.** An independent `/agent` command does not hold a task
+  open. Its report steers into a running turn or wakes a waiting one like
+  user input. If that steer is rejected, the report joins the follow-up
+  queue. When the task is idle, the report can start a turn.
 - **Resume.** `session_id` continues a child of the same task with its
   context. An idle child takes the prompt as a new turn, tracked like a fresh
   call (foreground or background). A running background child is steered and
-  the call answered `running`; its pending report covers both. Any other busy
-  child is rejected.
+  the call answered `running`; its pending report covers both and now belongs
+  to the steering turn, which waits for it. Any other busy child is rejected.
 - **App quit mid-run.** The parent's Pi process, and with it any blocked call,
   ends with the app; on relaunch a child's turn is marked interrupted like any
   orphaned runtime. Nothing is delivered for it yet: reporting
@@ -266,10 +274,11 @@ addition; Settings is the only source for now.
 
 - **Transcript row.** The `subagent` tool row reads `agent · description` and
   carries an open button (panel icon, Tab-focusable, Enter/Space) once the
-  child exists. A background call returns at once, so the row reads the child
-  instead: it shows Running until the report is delivered (one map lookup per
-  row), and its disclosure stays empty, since the report arrives as its own
-  notice.
+  child exists. The row and group heading both show Running while the
+  child is active, even after the provider's tool call returns. Background
+  reports appear as compact notices. Within the delegating turn, each
+  notice folds with the interim commentary and stays out of navigation and
+  the copied answer.
 - **Result.** Once the child settles, the row gains a disclosure that expands
   the child's final report in place, rendered as Markdown and collapsed by
   default. It is the same text the parent's model received. Space toggles it;
@@ -457,7 +466,7 @@ connects to HTTP MCP servers passed in `mcpServers` on `session/new`,
    `notifications/progress`. Raku therefore promotes a still-blocking
    Antigravity foreground subagent to the background at 165 s, returning
    `state="running"` before the cutoff so the child finishes and delivers its
-   report as a follow-up message.
+   report within the original turn.
 5. `agy` executes multiple `call_mcp_tool` calls in one turn sequentially even
    with `readOnlyHint: true`; background calls still run concurrently.
 

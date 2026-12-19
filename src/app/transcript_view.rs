@@ -1789,7 +1789,7 @@ impl Raku {
         let starts_followup_turn = match kind {
             TranscriptRowKind::Message(message_index) => {
                 self.selected_session().is_some_and(|session| {
-                    message_starts_followup_turn(&session.messages, message_index)
+                    message_starts_followup_turn(&session.messages, &session.turns, message_index)
                 })
             }
             TranscriptRowKind::TurnBlock(_)
@@ -3242,6 +3242,14 @@ impl Raku {
             expanded,
             ..
         } = surface;
+        // A background tool call can be complete while its child is still
+        // running. Use the same lookup for the disclosure and the row.
+        let child_for = |activity: &ActivityItem| {
+            if !activity.is_subagent() {
+                return None;
+            }
+            self.subagent_for_call(self.state.selected_session?, activity.source_id.as_deref()?)
+        };
         // The live group has no header of its own: the working row below
         // names what is running and folds this group, so a second "Running …"
         // line would only repeat it.
@@ -3249,8 +3257,20 @@ impl Raku {
             div().w_full().min_w_0()
         } else {
             let group_key = format!("activity-toggle-{block_index}");
-            let header_title = activity_header_title(activities, live_group, live_reasoning_id);
-            let group_running = activities.iter().any(|activity| !activity.complete);
+            let running = |activity: &ActivityItem| {
+                !activity.complete
+                    || (!activity.failed
+                        && child_for(activity).is_some_and(|child| self.subagent_is_working(child)))
+            };
+            let group_running = activities.iter().any(running);
+            // The title names the work, so a thought not yet marked complete
+            // must not turn "Ran 2 commands" into "Running 2 commands".
+            let work_running = activities
+                .iter()
+                .filter(|activity| activity.kind != crate::model::ActivityKind::Reasoning)
+                .any(running);
+            let header_title =
+                activity_header_title(activities, live_group, live_reasoning_id, work_running);
             if !live_group && group_running {
                 motion::pulse_lease_slow(window.current_view(), cx);
             }
@@ -3446,15 +3466,7 @@ impl Raku {
                 }
                 _ => None,
             };
-            // The index is rebuilt only when subagents change; this is two
-            // map lookups per subagent row.
-            let subagent = activity
-                .is_subagent()
-                .then(|| {
-                    let parent = self.state.selected_session?;
-                    self.subagent_for_call(parent, activity.source_id.as_deref()?)
-                })
-                .flatten();
+            let subagent = child_for(activity);
             // A background call returns at once, but its subagent works on:
             // the row says so until the report is delivered.
             let subagent_working = activity.complete

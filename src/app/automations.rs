@@ -1750,6 +1750,8 @@ mod tests {
             turn_count: 1,
             status: TurnStatus::Completed,
             provider_turn_started: true,
+            provider_continuations: 0,
+            provider_initiated: false,
             provider_resume_at: None,
             model: None,
             reasoning_effort: None,

@@ -180,9 +180,18 @@ impl Raku {
                 let Some(turn_id) = session.active_turn_id() else {
                     return false;
                 };
-                session.messages.iter().any(|message| {
-                    message.role == MessageRole::Assistant && message.turn_id == Some(turn_id)
-                })
+                // An interim reply cannot stand in for a missing or failed
+                // answer to a report that arrived later.
+                session
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take_while(|(index, message)| {
+                        message.turn_id == Some(turn_id)
+                            && !is_embedded_report(&session.messages, &session.turns, *index)
+                    })
+                    .any(|(_, message)| message.role == MessageRole::Assistant)
             })
     }
 
@@ -235,6 +244,20 @@ impl Raku {
         ) {
             runtime.last_active_at = Instant::now();
         }
+        // A successful provider reply can be interim. Reuse the native
+        // background wait UI, but Raku owns the wake for delegated tools.
+        let event = if let DriverEvent::TurnFinished { success, .. } = &event
+            && allow_queue_drain
+            && let Some(session) = self.state.sessions.iter().find(|s| s.id == session_id)
+            && session.active_turn_id().is_some()
+            && runtime.subagent_handoff.park_on_finish(
+                *success,
+                self.awaiting_subagent_reports(session) || runtime.has_pending_report_steer(),
+            ) {
+            DriverEvent::TurnParked
+        } else {
+            event
+        };
         match event {
             DriverEvent::RuntimeEventCursorAdvanced(cursor) => {
                 if let Some(session) = self.state.session_mut(session_id) {
@@ -377,6 +400,12 @@ impl Raku {
                 }
             }
             DriverEvent::TurnStarted => {
+                runtime.subagent_handoff.parked = false;
+                if runtime.subagent_handoff.continuation_pending
+                    && let Some(session) = self.state.session_mut(session_id)
+                {
+                    runtime.subagent_handoff.confirm_continuation(session);
+                }
                 if let Some(pred) = runtime.composer_prediction.as_mut()
                     && !pred.consumed
                 {
@@ -438,8 +467,9 @@ impl Raku {
                 }
                 self.settle_foreground_work(session_id, BackgroundWorkStatus::Completed);
                 let previous_kinds = self.snapshot_selected_transcript_rows(session_id);
-                let announce =
-                    !runtime.park_announced && self.active_turn_has_user_message(session_id);
+                let announce = !runtime.subagent_handoff.parked
+                    && !runtime.park_announced
+                    && self.active_turn_has_user_message(session_id);
                 let task_notification = announce
                     .then(|| self.turn_end_notification_title(session_id, cx))
                     .flatten();
@@ -751,6 +781,16 @@ impl Raku {
                     // steer. Preserve its attachment presentation metadata.
                     .or_else(|| runtime.pending_steers.pop_front())
                     .unwrap_or_else(|| ComposerSubmission::plain(message.clone()));
+                runtime
+                    .subagent_handoff
+                    .delegated_steers
+                    .remove(&submission.prompt);
+                if submission.is_subagent_report() {
+                    // Subsequent text must start after the report, even when
+                    // the previous phase also streamed assistant text.
+                    self.finish_streaming_assistant(session_id);
+                    runtime.stream_phase = None;
+                }
                 // The provider folded the message into the live turn. Append
                 // it to the same turn so the transcript mirrors the provider
                 // conversation (no new turn boundary).
@@ -785,7 +825,17 @@ impl Raku {
                         (session.is_busy(), settled_cleanly)
                     })
                     .unwrap_or((false, false));
-                if busy {
+                let delegated = runtime
+                    .subagent_handoff
+                    .delegated_steers
+                    .remove(&submission.prompt);
+                if allow_queue_drain && busy && delegated {
+                    // A provider may reject a steer just before or just after
+                    // finishing. Retry the turn's own delegated report as the
+                    // continuation in either order; an `/agent` report falls
+                    // through to the follow-up queue like any steer.
+                    runtime.subagent_handoff.reports.push(submission);
+                } else if busy {
                     self.enqueue_follow_up_submission(session_id, submission, cx);
                     let side_chat_visible = self.right_panel_visible
                         && self.right_panel.read(cx).is_side_chat_active(session_id);
@@ -832,8 +882,21 @@ impl Raku {
                 // and without the rejection toast, since nothing failed and a
                 // newer turn may already be running. It predates anything
                 // queued since, so it goes first.
+                let delegated = runtime
+                    .subagent_handoff
+                    .delegated_steers
+                    .remove(&submission.prompt);
                 let prompt = submission.prompt.trim();
-                if !prompt.is_empty()
+                if allow_queue_drain
+                    && delegated
+                    && self
+                        .state
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == session_id && s.is_busy())
+                {
+                    runtime.subagent_handoff.reports.push(submission);
+                } else if !prompt.is_empty()
                     && let Some(session) = self.state.session_mut(session_id)
                 {
                     session
@@ -1017,6 +1080,7 @@ impl Raku {
                 self.complete_turn_blocks(session_id);
                 runtime.stream_phase = None;
                 runtime.park_announced = false;
+                runtime.subagent_handoff = Default::default();
                 let compaction_only = !self.active_turn_has_user_message(session_id)
                     && self
                         .state
@@ -1215,6 +1279,20 @@ impl Raku {
                 }
                 return false;
             }
+        }
+        if allow_queue_drain
+            && runtime.subagent_handoff.parked
+            && !runtime.subagent_handoff.reports.is_empty()
+            && !runtime.has_pending_report_steer()
+            && self
+                .state
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .is_some_and(|session| !self.awaiting_subagent_reports(session))
+            && let Some(session) = self.state.session_mut(session_id)
+        {
+            runtime.resume_subagent_wait(session, None);
         }
         true
     }
