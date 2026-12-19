@@ -92,6 +92,8 @@ const SIDEBAR_SESSION_ROW_GAP: f32 = 1.0;
 const SIDEBAR_SESSION_ROW_HEIGHT: f32 = SIDEBAR_SESSION_CARD_HEIGHT + SIDEBAR_SESSION_ROW_GAP;
 const TITLEBAR_HEIGHT: f32 = 48.0;
 const TITLEBAR_BUTTON_SIZE: f32 = 26.0;
+// The wider panel glyphs at 21 px cover about the same area as the 20 px list icon.
+const PANEL_TOGGLE_ICON_SIZE: f32 = 21.0;
 const WINDOW_NAVIGATION_WIDTH: f32 = TRAFFIC_LIGHT_CLEARANCE + TITLEBAR_BUTTON_SIZE;
 const TITLEBAR_NAVIGATION_GAP: f32 = 6.0;
 
@@ -731,7 +733,11 @@ impl Raku {
             .hover(|style| style.bg(theme.overlay))
             .active(|style| style.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(format!("{label} (⌘B)")))
-            .child(icon("icons/ant/panel-left.svg", 20., theme.text))
+            .child(icon(
+                "icons/ant/panel-left.svg",
+                PANEL_TOGGLE_ICON_SIZE,
+                theme.text,
+            ))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_projects_action(&ToggleProjects, window, cx)
             }))
@@ -810,7 +816,11 @@ impl Raku {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("icons/ant/panel-right.svg", 23.0, theme.text)),
+                    .child(icon(
+                        "icons/ant/panel-right.svg",
+                        PANEL_TOGGLE_ICON_SIZE,
+                        theme.text,
+                    )),
             )
             .when(show_replying_dot, |el| {
                 el.child(
