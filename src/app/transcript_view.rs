@@ -1717,7 +1717,7 @@ impl Raku {
     /// The markdown render context for one transcript row. Element keys are
     /// scoped to the row, so a virtualized remount recreates the same keys and
     /// an in-progress selection survives scrolling.
-    fn markdown_ctx<'a>(
+    pub(super) fn markdown_ctx<'a>(
         &self,
         row: String,
         palette: &'a MarkdownPalette,
@@ -2987,6 +2987,11 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let [activity] = activities
+            && let Some(sheet) = self.render_review_activity(activity, block_index, theme, cx)
+        {
+            return sheet;
+        }
         // A completed child is not a group boundary: providers commonly emit
         // the next tool after the previous result. The group leaves the live
         // tail only when answer text is appended (so `after_message` falls

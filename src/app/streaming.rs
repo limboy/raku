@@ -129,13 +129,14 @@ impl Raku {
         runtime: &mut SessionRuntime,
         item: ActivityItem,
     ) {
-        let mut image_block = None;
+        let mut changed_block = None;
         if let Some(session) = self.state.session_mut(session_id) {
             let replaced = !item.file_changes.is_empty();
-            let image_changed = item.kind == ActivityKind::ImageGeneration;
+            let needs_measure =
+                item.kind == ActivityKind::ImageGeneration || item.is_review_report();
             let (id, inserted) = update_session_activity(session, runtime.stream_phase, item);
-            if image_changed {
-                image_block = session
+            if needs_measure {
+                changed_block = session
                     .transcript_blocks
                     .iter()
                     .position(|block| block.activities.iter().any(|activity| activity.id == id));
@@ -147,10 +148,10 @@ impl Raku {
                 self.activity_diffs.borrow_mut().remove(&id);
             }
         }
-        // An image can finish after later parallel work has already advanced
-        // beyond the small streaming tail. Invalidate its original row only.
+        // Images and reviews can finish after parallel work has advanced
+        // beyond the small streaming tail. Invalidate only the affected row.
         if self.state.selected_session == Some(session_id)
-            && let Some(block) = image_block
+            && let Some(block) = changed_block
         {
             self.sync_transcript_rows();
             if let Some(row) = self
@@ -1645,6 +1646,9 @@ pub(super) fn update_session_activity(
             activity.failed = item.failed;
             if item.tool_name.is_some() {
                 activity.tool_name = item.tool_name;
+            }
+            if item.skill_name.is_some() {
+                activity.skill_name = item.skill_name;
             }
             if item.mcp_server.is_some() {
                 activity.mcp_server = item.mcp_server;

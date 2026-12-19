@@ -261,7 +261,7 @@ pub(super) fn format_json(value: &Value) -> Option<String> {
         .and_then(non_empty_text)
 }
 
-fn extract_output_text(value: &Value) -> Option<String> {
+pub(super) fn extract_output_text(value: &Value) -> Option<String> {
     // An image result is shown as the image; its base64 payload is not text
     // anyone reads.
     if is_image_item(value) {

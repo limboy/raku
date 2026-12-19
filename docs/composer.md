@@ -28,3 +28,28 @@ all three providers; additional skills are requested explicitly in the prompt.
 Open the command palette with the primary modifier + K for app actions such
 as choosing a model, opening settings, or resuming a session. These actions
 are separate from the composer's conversation list.
+
+## Code review results
+
+In Claude Code, run `/code-review` or `/review`, or ask Claude to review
+your changes. The sheet appears when Claude calls `ReportFindings` or
+returns structured findings from a forked review skill. It also works for
+saved conversations that contain the complete result. When both tools report
+the same locations in one turn, Raku shows the `ReportFindings` sheet once.
+If Claude lists the same findings in Markdown, expand **Worked for…** to read
+the original reply. Copy still includes the full reply.
+
+Expand a finding to read the problem,
+impact and any proposed fix. Use Tab to reach the sheet, Up or Down to move
+between findings, and Enter or Space to toggle details.
+
+**Walk through in changes** opens the current branch diff, including local
+edits. Use the arrows to visit each finding in order. **View in changes**
+starts at the selected finding. If a cited line is missing from the current
+diff, the panel says so.
+
+**Fix this one** and **Apply fixes** send a request to the agent in the same
+conversation to verify, fix and test one finding or all open findings.
+Normal session permissions apply. When Claude reports outcomes, the new
+sheet marks fixed, skipped and unnecessary changes and excludes them from
+bulk fixes.

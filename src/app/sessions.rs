@@ -1001,6 +1001,7 @@ impl Raku {
         self.expanded_activity_items.clear();
         self.expanded_turns.clear();
         self.expanded_changed_files.clear();
+        self.code_reviews.get_mut().clear();
         self.transcript_control_focuses.borrow_mut().clear();
         self.user_message_viewports.borrow_mut().clear();
         self.hovered_response_row = None;

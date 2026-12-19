@@ -1004,6 +1004,29 @@ transcript.thinking: 正在思考
 transcript.thought_for: 思考用时 %{duration}
 transcript.changed_file: 更改了 %{count} 个文件
 transcript.changed_files: 更改了 %{count} 个文件
+review.title: "代码审查"
+review.one: "1 个问题"
+review.many: "%{count} 个问题"
+review.summary: "推理强度 %{effort}，%{findings}"
+review.walk: "在更改中逐项查看"
+review.apply: "全部修复"
+review.view: "在更改中查看"
+review.fix_one: "修复此项"
+review.fixed: "已修复"
+review.skipped: "已跳过"
+review.no_change: "无需修改"
+review.security: "安全"
+review.line: "第 %{line} 行"
+review.problem: "问题"
+review.impact: "影响"
+review.fix: "修复建议"
+review.request_one: "请核实并仅修复这条代码审查中指出的问题，然后测试改动。"
+review.request_all: "请核实并修复以下代码审查中指出的问题，然后测试改动。"
+review.fix_all_display: "修复这些问题"
+review.missing: "当前差异中未显示此行。"
+review.previous: "上一个问题"
+review.next: "下一个问题"
+review.close: "结束逐项查看"
 transcript.review_changes: 审阅
 transcript.show_more_files: 再显示 %{count} 个文件
 transcript.show_fewer_files: 收起文件列表

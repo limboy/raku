@@ -129,7 +129,14 @@ impl Raku {
         if self.transcript_row_kinds_fingerprint.get() != Some(fingerprint) {
             let next_kinds = self
                 .selected_session()
-                .map(|session| folded_transcript_row_kinds(session, &self.expanded_turns))
+                .map(|session| {
+                    fold_transcript(
+                        session,
+                        &self.expanded_turns,
+                        &mut self.code_reviews.borrow_mut(),
+                    )
+                    .0
+                })
                 .unwrap_or_default();
             *self.transcript_row_kinds.borrow_mut() = next_kinds;
             self.transcript_row_kinds_fingerprint.set(Some(fingerprint));
@@ -594,7 +601,12 @@ impl Raku {
                     return None;
                 }
                 let block = session.transcript_blocks.get(block_index)?;
-                if block.activities.iter().any(|activity| !activity.complete) {
+                if block
+                    .activities
+                    .first()
+                    .is_some_and(ActivityItem::is_review_report)
+                    || block.activities.iter().any(|activity| !activity.complete)
+                {
                     return None;
                 }
                 let block_expanded = self
@@ -1203,7 +1215,7 @@ pub(super) fn transcript_row_kinds(
     rows
 }
 
-/// Fingerprint of every field [`folded_transcript_rows`] reads, so a frame
+/// Fingerprint of every field [`fold_transcript`] reads, so a frame
 /// can tell a settled transcript from a changed one without refolding it.
 ///
 /// Keep this in step with that function and with [`row_turn_id`]. A field they
@@ -1221,6 +1233,7 @@ pub(super) fn transcript_rows_fingerprint(
     // driver error can drop the busy status without touching any turn — the
     // turn statuses below would hold still while the rows moved.
     hash = mix(hash, session.status.is_busy() as u64);
+    hash = mix(hash, (session.provider == ProviderKind::Claude) as u64);
 
     hash = mix(hash, session.messages.len() as u64);
     for message in &session.messages {
@@ -1245,6 +1258,19 @@ pub(super) fn transcript_rows_fingerprint(
                 .first()
                 .is_some_and(ActivityItem::is_standalone) as u64,
         );
+        // Review results are immutable once complete. Completion can replace
+        // a forked sheet with the native one before the turn itself settles.
+        if let Some(activity) = block.activities.first().filter(|a| a.is_review_report()) {
+            hash = mix_uuid(hash, activity.id);
+            hash = mix(hash, activity.is_review_skill() as u64);
+            hash = mix(hash, activity.complete as u64);
+            hash = mix(hash, activity.failed as u64);
+            hash = mix(hash, activity.output.as_ref().map_or(0, String::len) as u64);
+            hash = mix(
+                hash,
+                activity.arguments.as_ref().map_or(0, String::len) as u64,
+            );
+        }
         // Generated-image identity decides whether its standalone preview is
         // already present in the settled answer. The daemon externalizes image
         // bytes, so these are small paths/blob references, never image decoding.
@@ -1320,10 +1346,13 @@ fn mix_turn_id(hash: u64, turn_id: Option<Uuid>) -> u64 {
 ///
 /// Every field this reads is fingerprinted by [`transcript_rows_fingerprint`]
 /// so frames can skip the fold; consult a new one and that must learn it too.
-pub(super) fn folded_transcript_rows(
+fn fold_transcript(
     session: &AgentSession,
     expanded_turns: &HashSet<Uuid>,
+    reviews: &mut HashMap<Uuid, code_review::CachedReview>,
 ) -> (Vec<TranscriptRowKind>, HashSet<TranscriptRowKind>) {
+    let mut superseded = HashSet::new();
+    let reports = code_review::review_rows(session, reviews, &mut superseded);
     let anchors = session
         .transcript_blocks
         .iter()
@@ -1357,7 +1386,7 @@ pub(super) fn folded_transcript_rows(
         if let Some(message_index) = response_footer_message_index_from_rows(session, &turn_rows) {
             response_footers.insert(turn.id, message_index);
         }
-        let hidden = turn_rows[..answer_start]
+        let mut hidden = turn_rows[..answer_start]
             .iter()
             .copied()
             .filter(|row| match row {
@@ -1371,8 +1400,25 @@ pub(super) fn folded_transcript_rows(
                 _ => true,
             })
             .collect::<Vec<_>>();
+        // Keep Claude's original list available through the work disclosure,
+        // copy and search. Short recaps and separate messages stay visible.
+        if turn.status == TurnStatus::Completed
+            && let Some(sheets) = reports.get(&turn.id)
+        {
+            hidden.extend(turn_rows[answer_start..].iter().copied().filter(|row| {
+                matches!(*row, TranscriptRowKind::Message(index)
+                    if sheets.iter().any(|sheet| sheet.repeats_findings(&session.messages[index])))
+            }));
+        }
         let Some(anchor) = hidden.first().copied() else {
             continue;
+        };
+        // When the repeated list is the only folded row, keep the work
+        // disclosure above the sheet, where it sits for ordinary tool work.
+        let anchor = if reports.contains_key(&turn.id) {
+            turn_rows[0]
+        } else {
+            anchor
         };
         fold_anchors.insert(anchor, turn.id);
         hidden_rows.extend(hidden.iter().copied());
@@ -1385,6 +1431,9 @@ pub(super) fn folded_transcript_rows(
     for row in raw_rows {
         if let Some(turn_id) = fold_anchors.get(&row).copied() {
             rows.push(TranscriptRowKind::TurnFold(turn_id));
+        }
+        if superseded.contains(&row) {
+            continue;
         }
         let expanded =
             row_turn_id(session, row).is_some_and(|turn_id| expanded_turns.contains(&turn_id));
@@ -1550,6 +1599,15 @@ fn generated_image_repeated_in_answer(
                 })))
 }
 
+#[cfg(test)]
+pub(super) fn folded_transcript_rows(
+    session: &AgentSession,
+    expanded_turns: &HashSet<Uuid>,
+) -> (Vec<TranscriptRowKind>, HashSet<TranscriptRowKind>) {
+    fold_transcript(session, expanded_turns, &mut HashMap::new())
+}
+
+#[cfg(test)]
 pub(super) fn folded_transcript_row_kinds(
     session: &AgentSession,
     expanded_turns: &HashSet<Uuid>,

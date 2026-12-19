@@ -1604,6 +1604,8 @@ pub struct Raku {
     /// render can notice a drag starting and ending.
     transcript_scrollbar_dragging: Cell<bool>,
     transcript_layout_width: Cell<Pixels>,
+    /// Parsed reviews and their disclosures for the visible session.
+    code_reviews: RefCell<HashMap<Uuid, code_review::CachedReview>>,
     /// Parsed markdown per assistant message, keeping each response's
     /// incremental parse and flattened blocks alive across frames.
     message_markdown: RefCell<HashMap<Uuid, MarkdownView>>,
@@ -1700,6 +1702,7 @@ mod autocomplete;
 mod background_work;
 mod backup_settings;
 mod branches;
+mod code_review;
 mod command_palette;
 mod command_palette_filters;
 mod commit_dialog;
@@ -3044,6 +3047,7 @@ impl Raku {
                 transcript_scroll_to_bottom_visible: Cell::new(false),
                 transcript_scrollbar_dragging: Cell::new(false),
                 transcript_layout_width: Cell::new(Pixels::ZERO),
+                code_reviews: RefCell::default(),
                 message_markdown: RefCell::new(HashMap::new()),
                 shell_runs: shell_runs::ShellRuns::new(cx.entity().downgrade()),
                 dismissed_follow_ups: HashSet::new(),

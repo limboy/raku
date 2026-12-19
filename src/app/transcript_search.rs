@@ -43,6 +43,7 @@ enum RevealOrigin {
 #[derive(Clone)]
 struct TranscriptSearchTarget {
     origin: RevealOrigin,
+    message_index: Option<usize>,
     message_id: Uuid,
     row_index: usize,
     key: TextKey,
@@ -80,6 +81,7 @@ impl TranscriptSearch {
                 generation: self.generation,
                 current,
             },
+            message_index: Some(found.message_index),
             message_id: found.message_id,
             row_index: found.row_index,
             key: TextKey::new(format!("message-{}", found.message_id), found.text.ordinal),
@@ -200,6 +202,7 @@ impl Raku {
                 };
                 jump.pending = Some(TranscriptSearchTarget {
                     origin: RevealOrigin::History(token),
+                    message_index: Some(index),
                     message_id,
                     row_index,
                     key: TextKey::new(format!("message-{message_id}"), first.ordinal),
@@ -213,6 +216,20 @@ impl Raku {
             });
         })
         .detach();
+    }
+
+    fn ensure_search_match_visible(&mut self, message_index: usize, cx: &mut Context<Self>) {
+        let kind = TranscriptRowKind::Message(message_index);
+        if self.transcript_row_kinds.borrow().contains(&kind) {
+            return;
+        }
+        let turn = self
+            .selected_session()
+            .and_then(|session| session.messages.get(message_index))
+            .and_then(|message| message.turn_id);
+        if let Some(turn_id) = turn {
+            self.toggle_turn_fold(turn_id, false, cx);
+        }
     }
 
     pub(super) fn refresh_transcript_search_localized_text(&mut self, cx: &mut Context<Self>) {
@@ -346,10 +363,37 @@ impl Raku {
         if !query.is_empty() {
             let regex = literal_find_regex(&query);
             if let Some(session) = self.selected_session() {
+                let mut seen_messages: HashSet<usize> = row_kinds
+                    .iter()
+                    .filter_map(|kind| match *kind {
+                        TranscriptRowKind::Message(index) => Some(index),
+                        _ => None,
+                    })
+                    .collect();
+                let mut searchable = Vec::new();
                 for (row_index, kind) in row_kinds.iter().copied().enumerate() {
-                    let TranscriptRowKind::Message(message_index) = kind else {
-                        continue;
-                    };
+                    match kind {
+                        TranscriptRowKind::Message(message_index) => {
+                            searchable.push((row_index, message_index));
+                        }
+                        TranscriptRowKind::TurnBlock(block_index) => {
+                            // Folded Claude review lists stay searchable from
+                            // the review sheet's position and unfold on reveal.
+                            let repeated = super::code_review::repeated_review_messages_for_block(
+                                session,
+                                &mut self.code_reviews.borrow_mut(),
+                                block_index,
+                            );
+                            for message_index in repeated {
+                                if seen_messages.insert(message_index) {
+                                    searchable.push((row_index, message_index));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (row_index, message_index) in searchable {
                     let Some(message) = session.messages.get(message_index) else {
                         continue;
                     };
@@ -395,6 +439,7 @@ impl Raku {
                 .position(|found| found.row_index >= origin_row)
                 .unwrap_or(0)
         });
+        let current_message = current.and_then(|idx| matches.get(idx).map(|m| m.message_index));
         let search = self
             .transcript_search
             .as_mut()
@@ -405,6 +450,9 @@ impl Raku {
         search.limited = limited;
         search.generation = search.generation.wrapping_add(1);
         search.pending_reveal = current.is_some();
+        if let Some(message_index) = current_message {
+            self.ensure_search_match_visible(message_index, cx);
+        }
         cx.notify();
     }
 
@@ -417,14 +465,19 @@ impl Raku {
             return;
         };
         let count = search.matches.len();
-        search.current = Some(match search.current {
+        let next = match search.current {
             Some(current) if backwards => (current + count - 1) % count,
             Some(current) => (current + 1) % count,
             None if backwards => count - 1,
             None => 0,
-        });
+        };
+        search.current = Some(next);
+        let target_message = search.matches.get(next).map(|found| found.message_index);
         search.generation = search.generation.wrapping_add(1);
         search.pending_reveal = true;
+        if let Some(message_index) = target_message {
+            self.ensure_search_match_visible(message_index, cx);
+        }
         cx.notify();
     }
 
@@ -484,9 +537,18 @@ impl Raku {
             search.pending_reveal = false;
             search.target()
         });
-        let Some(target) = target else {
+        let Some(mut target) = target else {
             return;
         };
+        if let Some(message_index) = target.message_index
+            && let Some(row_index) = self
+                .transcript_row_kinds
+                .borrow()
+                .iter()
+                .position(|kind| *kind == TranscriptRowKind::Message(message_index))
+        {
+            target.row_index = row_index;
+        }
 
         if self.transcript_search_match_bounds(&target).is_some() {
             self.reveal_transcript_search_geometry(target, 1, window, cx);

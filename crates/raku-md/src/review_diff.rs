@@ -3,7 +3,7 @@
 //! The daemon captures Git output. This desktop module only parses and expands
 //! that returned data off the UI thread; a frame only indexes stored rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use uuid::Uuid;
@@ -281,7 +281,19 @@ pub fn parse_collected(
     patch: &str,
     complete_context: bool,
 ) -> Snapshot {
-    let mut snapshot = parse(source, numstat, patch, complete_context);
+    parse_with_findings(source, numstat, patch, complete_context, &[])
+}
+
+/// Keep cited lines and their surrounding context visible, including when
+/// the review points to an unchanged caller in a file with other edits.
+pub fn parse_with_findings(
+    source: Source,
+    numstat: &str,
+    patch: &str,
+    complete_context: bool,
+    findings: &[(String, u32)],
+) -> Snapshot {
+    let mut snapshot = parse_patch(source, numstat, patch, complete_context, findings);
     if !complete_context {
         snapshot.truncated = true;
     }
@@ -349,6 +361,16 @@ pub fn wire_source(source: Source) -> raku_protocol::workspace::ReviewDiffSource
 }
 
 fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> Snapshot {
+    parse_patch(source, numstat, patch, complete_context, &[])
+}
+
+fn parse_patch(
+    source: Source,
+    numstat: &str,
+    patch: &str,
+    complete_context: bool,
+    findings: &[(String, u32)],
+) -> Snapshot {
     let mut files = parse_numstat(numstat);
     let mut path_indexes = files
         .iter()
@@ -546,7 +568,11 @@ fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> 
     }
 
     let lines = if complete_context {
-        collapse_context(lines)
+        let targets = findings
+            .iter()
+            .filter_map(|(path, line)| Some((*path_indexes.get(path)?, *line)))
+            .collect();
+        collapse_context(lines, &targets)
     } else {
         lines
     };
@@ -565,7 +591,7 @@ fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> 
     }
 }
 
-fn collapse_context(lines: Vec<Line>) -> Vec<Line> {
+fn collapse_context(lines: Vec<Line>, targets: &HashSet<(usize, u32)>) -> Vec<Line> {
     let mut collapsed = Vec::new();
     let mut next_gap_id = 0u64;
     let mut file_start = 0;
@@ -577,6 +603,7 @@ fn collapse_context(lines: Vec<Line>) -> Vec<Line> {
         }
         collapse_file_context(
             &lines[file_start..file_end],
+            targets,
             &mut collapsed,
             &mut next_gap_id,
         );
@@ -585,24 +612,37 @@ fn collapse_context(lines: Vec<Line>) -> Vec<Line> {
     collapsed
 }
 
-fn collapse_file_context(lines: &[Line], output: &mut Vec<Line>, next_gap_id: &mut u64) {
+fn collapse_file_context(
+    lines: &[Line],
+    targets: &HashSet<(usize, u32)>,
+    output: &mut Vec<Line>,
+    next_gap_id: &mut u64,
+) {
+    let is_target = |row: &Line| {
+        !targets.is_empty()
+            && row
+                .new_line
+                .is_some_and(|n| targets.contains(&(row.file_index, n)))
+    };
+    let collapsible = |row: &Line| row.kind == LineKind::Context && !is_target(row);
     let mut change_after = vec![false; lines.len() + 1];
     for index in (0..lines.len()).rev() {
-        change_after[index] = change_after[index + 1] || is_change_line(&lines[index]);
+        change_after[index] =
+            change_after[index + 1] || is_change_line(&lines[index]) || is_target(&lines[index]);
     }
 
     let mut saw_change = false;
     let mut index = 0;
     while index < lines.len() {
-        if lines[index].kind != LineKind::Context {
-            saw_change |= is_change_line(&lines[index]);
+        if !collapsible(&lines[index]) {
+            saw_change |= is_change_line(&lines[index]) || is_target(&lines[index]);
             output.push(lines[index].clone());
             index += 1;
             continue;
         }
 
         let run_start = index;
-        while index < lines.len() && lines[index].kind == LineKind::Context {
+        while index < lines.len() && collapsible(&lines[index]) {
             index += 1;
         }
         let run = &lines[run_start..index];
@@ -859,6 +899,21 @@ index 1111111..2222222 100644
             }
         }
         patch
+    }
+
+    #[test]
+    fn code_review_retains_cited_context_without_unfolding_the_whole_file() {
+        let snapshot = parse_with_findings(
+            Source::Branch,
+            "1\t1\tsrc/lib.rs\n",
+            &full_patch(100, &[5]),
+            true,
+            &[("src/lib.rs".into(), 60), ("other.rs".into(), 80)],
+        );
+        let visible = |n| snapshot.lines.iter().any(|line| line.new_line == Some(n));
+        assert!(visible(5) && visible(59) && visible(60) && visible(61));
+        assert!(!visible(30) && !visible(80));
+        assert_eq!((snapshot.additions, snapshot.deletions), (1, 1));
     }
 
     #[test]

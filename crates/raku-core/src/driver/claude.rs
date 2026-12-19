@@ -1643,6 +1643,16 @@ fn write_line(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
     writer.flush()
 }
 
+const MAX_REVIEW_BYTES: usize = 512 * 1024;
+
+struct PendingClaudeTool {
+    kind: ActivityKind,
+    title: String,
+    wire_name: String,
+    skill_name: Option<String>,
+    command: Option<String>,
+}
+
 #[derive(Default)]
 struct ClaudeStreamState {
     reported_result_error: Arc<AtomicBool>,
@@ -1673,7 +1683,7 @@ struct ClaudeStreamState {
     /// Tool-use id → transcript presentation plus the full shell command.
     /// Claude's later `task_started` event links back by id but does not repeat
     /// the command, so keep it here until the matching tool result arrives.
-    tools: HashMap<String, (ActivityKind, String, String, Option<String>)>,
+    tools: HashMap<String, PendingClaudeTool>,
     background_task_kinds: HashMap<String, BackgroundWorkKind>,
     task_runs: HashMap<String, String>,
     retired_task_runs: HashSet<(String, String)>,
@@ -1996,7 +2006,7 @@ fn claude_task_kind(value: &Value, state: &ClaudeStreamState) -> BackgroundWorkK
         .and_then(Value::as_str);
     if tool_use_id
         .and_then(|id| state.tools.get(id))
-        .is_some_and(|(_, _, wire_name, _)| wire_name.eq_ignore_ascii_case("monitor"))
+        .is_some_and(|tool| tool.wire_name.eq_ignore_ascii_case("monitor"))
     {
         BackgroundWorkKind::Monitor
     } else {
@@ -2102,7 +2112,7 @@ fn claude_task_item(
             item.origin_activity_id
                 .as_deref()
                 .and_then(|id| state.tools.get(id))
-                .and_then(|(_, _, _, command)| command.clone())
+                .and_then(|tool| tool.command.clone())
         });
     // The settle notification's summary is the subagent's final report and
     // belongs in the output pane — unless the live transcript already
@@ -3210,7 +3220,28 @@ fn handle_message(
                         {
                             state.task_list.pending.insert(id.clone(), input.clone());
                         }
-                        if let Some(id) = &id {
+                        let mut item = activity::tool_activity(
+                            id,
+                            kind,
+                            title,
+                            block.get("input"),
+                            None,
+                            None,
+                            false,
+                            false,
+                        )
+                        .with_tool_name(block.get("name").and_then(Value::as_str));
+                        // Extract skill_name directly from the raw input so
+                        // large skill arguments truncated past the preview
+                        // limit do not drop review-skill identity.
+                        if item.tool_name.as_deref() == Some("Skill")
+                            && item.skill_name.is_none()
+                            && let Some(skill) =
+                                block.pointer("/input/skill").and_then(Value::as_str)
+                        {
+                            item.skill_name = Some(skill.to_owned());
+                        }
+                        if let Some(id) = &item.source_id {
                             let command = block
                                 .pointer("/input/command")
                                 .and_then(Value::as_str)
@@ -3219,22 +3250,27 @@ fn handle_message(
                                 .map(str::to_owned);
                             state.tools.insert(
                                 id.clone(),
-                                (kind, title.clone(), wire_title.clone(), command),
+                                PendingClaudeTool {
+                                    kind,
+                                    title: item.title.clone(),
+                                    wire_name: wire_title,
+                                    skill_name: item.skill_name.clone(),
+                                    command,
+                                },
                             );
                         }
-                        let _ = events.send(DriverEvent::RichActivity(
-                            activity::tool_activity(
-                                id,
-                                kind,
-                                title,
-                                block.get("input"),
-                                None,
-                                None,
-                                false,
-                                false,
-                            )
-                            .with_tool_name(block.get("name").and_then(Value::as_str)),
-                        ));
+                        // Generic activity previews truncate at 16k characters.
+                        // Preserve complete JSON for the review sheet, even
+                        // when the final assistant text is just a recap.
+                        if item.is_review_report()
+                            && !item.is_review_skill()
+                            && let Some(input) = block.get("input")
+                            && let Ok(json) = serde_json::to_string(input)
+                            && json.len() <= MAX_REVIEW_BYTES
+                        {
+                            item.arguments = Some(json);
+                        }
+                        let _ = events.send(DriverEvent::RichActivity(item));
                     }
                     _ => {}
                 }
@@ -3265,10 +3301,22 @@ fn handle_message(
                 if id.as_ref().is_some_and(|id| state.hidden_tools.remove(id)) {
                     continue;
                 }
-                let (kind, title, wire_name, _) = id
+                let PendingClaudeTool {
+                    kind,
+                    title,
+                    wire_name,
+                    skill_name,
+                    ..
+                } = id
                     .as_ref()
                     .and_then(|id| state.tools.remove(id))
-                    .unwrap_or((ActivityKind::Tool, "Tool".to_owned(), String::new(), None));
+                    .unwrap_or_else(|| PendingClaudeTool {
+                        kind: ActivityKind::Tool,
+                        title: "Tool".into(),
+                        wire_name: String::new(),
+                        skill_name: None,
+                        command: None,
+                    });
                 let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
                 // The result text of an edit is only a confirmation sentence.
                 // The positioned hunks Claude actually applied ride alongside
@@ -3286,7 +3334,7 @@ fn handle_message(
                         state.current_session_id.as_deref().unwrap_or(session_id),
                     )
                 });
-                let item = activity::tool_activity(
+                let mut item = activity::tool_activity(
                     id,
                     kind,
                     title,
@@ -3299,6 +3347,27 @@ fn handle_message(
                 .with_activity_source(patch)
                 .with_tool_name(Some(&wire_name))
                 .with_plan_steps(plan_steps.unwrap_or_default());
+                item.skill_name = skill_name;
+                // Forked code reviews return their findings in the result, not
+                // the tool input. Keep the full array past the preview limit.
+                if item.is_review_skill() && !failed {
+                    let result = value
+                        .get("tool_use_result")
+                        .or_else(|| value.get("toolUseResult"));
+                    let report = result
+                        .filter(|r| {
+                            r.get("commandName").and_then(Value::as_str)
+                                == item.skill_name.as_deref()
+                        })
+                        .and_then(|r| r.get("result"))
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| block.get("content").and_then(activity::extract_output_text));
+                    if let Some(text) = report.filter(|text| text.len() <= MAX_REVIEW_BYTES) {
+                        item.output = Some(text);
+                    }
+                }
                 let _ = events.send(DriverEvent::RichActivity(item));
             }
         }
@@ -5359,6 +5428,136 @@ mod tests {
         assert_eq!(
             permission_mode(RuntimeMode::FullAccess),
             "bypassPermissions"
+        );
+    }
+
+    #[test]
+    fn forked_review_preserves_large_results_with_and_without_structured_metadata() {
+        let (events, received, commands, _rx, turn, mut state) = harness();
+        let findings = json!([{
+            "file":"src/main.rs","line":7,"severity":"important",
+            "summary":"x".repeat(17_000),"failure_scenario":"A request fails"
+        }]);
+        let result = format!("```json\n{findings}\n```");
+        let wrapped =
+            format!("Skill \"code-review\" completed (forked execution).\n\nResult:\n{result}");
+        for metadata in [None, Some("tool_use_result"), Some("toolUseResult")] {
+            let start = json!({"type":"assistant","message":{"content":[{
+                "type":"tool_use","id":"skill-1","name":"Skill","input":{"skill":"code-review"}
+            }]}});
+            let mut finish = json!({"type":"user","message":{"content":[{
+                "type":"tool_result","tool_use_id":"skill-1","content":wrapped
+            }]}});
+            if let Some(key) = metadata {
+                finish[key] =
+                    json!({"commandName":"code-review","status":"forked","result":result});
+            }
+            for event in [start, finish] {
+                handle_message(
+                    &event,
+                    "s",
+                    &events,
+                    &commands,
+                    &turn,
+                    PermissionPolicy::AutoApprove,
+                    &mut state,
+                );
+            }
+            let DriverEvent::RichActivity(start) = received.try_recv().unwrap() else {
+                panic!()
+            };
+            let DriverEvent::RichActivity(end) = received.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(start.is_review_skill() && end.is_review_skill());
+            assert!(!start.complete && end.complete && !end.failed);
+            assert_eq!(start.source_id, end.source_id);
+            assert_eq!(
+                end.output.as_ref().unwrap(),
+                if metadata.is_some() {
+                    &result
+                } else {
+                    &wrapped
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn forked_review_preserves_skill_name_when_input_arguments_exceed_preview_limit() {
+        let (events, received, commands, _rx, turn, mut state) = harness();
+        let findings = json!([{
+            "file":"src/main.rs","line":7,"severity":"important",
+            "summary":"x".repeat(17_000),"failure_scenario":"A request fails"
+        }]);
+        let result = format!("```json\n{findings}\n```");
+        let start = json!({"type":"assistant","message":{"content":[{
+            "type":"tool_use","id":"skill-large","name":"Skill",
+            "input":{"skill":"code-review","args":"a".repeat(20_000)}
+        }]}});
+        let finish = json!({"type":"user","message":{"content":[{
+            "type":"tool_result","tool_use_id":"skill-large","content":result
+        }]}});
+        for event in [start, finish] {
+            handle_message(
+                &event,
+                "s",
+                &events,
+                &commands,
+                &turn,
+                PermissionPolicy::AutoApprove,
+                &mut state,
+            );
+        }
+        let DriverEvent::RichActivity(start) = received.try_recv().unwrap() else {
+            panic!()
+        };
+        let DriverEvent::RichActivity(end) = received.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(start.is_review_skill() && end.is_review_skill());
+        assert_eq!(end.output.as_deref(), Some(result.as_str()));
+    }
+
+    #[test]
+    fn report_findings_preserves_large_tool_input_and_completion_identity() {
+        let (events, received, commands, _rx, turn, mut state) = harness();
+        let input = json!({"level":"high","findings":[{
+            "file":"src/main.rs","line":7,"short_summary":"Missing guard",
+            "summary":"x".repeat(17_000),"failure_scenario":"A request fails",
+            "severity":"important","category":"correctness"
+        }]});
+        let wire = [
+            json!({"type":"assistant","message":{"content":[{
+                "type":"tool_use","id":"review-1","name":"ReportFindings","input":input
+            }]}}),
+            json!({"type":"user","message":{"content":[{
+                "type":"tool_result","tool_use_id":"review-1","content":"Reported"
+            }]}}),
+        ];
+        for event in wire {
+            handle_message(
+                &event,
+                "s",
+                &events,
+                &commands,
+                &turn,
+                PermissionPolicy::AutoApprove,
+                &mut state,
+            );
+        }
+        let DriverEvent::RichActivity(start) = received.try_recv().unwrap() else {
+            panic!()
+        };
+        let DriverEvent::RichActivity(end) = received.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(start.is_review_report() && end.is_review_report());
+        assert!(!start.complete && end.complete && !end.failed);
+        assert_eq!(start.source_id, end.source_id);
+        assert_eq!(
+            serde_json::from_str::<Value>(start.arguments.as_deref().unwrap()).unwrap(),
+            input
         );
     }
 

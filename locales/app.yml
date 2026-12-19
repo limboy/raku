@@ -2056,6 +2056,52 @@ transcript.changed_file:
   en: Changed %{count} file
 transcript.changed_files:
   en: Changed %{count} files
+review.title:
+  en: "Code review"
+review.one:
+  en: "1 finding"
+review.many:
+  en: "%{count} findings"
+review.summary:
+  en: "%{effort} effort, %{findings}"
+review.walk:
+  en: "Walk through in changes"
+review.apply:
+  en: "Apply fixes"
+review.view:
+  en: "View in changes"
+review.fix_one:
+  en: "Fix this one"
+review.fixed:
+  en: "Fixed"
+review.skipped:
+  en: "Skipped"
+review.no_change:
+  en: "No change needed"
+review.security:
+  en: "Security"
+review.line:
+  en: "Line %{line}"
+review.problem:
+  en: "Problem"
+review.impact:
+  en: "Why it matters"
+review.fix:
+  en: "Fix"
+review.request_one:
+  en: "Verify and fix only this code review finding, then test the change."
+review.request_all:
+  en: "Verify and fix the following code review findings, then test the changes."
+review.fix_all_display:
+  en: "Fix them"
+review.missing:
+  en: "This line is not visible in the current diff."
+review.previous:
+  en: "Previous finding"
+review.next:
+  en: "Next finding"
+review.close:
+  en: "Close walkthrough"
 transcript.review_changes:
   en: Review
 transcript.show_more_files:

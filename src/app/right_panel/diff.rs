@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use super::files::file_icon_for_path;
 use super::*;
+use crate::ui::ActivationExt;
 
 const REVIEW_DIFF_FILE_HEADER_HEIGHT: f32 = 36.0;
 const REVIEW_DIFF_GAP_HEIGHT: f32 = 32.0;
@@ -212,6 +213,7 @@ pub(in crate::app) struct DiffRowStyle {
     /// provider's before/after text: there the `+`/`-` marker stands in, which
     /// keeps the gutter from going blank and the meaning off color alone.
     marker_fallback: bool,
+    finding: bool,
 }
 
 impl DiffRowStyle {
@@ -224,6 +226,7 @@ impl DiffRowStyle {
             row_height: (text_size * 1.5).round(),
             text_size,
             marker_fallback: false,
+            finding: false,
         }
     }
 
@@ -327,6 +330,11 @@ pub(in crate::app) fn render_diff_code_row(
         .text_color(number_color)
         .when_some(gutter_background, |gutter, background| {
             gutter.bg(background)
+        })
+        .when(style.finding, |g| {
+            g.bg(theme.inverse)
+                .text_color(theme.on_inverse)
+                .font_weight(FontWeight::BOLD)
         })
         .child(
             shown_line
@@ -532,6 +540,7 @@ impl RightPanel {
             .flex_col()
             .child(md::render::frame_reset(self.diff_selection.clone()))
             .child(toolbar)
+            .children(self.render_review_walk(cx))
             .child(content)
             .child(self.right_panel_diff_selection_input())
     }
@@ -843,7 +852,11 @@ impl RightPanel {
             return div().into_any_element();
         };
         let theme = Theme::current(cx);
-        let style = DiffRowStyle::review(code_font_size);
+        let mut style = DiffRowStyle::review(code_font_size);
+        if let Some(walk) = &self.review_walk {
+            let finding = &walk.review.findings[walk.current];
+            style.finding = line.new_line == Some(finding.line) && file.path == finding.path;
+        }
         // Chrome rows keep their gutters flush with the code rows'.
         let gutter_width = style.gutter_width();
 
@@ -1371,8 +1384,19 @@ impl RightPanel {
         host: &RightPanelHostContext,
         cx: &mut Context<Self>,
     ) -> RightPanelEffects {
+        self.open_diff(source, None, host, cx)
+    }
+
+    fn open_diff(
+        &mut self,
+        source: ReviewDiffSource,
+        walk: Option<ReviewWalk>,
+        host: &RightPanelHostContext,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        self.review_walk = walk;
+        self.diff_reveal_path = None;
         if self.diff_source != source {
-            self.diff_reveal_path = None;
             self.diff_selection.clear();
             self.diff_source = source;
             self.diff_snapshot = None;
@@ -1384,6 +1408,8 @@ impl RightPanel {
             self.diff_tree_scrollbar.reset();
             self.diff_tree_list_state.reset(0);
             self.reset_diff_list_for_snapshot(host.code_font_size);
+        } else {
+            self.reveal_finding();
         }
         self.open_surface(RightPanelSurface::Diff, host, cx)
     }
@@ -1397,6 +1423,7 @@ impl RightPanel {
         host: &RightPanelHostContext,
         cx: &mut Context<Self>,
     ) -> RightPanelEffects {
+        self.review_walk = None;
         self.diff_source = ReviewDiffSource::LastTurn {
             session_id,
             turn_id,
@@ -1452,6 +1479,13 @@ impl RightPanel {
         self.diff_error = None;
         cx.notify();
 
+        let findings = self.review_walk.as_ref().map_or_else(Vec::new, |walk| {
+            walk.review
+                .findings
+                .iter()
+                .map(|finding| (finding.path.clone(), finding.line))
+                .collect::<Vec<_>>()
+        });
         let workspace = raku_client::WorkspaceClient::new(self.daemon.client());
         cx.spawn(async move |panel, cx| {
             let result = cx
@@ -1466,11 +1500,12 @@ impl RightPanel {
                             },
                         )? {
                             raku_client::WorkspaceResult::ReviewDiff { data } => {
-                                Ok(crate::review_diff::parse_collected(
+                                Ok(crate::review_diff::parse_with_findings(
                                     source,
                                     &data.numstat,
                                     &data.patch,
                                     data.complete_context,
+                                    &findings,
                                 ))
                             }
                             _ => anyhow::bail!("the daemon returned an invalid diff response"),
@@ -1524,11 +1559,13 @@ impl RightPanel {
                             if let Some(file_index) = reveal {
                                 panel.select_diff_file(file_index, cx);
                             }
+                            panel.reveal_finding();
                             panel.sync_diff_tree_rows(cx);
                         }
                         Err(error) => {
                             let message = error.to_string();
                             if panel.diff_snapshot.is_some() {
+                                panel.reveal_finding();
                                 panel.emit_effects(
                                     RightPanelEffects {
                                         toast: Some(tr!("diff.refresh_failed", error = message)),
@@ -1704,4 +1741,200 @@ impl RightPanel {
         }
         cx.stop_propagation();
     }
+}
+
+pub(super) struct ReviewWalk {
+    review: Rc<code_review::Review>,
+    current: usize,
+    line_visible: bool,
+}
+
+impl Raku {
+    pub(in crate::app) fn open_review_findings(
+        &mut self,
+        review: Rc<code_review::Review>,
+        current: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.right_panel_context();
+        let effects = self.right_panel.update(cx, |panel, cx| {
+            // A review turn often makes no edits. Use the full branch and
+            // working tree instead of that turn's empty checkpoint.
+            let walk = ReviewWalk {
+                review,
+                current,
+                line_visible: false,
+            };
+            panel.open_diff(ReviewDiffSource::Branch, Some(walk), &host, cx)
+        });
+        self.apply_right_panel_effects(effects, cx);
+    }
+}
+
+fn finding_position(
+    snapshot: &ReviewDiffSnapshot,
+    path: &str,
+    line: u32,
+) -> Option<(usize, Option<usize>)> {
+    let file = snapshot.files.iter().position(|file| file.path == path)?;
+    let header = snapshot.files[file].diff_line?;
+    let target = snapshot
+        .lines
+        .iter()
+        .enumerate()
+        .skip(header)
+        .take_while(|(_, row)| row.file_index == file)
+        .find(|(_, row)| row.new_line == Some(line))
+        .map(|(index, _)| index);
+    Some((file, target))
+}
+
+impl RightPanel {
+    fn reveal_finding(&mut self) {
+        let (Some(walk), Some(snapshot)) = (&mut self.review_walk, &self.diff_snapshot) else {
+            return;
+        };
+        let finding = &walk.review.findings[walk.current];
+        let position = finding_position(snapshot, &finding.path, finding.line);
+        walk.line_visible = matches!(position, Some((_, Some(_))));
+        if let Some((file, line)) = position {
+            // Leave context above the target without scrolling into a
+            // preceding file. Fall back to the file when the line is gone.
+            let header = snapshot.files[file].diff_line.unwrap_or_default();
+            self.diff_selected_file = Some(file);
+            self.diff_list_state.scroll_to(ListOffset {
+                item_ix: line.map_or(header, |line| line.saturating_sub(3).max(header)),
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    fn render_review_walk(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let walk = self.review_walk.as_ref()?;
+        let theme = Theme::current(cx);
+        let finding = &walk.review.findings[walk.current];
+        let count = walk.review.findings.len();
+        let location = format!(
+            "{}:{} · {}/{}",
+            finding.path,
+            finding.line,
+            walk.current + 1,
+            count
+        );
+        let mut row = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(12.))
+            .py(px(8.))
+            .gap(px(4.))
+            .border_b_1()
+            .border_color(theme.border)
+            .text_color(theme.text)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(sp(SMALL_UI_FONT_SIZE))
+                            .text_color(theme.text_secondary)
+                            .child(location),
+                    )
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(sp(13.))
+                            .child(finding.title.clone()),
+                    )
+                    .when(
+                        !walk.line_visible && !self.diff_loading && self.diff_snapshot.is_some(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .text_size(sp(SMALL_UI_FONT_SIZE))
+                                    .text_color(theme.text_secondary)
+                                    .child(tr!("review.missing")),
+                            )
+                        },
+                    ),
+            );
+        for (id, icon, label, step) in [
+            (
+                "review-prev",
+                "icons/chevron-up.svg",
+                tr!("review.previous"),
+                -1isize,
+            ),
+            (
+                "review-next",
+                "icons/chevron-down.svg",
+                tr!("review.next"),
+                1,
+            ),
+            ("review-close", "icons/x.svg", tr!("review.close"), 0),
+        ] {
+            if count == 1 && step != 0 {
+                continue;
+            }
+            let focus = self.control_focus(id, cx);
+            row = row.child(
+                icon_button(id, icon, theme)
+                    .size(px(28.))
+                    .flex_none()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_color(theme.accent))
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                    .on_activation(cx, move |this, _, cx| this.step_review(step, cx))
+                    .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                        if e.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        let delta = match e.keystroke.key.as_str() {
+                            "up" | "left" => -1,
+                            "down" | "right" => 1,
+                            "escape" => 0,
+                            _ => return,
+                        };
+                        this.step_review(delta, cx);
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+        Some(row)
+    }
+
+    fn step_review(&mut self, step: isize, cx: &mut Context<Self>) {
+        if step == 0 {
+            self.review_walk = None;
+        } else if let Some(walk) = &mut self.review_walk {
+            walk.current = (walk.current as isize + step)
+                .rem_euclid(walk.review.findings.len() as isize)
+                as usize;
+            self.reveal_finding();
+        }
+        cx.notify();
+    }
+}
+
+#[test]
+fn code_review_walk_matches_new_lines_in_the_exact_file() {
+    let snapshot = crate::review_diff::parse_collected(
+        ReviewDiffSource::Branch,
+        "1\t1\ta/file.rs\n1\t1\tb/file.rs\n",
+        "diff --git a/a/file.rs b/a/file.rs\n@@ -1 +1 @@\n-old\n+one\n\
+         diff --git a/b/file.rs b/b/file.rs\n@@ -1 +1 @@\n-old\n+two\n",
+        true,
+    );
+    let (file, row) = finding_position(&snapshot, "b/file.rs", 1).unwrap();
+    assert_eq!(file, 1);
+    assert_eq!(snapshot.lines[row.unwrap()].content, "two");
+    assert_eq!(finding_position(&snapshot, "file.rs", 1), None);
+    assert_eq!(finding_position(&snapshot, "a/file.rs", 23), Some((0, None)));
 }

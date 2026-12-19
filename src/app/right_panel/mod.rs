@@ -717,6 +717,7 @@ pub(super) struct RightPanel {
     pub(super) diff_error: Option<String>,
     pub(super) diff_generation: u64,
     pub(super) diff_selected_file: Option<usize>,
+    review_walk: Option<diff::ReviewWalk>,
     pub(super) diff_reveal_path: Option<String>,
     pub(super) diff_expanded_paths: HashSet<String>,
     pub(super) diff_tree_rows: RefCell<Vec<ReviewDiffTreeRow>>,
@@ -838,6 +839,7 @@ impl RightPanel {
             diff_error: None,
             diff_generation: 0,
             diff_selected_file: None,
+            review_walk: None,
             diff_reveal_path: None,
             diff_expanded_paths: HashSet::new(),
             diff_tree_rows: RefCell::new(Vec::new()),
@@ -1180,6 +1182,8 @@ impl RightPanel {
         self.file_editors = state.file_editors;
         self.diff_generation = self.diff_generation.wrapping_add(1);
         self.diff_selection.clear();
+        self.review_walk = None;
+        self.diff_reveal_path = None;
         self.diff_source = state.diff_source;
         self.diff_snapshot = state.diff_snapshot;
         self.diff_loading = false;
@@ -1814,6 +1818,9 @@ impl RightPanel {
         }
         let was_files_active = self.files_are_active();
         let closed = self.surfaces.remove(index);
+        if closed == RightPanelSurface::Diff {
+            self.review_walk = None;
+        }
         if let Some(terminal_id) = closed.terminal_id() {
             self.terminals.remove(&terminal_id);
             self.surface_meta.remove(&terminal_id);

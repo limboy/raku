@@ -2212,6 +2212,10 @@ pub(super) fn live_activity_block(session: &AgentSession) -> Option<usize> {
     let block_index = session.transcript_blocks.len().checked_sub(1)?;
     let block = &session.transcript_blocks[block_index];
     (!block.activities.is_empty()
+        && !block
+            .activities
+            .first()
+            .is_some_and(ActivityItem::is_review_report)
         && activity_group_is_live(
             session
                 .active_turn_id()

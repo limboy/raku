@@ -2394,25 +2394,8 @@ impl AgentSession {
                 }
             }
         }
-        let mut merged_blocks: Vec<TranscriptBlock> =
-            Vec::with_capacity(self.transcript_blocks.len());
-        for mut block in std::mem::take(&mut self.transcript_blocks) {
-            if let Some(previous) = merged_blocks.last_mut()
-                && previous.after_message == block.after_message
-                && previous.turn_id == block.turn_id
-                && !previous
-                    .activities
-                    .iter()
-                    .chain(&block.activities)
-                    .any(ActivityItem::is_standalone)
-            {
-                previous.activities.append(&mut block.activities);
-            } else {
-                merged_blocks.push(block);
-            }
-        }
-        self.transcript_blocks = merged_blocks;
-
+        // Resolve native tool metadata before grouping. In particular, older
+        // transcripts identify a forked review only in the Skill arguments.
         for block in &mut self.transcript_blocks {
             for activity in &mut block.activities {
                 if activity.kind == ActivityKind::Search && activity.title.trim() == "Search for" {
@@ -2442,6 +2425,67 @@ impl AgentSession {
                 activity.refresh_activity_metadata();
             }
         }
+
+        let mut merged_blocks: Vec<TranscriptBlock> =
+            Vec::with_capacity(self.transcript_blocks.len());
+        let push_block = |merged: &mut Vec<TranscriptBlock>, mut block: TranscriptBlock| {
+            if let Some(previous) = merged.last_mut()
+                && previous.after_message == block.after_message
+                && previous.turn_id == block.turn_id
+                && !previous
+                    .activities
+                    .iter()
+                    .chain(&block.activities)
+                    .any(ActivityItem::is_standalone)
+            {
+                previous.activities.append(&mut block.activities);
+            } else {
+                merged.push(block);
+            }
+        };
+        for block in std::mem::take(&mut self.transcript_blocks) {
+            // Old sessions may have grouped ReportFindings with nearby
+            // tools. Restore its exact position before folding work rows.
+            if block.activities.len() > 1
+                && block.activities.iter().any(ActivityItem::is_review_report)
+            {
+                let mut batch = Vec::new();
+                for activity in block.activities {
+                    if activity.is_review_report() {
+                        if !batch.is_empty() {
+                            push_block(
+                                &mut merged_blocks,
+                                TranscriptBlock {
+                                    activities: std::mem::take(&mut batch),
+                                    ..block
+                                },
+                            );
+                        }
+                        push_block(
+                            &mut merged_blocks,
+                            TranscriptBlock {
+                                activities: vec![activity],
+                                ..block
+                            },
+                        );
+                    } else {
+                        batch.push(activity);
+                    }
+                }
+                if !batch.is_empty() {
+                    push_block(
+                        &mut merged_blocks,
+                        TranscriptBlock {
+                            activities: batch,
+                            ..block
+                        },
+                    );
+                }
+            } else {
+                push_block(&mut merged_blocks, block);
+            }
+        }
+        self.transcript_blocks = merged_blocks;
 
         // Checkpoints written before cached totals were added still have the
         // complete file list. Backfill once on load rather than making every
@@ -3895,6 +3939,9 @@ pub struct ActivityItem {
     /// Native tool identity, separate from the human-readable activity title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Native skill identity, cached so folding never parses tool JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_name: Option<String>,
     /// MCP server identity, kept separate so clients need not parse tool names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_server: Option<String>,
@@ -3982,9 +4029,21 @@ impl ActivityItem {
         }
     }
 
+    pub fn is_review_skill(&self) -> bool {
+        self.mcp_server.is_none()
+            && self.tool_name.as_deref() == Some("Skill")
+            && matches!(self.skill_name.as_deref(), Some("code-review" | "review"))
+    }
+
+    pub fn is_review_report(&self) -> bool {
+        (self.tool_name.as_deref() == Some("ReportFindings") && self.mcp_server.is_none())
+            || self.is_review_skill()
+    }
+
     /// Content that keeps its own ordered row, including after ordinary work folds.
     pub fn is_standalone(&self) -> bool {
         self.compaction.is_some()
+            || self.is_review_report()
             || self.is_subagent()
             || matches!(
                 self.kind,
@@ -4029,6 +4088,7 @@ impl ActivityItem {
             kind,
             title,
             tool_name: None,
+            skill_name: None,
             mcp_server: None,
             detail,
             arguments: None,
@@ -4072,7 +4132,7 @@ impl ActivityItem {
                     .is_some_and(|existing| !matches!(existing, "write" | "read"));
             if !keeps_unwrapped_xdev_tool {
                 self.apply_tool_name(name);
-                if self.is_subagent() {
+                if self.is_subagent() || name == "Skill" {
                     self.refresh_activity_metadata();
                 }
             }
@@ -4255,6 +4315,12 @@ impl ActivityItem {
     }
 
     fn refresh_activity_metadata_from_value(&mut self, source: &serde_json::Value) {
+        if self.tool_name.as_deref() == Some("Skill") {
+            self.skill_name = source
+                .get("skill")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+        }
         if self.kind == ActivityKind::FileChange {
             let mut extracted = Vec::new();
             extract_file_changes_from_value(source, &mut extracted, 0);
