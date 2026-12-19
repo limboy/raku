@@ -1275,7 +1275,7 @@ impl Raku {
                 style.hover(|style| style.bg(theme.overlay))
             })
             .when(info_selected, |style| style.bg(theme.overlay_strong))
-            .child(icon("icons/ant/card-list.svg", 20.0, theme.text))
+            .child(icon("icons/list-circles.svg", 20.0, theme.text))
             .when(has_live_work, |trigger| {
                 trigger.child(
                     div()

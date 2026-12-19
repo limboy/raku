@@ -175,6 +175,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "hourglass-bold",
     "info" => "ant/info-circle",
     "laptop" => "ant/laptop",
+    "list-circles",
     "list" => "ant/list",
     "loader-circle" => "ant/loader",
     "loader-circle-bold",
@@ -822,11 +823,21 @@ mod tests {
         let svg = std::str::from_utf8(&loaded).unwrap();
         // 12px: target 1.2px * 1000 / 12 = 100 units, minus 59 = 41.
         assert!(svg.contains("stroke-width=\"41\""), "{svg}");
+
+        let loaded = Assets.load("icons/list-circles.svg#28").unwrap().unwrap();
+        let svg = std::str::from_utf8(&loaded).unwrap();
+        // 14px: target 1.2px * 1000 / 14 = 85.7 units, minus 59 = 26.7.
+        assert!(svg.contains("stroke-width=\"27\""), "{svg}");
+        assert_eq!(svg.matches("stroke-width=").count(), 1);
     }
 
     #[test]
     fn large_glyphs_keep_their_supplied_weight() {
-        for path in ["icons/copy.svg#40", "icons/ant/panel-left.svg#40"] {
+        for path in [
+            "icons/copy.svg#40",
+            "icons/ant/panel-left.svg#40",
+            "icons/list-circles.svg#40",
+        ] {
             let loaded = Assets.load(path).unwrap().unwrap();
             assert_eq!(
                 loaded.as_ref(),

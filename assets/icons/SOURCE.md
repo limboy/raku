@@ -56,7 +56,9 @@ The custom `file-diff.svg` reuses the Ant `square-alt` outline with a rounded
 plus and minus. Its filled box receives the same expanding stroke as the pack,
 and its stroked plus and minus are set to the resulting total weight, so the
 boxed changes glyph matches its neighbours at both 12px rows and 20px
-summaries. The environment summary uses Ant's `card-list` glyph.
+summaries. The environment summary trigger in the main header uses the custom
+`list-circles.svg` glyph: two 59-unit outlined rings and 58-unit rounded bars on
+the 1000-unit box, served through the same normal-stroke path as the Ant pack.
 
 Provider logos (`provider-agy.svg`, `provider-claude.svg`,
 `provider-openai.svg`, and `provider-pi.svg`) and polychrome file-type icons
