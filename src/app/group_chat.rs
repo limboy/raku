@@ -2011,14 +2011,24 @@ impl Raku {
         } else {
             (mode.icon(), mode.label())
         };
+        let full_access = !read_only && mode == RuntimeMode::FullAccess;
         let weak = cx.entity().downgrade();
         let handle = self.menu_handle("group-access", cx);
+        let chip = MenuChip::new("group-access")
+            .icon(
+                chip_icon,
+                if full_access {
+                    theme.warning
+                } else {
+                    theme.text_tertiary
+                },
+            )
+            .label(label)
+            .when(full_access, |chip| chip.label_color(theme.warning))
+            .caret(false)
+            .selected(handle.is_open());
         dropdown_menu(
-            MenuChip::new("group-access")
-                .icon(chip_icon, theme.text_tertiary)
-                .label(label)
-                .caret(false)
-                .selected(handle.is_open()),
+            chip,
             "group-access-menu",
             &handle,
             MenuAlign::AboveLeft,
@@ -2038,6 +2048,7 @@ impl Raku {
                                 tr!("group.read_only"),
                                 tr!("group.read_only_description"),
                                 selected,
+                                false,
                             ),
                             Some(option) => composer::access_option_row(
                                 &theme,
@@ -2045,6 +2056,7 @@ impl Raku {
                                 option.label(),
                                 option.description(),
                                 selected,
+                                option == RuntimeMode::FullAccess,
                             ),
                         })
                         .on_click(move |_, cx| {

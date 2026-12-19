@@ -179,9 +179,9 @@ impl RuntimeMode {
 
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Ask => "icons/lock.svg",
+            Self::Ask => "icons/message-circle.svg",
             Self::AutoAcceptEdits => "icons/pencil.svg",
-            Self::Auto => "icons/sparkle.svg",
+            Self::Auto => "icons/shield.svg",
             Self::FullAccess => "icons/lock-open.svg",
         }
     }

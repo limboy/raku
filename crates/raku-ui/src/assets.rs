@@ -181,6 +181,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "loader-circle-bold",
     "lock-open" => "ant/unlock",
     "lock" => "ant/lock",
+    "message-circle" => "ant/message-circle",
     "package" => "ant/cube",
     "panel-left" => "ant/panel-left",
     "panel-right" => "ant/panel-right",
@@ -203,6 +204,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "search" => "ant/search",
     "server" => "ant/server",
     "settings" => "ant/settings",
+    "shield",
     "slash" => "ant/slash",
     "sparkle",
     "star-filled" => "ant/star-filled",
@@ -827,6 +829,16 @@ mod tests {
         let loaded = Assets.load("icons/list-circles.svg#28").unwrap().unwrap();
         let svg = std::str::from_utf8(&loaded).unwrap();
         // 14px: target 1.2px * 1000 / 14 = 85.7 units, minus 59 = 26.7.
+        assert!(svg.contains("stroke-width=\"27\""), "{svg}");
+        assert_eq!(svg.matches("stroke-width=").count(), 1);
+
+        let loaded = Assets.load("icons/message-circle.svg#28").unwrap().unwrap();
+        let svg = std::str::from_utf8(&loaded).unwrap();
+        assert!(svg.contains("stroke-width=\"27\""), "{svg}");
+        assert_eq!(svg.matches("stroke-width=").count(), 1);
+
+        let loaded = Assets.load("icons/shield.svg#28").unwrap().unwrap();
+        let svg = std::str::from_utf8(&loaded).unwrap();
         assert!(svg.contains("stroke-width=\"27\""), "{svg}");
         assert_eq!(svg.matches("stroke-width=").count(), 1);
     }

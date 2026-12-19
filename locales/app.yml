@@ -928,7 +928,7 @@ activity.subagents:
   en: subagents
 
 mode.supervised:
-  en: Supervised
+  en: Ask
 mode.auto_accept_edits:
   en: Auto-accept edits
 mode.auto:
@@ -940,13 +940,13 @@ mode.unavailable:
 errors.provider_access_mode_unsupported:
   en: "%{provider} does not support %{mode}. Choose %{modes}."
 mode.supervised_description:
-  en: Ask before commands and file changes
+  en: Asks before anything that isn't read-only
 mode.auto_accept_edits_description:
-  en: Auto-approve edits, ask before other actions
+  en: Allows edits, asks before other actions
 mode.auto_description:
-  en: An AI reviewer approves routine actions; risky ones still ask
+  en: Runs routine actions, asks on risky ones
 mode.full_access_description:
-  en: Allow commands and edits without prompts
+  en: Runs commands and edits without asking
 mode.plan:
   en: Plan
 mode.planning:

@@ -454,16 +454,16 @@ activity.tool_call: 工具调用
 activity.tool_calls: 工具调用
 activity.subagent: 子智能体
 activity.subagents: 子智能体
-mode.supervised: 监督
+mode.supervised: 询问
 mode.auto_accept_edits: 自动接受修改
 mode.auto: 自动
 mode.full_access: 完全访问
 mode.unavailable: "%{mode}（不可用）"
 errors.provider_access_mode_unsupported: "%{provider} 不支持“%{mode}”模式，请选择：%{modes}。"
-mode.supervised_description: 执行命令或修改文件前先征求许可
-mode.auto_accept_edits_description: 自动批准文件修改，执行其他操作前先询问
-mode.auto_description: 由 AI 审核并批准常规操作；高风险操作仍会询问
-mode.full_access_description: 无需确认即可执行命令和修改文件
+mode.supervised_description: 执行非只读操作前先询问
+mode.auto_accept_edits_description: 自动允许编辑，其他操作前先询问
+mode.auto_description: 自动执行常规操作，高风险操作先询问
+mode.full_access_description: 无需询问即可执行命令和编辑
 mode.plan: 计划
 mode.planning: 计划中
 mode.plan_off_tooltip: 先调查并提出计划，再进行任何修改

@@ -472,16 +472,16 @@ activity.tool_calls: ツール呼び出し
 activity.subagent: サブエージェント
 activity.subagents: サブエージェント
 
-mode.supervised: 監督モード
+mode.supervised: 確認
 mode.auto_accept_edits: 編集を自動承認
 mode.auto: 自動
 mode.full_access: フルアクセス
 mode.unavailable: "%{mode}（利用不可）"
 errors.provider_access_mode_unsupported: "%{provider} は %{mode} に対応していません。%{modes} を選択してください。"
-mode.supervised_description: コマンドの実行とファイル変更の前に確認します
-mode.auto_accept_edits_description: 編集は自動承認し、その他の操作は事前に確認します
-mode.auto_description: 通常の操作は AI レビュアーが承認し、リスクのある操作は事前に確認します
-mode.full_access_description: 確認なしでコマンドの実行と編集を許可します
+mode.supervised_description: 読み取り以外の操作の前に確認します
+mode.auto_accept_edits_description: 編集は自動許可し、その他の操作は確認します
+mode.auto_description: 通常の操作は自動実行し、リスクのある操作は確認します
+mode.full_access_description: 確認なしでコマンドの実行と編集を行います
 mode.plan: プラン
 mode.planning: プラン作成中
 mode.plan_off_tooltip: 変更の前に調査してプランを提案させます

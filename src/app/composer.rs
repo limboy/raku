@@ -1009,14 +1009,25 @@ impl Raku {
         } else {
             tr!("mode.unavailable", mode = selected_mode.label())
         };
+        let full_access =
+            selected_mode == RuntimeMode::FullAccess && access_modes.contains(&selected_mode);
         let weak = cx.entity().downgrade();
         let handle = self.menu_handle("runtime-mode", cx);
+        let chip = MenuChip::new("runtime-mode")
+            .icon(
+                selected_mode.icon(),
+                if full_access {
+                    theme.warning
+                } else {
+                    theme.text_tertiary
+                },
+            )
+            .label(label)
+            .when(full_access, |chip| chip.label_color(theme.warning))
+            .caret(false)
+            .selected(handle.is_open());
         dropdown_menu(
-            MenuChip::new("runtime-mode")
-                .icon(selected_mode.icon(), theme.text_tertiary)
-                .label(label)
-                .caret(false)
-                .selected(handle.is_open()),
+            chip,
             "runtime-mode-menu",
             &handle,
             MenuAlign::AboveLeft,
@@ -1027,6 +1038,7 @@ impl Raku {
                     .map(|option| {
                         let weak = weak.clone();
                         let selected = option == selected_mode;
+                        let caution = option == RuntimeMode::FullAccess;
                         MenuItem::custom(move |_, _| {
                             access_option_row(
                                 &theme,
@@ -1034,6 +1046,7 @@ impl Raku {
                                 option.label(),
                                 option.description(),
                                 selected,
+                                caution,
                             )
                         })
                         .on_click(move |_, cx| {
@@ -3960,14 +3973,21 @@ pub(super) fn access_option_row(
     label: String,
     description: String,
     selected: bool,
+    caution: bool,
 ) -> AnyElement {
+    let fg = if caution { theme.warning } else { theme.text };
+    let check_color = if caution {
+        theme.warning
+    } else {
+        theme.text_secondary
+    };
     div()
         .w(px(288.0))
-        .py(px(4.0))
+        .py(px(6.0))
         .flex()
         .items_center()
-        .gap(px(10.0))
-        .child(icon(icon_path, 14.0, theme.text_tertiary))
+        .gap(px(12.0))
+        .child(icon(icon_path, 15.0, fg))
         .child(
             div()
                 .flex_1()
@@ -3977,27 +3997,24 @@ pub(super) fn access_option_row(
                         .w_full()
                         .truncate()
                         .text_size(sp(SMALL_UI_FONT_SIZE))
-                        .font_weight(if selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(theme.text)
+                        .line_height(sp(17.0))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(fg)
                         .child(label),
                 )
                 .child(
                     div()
                         .w_full()
-                        .mt(px(2.0))
-                        .text_size(sp(SMALL_UI_FONT_SIZE))
-                        .line_height(sp(14.0))
+                        .mt(px(1.5))
+                        .text_size(sp(12.0))
+                        .line_height(sp(16.0))
                         .whitespace_normal()
-                        .text_color(theme.text_tertiary)
+                        .text_color(theme.text_secondary)
                         .child(description),
                 ),
         )
         .when(selected, |element| {
-            element.child(icon("icons/check.svg", 11.0, theme.text_tertiary))
+            element.child(icon("icons/check.svg", 12.0, check_color))
         })
         .into_any_element()
 }

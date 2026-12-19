@@ -59,6 +59,9 @@ boxed changes glyph matches its neighbours at both 12px rows and 20px
 summaries. The environment summary trigger in the main header uses the custom
 `list-circles.svg` glyph: two 59-unit outlined rings and 58-unit rounded bars on
 the 1000-unit box, served through the same normal-stroke path as the Ant pack.
+`shield.svg`, used for the Auto permission mode, reuses the outer and inner
+shield paths from `ant/shield-check.svg` without the checkmark and is likewise
+served through the normal-stroke path.
 
 Provider logos (`provider-agy.svg`, `provider-claude.svg`,
 `provider-openai.svg`, and `provider-pi.svg`) and polychrome file-type icons
