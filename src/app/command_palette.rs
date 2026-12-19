@@ -108,9 +108,10 @@ enum PaletteAction {
     BookmarkPage(usize),
     OpenSettings,
     NewGroupChat,
-    OpenRoutinesSettings,
-    ConfigureSessionRoutine(Uuid),
-    RunSessionRoutineNow(Uuid),
+    OpenAutomations,
+    NewAutomation,
+    EditAutomation(Uuid),
+    RunAutomationNow(Uuid),
     ChooseModel,
     OpenResume,
     NewBrowser,
@@ -173,12 +174,14 @@ fn session_search_candidates(
                 search_text: label.clone(),
                 search_aliases: &[],
                 label,
-                detail: Some(
+                detail: Some(if session.is_automation() {
+                    tr!("automation.title")
+                } else {
                     projects
                         .get(&session.project_id)
                         .cloned()
-                        .unwrap_or_else(|| tr!("project.no_project_name")),
-                ),
+                        .unwrap_or_else(|| tr!("project.no_project_name"))
+                }),
                 provider: None,
                 action: PaletteAction::SelectTask(session.id),
                 content_match: message_matches.get(&session.id).cloned(),
@@ -1325,9 +1328,14 @@ impl Raku {
                 PaletteAction::NewGroupChat,
             ),
             (
-                "routine.command_open_settings",
-                &["routines", "schedule", "timer", "cron", "automation"][..],
-                PaletteAction::OpenRoutinesSettings,
+                "automation.command_open",
+                &["automations", "schedule", "timer", "cron"][..],
+                PaletteAction::OpenAutomations,
+            ),
+            (
+                "automation.command_new",
+                &["new automation", "automation", "schedule", "timer", "cron"][..],
+                PaletteAction::NewAutomation,
             ),
             (
                 "command_palette.choose_model",
@@ -1372,31 +1380,31 @@ impl Raku {
             });
         }
         if let Some(session) = self.selected_session()
-            && !session.is_child()
+            && session.is_automation()
         {
-            let label = tr!("routine.command_configure");
+            let label = tr!("automation.command_edit");
             candidates.push(CommandPaletteItem {
                 section: PaletteSection::Commands,
                 search_text: label.clone(),
-                search_aliases: &["routine", "schedule", "timer", "cron"],
+                search_aliases: &["automation", "edit", "schedule", "timer", "cron"],
                 label,
                 detail: Some(session.display_title().to_owned()),
-                provider: (!session.is_group()).then_some(session.provider),
-                action: PaletteAction::ConfigureSessionRoutine(session.id),
+                provider: Some(session.provider),
+                action: PaletteAction::EditAutomation(session.id),
                 content_match: None,
                 order: candidates.len(),
                 recency: 0,
             });
-            if session.routine.is_some() && !self.is_routine_running(session.id) {
-                let run_label = tr!("routine.command_check_now");
+            if !self.is_automation_running(session.id) {
+                let run_label = tr!("automation.command_run_now");
                 candidates.push(CommandPaletteItem {
                     section: PaletteSection::Commands,
                     search_text: run_label.clone(),
-                    search_aliases: &["routine", "check now", "run", "schedule"],
+                    search_aliases: &["automation", "run now", "run", "schedule"],
                     label: run_label,
                     detail: Some(session.display_title().to_owned()),
-                    provider: (!session.is_group()).then_some(session.provider),
-                    action: PaletteAction::RunSessionRoutineNow(session.id),
+                    provider: Some(session.provider),
+                    action: PaletteAction::RunAutomationNow(session.id),
                     content_match: None,
                     order: candidates.len(),
                     recency: 0,
@@ -1734,18 +1742,21 @@ impl Raku {
                 self.close_command_palette(window, cx);
                 self.open_group_dialog(window, cx);
             }
-            PaletteAction::OpenRoutinesSettings => {
+            PaletteAction::OpenAutomations => {
                 self.close_command_palette(window, cx);
-                self.open_settings_action(&OpenSettings, window, cx);
-                self.open_settings_page(SettingsPage::Routines, cx);
+                self.browse_project(SidebarProjectFilter::Automations, cx);
             }
-            PaletteAction::ConfigureSessionRoutine(session_id) => {
+            PaletteAction::NewAutomation => {
                 self.close_command_palette(window, cx);
-                self.open_routine_dialog(session_id, window, cx);
+                self.open_new_automation_dialog(window, cx);
             }
-            PaletteAction::RunSessionRoutineNow(session_id) => {
+            PaletteAction::EditAutomation(session_id) => {
                 self.close_command_palette(window, cx);
-                self.trigger_session_routine_now(session_id, cx);
+                self.open_edit_automation_dialog(session_id, window, cx);
+            }
+            PaletteAction::RunAutomationNow(session_id) => {
+                self.close_command_palette(window, cx);
+                self.trigger_automation_now(session_id, cx);
             }
             PaletteAction::ChooseModel => {
                 self.close_command_palette(window, cx);

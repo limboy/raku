@@ -55,7 +55,7 @@ fn collect_running_work_tasks(
         .filter(|owner| {
             running_owners.contains(&owner.id)
                 && owner.is_listed_task()
-                && visible_projects.contains_key(&owner.project_id)
+                && (owner.is_automation() || visible_projects.contains_key(&owner.project_id))
         })
         .collect();
     owners.sort_by(|a, b| {
@@ -70,7 +70,11 @@ fn collect_running_work_tasks(
                 &single_line_label(&sidebar::localized_session_title(owner)),
                 MAX_QUIT_TITLE_CHARS,
             ),
-            project: visible_projects[&owner.project_id].clone(),
+            project: if owner.is_automation() {
+                tr!("automation.title")
+            } else {
+                visible_projects[&owner.project_id].clone()
+            },
         })
         .collect()
 }
@@ -107,7 +111,7 @@ impl Raku {
             &self.state.projects,
             &self.state.removed_project_ids,
             self.navigation.projectless_root.as_deref(),
-            |id| self.session_has_live_detached_work(id),
+            |id| self.session_has_live_detached_work(id) || self.is_automation_running(id),
         )
     }
 

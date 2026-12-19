@@ -213,12 +213,11 @@ enum SettingsPage {
     SideChat,
     Subagents,
     TextGeneration,
-    Routines,
 }
 
 impl SettingsPage {
     /// Number of pages; sizes per-page state such as the tab focus handles.
-    const COUNT: usize = SettingsPage::Routines as usize + 1;
+    const COUNT: usize = SettingsPage::TextGeneration as usize + 1;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -251,7 +250,7 @@ enum ToastTone {
     Alert,
     Success,
     /// A plain notice that is neither a problem nor an achievement, such as a
-    /// routine check that found nothing new. Drawn without a status icon.
+    /// automation check that found nothing new. Drawn without a status icon.
     Info,
 }
 
@@ -1286,9 +1285,9 @@ pub struct Raku {
     /// off-thread; frames only read this in-memory value.
     commit_dialog: Option<commit_dialog::CommitDialogState>,
     goal_dialog: Option<goal_dialog::GoalDialogState>,
-    routine_dialog: Option<routine_dialog::RoutineDialogState>,
-    routine_checks: routines::RoutineChecks,
-    routine_scheduler_task: Option<gpui::Task<()>>,
+    automation_dialog: Option<automation_dialog::AutomationDialogState>,
+    automation_checks: automations::AutomationChecks,
+    automation_scheduler_task: Option<gpui::Task<()>>,
     /// View state of the right panel's Context tab.
     context_panel: context_inspector::ContextInspectorState,
     /// What the Context tab has recorded per task. Outlives the provider
@@ -1703,6 +1702,8 @@ mod background_work;
 mod backup_settings;
 mod branches;
 mod code_review;
+mod automation_dialog;
+mod automations;
 mod command_palette;
 mod command_palette_filters;
 mod commit_dialog;
@@ -1724,8 +1725,6 @@ mod provider_prompts;
 mod quit;
 mod render;
 mod right_panel;
-mod routine_dialog;
-mod routines;
 mod runtime;
 mod save_status;
 mod session_export;
@@ -1758,7 +1757,7 @@ pub use goal_dialog::init as init_goal_dialog_keys;
 pub use group_chat::dialog::init as init_group_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
 use right_panel::{RightPanel, RightPanelEvent, RightPanelSurface};
-pub use routine_dialog::init as init_routine_dialog_keys;
+pub use automation_dialog::init as init_automation_dialog_keys;
 pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;
 use sidebar::{SidebarDateBoundaries, SidebarProjectFilter, SidebarRow};
@@ -2894,9 +2893,9 @@ impl Raku {
                 branch_operation_pending: false,
                 commit_dialog: None,
                 goal_dialog: None,
-                routine_dialog: None,
-                routine_checks: routines::RoutineChecks::default(),
-                routine_scheduler_task: None,
+                automation_dialog: None,
+                automation_checks: automations::AutomationChecks::default(),
+                automation_scheduler_task: None,
                 context_panel: context_inspector::ContextInspectorState::new(cx),
                 context_inspections: HashMap::new(),
                 context_snapshot_loads: HashSet::new(),
@@ -3112,7 +3111,7 @@ impl Raku {
                 this.show_toast(message);
             }
             this.start_sidebar_date_clock(cx);
-            this.start_routine_scheduler(cx);
+            this.start_automation_scheduler(cx);
             this.schedule_automatic_backups(cx);
             this.restart_task_state_sync();
             this.restart_owner_request_sync();

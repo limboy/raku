@@ -134,7 +134,7 @@ pub(super) fn merge_remote_session_catalog(
             local.created_at = remote.created_at;
             local.last_reply_at = remote.last_reply_at;
             if remote.updated_at >= local.updated_at {
-                local.routine = remote.routine;
+                local.automation = remote.automation;
             }
             if !has_local_runtime(local.id) {
                 local.status = remote.status;
@@ -3440,7 +3440,7 @@ impl Raku {
         let submission = if session.is_group() {
             submission
         } else {
-            routines::attach_unseen_routine_updates(session, submission)
+            automations::attach_unseen_automation_updates(session, submission)
         };
         let prompt = submission.prompt.clone();
         let human_prompt = submission.human_prompt();

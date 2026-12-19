@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::model::{
     AgentSession, HostToolRequest, OwnerCapabilities, OwnerRequest, Project, ProviderKind,
-    SessionRoutine, SessionStatus, SubagentRequest,
+    SessionAutomation, SessionStatus, SubagentRequest,
 };
 use crate::protocol::{
     ClientMessage, Command, PROTOCOL_VERSION, ReplayCursor, Request, ResponseOutcome,
@@ -240,7 +240,7 @@ struct SessionCatalogEntry {
     status: SessionStatus,
     created_at: u64,
     last_reply_at: Option<u64>,
-    routine: Option<SessionRoutine>,
+    automation: Option<SessionAutomation>,
 }
 
 impl From<&AgentSession> for SessionCatalogEntry {
@@ -254,7 +254,7 @@ impl From<&AgentSession> for SessionCatalogEntry {
             status: session.status,
             created_at: session.created_at,
             last_reply_at: session.last_reply_at,
-            routine: session.routine.clone(),
+            automation: session.automation.clone(),
         }
     }
 }

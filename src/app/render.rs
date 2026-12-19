@@ -247,7 +247,8 @@ impl Render for Raku {
             menu.close(window, cx);
         }
         let panels = self.settle_panel_slides(window, cx);
-        let empty = should_render_empty_state(self.selected_session());
+        let viewing_empty_automations = self.viewing_empty_automations();
+        let empty = viewing_empty_automations || should_render_empty_state(self.selected_session());
         if panels.sliding {
             // The manual drive for the width tweens — the same scheduling
             // `with_animation` would do, minus its element-id keying.
@@ -283,7 +284,7 @@ impl Render for Raku {
         let command_palette = self.render_command_palette(window, cx);
         let commit_dialog = self.render_commit_dialog(cx);
         let goal_dialog = self.render_goal_dialog(window, cx);
-        let routine_dialog = self.render_routine_dialog(window, cx);
+        let automation_dialog = self.render_automation_dialog(window, cx);
         let group_dialog = self.render_group_dialog(window, cx);
         let toast = self.render_active_toast(cx);
         div()
@@ -396,12 +397,15 @@ impl Render for Raku {
                             .into_any_element()
                     })
                     .children(permission)
-                    .when(self.selected_project().is_some(), |element| {
-                        element
-                            .children(self.render_queued_messages(cx))
-                            .child(self.render_composer(window, cx))
-                            .child(self.render_workspace_footer(cx))
-                    })
+                    .when(
+                        self.selected_project().is_some() && !viewing_empty_automations,
+                        |element| {
+                            element
+                                .children(self.render_queued_messages(cx))
+                                .child(self.render_composer(window, cx))
+                                .child(self.render_workspace_footer(cx))
+                        },
+                    )
                     .relative()
                     .children(toast)
                     .child(self.render_panel_resize_handle(
@@ -448,7 +452,7 @@ impl Render for Raku {
             .children(command_palette)
             .children(commit_dialog)
             .children(goal_dialog)
-            .children(routine_dialog)
+            .children(automation_dialog)
             .children(group_dialog)
             .children(image_preview)
             .children(task_switcher)

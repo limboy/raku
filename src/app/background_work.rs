@@ -61,6 +61,9 @@ struct BackgroundSummaryListState {
 enum BackgroundSummaryRow {
     Environment(EnvironmentSummary),
     Context(ContextSummary),
+    AutomationSchedule(AutomationScheduleSummary),
+    AutomationOutput(AutomationOutputSummary),
+    AutomationCreateOutput(AutomationCreateOutputSummary),
     Separator(&'static str),
     Heading(&'static str, String),
     Work(BackgroundSummaryEntry),
@@ -78,6 +81,9 @@ impl BackgroundSummaryRow {
             }
             .into(),
             Self::Context(_) => "context".into(),
+            Self::AutomationSchedule(_) => "automation-schedule".into(),
+            Self::AutomationOutput(output) => format!("automation-output-{}", output.message_id),
+            Self::AutomationCreateOutput(_) => "automation-create-output".into(),
             Self::Separator(key) | Self::Heading(key, _) => (*key).into(),
             Self::Work(entry) => entry.target.control_id(),
         }
@@ -94,7 +100,11 @@ impl BackgroundSummaryRow {
             }
             Self::Separator(_) => 17.0,
             Self::Heading(_, _) => 26.0,
-            Self::Context(_) | Self::Work(_) => 34.0,
+            Self::Context(_)
+            | Self::AutomationSchedule(_)
+            | Self::AutomationOutput(_)
+            | Self::AutomationCreateOutput(_)
+            | Self::Work(_) => 34.0,
         }
     }
 
@@ -102,6 +112,10 @@ impl BackgroundSummaryRow {
         match self {
             Self::Environment(_) => Some(environment_focus.clone()),
             Self::Context(context) => Some(context.focus.clone()),
+            Self::AutomationSchedule(schedule) => Some(schedule.focus.clone()),
+            Self::AutomationOutput(output) => Some(output.focus.clone()),
+            Self::AutomationCreateOutput(create) if !create.running => Some(create.focus.clone()),
+            Self::AutomationCreateOutput(_) => None,
             Self::Work(entry) => Some(entry.row_focus.clone()),
             Self::Separator(_) | Self::Heading(_, _) => None,
         }
@@ -118,6 +132,13 @@ impl BackgroundSummaryRow {
                 }
             }
             Self::Context(context) => targets.push((row, context.focus.clone())),
+            Self::AutomationSchedule(schedule) => targets.push((row, schedule.focus.clone())),
+            Self::AutomationOutput(output) => targets.push((row, output.focus.clone())),
+            Self::AutomationCreateOutput(create) => {
+                if !create.running {
+                    targets.push((row, create.focus.clone()));
+                }
+            }
             Self::Work(entry) => {
                 targets.push((row, entry.row_focus.clone()));
                 if entry.can_stop && entry.status.is_stoppable() {
@@ -225,6 +246,37 @@ struct EnvironmentSummary {
     commit_status: Option<String>,
     commit_focus: FocusHandle,
     compare_focus: FocusHandle,
+}
+
+#[derive(Clone)]
+struct AutomationScheduleSummary {
+    title: String,
+    schedule_label: String,
+    tooltip: String,
+    running: bool,
+    enabled: bool,
+    auto_paused: bool,
+    focus: FocusHandle,
+}
+
+#[derive(Clone)]
+struct AutomationOutputSummary {
+    message_id: Uuid,
+    title: String,
+    timestamp: String,
+    focus: FocusHandle,
+}
+
+#[derive(Clone)]
+struct AutomationCreateOutputSummary {
+    running: bool,
+    focus: FocusHandle,
+}
+
+struct AutomationPopoverSummary {
+    schedule: AutomationScheduleSummary,
+    outputs: Vec<AutomationOutputSummary>,
+    create_output: Option<AutomationCreateOutputSummary>,
 }
 
 impl BackgroundWorkRegistry {
@@ -1054,70 +1106,133 @@ impl Raku {
                     .transcript_control_focus(format!("background-summary-stop-{id}"), cx),
             });
         }
-        let workspace_path = self
-            .selected_workspace_path()
-            .or_else(|| {
-                self.selected_project()
-                    .map(|project| project.path.as_path())
-            })
-            .map(std::path::Path::to_path_buf);
-        let mut review_counts = None;
-        let environment = workspace_path.and_then(|path| {
-            let snapshot = self.branch_snapshot_for_workspace(&path, cx).or_else(|| {
-                self.visible_branch_snapshot
-                    .as_ref()
-                    .filter(|(snapshot_path, _)| snapshot_path == &path)
-                    .map(|(_, snapshot)| snapshot.clone())
-            });
-            let git = if let Some(snapshot) = snapshot {
-                review_counts = Some((snapshot.branch_additions, snapshot.branch_deletions));
-                GitAvailability::Repository
-            } else {
-                match self.branch_snapshots.read(&path) {
-                    Query::Ready(result) => match result.as_ref() {
-                        // Not inside a repository: the summary omits Git
-                        // entirely rather than reporting it as unavailable.
-                        Ok(None) => return None,
-                        Ok(Some(_)) => GitAvailability::Repository,
-                        Err(_) => GitAvailability::Unavailable,
-                    },
-                    // Unknown yet: omit the section instead of rendering a
-                    // status row that may vanish as soon as inspection ends.
-                    Query::Pending | Query::Missing(_) => return None,
-                }
-            };
-            Some(EnvironmentSummary {
-                git,
-                review_counts,
-                commit_status: self.commit_operation_status_label(),
-                commit_focus: self.transcript_control_focus("environment-summary-commit", cx),
-                compare_focus: self.transcript_control_focus("environment-summary-compare", cx),
-            })
-        });
-        let context = self
+        let automation_summary = self
             .selected_session()
             .filter(|session| session.id == session_id)
-            .map(|session| {
-                let usage = self.last_known_context_usage(session).map(|usage| {
-                    match usage.window.filter(|window| *window > 0) {
-                        Some(window) => format!(
-                            "{} / {}",
-                            crate::usage::format_tokens(usage.tokens.min(window)),
-                            crate::usage::format_tokens(window)
+            .and_then(|session| {
+                let automation = session.automation.as_ref()?;
+                let running = self.is_automation_running(session_id);
+                let auto_paused = !automation.enabled
+                    && automation.consecutive_failures
+                        >= crate::model::AUTOMATION_MAX_CONSECUTIVE_FAILURES;
+                let model_label = format!(
+                    "{} · {}",
+                    automation.provider.short_name(),
+                    self.model_display_name(automation.provider, automation.model.as_deref())
+                );
+                let schedule = AutomationScheduleSummary {
+                    title: super::sidebar::localized_session_title(session),
+                    schedule_label: super::automations::automation_schedule_label(
+                        automation.schedule,
+                    ),
+                    tooltip: super::automation_dialog::automation_header_tooltip(
+                        automation,
+                        running,
+                        &model_label,
+                    ),
+                    running,
+                    enabled: automation.enabled,
+                    auto_paused,
+                    focus: self.transcript_control_focus("automation-summary-schedule", cx),
+                };
+                let outputs = session
+                    .messages
+                    .iter()
+                    .rev()
+                    .filter(|message| {
+                        message.role == MessageRole::Assistant
+                            && message.turn_id.is_none()
+                            && !message.content.trim().is_empty()
+                    })
+                    .take(MAX_SETTLED_BACKGROUND_ITEMS)
+                    .map(|message| AutomationOutputSummary {
+                        message_id: message.id,
+                        title: super::automations::automation_output_preview(&message.content),
+                        timestamp: super::automations::format_automation_timestamp(
+                            message.created_at,
                         ),
-                        None => crate::usage::format_tokens(usage.tokens),
+                        focus: self.transcript_control_focus(
+                            format!("automation-summary-output-{}", message.id),
+                            cx,
+                        ),
+                    })
+                    .collect::<Vec<_>>();
+                let create_output = outputs.is_empty().then(|| AutomationCreateOutputSummary {
+                    running,
+                    focus: self.transcript_control_focus("automation-summary-create-output", cx),
+                });
+                Some(AutomationPopoverSummary {
+                    schedule,
+                    outputs,
+                    create_output,
+                })
+            });
+        let (environment, context) = if automation_summary.is_some() {
+            (None, None)
+        } else {
+            let workspace_path = self
+                .selected_workspace_path()
+                .or_else(|| {
+                    self.selected_project()
+                        .map(|project| project.path.as_path())
+                })
+                .map(std::path::Path::to_path_buf);
+            let mut review_counts = None;
+            let environment = workspace_path.and_then(|path| {
+                let snapshot = self.branch_snapshot_for_workspace(&path, cx).or_else(|| {
+                    self.visible_branch_snapshot
+                        .as_ref()
+                        .filter(|(snapshot_path, _)| snapshot_path == &path)
+                        .map(|(_, snapshot)| snapshot.clone())
+                });
+                let git = if let Some(snapshot) = snapshot {
+                    review_counts = Some((snapshot.branch_additions, snapshot.branch_deletions));
+                    GitAvailability::Repository
+                } else {
+                    match self.branch_snapshots.read(&path) {
+                        Query::Ready(result) => match result.as_ref() {
+                            Ok(None) => return None,
+                            Ok(Some(_)) => GitAvailability::Repository,
+                            Err(_) => GitAvailability::Unavailable,
+                        },
+                        Query::Pending | Query::Missing(_) => return None,
+                    }
+                };
+                Some(EnvironmentSummary {
+                    git,
+                    review_counts,
+                    commit_status: self.commit_operation_status_label(),
+                    commit_focus: self.transcript_control_focus("environment-summary-commit", cx),
+                    compare_focus: self.transcript_control_focus("environment-summary-compare", cx),
+                })
+            });
+            let context = self
+                .selected_session()
+                .filter(|session| session.id == session_id)
+                .map(|session| {
+                    let usage = self.last_known_context_usage(session).map(|usage| {
+                        match usage.window.filter(|window| *window > 0) {
+                            Some(window) => format!(
+                                "{} / {}",
+                                crate::usage::format_tokens(usage.tokens.min(window)),
+                                crate::usage::format_tokens(window)
+                            ),
+                            None => crate::usage::format_tokens(usage.tokens),
+                        }
+                    });
+                    ContextSummary {
+                        usage,
+                        focus: self.transcript_control_focus("context-summary-row", cx),
                     }
                 });
-                ContextSummary {
-                    usage,
-                    focus: self.transcript_control_focus("context-summary-row", cx),
-                }
-            });
+            (environment, context)
+        };
         render_background_summary_card(
             handle,
             session_id,
             environment,
             context,
+            automation_summary,
             entries,
             cx.entity().downgrade(),
             window,
@@ -1557,6 +1672,7 @@ fn render_background_summary_card(
     session_id: Uuid,
     environment: Option<EnvironmentSummary>,
     context: Option<ContextSummary>,
+    automation: Option<AutomationPopoverSummary>,
     entries: Vec<BackgroundSummaryEntry>,
     weak: WeakEntity<Raku>,
     window: &mut Window,
@@ -1567,18 +1683,45 @@ fn render_background_summary_card(
         .into_iter()
         .partition(|entry| entry.kind == BackgroundWorkKind::Subagent);
     let mut rows = Vec::new();
-    if let Some(environment) = environment {
-        rows.push(BackgroundSummaryRow::Environment(environment));
-    }
-    if let Some(context) = context {
-        if !rows.is_empty() {
-            rows.push(BackgroundSummaryRow::Separator("context-separator"));
-        }
+    if let Some(automation) = automation {
         rows.push(BackgroundSummaryRow::Heading(
-            "session",
-            tr!("context_inspector.menu_heading"),
+            "scheduled",
+            tr!("automation.popover_scheduled"),
         ));
-        rows.push(BackgroundSummaryRow::Context(context));
+        rows.push(BackgroundSummaryRow::AutomationSchedule(
+            automation.schedule,
+        ));
+        rows.push(BackgroundSummaryRow::Separator(
+            "automation-outputs-separator",
+        ));
+        rows.push(BackgroundSummaryRow::Heading(
+            "outputs",
+            tr!("automation.popover_outputs"),
+        ));
+        if !automation.outputs.is_empty() {
+            rows.extend(
+                automation
+                    .outputs
+                    .into_iter()
+                    .map(BackgroundSummaryRow::AutomationOutput),
+            );
+        } else if let Some(create_output) = automation.create_output {
+            rows.push(BackgroundSummaryRow::AutomationCreateOutput(create_output));
+        }
+    } else {
+        if let Some(environment) = environment {
+            rows.push(BackgroundSummaryRow::Environment(environment));
+        }
+        if let Some(context) = context {
+            if !rows.is_empty() {
+                rows.push(BackgroundSummaryRow::Separator("context-separator"));
+            }
+            rows.push(BackgroundSummaryRow::Heading(
+                "session",
+                tr!("context_inspector.menu_heading"),
+            ));
+            rows.push(BackgroundSummaryRow::Context(context));
+        }
     }
     if !rows.is_empty() && (!processes.is_empty() || !agents.is_empty()) {
         rows.push(BackgroundSummaryRow::Separator("environment-separator"));
@@ -1694,6 +1837,35 @@ fn render_background_summary_card(
                         &theme,
                     )
                     .into_any_element(),
+                    BackgroundSummaryRow::AutomationSchedule(schedule) => {
+                        render_automation_schedule_row(
+                            schedule.clone(),
+                            session_id,
+                            row_handle.clone(),
+                            weak.clone(),
+                            &theme,
+                        )
+                        .into_any_element()
+                    }
+                    BackgroundSummaryRow::AutomationOutput(output) => {
+                        render_automation_output_row(
+                            output.clone(),
+                            row_handle.clone(),
+                            weak.clone(),
+                            &theme,
+                        )
+                        .into_any_element()
+                    }
+                    BackgroundSummaryRow::AutomationCreateOutput(create_output) => {
+                        render_automation_create_output_row(
+                            create_output.clone(),
+                            session_id,
+                            row_handle.clone(),
+                            weak.clone(),
+                            &theme,
+                        )
+                        .into_any_element()
+                    }
                     BackgroundSummaryRow::Separator(_) => div()
                         .pt(px(8.0))
                         .child(div().mx(px(8.0)).h(px(1.0)).bg(theme.border))
@@ -1949,6 +2121,195 @@ fn render_context_summary_row(
                 && matches!(event.keystroke.key.as_str(), "enter" | "space")
             {
                 key_open(window, cx);
+                cx.stop_propagation();
+            }
+        })
+}
+
+fn render_automation_schedule_row(
+    schedule: AutomationScheduleSummary,
+    session_id: Uuid,
+    handle: ContextMenuHandle,
+    weak: WeakEntity<Raku>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let open = Rc::new(move |window: &mut Window, cx: &mut App| {
+        handle.close(window, cx);
+        window.refresh();
+        let _ = weak.update(cx, |raku, cx| {
+            raku.open_edit_automation_dialog(session_id, window, cx);
+        });
+    });
+    let key_open = open.clone();
+    let indicator = if schedule.running {
+        motion::spin_slow(icon("icons/loader-circle-bold.svg", 14.0, theme.accent))
+    } else if schedule.auto_paused {
+        icon("icons/ant/clock-alert.svg", 14.0, theme.danger).into_any_element()
+    } else if !schedule.enabled {
+        icon("icons/ant/pause.svg", 14.0, theme.text_tertiary).into_any_element()
+    } else {
+        icon("icons/ant/clock.svg", 14.0, theme.text_secondary).into_any_element()
+    };
+    div()
+        .id("automation-summary-schedule")
+        .track_focus(&schedule.focus)
+        .tab_index(0)
+        .h(px(32.0))
+        .w_full()
+        .px(px(8.0))
+        .rounded(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .cursor_default()
+        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .hover(|style| style.bg(theme.overlay_strong))
+        .tooltip(Tooltip::text(schedule.tooltip))
+        .child(indicator)
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_size(sp(13.5))
+                .text_color(theme.text)
+                .child(schedule.title),
+        )
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(120.0))
+                .truncate()
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .text_color(theme.text_tertiary)
+                .child(schedule.schedule_label),
+        )
+        .on_click(move |_, window, cx| open(window, cx))
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+            {
+                key_open(window, cx);
+                cx.stop_propagation();
+            }
+        })
+}
+
+fn render_automation_output_row(
+    output: AutomationOutputSummary,
+    handle: ContextMenuHandle,
+    weak: WeakEntity<Raku>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let message_id = output.message_id;
+    let open = Rc::new(move |window: &mut Window, cx: &mut App| {
+        handle.close(window, cx);
+        window.refresh();
+        let _ = weak.update(cx, |raku, cx| {
+            raku.reveal_history_message(message_id, String::new(), cx);
+        });
+    });
+    let key_open = open.clone();
+    div()
+        .id(SharedString::from(format!(
+            "automation-summary-output-{message_id}"
+        )))
+        .track_focus(&output.focus)
+        .tab_index(0)
+        .h(px(32.0))
+        .w_full()
+        .px(px(8.0))
+        .rounded(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .cursor_default()
+        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .hover(|style| style.bg(theme.overlay_strong))
+        .child(icon("icons/ant/file-text.svg", 14.0, theme.text_secondary))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_size(sp(13.5))
+                .text_color(theme.text)
+                .child(output.title),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .text_color(theme.text_tertiary)
+                .child(output.timestamp),
+        )
+        .on_click(move |_, window, cx| open(window, cx))
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+            {
+                key_open(window, cx);
+                cx.stop_propagation();
+            }
+        })
+}
+
+fn render_automation_create_output_row(
+    create_output: AutomationCreateOutputSummary,
+    session_id: Uuid,
+    handle: ContextMenuHandle,
+    weak: WeakEntity<Raku>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    if create_output.running {
+        return div()
+            .id("automation-summary-create-output")
+            .h(px(32.0))
+            .w_full()
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(sp(13.5))
+            .text_color(theme.text_secondary)
+            .child(motion::spin_slow(icon(
+                "icons/loader-circle-bold.svg",
+                14.0,
+                theme.accent,
+            )))
+            .child(tr!("automation.header_running"));
+    }
+    let run = Rc::new(move |window: &mut Window, cx: &mut App| {
+        handle.close(window, cx);
+        window.refresh();
+        let _ = weak.update(cx, |raku, cx| {
+            raku.trigger_automation_now(session_id, cx);
+        });
+    });
+    let key_run = run.clone();
+    div()
+        .id("automation-summary-create-output")
+        .track_focus(&create_output.focus)
+        .tab_index(0)
+        .h(px(32.0))
+        .w_full()
+        .px(px(8.0))
+        .rounded(px(8.0))
+        .flex()
+        .items_center()
+        .cursor_default()
+        .text_size(sp(13.5))
+        .text_color(theme.text_tertiary)
+        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .hover(|style| style.bg(theme.overlay_strong).text_color(theme.text_secondary))
+        .child(tr!("automation.popover_create_output"))
+        .on_click(move |_, window, cx| run(window, cx))
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+            {
+                key_run(window, cx);
                 cx.stop_propagation();
             }
         })

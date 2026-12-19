@@ -525,7 +525,7 @@ impl Raku {
         if let Some(dialog) = &self.group_chat.dialog {
             return dialog.look_up_at(position, cx);
         }
-        if let Some(dialog) = &self.routine_dialog {
+        if let Some(dialog) = &self.automation_dialog {
             return dialog.look_up_at(position, cx);
         }
         if let Some(dialog) = &self.goal_dialog {
@@ -595,6 +595,7 @@ impl Raku {
             return Some(request);
         }
         if self.selected_project().is_some()
+            && !self.viewing_empty_automations()
             && let Some((request, _)) = self.composer.read(cx).look_up_request_at(position, cx)
         {
             return Some(request);
@@ -619,7 +620,7 @@ impl Raku {
         if let Some(dialog) = &self.group_chat.dialog {
             return dialog.look_up_selection(window, cx);
         }
-        if let Some(dialog) = &self.routine_dialog {
+        if let Some(dialog) = &self.automation_dialog {
             return dialog.look_up_selection(window, cx);
         }
         if let Some(dialog) = &self.goal_dialog {

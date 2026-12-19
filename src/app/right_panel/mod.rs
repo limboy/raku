@@ -4457,7 +4457,7 @@ impl Raku {
             || self.task_switcher.is_open()
             || self.commit_dialog.is_some()
             || self.goal_dialog.is_some()
-            || self.routine_dialog.is_some()
+            || self.automation_dialog.is_some()
             || self.image_preview.is_some()
             || self.composer.read(cx).context_menu_open(cx)
             || self.right_panel.read(cx).any_browser_overlay_open(cx)

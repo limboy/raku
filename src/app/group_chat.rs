@@ -16,8 +16,7 @@ use crate::model::{
 };
 use raku_protocol::group::{
     MAX_GROUP_MEMBERS, MAX_LIVE_GROUP_MEMBERS, format_group_delta,
-    format_group_instructions_update, format_group_routine_prompt, group_delta,
-    group_member_preamble,
+    format_group_instructions_update, group_delta, group_member_preamble,
 };
 
 pub(super) mod dialog;
@@ -55,10 +54,6 @@ struct ActiveRound {
     /// Only one writable member may run at a time in a shared project
     /// checkout. "No project" groups run writable members in parallel.
     serialize_writers: bool,
-    /// Set when a routine update kicked off this round automatically. Holds
-    /// `(trigger_label, routine_prompt)` for each member's private transcript
-    /// and reaction cue, and forces every member read-only for the round.
-    routine_trigger: Option<(String, String)>,
     /// The round asks one member again after its reply failed. The group's
     /// settled turn was reopened for it rather than begun anew.
     retry: Option<MemberRetry>,
@@ -306,7 +301,7 @@ impl GroupChatState {
 /// instead of the turn's aggregate `status`, which still includes replies
 /// from before the retry.
 fn group_round_notification_body(status: TurnStatus, round: &ActiveRound) -> Option<String> {
-    if round.routine_trigger.is_some() || round.stopped {
+    if round.stopped {
         return None;
     }
     let effective = match round.retry.as_ref() {
@@ -695,7 +690,6 @@ impl Raku {
                 checkpointed,
                 baseline_pending: baseline.is_some(),
                 serialize_writers: !projectless,
-                routine_trigger: None,
                 retry: None,
             },
         );
@@ -705,75 +699,6 @@ impl Raku {
         self.advance_group_round(group_id, cx);
         self.save();
         cx.notify();
-    }
-
-    /// Start an automatic read-only group round in reaction to a routine
-    /// update that just landed in `group_id`. Uses the routine's prompt for
-    /// `@member` addressing (falling back to the group's default reply), and
-    /// forces every member read-only so unattended runs never edit files or
-    /// stall on approval prompts. Returns whether a round started.
-    pub(super) fn start_group_routine_round(
-        &mut self,
-        group_id: Uuid,
-        routine_prompt: &str,
-        trigger_label: String,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.group_chat.rounds.contains_key(&group_id)
-            || self.ending_checkpoint_pending(group_id)
-        {
-            return false;
-        }
-        let Some(spec) = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == group_id)
-            .and_then(|session| session.group_chat.clone())
-        else {
-            return false;
-        };
-        let addressed = spec.addressed_members(routine_prompt, &[]);
-        if addressed.is_empty() {
-            return false;
-        }
-        let previous_kinds = self.snapshot_selected_transcript_rows(group_id);
-        let turn_id = {
-            let Some(session) = self.state.session_mut(group_id) else {
-                return false;
-            };
-            let turn_id = session.begin_provider_turn();
-            if let Some(turn) = session.turns.last_mut() {
-                turn.provider_turn_started = true;
-            }
-            session.status = SessionStatus::Working;
-            session.updated_at = unix_time();
-            turn_id
-        };
-        self.group_chat.rounds.insert(
-            group_id,
-            ActiveRound {
-                turn_id,
-                waiting: addressed.into(),
-                live: Vec::new(),
-                started_after: HashMap::new(),
-                order: spec.reply_order,
-                attachments: Vec::new(),
-                stopped: false,
-                checkpointed: false,
-                baseline_pending: false,
-                serialize_writers: false,
-                routine_trigger: Some((trigger_label, routine_prompt.to_owned())),
-                retry: None,
-            },
-        );
-        if let Some(previous_kinds) = previous_kinds.as_deref() {
-            self.splice_transcript_rows_after_visibility_change(previous_kinds);
-        }
-        self.advance_group_round(group_id, cx);
-        self.save();
-        cx.notify();
-        true
     }
 
     /// Snapshot the workspace before a round's members may edit it, as a
@@ -971,11 +896,6 @@ impl Raku {
         let Some(origin) = member.group_member.as_ref() else {
             return;
         };
-        let routine_trigger = self
-            .group_chat
-            .rounds
-            .get(&group_id)
-            .and_then(|round| round.routine_trigger.clone());
         let delta = group_delta(&group.messages, member_id, origin.seen_through);
         let mut prompt = String::new();
         let send_preamble = member.turns.is_empty() || origin.needs_preamble;
@@ -987,27 +907,19 @@ impl Raku {
             }
         }
         prompt.push_str(&format_group_delta(&delta));
-        if let Some((_, routine_prompt)) = routine_trigger.as_ref() {
-            if !prompt.is_empty() && !prompt.ends_with('\n') {
-                prompt.push('\n');
-            }
-            prompt.push_str(&format_group_routine_prompt(routine_prompt));
-        }
         let newest = group
             .messages
             .iter()
             .rev()
             .find(|message| !message.streaming)
             .map(|message| message.id);
-        let display = routine_trigger.map(|(label, _)| label).unwrap_or_else(|| {
-            group
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == MessageRole::User)
-                .map(|message| message.visible_content().to_owned())
-                .unwrap_or_default()
-        });
+        let display = group
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == MessageRole::User)
+            .map(|message| message.visible_content().to_owned())
+            .unwrap_or_default();
         if let Some(member) = self.state.session_mut(member_id)
             && let Some(origin) = member.group_member.as_mut()
         {
@@ -1491,29 +1403,15 @@ impl Raku {
         }
     }
 
-    /// Whether `group_id` is currently running a routine-triggered round that
-    /// forces every member read-only.
-    pub(super) fn group_round_is_read_only(&self, group_id: Uuid) -> bool {
-        self.group_chat
-            .rounds
-            .get(&group_id)
-            .is_some_and(|round| round.routine_trigger.is_some())
-    }
-
     /// The access mode `member` runs under and whether it is read-only:
     /// a read & write member takes the group's access when its provider can
-    /// run it, and is read-only otherwise. `force_read_only` overrides it for
-    /// unattended routine auto-reply rounds.
-    fn member_access(
-        group: &AgentSession,
-        member: Uuid,
-        force_read_only: bool,
-    ) -> Option<(RuntimeMode, bool)> {
+    /// run it, and is read-only otherwise.
+    fn member_access(group: &AgentSession, member: Uuid) -> Option<(RuntimeMode, bool)> {
         let spec = group.group_chat.as_ref()?;
         let member = spec.member(member)?;
         let provider = member.agent.provider?;
         Some(subagents::subagent_access(
-            force_read_only || spec.read_only || !member.writer,
+            spec.read_only || !member.writer,
             provider,
             group.runtime_mode,
         ))
@@ -1530,12 +1428,11 @@ impl Raku {
 
     /// Whether `member` would edit the workspace if it started now.
     fn member_is_writable(&self, group_id: Uuid, member: Uuid) -> bool {
-        let force_read_only = self.group_round_is_read_only(group_id);
         self.state
             .sessions
             .iter()
             .find(|session| session.id == group_id)
-            .and_then(|group| Self::member_access(group, member, force_read_only))
+            .and_then(|group| Self::member_access(group, member))
             .is_some_and(|(_, read_only)| !read_only)
     }
 
@@ -1669,8 +1566,7 @@ impl Raku {
         let Some(provider) = definition.agent.provider else {
             return;
         };
-        let force_read_only = self.group_round_is_read_only(group_id);
-        let Some((mode, read_only)) = Self::member_access(group, member_id, force_read_only) else {
+        let Some((mode, read_only)) = Self::member_access(group, member_id) else {
             return;
         };
         let busy = self.member_is_busy(member_id);
@@ -1799,8 +1695,7 @@ impl Raku {
             && !self.member_is_removed(group.id, member)
             && !self.member_is_busy(member)
             && self.state.sessions.iter().any(|session| session.id == member)
-            // A routine's automatic round has no user message and runs its
-            // members read-only; a retry would lose that guarantee.
+            // Only retry replies belonging to a user-initiated turn.
             && group.messages.iter().rev().any(|other| {
                 other.role == MessageRole::User && other.turn_id == message.turn_id
             })
@@ -1920,7 +1815,6 @@ impl Raku {
                 checkpointed,
                 baseline_pending: false,
                 serialize_writers: !projectless,
-                routine_trigger: None,
                 retry: Some(MemberRetry {
                     resend,
                     outcome: None,
@@ -2398,40 +2292,31 @@ mod tests {
         });
 
         assert_eq!(
-            Raku::member_access(&group, ids[0], false),
+            Raku::member_access(&group, ids[0]),
             Some((RuntimeMode::Ask, false))
         );
         // Pi runs only Full access, so under Ask it reads instead of
         // running wider than the group allows.
         assert_eq!(
-            Raku::member_access(&group, ids[1], false).map(|(_, ro)| ro),
+            Raku::member_access(&group, ids[1]).map(|(_, ro)| ro),
             Some(true)
         );
         assert_eq!(
-            Raku::member_access(&group, ids[2], false).map(|(_, ro)| ro),
+            Raku::member_access(&group, ids[2]).map(|(_, ro)| ro),
             Some(true)
         );
 
         group.runtime_mode = RuntimeMode::FullAccess;
         assert_eq!(
-            Raku::member_access(&group, ids[1], false),
+            Raku::member_access(&group, ids[1]),
             Some((RuntimeMode::FullAccess, false))
         );
-
-        // An unattended routine round keeps every member read-only without
-        // mutating the group's access setting.
-        for id in ids {
-            assert_eq!(
-                Raku::member_access(&group, id, true).map(|(_, ro)| ro),
-                Some(true)
-            );
-        }
 
         // A read-only group keeps every member reading.
         group.group_chat.as_mut().unwrap().read_only = true;
         for id in ids {
             assert_eq!(
-                Raku::member_access(&group, id, false).map(|(_, ro)| ro),
+                Raku::member_access(&group, id).map(|(_, ro)| ro),
                 Some(true)
             );
         }
@@ -2468,7 +2353,6 @@ mod tests {
             checkpointed: true,
             baseline_pending: true,
             serialize_writers: true,
-            routine_trigger: None,
             retry: None,
         }
     }
@@ -2750,7 +2634,7 @@ mod tests {
     }
 
     #[test]
-    fn group_round_notification_body_skips_interrupted_and_routine_rounds() {
+    fn group_round_notification_body_skips_interrupted_rounds() {
         let normal = round(GroupReplyOrder::InTurn, &[]);
         assert_eq!(
             group_round_notification_body(TurnStatus::Completed, &normal),
@@ -2773,17 +2657,6 @@ mod tests {
         stopped.stopped = true;
         assert_eq!(
             group_round_notification_body(TurnStatus::Completed, &stopped),
-            None
-        );
-
-        let mut routine = round(GroupReplyOrder::InTurn, &[]);
-        routine.routine_trigger = Some(("Every 1h".into(), "check".into()));
-        assert_eq!(
-            group_round_notification_body(TurnStatus::Completed, &routine),
-            None
-        );
-        assert_eq!(
-            group_round_notification_body(TurnStatus::Failed, &routine),
             None
         );
 

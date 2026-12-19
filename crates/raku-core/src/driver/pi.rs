@@ -2754,7 +2754,7 @@ fn handle_pi_message(
             // Any other extension's dialog — `ctx.ui.input` and its
             // siblings — gets the same form when this session has a user
             // watching it; non-interactive sessions (subagents, side chats,
-            // routines) fall through and cancel it immediately.
+            // automations) fall through and cancel it immediately.
             if state.asks_user
                 && let Some((request_id, dialog, question)) = pi_extension_dialog(flavor, &value)
             {
@@ -3860,7 +3860,7 @@ mod tests {
             "title": "Proceed?",
         });
 
-        // A non-interactive session (subagent, side chat, routine) cancels
+        // A non-interactive session (subagent, side chat, automation) cancels
         // extension dialogs immediately and never emits a user input form.
         let (commands, command_rx) = unbounded();
         let (events, event_rx) = crate::driver::test_event_channel();

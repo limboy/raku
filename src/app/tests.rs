@@ -305,26 +305,32 @@ fn remote_task_catalog_adds_web_tasks_without_replacing_hydrated_detail() {
 }
 
 #[test]
-fn remote_task_catalog_keeps_newer_local_routine_and_preparing_status() {
-    use crate::model::{RoutineSchedule, SessionRoutine};
+fn remote_task_catalog_keeps_newer_local_automation_and_preparing_status() {
+    use crate::model::{
+        AutomationAccessMode, AutomationDeliveryMode, AutomationSchedule, SessionAutomation,
+    };
 
     let project_id = Uuid::new_v4();
     let mut local = AgentSession::new(project_id, ProviderKind::Pi);
     local.status = SessionStatus::Connecting;
     local.updated_at = 200;
-    let mut routine = SessionRoutine::new(
-        "watch goog, let @general comment".into(),
-        RoutineSchedule::EveryMinutes { minutes: 60 },
+    let automation = SessionAutomation::new(
+        "watch goog".into(),
+        AutomationSchedule::EveryMinutes { minutes: 60 },
+        AutomationDeliveryMode::OnlyWhenChanged,
+        ProviderKind::Pi,
+        None,
+        None,
+        AutomationAccessMode::ReadOnly,
         200,
     );
-    routine.auto_reply = true;
-    local.routine = Some(routine.clone());
+    local.automation = Some(automation.clone());
     let local_id = local.id;
 
     let mut stale_remote = local.list_projection();
     stale_remote.status = SessionStatus::Idle;
     stale_remote.updated_at = 100;
-    stale_remote.routine = None;
+    stale_remote.automation = None;
 
     let mut catalog = vec![local];
     merge_remote_session_catalog(&mut catalog, vec![stale_remote], |id| id == local_id);
@@ -334,7 +340,7 @@ fn remote_task_catalog_keeps_newer_local_routine_and_preparing_status() {
         .find(|session| session.id == local_id)
         .unwrap();
     assert_eq!(merged.status, SessionStatus::Connecting);
-    assert_eq!(merged.routine, Some(routine));
+    assert_eq!(merged.automation, Some(automation));
 }
 
 #[test]
@@ -2270,7 +2276,6 @@ fn settings_navigation_contains_only_supported_pages() {
     let expected = vec![
         SettingsPage::Appearance,
         SettingsPage::Providers,
-        SettingsPage::Routines,
         SettingsPage::SideChat,
         SettingsPage::Subagents,
         SettingsPage::TextGeneration,

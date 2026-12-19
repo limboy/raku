@@ -4181,6 +4181,63 @@ impl Raku {
 
     pub(super) fn render_workspace_footer(&mut self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
+        let automation_session_id = self
+            .selected_session()
+            .filter(|session| session.is_automation())
+            .map(|session| session.id);
+        let usage_meter = self.render_usage_meter(cx);
+        if let Some(session_id) = automation_session_id {
+            let focus = self.transcript_control_focus(
+                format!("automation-footer-chip-{session_id}"),
+                cx,
+            );
+            let chip = div()
+                .id("workspace-automation-chip")
+                .role(gpui::Role::Button)
+                .track_focus(&focus)
+                .tab_index(0)
+                .h(px(22.0))
+                .px(px(7.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_default()
+                .text_color(theme.text_tertiary)
+                .hover(|style| style.bg(theme.overlay).text_color(theme.text_secondary))
+                .active(|style| style.bg(theme.overlay_strong))
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .on_activation(cx, move |raku, window, cx| {
+                    raku.open_edit_automation_dialog(session_id, window, cx);
+                })
+                .child(icon("icons/ant/alarm-clock.svg", 13.0, theme.text_tertiary))
+                .child(tr_cow!("automation.title"));
+            return div()
+                .flex_none()
+                .px(px(20.0))
+                .pb(px(8.0))
+                .pt(px(4.0))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(CONTENT_MAX_WIDTH))
+                        .mx_auto()
+                        .h(px(28.0))
+                        .pl(px(10.0))
+                        .pr(px(10.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .tab_index(0)
+                        .tab_group()
+                        .tab_stop(false)
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .line_height(sp(14.0))
+                        .child(chip)
+                        .child(div().flex_1())
+                        .children(usage_meter),
+                );
+        }
         // Where the task runs. A task in a worktree shows the fork so it
         // never reads as the ordinary checkout.
         let location_icon = if self
@@ -4207,8 +4264,6 @@ impl Raku {
             )
         };
         let branch_selector = self.render_branch_selector(cx);
-
-        let usage_meter = self.render_usage_meter(cx);
         div()
             .flex_none()
             .px(px(20.0))

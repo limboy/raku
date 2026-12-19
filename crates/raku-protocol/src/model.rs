@@ -843,10 +843,10 @@ pub struct AgentSession {
     /// skeleton knows it is a member before hydration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_member: Option<GroupMemberOrigin>,
-    /// Scheduled background check attached to this session. Stored as a list
+    /// Scheduled standalone automation owned by this session. Stored as a list
     /// column so the scheduler and sidebar see it before transcript hydration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routine: Option<SessionRoutine>,
+    pub automation: Option<SessionAutomation>,
     /// Read-only compatibility field for v1 state files. New saves omit it.
     #[serde(default, skip_serializing)]
     pub provider_session_id: Option<String>,
@@ -889,20 +889,20 @@ fn is_detail_loaded(detail_loaded: &bool) -> bool {
     *detail_loaded
 }
 
-/// Minimum allowed interval between routine checks in minutes.
-pub const ROUTINE_MIN_INTERVAL_MINUTES: u32 = 5;
-/// Consecutive failed checks before a routine pauses itself automatically.
-pub const ROUTINE_MAX_CONSECUTIVE_FAILURES: u32 = 3;
-/// Maximum number of recent check records kept on a session routine.
-pub const ROUTINE_MAX_RUN_HISTORY: usize = 12;
-/// Maximum character length kept for `SessionRoutine::last_snapshot`.
-pub const ROUTINE_MAX_SNAPSHOT_CHARS: usize = 4000;
+/// Minimum allowed interval between automation runs in minutes.
+pub const AUTOMATION_MIN_INTERVAL_MINUTES: u32 = 1;
+/// Consecutive failed runs before an automation pauses itself automatically.
+pub const AUTOMATION_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Maximum number of recent run records kept on a session automation.
+pub const AUTOMATION_MAX_RUN_HISTORY: usize = 12;
+/// Maximum character length kept for `SessionAutomation::last_snapshot`.
+pub const AUTOMATION_MAX_SNAPSHOT_CHARS: usize = 4000;
 
-/// Cadence for a session's scheduled routine check.
+/// Cadence for a standalone automation session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-pub enum RoutineSchedule {
-    /// Run every N minutes (clamped to [`ROUTINE_MIN_INTERVAL_MINUTES`]).
+pub enum AutomationSchedule {
+    /// Run every N minutes (clamped to [`AUTOMATION_MIN_INTERVAL_MINUTES`]).
     EveryMinutes { minutes: u32 },
     /// Run once per day at local `hour:minute` (24-hour clock).
     Daily { hour: u8, minute: u8 },
@@ -911,18 +911,18 @@ pub enum RoutineSchedule {
     Weekly { weekday: u8, hour: u8, minute: u8 },
 }
 
-impl Default for RoutineSchedule {
+impl Default for AutomationSchedule {
     fn default() -> Self {
         Self::EveryMinutes { minutes: 60 }
     }
 }
 
-impl RoutineSchedule {
+impl AutomationSchedule {
     /// Computes the next unix-second timestamp strictly after `now_secs`.
     pub fn next_run_after(self, now_secs: u64) -> u64 {
         match self {
             Self::EveryMinutes { minutes } => {
-                let clamped = minutes.max(ROUTINE_MIN_INTERVAL_MINUTES) as u64;
+                let clamped = minutes.max(AUTOMATION_MIN_INTERVAL_MINUTES) as u64;
                 now_secs.saturating_add(clamped * 60)
             }
             Self::Daily { hour, minute } => next_local_slot(now_secs, hour, minute, |_| true)
@@ -977,10 +977,30 @@ fn next_local_slot(
     None
 }
 
-/// Outcome of one scheduled routine probe.
+/// Whether each automation run posts unconditionally or only when it reports
+/// changes relative to the previous snapshot.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum RoutineRunOutcome {
+pub enum AutomationDeliveryMode {
+    #[default]
+    Always,
+    OnlyWhenChanged,
+}
+
+/// Whether an automation run executes read-only or unattended with write/CLI
+/// access when supported by its provider.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomationAccessMode {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Outcome of one scheduled automation run.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomationRunOutcome {
     #[default]
     NoUpdate,
     Updated,
@@ -988,39 +1008,37 @@ pub enum RoutineRunOutcome {
     SkippedBusy,
 }
 
-/// One historical entry in [`SessionRoutine::recent_runs`].
+/// One historical entry in [`SessionAutomation::recent_runs`].
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RoutineRunRecord {
+pub struct AutomationRunRecord {
     pub checked_at: u64,
     pub duration_ms: u64,
-    pub outcome: RoutineRunOutcome,
+    pub outcome: AutomationRunOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
 }
 
-/// Recurring check attached to a session.
+/// Standalone scheduled automation owned by its own session.
 ///
-/// Each trigger runs in an isolated read-only context carrying only the check
-/// prompt and [`Self::last_snapshot`]. Only when the check reports new
-/// progress does a message land in the session's transcript.
+/// Each trigger runs in a fresh isolated context using its configured provider,
+/// model, reasoning effort, and access mode, and delivers results into its own
+/// session transcript.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionRoutine {
+pub struct SessionAutomation {
     pub enabled: bool,
     pub prompt: String,
-    pub schedule: RoutineSchedule,
-    /// Name of the subagent definition whose provider, model, effort and
-    /// instructions run each check. `None` runs on the task's own provider
-    /// and model (or, for a group chat, its default member). Checks stay
-    /// read-only whatever the agent's access.
+    pub schedule: AutomationSchedule,
+    #[serde(default)]
+    pub delivery: AutomationDeliveryMode,
+    pub provider: ProviderKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runner: Option<String>,
-    /// For a group chat: whether delivering a routine update also kicks off a
-    /// read-only group round so members react automatically. Ignored on
-    /// regular tasks.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub auto_reply: bool,
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub access: AutomationAccessMode,
     pub created_at: u64,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1030,7 +1048,7 @@ pub struct SessionRoutine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_outcome: Option<RoutineRunOutcome>,
+    pub last_outcome: Option<AutomationRunOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1038,17 +1056,30 @@ pub struct SessionRoutine {
     #[serde(default)]
     pub consecutive_failures: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recent_runs: Vec<RoutineRunRecord>,
+    pub recent_runs: Vec<AutomationRunRecord>,
 }
 
-impl SessionRoutine {
-    pub fn new(prompt: String, schedule: RoutineSchedule, now: u64) -> Self {
+impl SessionAutomation {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        prompt: String,
+        schedule: AutomationSchedule,
+        delivery: AutomationDeliveryMode,
+        provider: ProviderKind,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+        access: AutomationAccessMode,
+        now: u64,
+    ) -> Self {
         Self {
             enabled: true,
             prompt,
             schedule,
-            runner: None,
-            auto_reply: false,
+            delivery,
+            provider,
+            model,
+            reasoning_effort,
+            access,
             created_at: now,
             updated_at: now,
             last_checked_at: None,
@@ -1078,7 +1109,7 @@ impl SessionRoutine {
         &mut self,
         checked_at: u64,
         duration_ms: u64,
-        outcome: RoutineRunOutcome,
+        outcome: AutomationRunOutcome,
         summary: Option<String>,
         snapshot: Option<String>,
         error: Option<String>,
@@ -1088,32 +1119,36 @@ impl SessionRoutine {
         self.updated_at = checked_at;
 
         match outcome {
-            RoutineRunOutcome::Updated => {
+            AutomationRunOutcome::Updated => {
                 self.last_updated_at = Some(checked_at);
                 self.last_error = None;
                 self.consecutive_failures = 0;
                 if let Some(snapshot) = snapshot {
-                    self.last_snapshot =
-                        Some(truncate_routine_text(&snapshot, ROUTINE_MAX_SNAPSHOT_CHARS));
+                    self.last_snapshot = Some(truncate_automation_text(
+                        &snapshot,
+                        AUTOMATION_MAX_SNAPSHOT_CHARS,
+                    ));
                 }
             }
-            RoutineRunOutcome::NoUpdate => {
+            AutomationRunOutcome::NoUpdate => {
                 self.last_error = None;
                 self.consecutive_failures = 0;
                 if let Some(snapshot) = snapshot {
-                    self.last_snapshot =
-                        Some(truncate_routine_text(&snapshot, ROUTINE_MAX_SNAPSHOT_CHARS));
+                    self.last_snapshot = Some(truncate_automation_text(
+                        &snapshot,
+                        AUTOMATION_MAX_SNAPSHOT_CHARS,
+                    ));
                 }
             }
-            RoutineRunOutcome::Failed => {
+            AutomationRunOutcome::Failed => {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                self.last_error = error.map(|e| truncate_routine_text(&e, 400));
-                if self.consecutive_failures >= ROUTINE_MAX_CONSECUTIVE_FAILURES {
+                self.last_error = error.map(|e| truncate_automation_text(&e, 400));
+                if self.consecutive_failures >= AUTOMATION_MAX_CONSECUTIVE_FAILURES {
                     self.enabled = false;
                     self.next_run_at = None;
                 }
             }
-            RoutineRunOutcome::SkippedBusy => {}
+            AutomationRunOutcome::SkippedBusy => {}
         }
 
         if self.enabled {
@@ -1125,21 +1160,21 @@ impl SessionRoutine {
         let summary = summary
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
-            .map(|s| truncate_routine_text(&s, 240));
-        self.recent_runs.push(RoutineRunRecord {
+            .map(|s| truncate_automation_text(&s, 240));
+        self.recent_runs.push(AutomationRunRecord {
             checked_at,
             duration_ms,
             outcome,
             summary,
         });
-        if self.recent_runs.len() > ROUTINE_MAX_RUN_HISTORY {
-            let excess = self.recent_runs.len() - ROUTINE_MAX_RUN_HISTORY;
+        if self.recent_runs.len() > AUTOMATION_MAX_RUN_HISTORY {
+            let excess = self.recent_runs.len() - AUTOMATION_MAX_RUN_HISTORY;
             self.recent_runs.drain(..excess);
         }
     }
 }
 
-fn truncate_routine_text(input: &str, max_chars: usize) -> String {
+fn truncate_automation_text(input: &str, max_chars: usize) -> String {
     let trimmed = input.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_owned();
@@ -2053,6 +2088,11 @@ impl AgentSession {
             })
     }
 
+    /// Whether this session is a standalone scheduled automation.
+    pub fn is_automation(&self) -> bool {
+        self.automation.is_some()
+    }
+
     /// A started task that belongs in task lists: sidebar, task switcher,
     /// command palette and project activity. Side chats and subagents never
     /// do.
@@ -2105,7 +2145,7 @@ impl AgentSession {
             subagent: None,
             group_chat: None,
             group_member: None,
-            routine: None,
+            automation: None,
             provider_session_id: None,
             messages: Vec::new(),
             transcript_blocks: Vec::new(),
@@ -2148,7 +2188,7 @@ impl AgentSession {
             subagent,
             group_chat,
             group_member,
-            routine,
+            automation,
             provider_session_id,
             messages: _,
             transcript_blocks: _,
@@ -2186,7 +2226,7 @@ impl AgentSession {
             subagent: subagent.clone(),
             group_chat: group_chat.clone(),
             group_member: group_member.clone(),
-            routine: routine.clone(),
+            automation: automation.clone(),
             provider_session_id: provider_session_id.clone(),
             messages: Vec::new(),
             transcript_blocks: Vec::new(),
@@ -2232,7 +2272,7 @@ impl AgentSession {
             subagent: self.subagent.clone(),
             group_chat: self.group_chat.clone(),
             group_member: self.group_member.clone(),
-            routine: self.routine.clone(),
+            automation: self.automation.clone(),
             provider_session_id: None,
             messages: Vec::new(),
             transcript_blocks: Vec::new(),
@@ -2287,7 +2327,7 @@ impl AgentSession {
             || !self.turns.is_empty()
             || !self.messages.is_empty()
             || self.provider_cursor.is_some()
-            || self.routine.is_some()
+            || self.automation.is_some()
             // A group is a task from the moment it is created, and its members
             // must be stored before they first speak: the group names them.
             || self.group_chat.is_some()
@@ -2877,6 +2917,7 @@ impl AgentSession {
         fork.updated_at = now;
         fork.provider_cursor = Some(provider_cursor);
         fork.provider_session_id = None;
+        fork.automation = None;
         // A fork snapshots the conversation, not the pending follow-ups its
         // source session is still holding for the live agent.
         fork.queued_messages.clear();

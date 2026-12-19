@@ -1160,7 +1160,11 @@ fn merge_skeleton_list_columns(existing: &mut AgentSession, incoming: AgentSessi
     if incoming.updated_at >= existing.updated_at {
         existing.title = incoming.title;
         existing.project_id = incoming.project_id;
-        existing.routine = incoming.routine;
+        if existing.automation.is_some() || incoming.automation.is_some() {
+            existing.provider = incoming.provider;
+            existing.model = incoming.model;
+        }
+        existing.automation = incoming.automation;
         existing.updated_at = incoming.updated_at;
     }
 }
@@ -1177,7 +1181,7 @@ fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSess
         existing.service_tier = incoming.service_tier;
         existing.context_window = incoming.context_window;
         existing.agent_preset = incoming.agent_preset;
-        existing.routine = incoming.routine;
+        existing.automation = incoming.automation;
         existing.updated_at = incoming.updated_at;
         existing.last_reply_at = incoming.last_reply_at.or(existing.last_reply_at);
     }
@@ -2132,7 +2136,7 @@ fn catalog_session_summary(session: &AgentSession) -> AgentSession {
         runtime_event_cursor: None,
         side_chat: None,
         subagent: None,
-        routine: session.routine.clone(),
+        automation: session.automation.clone(),
         group_chat: None,
         group_member: None,
         provider_session_id: None,

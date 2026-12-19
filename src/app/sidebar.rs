@@ -2,6 +2,7 @@ use chrono::{Datelike, NaiveDate, TimeZone};
 use gpui::{AvailableSpace, ContentMask, KeyBinding, actions, size};
 
 use super::*;
+use crate::ui::ActivationExt as _;
 
 actions!(raku_sidebar, [CancelSessionRename]);
 
@@ -230,8 +231,10 @@ fn sort_sidebar_sessions(sessions: &mut Vec<&AgentSession>, ordering: SidebarOrd
 /// A project history or a cross-project view.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum SidebarProjectFilter {
-    /// Every task, with and without a project, minus removed projects.
+    /// Every non-automation task, with and without a project, minus removed projects.
     All,
+    /// Standalone scheduled automations, isolated from regular histories.
+    Automations,
     Project(Uuid),
     /// Projectless tasks have separate workspaces but share one history.
     NoProject,
@@ -935,11 +938,17 @@ impl Raku {
         )
     }
 
-    /// Global views stay selected across tasks. Project histories follow
-    /// the active workspace, including the shared projectless history.
+    /// Global views stay selected across tasks. Automation sessions always
+    /// stay under Automations; project histories follow the active workspace.
     pub(super) fn sidebar_project_filter(&self) -> SidebarProjectFilter {
         if let Some(filter) = self.navigation.global {
             return filter;
+        }
+        if self
+            .selected_session()
+            .is_some_and(AgentSession::is_automation)
+        {
+            return SidebarProjectFilter::Automations;
         }
         match self.selected_project() {
             Some(project)
@@ -954,9 +963,17 @@ impl Raku {
         }
     }
 
+    pub(super) fn viewing_empty_automations(&self) -> bool {
+        self.sidebar_project_filter() == SidebarProjectFilter::Automations
+            && self
+                .selected_session()
+                .is_none_or(|session| !session.is_automation())
+    }
+
     fn session_list_title(&self) -> String {
         match self.sidebar_project_filter() {
             SidebarProjectFilter::All => tr!("sidebar.all_sessions"),
+            SidebarProjectFilter::Automations => tr!("automation.title"),
             SidebarProjectFilter::NoProject => tr!("project.no_project_name"),
             SidebarProjectFilter::Project(project_id) => self
                 .state
@@ -990,6 +1007,11 @@ impl Raku {
 
     fn render_sidebar_new_task(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
+        let tooltip = if self.sidebar_project_filter() == SidebarProjectFilter::Automations {
+            tr!("automation.new_tooltip", shortcut = "⌘N")
+        } else {
+            tr!("sidebar.new_task", shortcut = "⌘N")
+        };
         div()
             .id("sidebar-new-task")
             .tab_index(0)
@@ -1003,7 +1025,7 @@ impl Raku {
             .focus_visible(|style| style.border_1().border_color(theme.accent))
             .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!("sidebar.new_task", shortcut = "⌘N")))
+            .tooltip(Tooltip::text(tooltip))
             .child(icon("icons/compose.svg", 20.0, theme.text))
             // The titlebar drags the window from a mouse-down; a press here
             // must stay a click.
@@ -1108,13 +1130,19 @@ impl Raku {
                 ),
             )
             .when(empty, |sidebar| {
+                let empty_label =
+                    if self.sidebar_project_filter() == SidebarProjectFilter::Automations {
+                        tr!("automation.sidebar_empty")
+                    } else {
+                        tr!("sidebar.empty_sessions")
+                    };
                 sidebar.child(
                     div()
                         .mt(px(22.))
                         .text_center()
                         .text_size(sp(13.))
                         .text_color(theme.text_secondary)
-                        .child(tr!("sidebar.empty_sessions")),
+                        .child(empty_label),
                 )
             })
             .child(
@@ -1184,6 +1212,7 @@ impl Raku {
                 SidebarProjectFilter::All => 0,
                 SidebarProjectFilter::Project(_) => 1,
                 SidebarProjectFilter::NoProject => 2,
+                SidebarProjectFilter::Automations => 3,
             },
         );
         if let SidebarProjectFilter::Project(project_id) = filter {
@@ -1253,6 +1282,16 @@ impl Raku {
                     waiting_on_subagent,
                 ),
             );
+            if let Some(automation) = session.automation.as_ref() {
+                fingerprint = mix(fingerprint, 0xA070_4A71);
+                fingerprint = mix(fingerprint, u64::from(automation.enabled));
+                fingerprint = mix(fingerprint, automation.updated_at);
+                fingerprint = mix(fingerprint, automation.consecutive_failures as u64);
+                fingerprint = mix(
+                    fingerprint,
+                    u64::from(self.is_automation_running(session.id)),
+                );
+            }
         }
         fingerprint = mix(fingerprint, self.state.language as u64);
         fingerprint = mix(fingerprint, self.finished_session_ids.len() as u64);
@@ -1539,22 +1578,27 @@ impl Raku {
         );
         let working = matches!(status, SessionStatus::Connecting | SessionStatus::Working);
         let pinned = self.state.pinned_session_ids.contains(&session_id);
-        let routine_checking = self.is_routine_running(session_id);
-        let routine_active = session
-            .routine
+        let automation_running = self.is_automation_running(session_id);
+        let automation_info = session.automation.as_ref().map(|automation| {
+            let auto_paused = !automation.enabled
+                && automation.consecutive_failures
+                    >= crate::model::AUTOMATION_MAX_CONSECUTIVE_FAILURES;
+            (
+                automation.enabled,
+                auto_paused,
+                automations::automation_schedule_label(automation.schedule),
+            )
+        });
+        let automation_menu_state = automation_info
             .as_ref()
-            .is_some_and(|routine| routine.enabled);
-        let routine_schedule_hint = session
-            .routine
-            .as_ref()
-            .map(|routine| routines::routine_schedule_label(routine.schedule));
+            .map(|(enabled, ..)| (*enabled, automation_running));
         let finished_indicator = sidebar_session_indicates_finished(
             &self.finished_session_ids,
             selected,
             status,
             session_id,
         );
-        let show_routine_indicator = (routine_checking || routine_active)
+        let show_automation_indicator = automation_info.is_some()
             && !working
             && !matches!(
                 status,
@@ -1679,7 +1723,9 @@ impl Raku {
                         )
                     })
                     .child(title)
-                    .when(self.navigation.global.is_some() && !renaming, |row| {
+                    .when(
+                        self.navigation.global == Some(SidebarProjectFilter::All) && !renaming,
+                        |row| {
                         let name = self
                             .navigation
                             .names
@@ -1730,29 +1776,52 @@ impl Raku {
                             &theme,
                         ))
                     })
-                    .when(show_routine_indicator, |element| {
-                        if routine_checking {
+                    .when(show_automation_indicator, |element| {
+                        let (enabled, auto_paused, schedule) = automation_info
+                            .clone()
+                            .expect("checked show_automation_indicator");
+                        if automation_running {
                             element.child(
                                 div()
                                     .id(SharedString::from(format!(
-                                        "sidebar-routine-checking-{session_id}"
+                                        "sidebar-automation-running-{session_id}"
                                     )))
-                                    .tooltip(Tooltip::text(tr!("routine.sidebar_tooltip_checking")))
+                                    .tooltip(Tooltip::text(tr!(
+                                        "automation.sidebar_tooltip_running"
+                                    )))
                                     .child(motion::spin_slow(icon(
                                         "icons/loader-circle-bold.svg",
                                         12.0,
                                         theme.accent,
                                     ))),
                             )
+                        } else if auto_paused {
+                            element.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "sidebar-automation-error-{session_id}"
+                                    )))
+                                    .tooltip(Tooltip::text(tr!("automation.status_error")))
+                                    .child(icon("icons/ant/clock-alert.svg", 12.0, theme.danger)),
+                            )
+                        } else if !enabled {
+                            element.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "sidebar-automation-paused-{session_id}"
+                                    )))
+                                    .tooltip(Tooltip::text(tr!("automation.status_paused")))
+                                    .child(icon("icons/ant/pause.svg", 12.0, theme.text_ghost)),
+                            )
                         } else {
                             let tooltip = tr!(
-                                "routine.sidebar_tooltip_active",
-                                schedule = routine_schedule_hint.clone().unwrap_or_default()
+                                "automation.sidebar_tooltip_active",
+                                schedule = schedule
                             );
                             element.child(
                                 div()
                                     .id(SharedString::from(format!(
-                                        "sidebar-routine-active-{session_id}"
+                                        "sidebar-automation-active-{session_id}"
                                     )))
                                     .tooltip(Tooltip::text(tooltip))
                                     .child(icon(
@@ -1822,7 +1891,14 @@ impl Raku {
                 div().w_full().child(row),
                 SharedString::from(format!("session-menu-{session_id}")),
                 &menu,
-                move |_| sidebar_session_menu_items(session_id, pinned, raku.clone()),
+                move |_| {
+                    sidebar_session_menu_items(
+                        session_id,
+                        pinned,
+                        automation_menu_state,
+                        raku.clone(),
+                    )
+                },
             )
         };
 
@@ -1895,7 +1971,7 @@ impl Raku {
     }
 
     /// Remove a session from the sidebar, asking first unless `immediate`.
-    fn request_session_removal(
+    pub(super) fn request_session_removal(
         &mut self,
         session_id: Uuid,
         immediate: bool,
@@ -1937,10 +2013,17 @@ impl Raku {
 
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
-        let session = self.selected_session();
-        let title = session
-            .map(localized_session_title)
-            .unwrap_or_else(|| tr!("session.new_task"));
+        let viewing_empty_automations = self.viewing_empty_automations();
+        let session = (!viewing_empty_automations)
+            .then(|| self.selected_session())
+            .flatten();
+        let title = if viewing_empty_automations {
+            tr!("automation.title")
+        } else {
+            session
+                .map(localized_session_title)
+                .unwrap_or_else(|| tr!("session.new_task"))
+        };
         div()
             .id("window-header")
             .h(px(TITLEBAR_HEIGHT))
@@ -1990,8 +2073,10 @@ impl Raku {
                 ),
             )
             .children(self.render_group_members_trigger(cx))
-            .children(self.render_routine_header_button(cx))
-            .child(self.render_background_work_summary(cx))
+            .children(self.render_automation_header_controls(cx))
+            .when(!viewing_empty_automations, |header| {
+                header.child(self.render_background_work_summary(cx))
+            })
             .when(
                 !self.right_panel_visible && self.fps_counter_visible,
                 |element| element.child(self.render_fps_counter(cx)),
@@ -2002,6 +2087,244 @@ impl Raku {
 
     pub(super) fn render_empty_state(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
+        if self.viewing_empty_automations() {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .px_8()
+                .pb(px(46.0))
+                .child(icon("icons/ant/alarm-clock.svg", 24.0, theme.accent))
+                .child(
+                    div()
+                        .mt(px(16.0))
+                        .text_size(sp(20.0))
+                        .text_color(theme.text)
+                        .child(tr_cow!("automation.title")),
+                )
+                .child(
+                    div()
+                        .mt(px(8.0))
+                        .max_w(px(380.0))
+                        .text_center()
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .line_height(sp(19.0))
+                        .text_color(theme.text_tertiary)
+                        .child(tr_cow!("automation.empty_description")),
+                )
+                .child(
+                    div()
+                        .mt(px(20.0))
+                        .id("automation-empty-create")
+                        .role(gpui::Role::Button)
+                        .track_focus(&self.onboarding_add_project_focus)
+                        .tab_index(0)
+                        .focus_visible(|style| style.border_1().border_color(theme.accent))
+                        .h(px(32.0))
+                        .px(px(14.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .cursor_default()
+                        .bg(theme.inverse)
+                        .text_color(theme.on_inverse)
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .hover(|element| element.opacity(0.9))
+                        .active(|element| element.opacity(0.8))
+                        .child(tr_cow!("automation.new_button"))
+                        .on_activation(cx, |this, window, cx| {
+                            this.open_new_automation_dialog(window, cx);
+                        }),
+                );
+        }
+        if let Some(session) = self.selected_session()
+            && let Some(automation) = session.automation.as_ref()
+        {
+            let session_id = session.id;
+            let running = self.is_automation_running(session_id);
+            let auto_paused = !automation.enabled
+                && automation.consecutive_failures
+                    >= crate::model::AUTOMATION_MAX_CONSECUTIVE_FAILURES;
+            let title = localized_session_title(session);
+            let mut meta_parts = vec![
+                automations::automation_schedule_label(automation.schedule),
+                automations::automation_delivery_label(automation.delivery),
+                format!(
+                    "{} · {}",
+                    automation.provider.short_name(),
+                    self.model_display_name(automation.provider, automation.model.as_deref())
+                ),
+            ];
+            if let Some(last) = automation.last_checked_at {
+                meta_parts.push(tr!(
+                    "automation.last_run",
+                    time = automations::format_automation_timestamp(last)
+                ));
+            } else {
+                meta_parts.push(tr!("automation.never_run"));
+            }
+            if automation.enabled
+                && let Some(next) = automation.next_run_at
+            {
+                meta_parts.push(tr!(
+                    "automation.next_run",
+                    time = automations::format_automation_timestamp(next)
+                ));
+            }
+            let (status_glyph, status_color) = if running {
+                ("icons/loader-circle-bold.svg", theme.accent)
+            } else if auto_paused {
+                ("icons/ant/clock-alert.svg", theme.danger)
+            } else if !automation.enabled {
+                ("icons/ant/pause.svg", theme.text_tertiary)
+            } else {
+                ("icons/ant/alarm-clock.svg", theme.accent)
+            };
+            let run_focus = self.transcript_control_focus(
+                format!("automation-ready-run-{session_id}"),
+                cx,
+            );
+            let edit_focus = self.transcript_control_focus(
+                format!("automation-ready-edit-{session_id}"),
+                cx,
+            );
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .px_8()
+                .pb(px(46.0))
+                .child(if running {
+                    motion::spin_slow(icon(status_glyph, 22.0, status_color))
+                } else {
+                    icon(status_glyph, 22.0, status_color).into_any_element()
+                })
+                .child(
+                    div()
+                        .mt(px(14.0))
+                        .max_w(px(520.0))
+                        .text_center()
+                        .text_size(sp(18.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(SharedString::from(title)),
+                )
+                .child(
+                    div()
+                        .mt(px(6.0))
+                        .max_w(px(520.0))
+                        .text_center()
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .text_color(theme.text_tertiary)
+                        .child(SharedString::from(meta_parts.join(" · "))),
+                )
+                .child(
+                    div()
+                        .mt(px(14.0))
+                        .w_full()
+                        .max_w(px(480.0))
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.raised)
+                        .text_size(sp(13.0))
+                        .line_height(sp(19.0))
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(automation.prompt.clone())),
+                )
+                .when_some(automation.last_error.clone(), |el, error| {
+                    el.child(
+                        div()
+                            .mt(px(10.0))
+                            .max_w(px(480.0))
+                            .text_center()
+                            .text_size(sp(12.0))
+                            .text_color(theme.danger)
+                            .child(tr!("automation.error_banner", error = error)),
+                    )
+                })
+                .child(
+                    div()
+                        .mt(px(18.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("automation-ready-run")
+                                .role(gpui::Role::Button)
+                                .track_focus(&run_focus)
+                                .tab_index(0)
+                                .focus_visible(|style| {
+                                    style.border_1().border_color(theme.accent)
+                                })
+                                .h(px(30.0))
+                                .px(px(14.0))
+                                .rounded_full()
+                                .bg(if running {
+                                    theme.overlay
+                                } else {
+                                    theme.inverse
+                                })
+                                .text_color(if running {
+                                    theme.text_ghost
+                                } else {
+                                    theme.on_inverse
+                                })
+                                .text_size(sp(SMALL_UI_FONT_SIZE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .cursor_default()
+                                .when(!running, |btn| {
+                                    btn.hover(|s| s.opacity(0.9))
+                                        .active(|s| s.opacity(0.8))
+                                        .on_activation(cx, move |this, _, cx| {
+                                            this.trigger_automation_now(session_id, cx);
+                                        })
+                                })
+                                .child(SharedString::from(if running {
+                                    tr!("automation.header_running")
+                                } else {
+                                    tr!("automation.run_now")
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("automation-ready-edit")
+                                .role(gpui::Role::Button)
+                                .track_focus(&edit_focus)
+                                .tab_index(0)
+                                .focus_visible(|style| {
+                                    style.border_1().border_color(theme.accent)
+                                })
+                                .h(px(30.0))
+                                .px(px(14.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .text_color(theme.text)
+                                .text_size(sp(SMALL_UI_FONT_SIZE))
+                                .flex()
+                                .items_center()
+                                .cursor_default()
+                                .hover(|s| s.bg(theme.overlay))
+                                .active(|s| s.bg(theme.overlay_strong))
+                                .on_activation(cx, move |this, window, cx| {
+                                    this.open_edit_automation_dialog(session_id, window, cx);
+                                })
+                                .child(tr_cow!("automation.edit")),
+                        ),
+                );
+        }
         if self.selected_project().is_none() {
             return div()
                 .flex_1()
@@ -2168,15 +2491,48 @@ pub(super) fn sidebar_session_indicates_finished(
 fn sidebar_session_menu_items(
     session_id: Uuid,
     pinned: bool,
+    automation_state: Option<(bool, bool)>,
     raku: WeakEntity<Raku>,
 ) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    if let Some((enabled, running)) = automation_state {
+        let run_raku = raku.clone();
+        let toggle_raku = raku.clone();
+        let edit_raku = raku.clone();
+        items.push(
+            MenuItem::new(tr!("automation.run_now"), move |_, cx| {
+                let _ = run_raku.update(cx, |raku, cx| {
+                    raku.trigger_automation_now(session_id, cx);
+                });
+            })
+            .disabled(running),
+        );
+        items.push(MenuItem::new(
+            if enabled {
+                tr!("automation.pause")
+            } else {
+                tr!("automation.resume")
+            },
+            move |_, cx| {
+                let _ = toggle_raku.update(cx, |raku, cx| {
+                    raku.set_automation_enabled(session_id, !enabled, cx);
+                });
+            },
+        ));
+        items.push(MenuItem::new(tr!("automation.edit_menu"), move |window, cx| {
+            let _ = edit_raku.update(cx, |raku, cx| {
+                raku.open_edit_automation_dialog(session_id, window, cx);
+            });
+        }));
+        items.push(MenuItem::Separator);
+    }
     let pin_raku = raku.clone();
     let rename_raku = raku.clone();
     let title_raku = raku.clone();
     let copy_raku = raku.clone();
     let export_raku = raku.clone();
     let remove_raku = raku;
-    vec![
+    items.extend([
         MenuItem::new(tr!("common.rename"), move |window, cx| {
             let _ = rename_raku.update(cx, |raku, cx| {
                 raku.begin_session_rename(session_id, window, cx);
@@ -2264,7 +2620,8 @@ fn sidebar_session_menu_items(
             let _ = remove_raku.update(cx, |raku, cx| raku.remove_session(session_id, cx));
         })
         .destructive(),
-    ]
+    ]);
+    items
 }
 
 #[cfg(test)]
@@ -3018,7 +3375,7 @@ mod tests {
     #[gpui::test]
     fn sidebar_session_menu_items_has_copy_and_export_submenus(cx: &mut gpui::TestAppContext) {
         let session_id = Uuid::new_v4();
-        let items = sidebar_session_menu_items(session_id, false, WeakEntity::new_invalid());
+        let items = sidebar_session_menu_items(session_id, false, None, WeakEntity::new_invalid());
         assert_eq!(items.len(), 9);
 
         match &items[0] {
@@ -3094,7 +3451,8 @@ mod tests {
             _ => panic!("expected remove entry"),
         }
 
-        let pinned_items = sidebar_session_menu_items(session_id, true, WeakEntity::new_invalid());
+        let pinned_items =
+            sidebar_session_menu_items(session_id, true, None, WeakEntity::new_invalid());
         match &pinned_items[3] {
             MenuItem::Entry { label, .. } => assert_eq!(label, tr!("session.unpin").as_str()),
             _ => panic!("expected unpin entry"),

@@ -703,6 +703,7 @@ fn projectless_picker_status(
     let mut status = None;
     for session in sessions {
         if session.is_listed_task()
+            && !session.is_automation()
             && session.is_busy()
             && projectless_ids.contains(&session.project_id)
         {

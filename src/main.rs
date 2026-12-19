@@ -226,7 +226,7 @@ fn run() {
             crate::app::init_command_palette(cx);
             crate::app::init_commit_dialog_keys(cx);
             crate::app::init_goal_dialog_keys(cx);
-            crate::app::init_routine_dialog_keys(cx);
+            crate::app::init_automation_dialog_keys(cx);
             crate::app::init_group_dialog_keys(cx);
             crate::app::init_image_preview_keys(cx);
             crate::app::init_sidebar_keys(cx);

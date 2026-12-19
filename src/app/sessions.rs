@@ -174,7 +174,7 @@ impl Raku {
                             .iter_mut()
                             .find(|existing| existing.id == session_id)
                         {
-                            // A routine delivery may have loaded it while this
+                            // An automation delivery may have loaded it while this
                             // fetch was in flight; its copy predates that
                             // update and would drop it.
                             if !existing.detail_loaded {
@@ -230,15 +230,20 @@ impl Raku {
         }
         self.state.selected_session = Some(session_id);
         self.task_switcher.record_access(session_id);
-        if let Some((project_id, runtime_mode)) = self
+        if let Some((project_id, runtime_mode, is_automation)) = self
             .selected_session()
-            .map(|session| (session.project_id, session.runtime_mode))
+            .map(|session| (session.project_id, session.runtime_mode, session.is_automation()))
         {
             self.state.selected_project = Some(project_id);
-            // Visiting any session in this workspace, projectless or not,
-            // is what clears its finished dot.
             self.finished_project_ids.remove(&project_id);
-            self.state.last_runtime_mode = runtime_mode;
+            if is_automation {
+                self.navigation.global = Some(SidebarProjectFilter::Automations);
+            } else {
+                if self.navigation.global == Some(SidebarProjectFilter::Automations) {
+                    self.navigation.global = None;
+                }
+                self.state.last_runtime_mode = runtime_mode;
+            }
         }
         // Activation may have switched projects after the initial request's
         // reveal, so sync the filtered history before revealing its selection.
@@ -346,13 +351,13 @@ impl Raku {
         }
         self.forget_group(session_id);
         self.finished_session_ids.remove(&session_id);
-        self.cancel_routine_check(session_id);
+        self.cancel_automation_run(session_id);
         if self
-            .routine_dialog
+            .automation_dialog
             .as_ref()
-            .is_some_and(|dialog| dialog.session_id == session_id)
+            .is_some_and(|dialog| dialog.editing_session() == Some(session_id))
         {
-            self.routine_dialog = None;
+            self.automation_dialog = None;
         }
         self.forget_context_snapshot(session_id, cx);
         let Some(index) = self
@@ -364,6 +369,7 @@ impl Raku {
             return;
         };
         let project_id = self.state.sessions[index].project_id;
+        let was_automation = self.state.sessions[index].is_automation();
         let composer_draft_key =
             crate::persistence::ComposerDraftKey::for_session(&self.state.sessions[index]);
         let projectless = self
@@ -442,19 +448,42 @@ impl Raku {
 
         if was_selected {
             self.state.selected_session = None;
-            let next_session = self
-                .state
-                .sessions
-                .iter()
-                .filter(|session| session.project_id == project_id && !session.is_child())
-                .max_by_key(|session| session.updated_at)
-                .map(|session| session.id);
-            if let Some(session_id) = next_session {
-                self.select_session(session_id, cx);
-            } else if projectless {
-                self.create_projectless_session(cx);
+            if was_automation {
+                self.navigation.global = Some(SidebarProjectFilter::Automations);
+                let next_automation = self
+                    .state
+                    .sessions
+                    .iter()
+                    .filter(|session| session.is_automation() && !session.is_child())
+                    .max_by_key(|session| session.updated_at)
+                    .map(|session| session.id);
+                if let Some(session_id) = next_automation {
+                    self.select_session(session_id, cx);
+                } else {
+                    self.state.selected_project = None;
+                    self.reset_visible_state();
+                    self.save();
+                    cx.notify();
+                }
             } else {
-                self.create_session_for(project_id, cx);
+                let next_session = self
+                    .state
+                    .sessions
+                    .iter()
+                    .filter(|session| {
+                        session.project_id == project_id
+                            && !session.is_automation()
+                            && !session.is_child()
+                    })
+                    .max_by_key(|session| session.updated_at)
+                    .map(|session| session.id);
+                if let Some(session_id) = next_session {
+                    self.select_session(session_id, cx);
+                } else if projectless {
+                    self.create_projectless_session(cx);
+                } else {
+                    self.create_session_for(project_id, cx);
+                }
             }
         } else {
             self.save();
@@ -477,6 +506,10 @@ impl Raku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
+        if self.sidebar_project_filter() == SidebarProjectFilter::Automations {
+            self.open_new_automation_dialog(window, cx);
+            return;
+        }
         let current_project = self
             .selected_project()
             .map(|project| (project.id, project.is_projectless()));
@@ -517,7 +550,7 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let had_dialog = self.routine_dialog.is_some()
+        let had_dialog = self.automation_dialog.is_some()
             || self.commit_dialog.is_some()
             || self.goal_dialog.is_some()
             || self.goal_dialog_request.is_some()
@@ -526,7 +559,7 @@ impl Raku {
         self.cancel_task_switcher(window, cx);
         self.close_image_preview(window, cx);
         self.close_command_palette(window, cx);
-        self.close_routine_dialog(window, cx);
+        self.close_automation_dialog(window, cx);
         self.close_commit_dialog(window, cx);
         self.close_goal_dialog(window, cx);
         self.close_group_dialog(window, cx);

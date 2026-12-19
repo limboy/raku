@@ -46,8 +46,8 @@ export const sessions = sqliteTable(
     groupChat: text("group_chat"),
     /** Group member origin JSON (group task, member name, delta cursor); null unless a member. Needed before hydration. */
     groupMember: text("group_member"),
-    /** Scheduled routine JSON (schedule, prompt, snapshot, run log); null when unscheduled. Needed before hydration. */
-    routine: text("routine"),
+    /** Scheduled standalone automation JSON (schedule, prompt, delivery, model, access, run log); null for regular tasks. Needed before hydration. */
+    automation: text("automation"),
     /** Session creation time, unix seconds. */
     createdAt: integer("created_at").notNull(),
     /** Any mutation, unix seconds — including title edits and truncation. */

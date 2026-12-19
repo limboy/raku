@@ -62,6 +62,7 @@ impl ProjectRow {
         let filter = self.filter;
         let glyph = match filter {
             Filter::All => "icons/ant/messages.svg",
+            Filter::Automations => "icons/ant/alarm-clock.svg",
             Filter::NoProject => "icons/folder-dashed.svg",
             Filter::Project(_) => "icons/folder.svg",
         };
@@ -227,6 +228,7 @@ pub(super) struct TaskSignals {
     pub(super) live: HashSet<Uuid>,
     /// Busy tasks whose session row shows the hourglass.
     pub(super) background: HashSet<Uuid>,
+    pub(super) automation_running: HashSet<Uuid>,
     pub(super) finished: HashSet<Uuid>,
     pub(super) detached_processes: HashMap<Uuid, usize>,
 }
@@ -317,6 +319,7 @@ fn collect_task_signals(
         waiting,
         live: child_working,
         background,
+        automation_running: HashSet::new(),
         finished,
         detached_processes,
     }
@@ -367,12 +370,31 @@ pub(super) fn project_snapshot<'a>(
     let mut latest_updated = HashMap::<Uuid, u64>::new();
     let mut members = Vec::new();
     for task in sessions {
-        let Some(key) = by_project.get(&task.project_id) else {
-            continue;
-        };
         if !task.is_listed_task() {
             continue;
         }
+        if task.is_automation() {
+            let activity = counts.entry(Filter::Automations).or_default();
+            if task.status == SessionStatus::Waiting || signals.waiting.contains(&task.id) {
+                activity.waiting += 1;
+            } else if signals.background.contains(&task.id) {
+                activity.background += 1;
+            } else if task.is_busy()
+                || signals.live.contains(&task.id)
+                || signals.automation_running.contains(&task.id)
+            {
+                activity.running += 1;
+            } else if signals.finished.contains(&task.id) {
+                activity.unread += 1;
+            }
+            if filter == Filter::Automations {
+                members.push(task);
+            }
+            continue;
+        }
+        let Some(key) = by_project.get(&task.project_id) else {
+            continue;
+        };
         let timestamp = sidebar::sidebar_session_timestamp(task);
         latest_updated
             .entry(task.project_id)
@@ -442,6 +464,11 @@ pub(super) fn project_snapshot<'a>(
             activity: Activity::default(),
         },
         ProjectRow {
+            filter: Filter::Automations,
+            name: tr!("automation.title").into(),
+            activity: counts.remove(&Filter::Automations).unwrap_or_default(),
+        },
+        ProjectRow {
             filter: Filter::NoProject,
             name: tr!("project.no_project_name").into(),
             activity: counts.remove(&Filter::NoProject).unwrap_or_default(),
@@ -454,6 +481,7 @@ pub(super) fn project_snapshot<'a>(
 fn project_target(
     filter: Filter,
     projects: &[Project],
+    removed: &HashSet<Uuid>,
     sessions: &[AgentSession],
     root: Option<&Path>,
     visited: &[Uuid],
@@ -467,11 +495,26 @@ fn project_target(
         })
         .map(|project| project.id)
         .collect();
+    let visible_projects: HashSet<_> = projects
+        .iter()
+        .filter(|project| {
+            filter == Filter::All
+                && (sidebar::sidebar_project_is_projectless(project, root)
+                    || !removed.contains(&project.id))
+        })
+        .map(|project| project.id)
+        .collect();
     for task in sessions {
-        if task.is_child()
-            || !(filter == Filter::Project(task.project_id)
-                || projectless.contains(&task.project_id))
-        {
+        if task.is_child() {
+            continue;
+        }
+        let matches = match filter {
+            Filter::Automations => task.is_automation(),
+            Filter::All => !task.is_automation() && visible_projects.contains(&task.project_id),
+            Filter::Project(id) => !task.is_automation() && task.project_id == id,
+            Filter::NoProject => !task.is_automation() && projectless.contains(&task.project_id),
+        };
+        if !matches {
             continue;
         }
         candidates.insert(task.id);
@@ -634,19 +677,70 @@ impl Raku {
         self.pending_session_activation = None;
         self.navigation.cursor.set(None);
         self.navigation.global = match filter {
-            Filter::All => Some(filter),
+            Filter::All | Filter::Automations => Some(filter),
             _ => None,
         };
-        cx.notify();
-        if self.navigation.global.is_some() {
-            if let Some(id) = self.state.selected_session {
-                self.reveal_sidebar_session(id);
+        if filter == Filter::Automations {
+            let target = project_target(
+                Filter::Automations,
+                &self.state.projects,
+                &self.state.removed_project_ids,
+                &self.state.sessions,
+                self.navigation.projectless_root.as_deref(),
+                self.task_switcher.visit_order(),
+            );
+            if let Some(id) = target {
+                if self.state.selected_session != Some(id) {
+                    self.select_session(id, cx);
+                } else {
+                    self.reveal_sidebar_session(id);
+                    cx.notify();
+                }
+            } else {
+                self.remember_transcript_position();
+                self.capture_and_save_current_composer_draft(cx);
+                self.store_selected_right_panel_state(cx);
+                self.state.selected_session = None;
+                self.state.selected_project = None;
+                self.reset_visible_state();
+                cx.notify();
             }
             return;
         }
+        if filter == Filter::All {
+            let keep_selected = self
+                .selected_session()
+                .is_some_and(|session| !session.is_automation());
+            if keep_selected {
+                cx.notify();
+                if let Some(id) = self.state.selected_session {
+                    self.reveal_sidebar_session(id);
+                }
+                return;
+            }
+            let target = project_target(
+                Filter::All,
+                &self.state.projects,
+                &self.state.removed_project_ids,
+                &self.state.sessions,
+                self.navigation.projectless_root.as_deref(),
+                self.task_switcher.visit_order(),
+            );
+            if let Some(id) = target {
+                self.select_session(id, cx);
+            } else {
+                self.state.selected_session = None;
+                self.state.selected_project = None;
+                self.reset_visible_state();
+                cx.notify();
+            }
+            return;
+        }
+        cx.notify();
         let target = project_target(
             filter,
             &self.state.projects,
+            &self.state.removed_project_ids,
             &self.state.sessions,
             self.navigation.projectless_root.as_deref(),
             self.task_switcher.visit_order(),
@@ -668,7 +762,7 @@ impl Raku {
             .iter()
             .filter(|(_, runtime)| !runtime.pending_approvals.is_empty())
             .filter_map(|(id, _)| self.approval_owner_of(*id));
-        collect_task_signals(
+        let mut signals = collect_task_signals(
             &self.state.sessions,
             approval_owners,
             self.live_subagent_parents(),
@@ -689,7 +783,14 @@ impl Raku {
                     .map_or(0, BackgroundWorkRegistry::live_detached_process_count)
             },
             self.finished_session_ids.clone(),
-        )
+        );
+        signals.automation_running = self
+            .automation_checks
+            .in_flight
+            .keys()
+            .copied()
+            .collect();
+        signals
     }
 
     /// Rebuild only on a sidebar snapshot miss. Return membership for the
@@ -708,7 +809,7 @@ impl Raku {
         );
         let mut names = self.navigation.names.borrow_mut();
         names.clear();
-        if self.navigation.global.is_some() {
+        if self.navigation.global == Some(Filter::All) {
             names.extend(rows.iter().filter_map(|row| match row.filter {
                 Filter::Project(id) => Some((id, row.name.clone())),
                 _ => None,
@@ -868,7 +969,7 @@ impl Raku {
                                         )
                                     })
                                 }),
-                                Filter::All | Filter::NoProject => None,
+                                Filter::All | Filter::Automations | Filter::NoProject => None,
                             };
                             let menu_open = project_menu
                                 .as_ref()
@@ -1125,6 +1226,7 @@ mod tests {
             project_target(
                 Filter::Project(projects[0].id),
                 &projects,
+                &HashSet::new(),
                 &tasks,
                 None,
                 visited,
@@ -1140,6 +1242,7 @@ mod tests {
             project_target(
                 Filter::Project(projects[1].id),
                 &projects,
+                &HashSet::new(),
                 &tasks,
                 None,
                 &[]
@@ -1194,9 +1297,10 @@ mod tests {
             [tasks[2].id, tasks[5].id]
         );
         assert_eq!(snapshot(Filter::NoProject).1, [tasks[4].id]);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[1].filter, Filter::NoProject);
-        assert_eq!(rows[1].activity.waiting, 1);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[1].filter, Filter::Automations);
+        assert_eq!(rows[2].filter, Filter::NoProject);
+        assert_eq!(rows[2].activity.waiting, 1);
         let first_row = rows
             .iter()
             .find(|row| row.filter == Filter::Project(projects[0].id))
@@ -1266,6 +1370,124 @@ mod tests {
     }
 
     #[test]
+    fn automations_are_isolated_from_all_and_no_project_filters() {
+        use crate::model::{
+            AutomationAccessMode, AutomationDeliveryMode, AutomationSchedule, SessionAutomation,
+        };
+
+        let projectless = Project::from_path(PathBuf::from("/work/loose/auto1"));
+        let regular_projectless = Project::from_path(PathBuf::from("/work/loose/chat1"));
+        let projects = [projectless.clone(), regular_projectless.clone()];
+
+        let mut auto_running = AgentSession::new(projectless.id, ProviderKind::Codex);
+        auto_running.created_at = 100;
+        auto_running.automation = Some(SessionAutomation::new(
+            "Daily digest".into(),
+            AutomationSchedule::Daily { hour: 9, minute: 0 },
+            AutomationDeliveryMode::Always,
+            ProviderKind::Codex,
+            None,
+            None,
+            AutomationAccessMode::ReadOnly,
+            100,
+        ));
+
+        let mut auto_unread = AgentSession::new(projectless.id, ProviderKind::Codex);
+        auto_unread.created_at = 200;
+        auto_unread.automation = Some(SessionAutomation::new(
+            "Watch release".into(),
+            AutomationSchedule::EveryMinutes { minutes: 30 },
+            AutomationDeliveryMode::OnlyWhenChanged,
+            ProviderKind::Codex,
+            None,
+            None,
+            AutomationAccessMode::ReadOnly,
+            200,
+        ));
+
+        let mut normal_chat = AgentSession::new(regular_projectless.id, ProviderKind::Codex);
+        normal_chat.push_message(MessageRole::User, "Hello");
+
+        let sessions = [auto_running.clone(), auto_unread.clone(), normal_chat.clone()];
+        let signals = TaskSignals {
+            automation_running: HashSet::from([auto_running.id]),
+            finished: HashSet::from([auto_unread.id]),
+            ..TaskSignals::default()
+        };
+
+        let root = Some(Path::new("/work/loose"));
+        let snapshot = |filter| {
+            project_snapshot(
+                &sessions,
+                &projects,
+                &HashSet::new(),
+                root,
+                filter,
+                &signals,
+                ProjectSortBy::default(),
+                ProjectSortDirection::default(),
+            )
+        };
+
+        let (rows, all_members) = snapshot(Filter::All);
+        assert_eq!(
+            all_members.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![normal_chat.id]
+        );
+        let (_, no_project_members) = snapshot(Filter::NoProject);
+        assert_eq!(
+            no_project_members.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![normal_chat.id]
+        );
+        let (_, auto_members) = snapshot(Filter::Automations);
+        assert_eq!(
+            auto_members.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![auto_running.id, auto_unread.id]
+        );
+
+        let auto_row = rows
+            .iter()
+            .find(|row| row.filter == Filter::Automations)
+            .expect("automations row");
+        assert_eq!(auto_row.activity.running, 1);
+        assert_eq!(auto_row.activity.unread, 1);
+
+        let no_project_row = rows
+            .iter()
+            .find(|row| row.filter == Filter::NoProject)
+            .expect("no project row");
+        assert_eq!(no_project_row.activity.running, 0);
+        assert_eq!(no_project_row.activity.unread, 0);
+
+        assert_eq!(
+            project_target(Filter::All, &projects, &HashSet::new(), &sessions, root, &[]),
+            Some(normal_chat.id)
+        );
+        assert_eq!(
+            project_target(
+                Filter::NoProject,
+                &projects,
+                &HashSet::new(),
+                &sessions,
+                root,
+                &[]
+            ),
+            Some(normal_chat.id)
+        );
+        assert_eq!(
+            project_target(
+                Filter::Automations,
+                &projects,
+                &HashSet::new(),
+                &sessions,
+                root,
+                &[]
+            ),
+            Some(auto_unread.id)
+        );
+    }
+
+    #[test]
     fn projects_sort_by_last_updated_created_and_name_in_both_directions() {
         let mut projects = [
             ("beta", 300),
@@ -1312,8 +1534,9 @@ mod tests {
                 direction,
             );
             assert_eq!(rows[0].filter, Filter::All);
-            assert_eq!(rows[1].filter, Filter::NoProject);
-            rows[2..]
+            assert_eq!(rows[1].filter, Filter::Automations);
+            assert_eq!(rows[2].filter, Filter::NoProject);
+            rows[3..]
                 .iter()
                 .map(|row| match row.filter {
                     Filter::Project(id) => id,

@@ -2643,148 +2643,166 @@ context_inspector.subagents_unrecorded:
 context_inspector.roster_updates_definition:
   en: "The current roster was sent as an update to this original tool definition."
 
-settings.routines:
-  en: "Routines"
-routine.title:
-  en: "Session routine"
-routine.header_tooltip:
-  en: "Schedule routine check"
-routine.header_checking:
-  en: "Checking…"
-routine.header_failed:
-  en: "Error"
-routine.status_active:
-  en: "Active"
-routine.status_paused:
-  en: "Paused"
-routine.status_checking:
-  en: "Checking…"
-routine.status_error:
-  en: "Auto-paused"
-routine.prompt_label:
-  en: "What to monitor"
-routine.prompt_placeholder:
-  en: "Describe what to check and what counts as new progress (e.g. \"Check the latest release of X; report only when a new version ships\")."
-routine.schedule_label:
+automation.title:
+  en: "Automations"
+automation.new_tooltip:
+  en: "New automation (%{shortcut})"
+automation.sidebar_empty:
+  en: "No automations yet"
+automation.empty_description:
+  en: "Schedule standalone background runs that execute in their own session while Raku is open."
+automation.new_button:
+  en: "New Automation"
+automation.dialog_new_title:
+  en: "New automation"
+automation.dialog_edit_title:
+  en: "Edit automation"
+automation.prompt_label:
+  en: "Prompt"
+automation.prompt_placeholder:
+  en: "Describe what to run on each schedule (e.g. \"Summarize new releases for X and link the changelogs\")."
+automation.schedule_label:
   en: "Schedule"
-routine.every_minutes:
+automation.every_minutes:
   en: "Every %{count} min"
-routine.every_hours:
+automation.every_hours:
   en: "Every %{count} h"
-routine.daily_at:
+automation.daily_at:
   en: "Daily at %{time}"
-routine.weekly_at:
+automation.weekly_at:
   en: "Every %{weekday} at %{time}"
-routine.frequency_interval:
+automation.frequency_interval:
   en: "Interval"
-routine.frequency_daily:
+automation.frequency_daily:
   en: "Daily"
-routine.frequency_weekly:
+automation.frequency_weekly:
   en: "Weekly"
-routine.every_label:
+automation.every_label:
   en: "Every"
-routine.day_label:
+automation.day_label:
   en: "Day"
-routine.time_label:
+automation.time_label:
   en: "Time"
-routine.unit_minutes:
+automation.unit_minutes:
   en: "minutes"
-routine.unit_hours:
+automation.unit_hours:
   en: "hours"
-routine.interval_minimum:
-  en: "At least %{count} minutes"
-routine.save:
-  en: "Save routine"
-routine.check_now:
-  en: "Check now"
-routine.pause:
-  en: "Pause routine"
-routine.resume:
-  en: "Resume routine"
-routine.remove:
-  en: "Remove routine"
-routine.last_checked:
-  en: "Last checked %{time}"
-routine.next_check:
-  en: "Next check %{time}"
-routine.never_checked:
-  en: "Not checked yet"
-routine.outcome_updated:
-  en: "Update delivered"
-routine.outcome_no_update:
-  en: "No new progress"
-routine.outcome_failed:
-  en: "Check failed"
-routine.outcome_skipped_busy:
-  en: "Skipped (busy)"
-routine.update_pill:
-  en: "Routine update · %{time}"
-routine.notification_body:
-  en: "New routine update delivered"
-routine.toast_saved:
-  en: "Routine saved"
-routine.toast_removed:
-  en: "Routine removed"
-routine.toast_paused:
-  en: "Routine paused"
-routine.toast_resumed:
-  en: "Routine resumed"
-routine.toast_no_update:
-  en: "No new progress found"
-routine.toast_updated:
-  en: "Routine delivered a new update"
-routine.toast_failed:
-  en: "Routine check failed: %{error}"
-routine.toast_auto_paused:
-  en: "Routine paused after repeated failures"
-routine.sidebar_tooltip_active:
-  en: "Scheduled routine (%{schedule})"
-routine.sidebar_tooltip_checking:
-  en: "Checking routine…"
-routine.command_configure:
-  en: "Configure session routine"
-routine.command_check_now:
-  en: "Run session routine now"
-routine.command_open_settings:
-  en: "Manage all routines"
-routine.settings_heading:
-  en: "Session routines"
-routine.settings_description:
-  en: "Scheduled checks run in an isolated read-only context while Raku is open, and post to their session only when new progress is found."
-routine.settings_empty:
-  en: "No routines yet. Open any task and click the clock button in the header to schedule recurring checks."
-routine.settings_open_session:
-  en: "Open task"
-routine.settings_edit:
-  en: "Edit"
-routine.settings_error_banner:
-  en: "Last error: %{error}"
-routine.runner_label:
-  en: "Run with"
-routine.access_read_only:
-  en: "Read-only agent: reads files and the web"
-routine.access_read_write:
-  en: "Read & write: runs commands and edits files without asking (%{mode})"
-routine.access_group_read_only:
-  en: "Read-only: this group chat is locked to read-only"
-routine.access_not_writer:
-  en: "Read-only: in a group chat only the writer member can edit"
-routine.access_no_unattended_mode:
-  en: "Read-only: %{provider} can't edit without asking for approval"
-routine.runner_none:
-  en: "No available agents"
-routine.runner_unavailable:
+automation.interval_minimum:
+  en: "At least %{count} min"
+automation.delivery_label:
+  en: "Delivery"
+automation.delivery_always:
+  en: "Post every run"
+automation.delivery_always_hint:
+  en: "Posts the full output into the session after every scheduled run."
+automation.delivery_when_changed:
+  en: "Only when changed"
+automation.delivery_when_changed_hint:
+  en: "Compares each run against the previous snapshot and posts only when there is new progress."
+automation.provider_label:
+  en: "Provider"
+automation.provider_unavailable:
   en: "%{name} (unavailable)"
-routine.runner_missing:
-  en: "Routine runner \"%{name}\" is not available. Enable it in Settings → Subagents or choose another runner."
-routine.runner_via:
-  en: "via %{name}"
-routine.auto_reply_label:
-  en: "Auto-reply"
-routine.auto_reply_hint:
-  en: "Members react when an update arrives"
-routine.auto_reply_tag:
-  en: "Auto-reply"
+automation.model_label:
+  en: "Model"
+automation.effort_label:
+  en: "Reasoning effort"
+automation.access_label:
+  en: "Access"
+automation.access_mode_read_only:
+  en: "Read-only"
+automation.access_mode_read_write:
+  en: "Read & write"
+automation.access_read_only:
+  en: "Read-only: reads files and the web without modifying anything."
+automation.access_read_write:
+  en: "Read & write: runs commands and edits files without asking (%{mode})."
+automation.access_no_unattended_mode:
+  en: "Read-only fallback: %{provider} can't edit without asking for approval."
+automation.header_running:
+  en: "Running…"
+automation.header_failed:
+  en: "Error"
+automation.status_active:
+  en: "Active"
+automation.status_paused:
+  en: "Paused"
+automation.status_running:
+  en: "Running…"
+automation.status_error:
+  en: "Auto-paused"
+automation.create:
+  en: "Create"
+automation.create_and_run:
+  en: "Create & run"
+automation.save:
+  en: "Save"
+automation.run_now:
+  en: "Run now"
+automation.pause:
+  en: "Pause"
+automation.resume:
+  en: "Resume"
+automation.delete:
+  en: "Delete automation"
+automation.edit:
+  en: "Edit"
+automation.edit_menu:
+  en: "Edit automation…"
+automation.last_run:
+  en: "Last run %{time}"
+automation.next_run:
+  en: "Next run %{time}"
+automation.never_run:
+  en: "Not run yet"
+automation.outcome_updated:
+  en: "Output delivered"
+automation.outcome_no_update:
+  en: "No new progress"
+automation.outcome_failed:
+  en: "Run failed"
+automation.outcome_skipped_busy:
+  en: "Skipped (busy)"
+automation.update_pill:
+  en: "Automation run · %{time}"
+automation.notification_body:
+  en: "New automation output delivered"
+automation.toast_created:
+  en: "Automation created"
+automation.toast_saved:
+  en: "Automation saved"
+automation.toast_paused:
+  en: "Automation paused"
+automation.toast_resumed:
+  en: "Automation resumed"
+automation.toast_no_update:
+  en: "No new progress found"
+automation.toast_updated:
+  en: "Automation delivered new output"
+automation.toast_failed:
+  en: "Automation run failed: %{error}"
+automation.toast_auto_paused:
+  en: "Automation paused after repeated failures"
+automation.sidebar_tooltip_active:
+  en: "Scheduled automation (%{schedule})"
+automation.sidebar_tooltip_running:
+  en: "Running automation…"
+automation.error_banner:
+  en: "Last error: %{error}"
+automation.command_open:
+  en: "Open Automations"
+automation.command_new:
+  en: "New Automation"
+automation.command_edit:
+  en: "Edit automation"
+automation.command_run_now:
+  en: "Run automation now"
+automation.popover_scheduled:
+  en: "Scheduled"
+automation.popover_outputs:
+  en: "Outputs"
+automation.popover_create_output:
+  en: "Create an output"
 menu.new_group_chat:
   en: "New Group Chat"
 group.title:

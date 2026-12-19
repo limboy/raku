@@ -1218,9 +1218,9 @@ pub(super) fn should_refresh_branch_after_activity(
 }
 
 /// Extension notices and status lines are for a session someone is watching:
-/// never a side chat, subagent, group member (all `is_child`), or routine run.
+/// never a side chat, subagent, group member (all `is_child`), or automation.
 pub(super) fn session_shows_extension_ui(session: &AgentSession) -> bool {
-    !session.is_child() && session.routine.is_none()
+    !session.is_child() && !session.is_automation()
 }
 
 /// Most status lines one runtime keeps; further keys are dropped until one

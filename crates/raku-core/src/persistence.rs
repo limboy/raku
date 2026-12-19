@@ -1625,7 +1625,7 @@ impl StateStore {
             .prepare(
                 "SELECT id, project_id, title, auto_title, provider, model, status,
                         created_at, updated_at, last_reply_at, active_compaction, side_chat,
-                        subagent, routine, group_chat, group_member
+                        subagent, automation, group_chat, group_member
                  FROM sessions ORDER BY updated_at",
             )
             .map_err(to_io_error)?;
@@ -1764,7 +1764,7 @@ impl StateStore {
         session.session_cost = stored.session_cost;
         session.context_usage_pending = stored.context_usage_pending;
         session.runtime_event_cursor = stored.runtime_event_cursor;
-        // `active_compaction` and `routine` are list columns: the skeleton
+        // `active_compaction` and `automation` are list columns: the skeleton
         // already carries the current value, and a skeleton save never rewrites
         // this detail row, so the stored copy may be stale.
 
@@ -2144,7 +2144,7 @@ fn session_skeleton(row: SessionColumns) -> Option<AgentSession> {
         active_compaction,
         side_chat,
         subagent,
-        routine,
+        automation,
         group_chat,
         group_member,
     ) = row;
@@ -2177,7 +2177,7 @@ fn session_skeleton(row: SessionColumns) -> Option<AgentSession> {
         runtime_event_cursor: None,
         side_chat: side_chat.and_then(|json| serde_json::from_str(&json).ok()),
         subagent: subagent.and_then(|json| serde_json::from_str(&json).ok()),
-        routine: routine.and_then(|json| serde_json::from_str(&json).ok()),
+        automation: automation.and_then(|json| serde_json::from_str(&json).ok()),
         group_chat: group_chat.and_then(|json| serde_json::from_str(&json).ok()),
         group_member: group_member.and_then(|json| serde_json::from_str(&json).ok()),
         provider_session_id: None,
@@ -2534,7 +2534,7 @@ fn write_messages(
 /// listing sessions never has to deserialize a transcript.
 const UPSERT_SESSION: &str = "INSERT INTO sessions(
          id, project_id, title, auto_title, provider, model, status,
-         created_at, updated_at, last_reply_at, active_compaction, side_chat, subagent, routine,
+         created_at, updated_at, last_reply_at, active_compaction, side_chat, subagent, automation,
          group_chat, group_member
      ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
      ON CONFLICT(id) DO UPDATE SET
@@ -2550,7 +2550,7 @@ const UPSERT_SESSION: &str = "INSERT INTO sessions(
          active_compaction = excluded.active_compaction,
          side_chat     = excluded.side_chat,
          subagent      = excluded.subagent,
-         routine       = excluded.routine,
+         automation    = excluded.automation,
          group_chat    = excluded.group_chat,
          group_member  = excluded.group_member";
 
@@ -2606,9 +2606,9 @@ fn session_params(session: &AgentSession) -> Vec<rusqlite::types::Value> {
             .and_then(|origin| serde_json::to_string(origin).ok())
             .map_or(Value::Null, Value::Text),
         session
-            .routine
+            .automation
             .as_ref()
-            .and_then(|routine| serde_json::to_string(routine).ok())
+            .and_then(|automation| serde_json::to_string(automation).ok())
             .map_or(Value::Null, Value::Text),
         session
             .group_chat
@@ -5598,8 +5598,11 @@ mod tests {
     }
 
     #[test]
-    fn session_routine_survives_list_only_reload_and_skeleton_update() {
-        use crate::model::{RoutineRunOutcome, RoutineSchedule, SessionRoutine};
+    fn session_automation_survives_list_only_reload_and_skeleton_update() {
+        use crate::model::{
+            AutomationAccessMode, AutomationDeliveryMode, AutomationRunOutcome, AutomationSchedule,
+            ProviderKind, SessionAutomation,
+        };
 
         let directory = temporary_directory();
         let store = store_in(&directory);
@@ -5609,9 +5612,14 @@ mod tests {
             let session = state.session_mut(id).unwrap();
             session.begin_turn("Track release");
             session.finish_active_turn(crate::model::TurnStatus::Completed);
-            session.routine = Some(SessionRoutine::new(
+            session.automation = Some(SessionAutomation::new(
                 "Check latest release".into(),
-                RoutineSchedule::EveryMinutes { minutes: 30 },
+                AutomationSchedule::EveryMinutes { minutes: 30 },
+                AutomationDeliveryMode::OnlyWhenChanged,
+                ProviderKind::Codex,
+                Some("gpt-5".into()),
+                None,
+                AutomationAccessMode::ReadOnly,
                 1_700_000_000,
             ));
         }
@@ -5622,19 +5630,19 @@ mod tests {
         assert!(!loaded.sessions[0].detail_loaded);
         assert_eq!(
             loaded.sessions[0]
-                .routine
+                .automation
                 .as_ref()
                 .map(|r| r.prompt.as_str()),
             Some("Check latest release")
         );
 
-        // Update routine metadata on the unhydrated skeleton and save.
+        // Update automation metadata on the unhydrated skeleton and save.
         {
             let session = loaded.session_mut(id).unwrap();
-            session.routine.as_mut().unwrap().record_run(
+            session.automation.as_mut().unwrap().record_run(
                 1_700_001_800,
                 420,
-                RoutineRunOutcome::NoUpdate,
+                AutomationRunOutcome::NoUpdate,
                 Some("Still v1.0".into()),
                 Some("v1.0".into()),
                 None,
@@ -5643,12 +5651,12 @@ mod tests {
         }
         reopened.save(&mut loaded).unwrap();
 
-        // Reload and hydrate: both the updated routine AND original messages remain intact.
+        // Reload and hydrate: both the updated automation AND original messages remain intact.
         let verify = store_in(&directory);
         let mut restored = verify.load().unwrap();
         assert_eq!(
             restored.sessions[0]
-                .routine
+                .automation
                 .as_ref()
                 .and_then(|r| r.last_snapshot.as_deref()),
             Some("v1.0")
@@ -5657,7 +5665,7 @@ mod tests {
         assert_eq!(restored.sessions[0].messages.len(), 1);
         assert_eq!(
             restored.sessions[0]
-                .routine
+                .automation
                 .as_ref()
                 .and_then(|r| r.last_snapshot.as_deref()),
             Some("v1.0")
@@ -5666,8 +5674,11 @@ mod tests {
     }
 
     #[test]
-    fn routine_removed_from_a_skeleton_stays_removed_after_hydration() {
-        use crate::model::{RoutineSchedule, SessionRoutine};
+    fn automation_removed_from_a_skeleton_stays_removed_after_hydration() {
+        use crate::model::{
+            AutomationAccessMode, AutomationDeliveryMode, AutomationSchedule, ProviderKind,
+            SessionAutomation,
+        };
 
         let directory = temporary_directory();
         let store = store_in(&directory);
@@ -5677,32 +5688,131 @@ mod tests {
             let session = state.session_mut(id).unwrap();
             session.begin_turn("Track release");
             session.finish_active_turn(crate::model::TurnStatus::Completed);
-            session.routine = Some(SessionRoutine::new(
+            session.automation = Some(SessionAutomation::new(
                 "Check latest release".into(),
-                RoutineSchedule::EveryMinutes { minutes: 30 },
+                AutomationSchedule::EveryMinutes { minutes: 30 },
+                AutomationDeliveryMode::Always,
+                ProviderKind::Codex,
+                None,
+                None,
+                AutomationAccessMode::ReadOnly,
                 1_700_000_000,
             ));
         }
-        // A hydrated save also writes the routine into the detail row.
+        // A hydrated save also writes the automation into the detail row.
         store.save(&mut state).unwrap();
 
-        // Removed from Settings without opening the task: a skeleton save
-        // clears only the list column.
         let reopened = store_in(&directory);
         let mut loaded = reopened.load().unwrap();
         assert!(!loaded.sessions[0].detail_loaded);
         {
             let session = loaded.session_mut(id).unwrap();
-            assert!(session.routine.take().is_some());
+            assert!(session.automation.take().is_some());
             session.updated_at = 1_700_001_800;
         }
         reopened.save(&mut loaded).unwrap();
 
         let verify = store_in(&directory);
         let mut restored = verify.load().unwrap();
-        assert!(restored.sessions[0].routine.is_none());
+        assert!(restored.sessions[0].automation.is_none());
         verify.hydrate(&mut restored.sessions[0]).unwrap();
-        assert!(restored.sessions[0].routine.is_none());
+        assert!(restored.sessions[0].automation.is_none());
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn migration_0014_drops_legacy_routine_column_and_keeps_session_data() {
+        let directory = temporary_directory();
+        fs::create_dir_all(&directory).unwrap();
+        let db_path = directory.join("app.db");
+        let connection = Connection::open(&db_path).unwrap();
+        connection.execute_batch(MIGRATIONS_TABLE).unwrap();
+        for (tag, sql) in MIGRATIONS {
+            if *tag == "0014_session_automation" {
+                break;
+            }
+            connection.execute_batch(sql).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO migrations(tag, applied_at) VALUES(?1, ?2)",
+                    params![tag, 1_700_000_000i64],
+                )
+                .unwrap();
+        }
+        let project_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        connection
+            .execute(
+                "INSERT INTO projects(id, name, path, position, created_at)
+                 VALUES(?1, 'proj', '/tmp/proj', 0, 1700000000)",
+                params![project_id.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO sessions(
+                    id, project_id, title, provider, status, created_at, updated_at, routine
+                 ) VALUES(?1, ?2, 'Legacy chat', 'codex', 'idle', 1700000000, 1700000010, ?3)",
+                params![
+                    session_id.to_string(),
+                    project_id.to_string(),
+                    r#"{"enabled":true,"prompt":"old check","schedule":{"kind":"everyMinutes","minutes":60},"createdAt":1700000000,"updatedAt":1700000000}"#,
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages(id, session_id, position, role, content, attachments, tokens, created_at, streaming)
+                 VALUES(?1, ?2, 0, 'user', 'Hello', '[]', '[]', 1700000001, 0)",
+                params![msg_id.to_string(), session_id.to_string()],
+            )
+            .unwrap();
+        let mut session = AgentSession::new(project_id, ProviderKind::Codex);
+        session.id = session_id;
+        session.title = "Legacy chat".into();
+        session.created_at = 1_700_000_000;
+        session.updated_at = 1_700_000_010;
+        let mut detail = serde_json::to_value(&session).unwrap();
+        detail.as_object_mut().unwrap().insert(
+            "routine".into(),
+            serde_json::json!({"enabled": true, "prompt": "old check"}),
+        );
+        connection
+            .execute(
+                "INSERT INTO session_details(session_id, data) VALUES(?1, ?2)",
+                params![session_id.to_string(), detail.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = store_in(&directory);
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].title, "Legacy chat");
+        assert!(loaded.sessions[0].automation.is_none());
+        store.hydrate(&mut loaded.sessions[0]).unwrap();
+        assert_eq!(loaded.sessions[0].messages.len(), 1);
+        assert_eq!(loaded.sessions[0].messages[0].content, "Hello");
+        assert!(loaded.sessions[0].automation.is_none());
+
+        let verify = Connection::open(&db_path).unwrap();
+        let has_routine: bool = verify
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'routine')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let has_automation: bool = verify
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'automation')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_routine);
+        assert!(has_automation);
         fs::remove_dir_all(directory).ok();
     }
 

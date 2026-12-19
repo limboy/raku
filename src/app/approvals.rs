@@ -42,16 +42,6 @@ impl Raku {
         pending.into_iter().map(|(_, id)| id).collect()
     }
 
-    /// Whether a subagent or member of `owner` is waiting for the user to
-    /// approve something. Cheap enough for a sidebar row.
-    pub(super) fn awaits_child_approval(&self, owner: Uuid) -> bool {
-        self.runtimes.iter().any(|(id, runtime)| {
-            *id != owner
-                && !runtime.pending_approvals.is_empty()
-                && self.approval_owner_of(*id) == Some(owner)
-        })
-    }
-
     /// Whether `session` itself is blocked on a permission request.
     pub(super) fn awaits_approval(&self, session: Uuid) -> bool {
         self.runtimes

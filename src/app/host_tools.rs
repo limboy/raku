@@ -741,7 +741,6 @@ pub(super) struct CallerContext {
 /// Derives panel ownership and live access permissions from persisted sessions.
 pub(super) fn resolve_caller_context_from_sessions(
     sessions: &[AgentSession],
-    group_round_is_read_only: &dyn Fn(Uuid) -> bool,
     caller_session_id: Uuid,
 ) -> Option<CallerContext> {
     let session = sessions.iter().find(|s| s.id == caller_session_id)?;
@@ -759,9 +758,8 @@ pub(super) fn resolve_caller_context_from_sessions(
             .active_members()
             .find(|member| member.session_id == caller_session_id)?;
         let provider = member.agent.provider.unwrap_or(session.provider);
-        let force_read_only = group_round_is_read_only(group.id);
         let (runtime_mode, effective_read_only) = subagent_access(
-            force_read_only || spec.read_only || !member.writer,
+            spec.read_only || !member.writer,
             provider,
             group.runtime_mode,
         );
@@ -789,12 +787,9 @@ pub(super) fn resolve_caller_context_from_sessions(
 /// Computes the host tools advertised when starting a runtime for `session`.
 pub(super) fn host_tools_launch_for_sessions(
     sessions: &[AgentSession],
-    group_round_is_read_only: &dyn Fn(Uuid) -> bool,
     session: &AgentSession,
 ) -> HostToolLaunch {
-    let Some(ctx) =
-        resolve_caller_context_from_sessions(sessions, group_round_is_read_only, session.id)
-    else {
+    let Some(ctx) = resolve_caller_context_from_sessions(sessions, session.id) else {
         return HostToolLaunch::default();
     };
     let mut enabled_tools = vec![HostToolKind::BrowserInspect, HostToolKind::TerminalRead];
@@ -1654,19 +1649,11 @@ impl super::Raku {
     }
 
     pub(super) fn resolve_caller_context(&self, caller_session_id: Uuid) -> Option<CallerContext> {
-        resolve_caller_context_from_sessions(
-            &self.state.sessions,
-            &|group_id| self.group_round_is_read_only(group_id),
-            caller_session_id,
-        )
+        resolve_caller_context_from_sessions(&self.state.sessions, caller_session_id)
     }
 
     pub(super) fn host_tools_launch_for(&self, session: &AgentSession) -> HostToolLaunch {
-        host_tools_launch_for_sessions(
-            &self.state.sessions,
-            &|group_id| self.group_round_is_read_only(group_id),
-            session,
-        )
+        host_tools_launch_for_sessions(&self.state.sessions, session)
     }
 
     pub(super) fn panel_surfaces_for(
@@ -7115,14 +7102,14 @@ mod tests {
 
         assert!(meta.revoke_caller(member_a));
         sessions[0].group_chat.as_mut().unwrap().members[0].removed = true;
-        assert!(resolve_caller_context_from_sessions(&sessions, &|_| false, member_a).is_none());
+        assert!(resolve_caller_context_from_sessions(&sessions, member_a).is_none());
         let canceled = state.cancel_matching(|k, _, _| k.caller_session_id == member_a);
         assert_eq!(canceled.len(), 1);
         assert!(state.in_flight.is_empty());
 
         // Rejoin member A: context returns, but grant is still gone.
         sessions[0].group_chat.as_mut().unwrap().members[0].removed = false;
-        assert!(resolve_caller_context_from_sessions(&sessions, &|_| false, member_a).is_some());
+        assert!(resolve_caller_context_from_sessions(&sessions, member_a).is_some());
         assert_eq!(
             meta.effective_access_for(member_a, Some(origin), true, now),
             SurfaceAccess::NotAttached
@@ -7206,22 +7193,22 @@ mod tests {
         let sessions = vec![parent.clone(), side_chat.clone(), subagent.clone()];
 
         assert!(
-            !host_tools_launch_for_sessions(&sessions, &|_| false, &parent)
+            !host_tools_launch_for_sessions(&sessions, &parent)
                 .enabled_tools
                 .is_empty()
         );
         assert!(
-            host_tools_launch_for_sessions(&sessions, &|_| false, &side_chat)
+            host_tools_launch_for_sessions(&sessions, &side_chat)
                 .enabled_tools
                 .is_empty()
         );
         assert!(
-            host_tools_launch_for_sessions(&sessions, &|_| false, &subagent)
+            host_tools_launch_for_sessions(&sessions, &subagent)
                 .enabled_tools
                 .is_empty()
         );
-        assert!(resolve_caller_context_from_sessions(&sessions, &|_| false, side_chat_id).is_none());
-        assert!(resolve_caller_context_from_sessions(&sessions, &|_| false, subagent_id).is_none());
+        assert!(resolve_caller_context_from_sessions(&sessions, side_chat_id).is_none());
+        assert!(resolve_caller_context_from_sessions(&sessions, subagent_id).is_none());
     }
 
     #[test]
@@ -7262,7 +7249,7 @@ mod tests {
         let origin = "http://localhost:3000";
 
         let sessions = vec![ordinary_session(caller, project_id)];
-        let ctx = resolve_caller_context_from_sessions(&sessions, &|_| false, caller).unwrap();
+        let ctx = resolve_caller_context_from_sessions(&sessions, caller).unwrap();
 
         let mut meta = SurfaceMetadata::user();
         let gen1 = meta
@@ -7422,7 +7409,7 @@ mod tests {
 
         // Writable sessions declare all 4 host tools alongside read tools.
         assert_eq!(
-            host_tools_launch_for_sessions(&sessions, &|_| false, &claude_ro).enabled_tools,
+            host_tools_launch_for_sessions(&sessions, &claude_ro).enabled_tools,
             vec![
                 HostToolKind::BrowserInspect,
                 HostToolKind::BrowserAct,
@@ -7430,13 +7417,13 @@ mod tests {
                 HostToolKind::TerminalWrite,
             ]
         );
-        // Group round read-only hides write tools on Claude, but keeps them declared on Codex.
+        // Read-only group members hide write tools on Claude, but keep them declared on Codex.
         assert_eq!(
-            host_tools_launch_for_sessions(&sessions, &|_| true, &member_c).enabled_tools,
+            host_tools_launch_for_sessions(&sessions, &member_c).enabled_tools,
             vec![HostToolKind::BrowserInspect, HostToolKind::TerminalRead]
         );
         assert_eq!(
-            host_tools_launch_for_sessions(&sessions, &|_| true, &member_x).enabled_tools,
+            host_tools_launch_for_sessions(&sessions, &member_x).enabled_tools,
             vec![
                 HostToolKind::BrowserInspect,
                 HostToolKind::BrowserAct,
