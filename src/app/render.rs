@@ -119,7 +119,7 @@ impl Raku {
     /// Advance both slides once, before the cached panes read their widths.
     fn settle_panel_slides(&mut self, window: &Window, cx: &App) -> PanelFrame {
         let was_sliding = self.panels_sliding();
-        let animate = self.settings_page.is_none() && !cx.reduce_motion();
+        let animate = !cx.reduce_motion();
         if !animate {
             self.right_panel_slide = None;
         }
@@ -286,7 +286,11 @@ impl Render for Raku {
         let goal_dialog = self.render_goal_dialog(window, cx);
         let automation_dialog = self.render_automation_dialog(window, cx);
         let group_dialog = self.render_group_dialog(window, cx);
-        let toast = self.render_active_toast(cx);
+        let toast = if self.settings_active {
+            None
+        } else {
+            self.render_active_toast(cx)
+        };
         div()
             .key_context("Raku")
             .on_action(cx.listener(Self::close_window_or_right_panel_tab_action))
@@ -442,13 +446,6 @@ impl Render for Raku {
             })
             .child(self.render_window_navigation(window, cx))
             .child(self.render_right_panel_navigation(cx))
-            .when(self.settings_page.is_some(), |root| {
-                root.child(
-                    self.settings_pane
-                        .clone()
-                        .cached(StyleRefinement::default().absolute().inset_0().size_full()),
-                )
-            })
             .children(command_palette)
             .children(commit_dialog)
             .children(goal_dialog)
@@ -511,7 +508,7 @@ impl Raku {
     /// is active. Every full-window surface (workspace and settings alike)
     /// must include this, or a toast raised there stays invisible until the
     /// user navigates away.
-    fn render_active_toast(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_active_toast(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.start_toast_dismiss_timer(cx);
         let toast = self
             .toast

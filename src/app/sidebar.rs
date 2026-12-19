@@ -1514,7 +1514,7 @@ impl Raku {
     pub(super) fn select_adjacent_sidebar_session_action(
         &mut self,
         action: &SelectAdjacentSidebarSession,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Repeated presses advance from the highlighted row even while its
@@ -1529,9 +1529,6 @@ impl Raku {
         else {
             return;
         };
-        if self.settings_page.is_some() {
-            self.close_settings_popup(window, cx);
-        }
         self.select_session(session_id, cx);
     }
 

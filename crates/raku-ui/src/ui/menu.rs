@@ -1070,7 +1070,10 @@ impl RenderOnce for FontMenuCard {
             .track_focus(&self.handle.focus)
             .tab_index(0)
             .key_context(FONT_MENU_CONTEXT)
-            .w(px(300.0))
+            .w(self
+                .handle
+                .trigger_bounds()
+                .map_or(px(300.0), |bounds| bounds.size.width))
             .py(px(CARD_PADDING))
             .rounded(px(CARD_RADIUS))
             .border_1()

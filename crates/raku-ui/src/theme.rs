@@ -275,6 +275,15 @@ impl Theme {
         }
     }
 
+    /// Grouped settings rows sit on a white canvas in light mode.
+    pub fn settings_card(&self) -> Hsla {
+        if self.is_dark {
+            self.raised
+        } else {
+            rgb(0xF9F9F9).into()
+        }
+    }
+
     pub fn dark() -> Self {
         Self {
             is_dark: true,

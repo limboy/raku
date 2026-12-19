@@ -179,7 +179,11 @@ trait RakuApplicationExt {
 impl RakuApplicationExt for Application {
     fn with_main_window_reopen(self) -> Self {
         self.on_reopen(|cx| {
-            if let Some(window) = cx.windows().into_iter().next() {
+            if let Some(window) = cx
+                .windows()
+                .into_iter()
+                .find(|handle| handle.downcast::<Raku>().is_some())
+            {
                 window
                     .update(cx, |_, window, _| window.activate_window())
                     .ok();

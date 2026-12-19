@@ -44,7 +44,6 @@ impl Raku {
             self.show_toast(tr!("errors.export_session_missing"));
             return;
         }
-        self.settings_page = None;
         self.request_session_activation(
             session_id,
             SessionActivationTransition::Message { message_id, query },
@@ -505,7 +504,6 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_page = None;
         if self.sidebar_project_filter() == SidebarProjectFilter::Automations {
             self.open_new_automation_dialog(window, cx);
             return;
@@ -541,21 +539,12 @@ impl Raku {
         self.add_project(cx);
     }
 
-    /// Dismisses any floating overlay that paints above the settings popup
-    /// (task switcher, image preview, modal dialogs, command palette, and
-    /// open menus). Returns `true` when a modal dialog or menu was dismissed
-    /// so callers do not capture its soon-detached focus handle.
-    pub(super) fn dismiss_overlays_above_settings(
+    /// Close existing workspace overlays before mounting a modal dialog.
+    pub(super) fn dismiss_overlays_for_dialog(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let had_dialog = self.automation_dialog.is_some()
-            || self.commit_dialog.is_some()
-            || self.goal_dialog.is_some()
-            || self.goal_dialog_request.is_some()
-            || self.group_chat.dialog.is_some();
-
+    ) {
         self.cancel_task_switcher(window, cx);
         self.close_image_preview(window, cx);
         self.close_command_palette(window, cx);
@@ -571,66 +560,13 @@ impl Raku {
             .filter(|menu| menu.is_open())
             .cloned()
             .collect::<Vec<_>>();
-        let had_menus = !menus.is_empty();
-        if had_menus {
+        if !menus.is_empty() {
             window.defer(cx, move |window, cx| {
                 for menu in menus {
                     menu.close(window, cx);
                 }
             });
         }
-        had_dialog || had_menus
-    }
-
-    /// Dismisses settings and any other floating overlays before mounting a
-    /// workspace modal dialog so modals never stack over Settings or each
-    /// other.
-    pub(super) fn dismiss_overlays_for_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_settings_popup(window, cx);
-        self.dismiss_overlays_above_settings(window, cx);
-    }
-
-    pub(super) fn open_settings_action(
-        &mut self,
-        _: &OpenSettings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // Settings paints below modal dialogs, command palette, image
-        // preview, and the task switcher; dismiss any of those first so
-        // ⌘, always brings Settings to the front cleanly.
-        let dismissed_transient = self.dismiss_overlays_above_settings(window, cx);
-        if let Some(page) = self.settings_page {
-            window.focus(&self.settings_tab_focus[page as usize], cx);
-            cx.notify();
-            return;
-        }
-        self.settings_previous_focus = if dismissed_transient {
-            Some(self.composer_focus(cx))
-        } else {
-            window.focused(cx)
-        };
-        self.open_settings_page(SettingsPage::Appearance, cx);
-        self.settings_focus_generation = self.settings_focus_generation.wrapping_add(1);
-        let generation = self.settings_focus_generation;
-        let entity = cx.entity().downgrade();
-        // Coalesce mounting and focus into the first draw, rather than
-        // refreshing the whole window again after an unfocused frame.
-        // Focus the popup itself, not its first tab: opening from ⌘, counts
-        // as keyboard input, so a focused tab would draw its focus ring
-        // until the mouse moved. Tab still steps into the sidebar from here.
-        window.defer(cx, move |window, cx| {
-            let _ = entity.update(cx, |this, cx| {
-                if this.settings_focus_generation == generation && this.settings_page.is_some() {
-                    window.focus(&this.settings_focus, cx);
-                }
-            });
-        });
-        cx.notify();
     }
 
     pub(super) fn toggle_right_panel_action(
@@ -884,19 +820,13 @@ impl Raku {
     pub(super) fn navigate_back_action(
         &mut self,
         _: &NavigateBack,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() {
-            self.close_settings_popup(window, cx);
-            return;
-        }
-
         let Some(current) = self.state.selected_session else {
             return;
         };
         if let Some(target) = self.session_navigation.back_target() {
-            self.settings_page = None;
             self.request_session_activation(
                 target,
                 SessionActivationTransition::Back { from: current },
@@ -911,15 +841,10 @@ impl Raku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() {
-            return;
-        }
-
         let Some(current) = self.state.selected_session else {
             return;
         };
         if let Some(target) = self.session_navigation.forward_target() {
-            self.settings_page = None;
             self.request_session_activation(
                 target,
                 SessionActivationTransition::Forward { from: current },
@@ -954,7 +879,6 @@ impl Raku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_page = None;
         let focus_handle = self.composer_focus(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -971,10 +895,6 @@ impl Raku {
         // cancels the provisional selection instead of reaching the session.
         if self.task_switcher.is_open() {
             self.cancel_task_switcher(window, cx);
-            return;
-        }
-        if self.settings_page.is_some() {
-            self.close_settings_popup(window, cx);
             return;
         }
         if self.message_edit.is_some() {
@@ -1207,9 +1127,7 @@ impl Raku {
         cx: &mut Context<Self>,
     ) {
         // A group's models belong to its members.
-        if self.settings_page.is_some()
-            || self.selected_session().is_some_and(AgentSession::is_group)
-        {
+        if self.selected_session().is_some_and(AgentSession::is_group) {
             return;
         }
         if !self

@@ -812,7 +812,8 @@ pub struct TextInput {
     /// selected, given that text.
     context_menu_extras: Option<ContextMenuExtras>,
     blink_cursor: Entity<BlinkCursor>,
-    _subscriptions: Vec<Subscription>,
+    _blink_subscription: Subscription,
+    window_subscriptions: Vec<Subscription>,
 }
 
 /// Builds the owner's extra right-click entries for the selected text.
@@ -840,23 +841,16 @@ struct VerticalNavigation {
 
 impl TextInput {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new_detached(cx);
+        input.attach_to_window(window, cx);
+        input
+    }
+
+    /// A persistent field whose host window can be closed and reopened.
+    pub fn new_detached(cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let blink_cursor = cx.new(|_| BlinkCursor::new());
-        let _subscriptions = vec![
-            cx.observe(&blink_cursor, |_, _, cx| cx.notify()),
-            cx.observe_window_activation(window, |input, window, cx| {
-                if window.is_window_active()
-                    && (input.focus_handle.is_focused(window)
-                        || input.context_menu_preserves_visual_focus())
-                {
-                    input.blink_cursor.update(cx, |cursor, cx| cursor.start(cx));
-                } else if !window.is_window_active() {
-                    input.blink_cursor.update(cx, |cursor, cx| cursor.stop(cx));
-                }
-            }),
-            cx.on_focus(&focus_handle, window, Self::on_focus),
-            cx.on_blur(&focus_handle, window, Self::on_blur),
-        ];
+        let blink_subscription = cx.observe(&blink_cursor, |_, _, cx| cx.notify());
         Self {
             focus_handle,
             mode: FieldMode::SingleLine,
@@ -906,33 +900,68 @@ impl TextInput {
             selected_word_range: None,
             history: EditHistory::default(),
             external_context_menu_focus_holds: 0,
-            context_menu: {
-                // The menu takes real focus while open, so the composer holds
-                // its caret visible for the duration — otherwise right-clicking
-                // the input looks like it defocused.
-                let composer = cx.entity().downgrade();
-                ContextMenuHandle::new(cx).on_toggle(move |open, window, cx| {
-                    let _ = composer.update(cx, |composer: &mut Self, cx| {
-                        if open {
-                            composer.context_menu_return_focus =
-                                composer.preserve_visual_focus_for_context_menu(window, cx);
-                        } else {
-                            composer.release_visual_focus_for_context_menu(window, cx);
-                            // Runs before whatever closed the menu: a click on
-                            // another focusable element still takes focus in its
-                            // own bubble pass, and a picked item still acts after.
-                            if std::mem::take(&mut composer.context_menu_return_focus) {
-                                window.focus(&composer.focus_handle, cx);
-                            }
-                        }
-                    });
-                })
-            },
+            context_menu: Self::new_context_menu(cx),
             context_menu_return_focus: false,
             context_menu_extras: None,
             blink_cursor,
-            _subscriptions,
+            _blink_subscription: blink_subscription,
+            window_subscriptions: Vec::new(),
         }
+    }
+
+    fn new_context_menu(cx: &mut Context<Self>) -> ContextMenuHandle {
+        // The menu takes real focus while open, so the composer holds
+        // its caret visible for the duration — otherwise right-clicking
+        // the input looks like it defocused.
+        let composer = cx.entity().downgrade();
+        ContextMenuHandle::new(cx).on_toggle(move |open, window, cx| {
+            let _ = composer.update(cx, |composer: &mut Self, cx| {
+                if open {
+                    composer.context_menu_return_focus =
+                        composer.preserve_visual_focus_for_context_menu(window, cx);
+                } else {
+                    composer.release_visual_focus_for_context_menu(window, cx);
+                    // Runs before whatever closed the menu: a click on
+                    // another focusable element still takes focus in its
+                    // own bubble pass, and a picked item still acts after.
+                    if std::mem::take(&mut composer.context_menu_return_focus) {
+                        window.focus(&composer.focus_handle, cx);
+                    }
+                }
+            });
+        })
+    }
+
+    /// Focus and activation listeners belong to the window displaying the field.
+    pub fn attach_to_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_subscriptions = vec![
+            cx.observe_window_activation(window, |input, window, cx| {
+                if window.is_window_active()
+                    && (input.focus_handle.is_focused(window)
+                        || input.context_menu_preserves_visual_focus())
+                {
+                    input.blink_cursor.update(cx, |cursor, cx| cursor.start(cx));
+                } else if !window.is_window_active() {
+                    input.blink_cursor.update(cx, |cursor, cx| cursor.stop(cx));
+                }
+            }),
+            cx.on_focus(&self.focus_handle, window, Self::on_focus),
+            cx.on_blur(&self.focus_handle, window, Self::on_blur),
+        ];
+    }
+
+    pub fn detach_from_window(&mut self, cx: &mut Context<Self>) {
+        self.window_subscriptions.clear();
+        if self.context_menu.is_open() {
+            self.context_menu = Self::new_context_menu(cx);
+        }
+        // Drop any pending post-edit pause along with its timer. A quick
+        // reopen must be able to start the new window's caret immediately.
+        self.blink_cursor
+            .update(cx, |cursor, _| *cursor = BlinkCursor::new());
+        self.context_menu_return_focus = false;
+        self.external_context_menu_focus_holds = 0;
+        self.is_selecting = false;
     }
 
     pub fn focus(&self) -> FocusHandle {
@@ -5304,6 +5333,35 @@ mod tests {
             pasted_text_for_mode(FieldMode::SingleLine, "first\r\nsecond"),
             "first  second"
         );
+    }
+
+    #[gpui::test]
+    fn persistent_field_follows_its_reopened_window(cx: &mut TestAppContext) {
+        cx.update(super::init);
+        let input = cx.new(TextInput::new_detached);
+        for expected in ["a", "aa"] {
+            let (_, host) = cx.add_window_view(|window, cx| {
+                input.update(cx, |input, cx| input.attach_to_window(window, cx));
+                InputHarness {
+                    input: input.clone(),
+                    width: px(300.),
+                }
+            });
+            host.update(|window, _| window.activate_window());
+            host.run_until_parked();
+            host.update(|window, cx| window.focus(&input.read(cx).focus(), cx));
+            host.run_until_parked();
+            host.read_entity(&input, |input, cx| {
+                assert!(input.blink_cursor.read(cx).epoch > 0);
+            });
+            host.simulate_input("a");
+            host.update(|window, cx| {
+                assert_eq!(input.read(cx).content(), expected);
+                input.update(cx, TextInput::detach_from_window);
+                assert_eq!(input.read(cx).blink_cursor.read(cx).epoch, 0);
+                window.remove_window();
+            });
+        }
     }
 
     #[gpui::test]

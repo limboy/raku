@@ -756,8 +756,6 @@ impl Raku {
         // durable surface instead of remembering that soon-detached handle.
         self.command_palette.previous_focus = if open_menus.is_empty() {
             window.focused(cx)
-        } else if self.settings_page.is_some() {
-            Some(self.settings_focus.clone())
         } else {
             Some(self.composer_focus(cx))
         };
@@ -1563,7 +1561,6 @@ impl Raku {
             .map(|session| session.id)
         {
             self.close_command_palette(window, cx);
-            self.settings_page = None;
             self.select_session(session_id, cx);
             let focus = self.composer_focus(cx);
             window.focus(&focus, cx);
@@ -1611,7 +1608,6 @@ impl Raku {
         self.state.push_session(session);
 
         self.close_command_palette(window, cx);
-        self.settings_page = None;
         self.select_session(session_id, cx);
         let focus = self.composer_focus(cx);
         window.focus(&focus, cx);
@@ -1639,7 +1635,6 @@ impl Raku {
             .map(|session| session.id)
         {
             self.close_command_palette(window, cx);
-            self.settings_page = None;
             self.select_session(session_id, cx);
             let focus = self.composer_focus(cx);
             window.focus(&focus, cx);
@@ -1800,7 +1795,6 @@ impl Raku {
                     .map(|m| m.message_id);
                 let query = self.command_palette.history_query.text.clone();
                 self.close_command_palette(window, cx);
-                self.settings_page = None;
                 if let Some(id) = matched {
                     self.select_message(session_id, id, query, cx);
                 } else {

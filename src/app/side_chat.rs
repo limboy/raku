@@ -1914,17 +1914,11 @@ impl Raku {
             .collect::<Vec<_>>();
 
         let weak = cx.entity().downgrade();
-        let provider_handle = self.menu_handle("side-chat-provider-selector", cx);
-        let provider_selector = dropdown_menu(
-            MenuChip::new("side-chat-provider-selector")
-                .label(provider.display_name())
-                .outlined()
-                .selected(provider_handle.is_open())
-                .w(px(180.0))
-                .justify_between(),
+        let provider_handle = self.settings_menu_handle("side-chat-provider-selector", cx);
+        let provider_selector = settings::dropdown(
+            MenuChip::new("side-chat-provider-selector").label(provider.display_name()),
             "side-chat-provider-selector-menu",
             &provider_handle,
-            MenuAlign::BelowRight,
             move |_| {
                 providers
                     .iter()
@@ -1964,19 +1958,14 @@ impl Raku {
                 })
                 .unwrap_or_default();
             let weak = cx.entity().downgrade();
-            let model_handle = self.menu_handle("side-chat-model-selector", cx);
+            let model_handle = self.settings_menu_handle("side-chat-model-selector", cx);
             let label = self.model_display_name(provider, selected_model.as_deref());
-            let selector = scrollable_dropdown_menu(
+            settings::dropdown(
                 MenuChip::new("side-chat-model-selector")
                     .label(label)
-                    .outlined()
-                    .disabled(models.is_empty())
-                    .selected(model_handle.is_open())
-                    .w(px(220.0))
-                    .justify_between(),
+                    .disabled(models.is_empty()),
                 "side-chat-model-selector-menu",
                 &model_handle,
-                MenuAlign::BelowRight,
                 move |_| {
                     models
                         .iter()
@@ -1993,8 +1982,7 @@ impl Raku {
                         })
                         .collect()
                 },
-            );
-            selector.into_any_element()
+            )
         };
 
         let effort_selector = resolved.as_ref().and_then(|(provider, model)| {
@@ -2012,36 +2000,27 @@ impl Raku {
             let selected_effort = selected_effort.to_owned();
             let efforts = model.reasoning_efforts.clone();
             let weak = cx.entity().downgrade();
-            let handle = self.menu_handle("side-chat-effort-selector", cx);
-            Some(
-                dropdown_menu(
-                    MenuChip::new("side-chat-effort-selector")
-                        .label(label)
-                        .outlined()
-                        .selected(handle.is_open())
-                        .w(px(180.0))
-                        .justify_between(),
-                    "side-chat-effort-selector-menu",
-                    &handle,
-                    MenuAlign::BelowRight,
-                    move |_| {
-                        efforts
-                            .iter()
-                            .map(|option| {
-                                let weak = weak.clone();
-                                let effort = option.id.clone();
-                                MenuItem::new(option.label.clone(), move |_, cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        this.set_side_chat_reasoning_effort(effort.clone(), cx);
-                                    });
-                                })
-                                .selected(option.id == selected_effort)
+            let handle = self.settings_menu_handle("side-chat-effort-selector", cx);
+            Some(settings::dropdown(
+                MenuChip::new("side-chat-effort-selector").label(label),
+                "side-chat-effort-selector-menu",
+                &handle,
+                move |_| {
+                    efforts
+                        .iter()
+                        .map(|option| {
+                            let weak = weak.clone();
+                            let effort = option.id.clone();
+                            MenuItem::new(option.label.clone(), move |_, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.set_side_chat_reasoning_effort(effort.clone(), cx);
+                                });
                             })
-                            .collect()
-                    },
-                )
-                .into_any_element(),
-            )
+                            .selected(option.id == selected_effort)
+                        })
+                        .collect()
+                },
+            ))
         });
 
         let row = |title: String, control: AnyElement| {
@@ -2078,7 +2057,7 @@ impl Raku {
                     .flex_col()
                     .rounded(px(13.0))
                     .overflow_hidden()
-                    .bg(theme.raised)
+                    .bg(theme.settings_card())
                     .child(row(
                         tr!("side_chat.provider"),
                         provider_selector.into_any_element(),

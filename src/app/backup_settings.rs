@@ -525,7 +525,7 @@ impl Raku {
                 div()
                     .p(px(16.0))
                     .rounded(px(10.0))
-                    .bg(theme.raised)
+                    .bg(theme.settings_card())
                     .flex()
                     .flex_col()
                     .gap(px(12.0))

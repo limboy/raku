@@ -520,6 +520,15 @@ pub fn install_quick_look_handler(
     });
 }
 
+/// Release the per-view resolver when a secondary window goes away.
+pub fn remove_quick_look_handler(window: gpui::AnyWindowHandle) {
+    QUICK_LOOK_HANDLERS.with(|handlers| {
+        handlers
+            .borrow_mut()
+            .retain(|_, entry| entry.window_cx.window_handle() != window);
+    });
+}
+
 /// True when `quickLookWithEvent:` just handled a Look Up gesture, avoiding
 /// duplicate triggers from `MousePressureEvent` during a Force Click.
 pub fn recently_handled_quick_look() -> bool {

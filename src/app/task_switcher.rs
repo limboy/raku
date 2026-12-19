@@ -338,8 +338,6 @@ impl Raku {
             .collect::<Vec<_>>();
         self.task_switcher.previous_focus = if open_menus.is_empty() {
             window.focused(cx)
-        } else if self.settings_page.is_some() {
-            Some(self.settings_focus.clone())
         } else {
             Some(self.composer_focus(cx))
         };
@@ -414,7 +412,6 @@ impl Raku {
         let original = self.task_switcher.original_session_id;
         let previous_focus = self.task_switcher.dismiss();
         let may_commit = pointer_selection || self.state.selected_session == original;
-        let mut focus_after = previous_focus;
         if may_commit
             && let Some(selected) = selected
             && self
@@ -423,14 +420,9 @@ impl Raku {
                 .iter()
                 .any(|session| session.id == selected && session.is_listed_task())
         {
-            let was_in_settings = self.settings_page.is_some();
-            self.settings_page = None;
             self.select_session(selected, cx);
-            if was_in_settings {
-                focus_after = Some(self.composer_focus(cx));
-            }
         }
-        if let Some(previous_focus) = focus_after {
+        if let Some(previous_focus) = previous_focus {
             window.focus(&previous_focus, cx);
         }
         cx.notify();

@@ -470,7 +470,6 @@ impl Raku {
             })
             .or(preview_selected)
             .or_else(|| self.toast_selection.selection.borrow().selected_text())
-            .or_else(|| self.skills_selection.selection.borrow().selected_text())
             .or_else(|| self.side_chat.selection.selection.borrow().selected_text())
             .or_else(|| self.transcript_selection.selection.borrow().selected_text());
         match selected {
@@ -514,8 +513,22 @@ impl Raku {
     pub(super) fn resolve_look_up_at(
         &self,
         position: Point<Pixels>,
+        window: &Window,
         cx: &App,
     ) -> Option<crate::platform::LookUpRequest> {
+        if window
+            .window_handle()
+            .downcast::<settings::SettingsWindow>()
+            .is_some()
+        {
+            return match self.settings_page {
+                SettingsPage::Subagents => self.subagents.settings.look_up_at(position, cx),
+                SettingsPage::Providers if self.expanded_provider_settings.is_some() => {
+                    self.provider_prompts.look_up_at(position, cx)
+                }
+                _ => None,
+            };
+        }
         if self.image_preview.is_some()
             || self.task_switcher.is_open()
             || self.menus.borrow().values().any(ContextMenuHandle::is_open)
@@ -541,18 +554,6 @@ impl Raku {
             && let Some((request, _)) = md::render::look_up_at(&self.toast_selection, position)
         {
             return Some(request);
-        }
-        if let Some(page) = self.settings_page {
-            return match page {
-                SettingsPage::Skills => {
-                    md::render::look_up_at(&self.skills_selection, position).map(|(req, _)| req)
-                }
-                SettingsPage::Subagents => self.subagents.settings.look_up_at(position, cx),
-                SettingsPage::Providers if self.expanded_provider_settings.is_some() => {
-                    self.provider_prompts.look_up_at(position, cx)
-                }
-                _ => None,
-            };
         }
         if self.right_panel_visible {
             let right_panel = self.right_panel.read(cx);
@@ -614,6 +615,19 @@ impl Raku {
         window: &Window,
         cx: &App,
     ) -> Option<crate::platform::LookUpRequest> {
+        if window
+            .window_handle()
+            .downcast::<settings::SettingsWindow>()
+            .is_some()
+        {
+            return match self.settings_page {
+                SettingsPage::Subagents => self.subagents.settings.look_up_selection(window, cx),
+                SettingsPage::Providers if self.expanded_provider_settings.is_some() => {
+                    self.provider_prompts.look_up_selection(window, cx)
+                }
+                _ => None,
+            };
+        }
         if self.image_preview.is_some() || self.task_switcher.is_open() {
             return None;
         }
@@ -636,18 +650,6 @@ impl Raku {
             && let Some((request, _)) = md::render::look_up_selection(&self.toast_selection)
         {
             return Some(request);
-        }
-        if let Some(page) = self.settings_page {
-            return match page {
-                SettingsPage::Skills => {
-                    md::render::look_up_selection(&self.skills_selection).map(|(req, _)| req)
-                }
-                SettingsPage::Subagents => self.subagents.settings.look_up_selection(window, cx),
-                SettingsPage::Providers if self.expanded_provider_settings.is_some() => {
-                    self.provider_prompts.look_up_selection(window, cx)
-                }
-                _ => None,
-            };
         }
         if self.session_rename.is_some() {
             let rename = self.session_rename_input.read(cx);
@@ -738,7 +740,7 @@ impl Raku {
         cx: &mut Context<Self>,
     ) {
         let Some(request) = self
-            .resolve_look_up_at(window.mouse_position(), cx)
+            .resolve_look_up_at(window.mouse_position(), window, cx)
             .or_else(|| self.resolve_look_up_selection(window, cx))
         else {
             return;
@@ -761,7 +763,7 @@ impl Raku {
         {
             return;
         }
-        let Some(request) = self.resolve_look_up_at(event.position, cx) else {
+        let Some(request) = self.resolve_look_up_at(event.position, window, cx) else {
             return;
         };
         crate::platform::show_definition(window, request);

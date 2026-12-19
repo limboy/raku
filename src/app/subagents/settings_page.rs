@@ -42,18 +42,19 @@ struct SubagentDrag {
 const ROW_SHIFT_DURATION: std::time::Duration = std::time::Duration::from_millis(180);
 
 impl SubagentSettingsState {
-    pub(in crate::app) fn new(window: &mut Window, cx: &mut App) -> Self {
+    pub(in crate::app) fn new(cx: &mut App) -> Self {
         Self {
-            name: cx
-                .new(|cx| TextInput::new(window, cx).placeholder(tr!("subagent.name_placeholder"))),
+            name: cx.new(|cx| {
+                TextInput::new_detached(cx).placeholder(tr!("subagent.name_placeholder"))
+            }),
             description: cx.new(|cx| {
-                TextInput::new(window, cx).placeholder(tr!("subagent.description_placeholder"))
+                TextInput::new_detached(cx).placeholder(tr!("subagent.description_placeholder"))
             }),
             // Five lines when empty, growing to twelve before the text
             // scrolls inside the box; a fixed box let long instructions
             // paint over the actions below it.
             instructions: cx.new(|cx| {
-                let mut input = TextInput::new(window, cx)
+                let mut input = TextInput::new_detached(cx)
                     .multi_line()
                     .auto_height_within(px(105.0), px(252.0))
                     .placeholder(tr!("subagent.instructions_placeholder"));
@@ -347,9 +348,7 @@ impl Raku {
         else {
             return;
         };
-        if self.settings_page.is_none() {
-            self.open_settings_action(&OpenSettings, window, cx);
-        }
+        self.open_settings_action(&OpenSettings, window, cx);
         self.open_settings_page(SettingsPage::Subagents, cx);
         self.load_subagent_editor(index, cx);
         cx.notify();
@@ -617,7 +616,7 @@ impl Raku {
             .flex_col()
             .rounded(px(13.0))
             .overflow_hidden()
-            .bg(theme.raised)
+            .bg(theme.settings_card())
             .on_drag_move::<DraggedSubagent>(cx.listener(
                 |this, event: &gpui::DragMoveEvent<DraggedSubagent>, _, cx| {
                     this.drag_subagent_over(event.bounds, event.event.position.y, cx);
@@ -973,7 +972,7 @@ impl Raku {
             })
             .collect::<Vec<_>>();
         let selected_provider = agent.provider;
-        let provider_handle = self.menu_handle("subagent-provider-selector", cx);
+        let provider_handle = self.settings_menu_handle("subagent-provider-selector", cx);
         let weak = cx.entity().downgrade();
         let provider_selector = dropdown_menu(
             MenuChip::new("subagent-provider-selector")
@@ -1033,7 +1032,7 @@ impl Raku {
             (Some(model), Some(provider)) => self.model_display_name(provider, Some(model)),
             _ => tr!("subagent.default_model"),
         };
-        let model_handle = self.menu_handle("subagent-model-selector", cx);
+        let model_handle = self.settings_menu_handle("subagent-model-selector", cx);
         let weak = cx.entity().downgrade();
         let model_selector = crate::ui::menu::scrollable_dropdown_menu(
             MenuChip::new("subagent-model-selector")
@@ -1086,7 +1085,7 @@ impl Raku {
                     .and_then(|effort| efforts.iter().find(|option| option.id == effort))
                     .map(|option| option.label.clone())
                     .unwrap_or_else(|| tr!("subagent.default_model"));
-                let handle = self.menu_handle("subagent-effort-selector", cx);
+                let handle = self.settings_menu_handle("subagent-effort-selector", cx);
                 let weak = cx.entity().downgrade();
                 dropdown_menu(
                     MenuChip::new("subagent-effort-selector")
@@ -1123,7 +1122,7 @@ impl Raku {
             });
 
         let read_only = agent.read_only;
-        let access_handle = self.menu_handle("subagent-access-selector", cx);
+        let access_handle = self.settings_menu_handle("subagent-access-selector", cx);
         let weak = cx.entity().downgrade();
         let access_selector = dropdown_menu(
             MenuChip::new("subagent-access-selector")

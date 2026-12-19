@@ -653,8 +653,8 @@ fn hash_workspace_path(path: Option<&Path>) -> u64 {
 /// terminals, and browsers).
 ///
 /// Mounted via `Entity::cached` on [`Raku`]. Interactions inside the panel notify
-/// only `RightPanel` so cached sibling islands (`sidebar_pane`, `transcript_pane`,
-/// `settings_pane`) replay without rebuilding, while [`RightPanel::bind`] observes
+/// only `RightPanel` so cached sibling islands (`sidebar_pane`, `transcript_pane`)
+/// replay without rebuilding, while [`RightPanel::bind`] observes
 /// [`Raku`] through a lightweight [`RightPanelRootSnapshot`] so main-transcript
 /// streaming does not rebuild self-contained right-panel surfaces.
 pub(super) struct RightPanel {
@@ -4451,7 +4451,6 @@ impl Raku {
     /// the live page swaps for a frozen snapshot.
     fn any_overlay_open(&self, cx: &App) -> bool {
         self.menus.borrow().values().any(ContextMenuHandle::is_open)
-            || self.settings_page.is_some()
             || self.command_palette.is_open()
             || self.task_switcher.is_open()
             || self.commit_dialog.is_some()
@@ -4464,8 +4463,8 @@ impl Raku {
 
     /// Once per frame, from the very top of the app's render: push down to
     /// every browser whether its native view belongs on screen. This is the
-    /// single authority — tab switches, panel toggles, session switches, the
-    /// settings page and overlay menus all funnel through here, so a webview
+    /// single authority — tab switches, panel toggles, session switches and
+    /// overlay menus all funnel through here, so a webview
     /// can never linger over unrelated UI.
     pub(super) fn sync_browser_webviews(&mut self, cx: &mut Context<Self>) {
         if !self.right_panel.read(cx).has_browsers() {

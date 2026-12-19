@@ -82,14 +82,14 @@ pub(super) struct SubagentsState {
 }
 
 impl SubagentsState {
-    pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
+    pub(super) fn new(cx: &mut App) -> Self {
         Self {
             pending: HashMap::new(),
             requests: Vec::new(),
             recent_answers: VecDeque::new(),
             index: RefCell::new(None),
             reconciling: false,
-            settings: settings_page::SubagentSettingsState::new(window, cx),
+            settings: settings_page::SubagentSettingsState::new(cx),
         }
     }
 

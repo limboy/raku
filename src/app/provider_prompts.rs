@@ -50,10 +50,10 @@ pub(super) struct ProviderPromptEditor {
 }
 
 impl ProviderPromptEditor {
-    pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
+    pub(super) fn new(cx: &mut App) -> Self {
         Self {
-            provider_text: cx.new(|cx| prompt_input(window, cx)),
-            model_text: cx.new(|cx| prompt_input(window, cx)),
+            provider_text: cx.new(prompt_input),
+            model_text: cx.new(prompt_input),
             model: None,
             dirty: false,
         }
@@ -96,11 +96,10 @@ impl ProviderPromptEditor {
     }
 }
 
-fn prompt_input(window: &mut Window, cx: &mut Context<TextInput>) -> TextInput {
-    let mut input = TextInput::new(window, cx).multi_line().auto_height_within(
-        px(PROMPT_FIELD_MIN_HEIGHT),
-        px(PROMPT_FIELD_MAX_HEIGHT),
-    );
+fn prompt_input(cx: &mut Context<TextInput>) -> TextInput {
+    let mut input = TextInput::new_detached(cx)
+        .multi_line()
+        .auto_height_within(px(PROMPT_FIELD_MIN_HEIGHT), px(PROMPT_FIELD_MAX_HEIGHT));
     input.set_padding_x(px(10.0));
     input.set_auto_height_text_size(px(SMALL_UI_FONT_SIZE), cx);
     input
@@ -288,7 +287,7 @@ impl Raku {
                     .unwrap_or_else(|| id.to_owned())
             })
             .unwrap_or_else(|| tr!("providers.no_models"));
-        let handle = self.menu_handle("provider-prompt-model-selector", cx);
+        let handle = self.settings_menu_handle("provider-prompt-model-selector", cx);
         let weak = cx.entity().downgrade();
         let menu_options = options
             .iter()

@@ -39,13 +39,13 @@ owned by `RightPanel` notify only `RightPanel` (plus targeted `transcript_pane`
 invalidation when the header's `Files` toggle active state flips) and let the
 cached sibling panes replay without rebuilding.
 
-The Settings popup uses another cached pane while it is open. Background
-spinner ticks can replay the form; settings edits and root state changes still
-invalidate it through the same observer.
+Settings has its own window. Its view observes the workspace while open and
+skips panel slide ticks. Its text fields attach their focus and activation
+listeners to that window for its lifetime.
 
-Search and Settings hand off focus with `window.defer` in the opening effect
-cycle, before the first draw. Waiting for two `on_next_frame` callbacks paints
-an unfocused popup and then forces another full-window refresh when focus
+Search hands off focus with `window.defer` in the opening effect cycle,
+before the first draw. Waiting for two `on_next_frame` callbacks paints an
+unfocused popup and then forces another full-window refresh when focus
 arrives. Keep the generation checks so a dismissed or replaced popup cannot
 steal focus.
 

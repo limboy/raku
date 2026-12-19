@@ -1,13 +1,5 @@
-//! The Skills settings page: one library across every ecosystem's skill
-//! trees, presented as a mail-style master–detail split — the list of skills
-//! on the left, the selected skill's full detail on the right — with enable
-//! and delete management.
-//!
-//! Discovery is filesystem work and lives on the background executor
-//! ([`Raku::ensure_skills_catalog`]); frames read only the cached catalog.
-//! Mutations are one-shot user actions — each a single rename, write, or
-//! trash call — so they run synchronously in their click handlers and then
-//! invalidate the catalog.
+//! A searchable, virtualized list of installed skills. Discovery and
+//! mutations run through the daemon on the background executor.
 
 use std::path::Path;
 
@@ -15,11 +7,10 @@ use gpui::KeyBinding;
 
 use super::composer::next_picker_highlight;
 use crate::skills::{SkillEntry, SkillSource, SkillsCatalog};
-use crate::ui::ActivationExt;
 
 use super::*;
 
-/// Key context the left pane declares around its search field.
+/// Key context around the skill search field.
 const SKILLS_PANE_CONTEXT: &str = "SkillsPane";
 
 /// The search field while focused inside the pane. The field holds real focus
@@ -27,7 +18,7 @@ const SKILLS_PANE_CONTEXT: &str = "SkillsPane";
 /// arrangement the settings sidebar uses.
 const SKILLS_SEARCH_CONTEXT: &str = "SkillsPane > TextInput";
 
-const SKILLS_LIST_WIDTH: f32 = 264.0;
+const SKILL_ROW_HEIGHT: f32 = 46.0;
 
 fn skill_source_icon(source: SkillSource) -> &'static str {
     match source {
@@ -49,6 +40,7 @@ const SKILLS_RESCAN_AFTER: Duration = Duration::from_secs(60);
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("enter", ConfirmEntry, Some(SKILLS_SEARCH_CONTEXT)),
         KeyBinding::new("down", SelectNextEntry, Some(SKILLS_SEARCH_CONTEXT)),
         KeyBinding::new("up", SelectPreviousEntry, Some(SKILLS_SEARCH_CONTEXT)),
     ]);
@@ -156,41 +148,26 @@ impl Raku {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let dirs = self
-            .skills_catalog
-            .as_ref()
-            .and_then(|catalog| {
-                catalog
-                    .skills
-                    .iter()
-                    .find(|skill| skill.primary().dir == primary_dir)
-            })
-            .map(|skill| {
-                skill
-                    .installs
-                    .iter()
-                    .map(|install| install.dir.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|| vec![primary_dir.clone()]);
-        // The switch answers immediately; the rescan confirms from disk.
-        if let Some(catalog) = self.skills_catalog.as_ref() {
-            let mut updated = catalog.as_ref().clone();
-            for skill in &mut updated.skills {
-                if skill.primary().dir == primary_dir {
-                    skill.enabled = enabled;
-                    skill.row_key = skill.row_key.wrapping_add(1);
-                    for install in &mut skill.installs {
-                        install.enabled = enabled;
-                        install.skill_file = install.dir.join(if enabled {
-                            crate::skills::SKILL_FILE
-                        } else {
-                            crate::skills::DISABLED_SKILL_FILE
-                        });
-                    }
-                }
-            }
-            self.skills_catalog = Some(Rc::new(updated));
+        let Some(skill) = self.skills_catalog.as_mut().and_then(|catalog| {
+            Rc::make_mut(catalog)
+                .skills
+                .iter_mut()
+                .find(|skill| skill.primary().dir == primary_dir)
+        }) else {
+            return;
+        };
+        // The switch answers immediately. The rescan confirms from disk.
+        skill.enabled = enabled;
+        skill.row_key = skill.row_key.wrapping_add(1);
+        let mut dirs = Vec::with_capacity(skill.installs.len());
+        for install in &mut skill.installs {
+            dirs.push(install.dir.clone());
+            install.enabled = enabled;
+            install.skill_file = install.dir.join(if enabled {
+                crate::skills::SKILL_FILE
+            } else {
+                crate::skills::DISABLED_SKILL_FILE
+            });
         }
         self.skills_scan_generation += 1;
         self.skills_scan_pending = false;
@@ -217,45 +194,17 @@ impl Raku {
         cx.notify();
     }
 
-    /// Trash every copy of the skill keyed by `primary_dir`.
-    fn delete_skill(&mut self, primary_dir: PathBuf, cx: &mut Context<Self>) {
-        let entry = self.skills_catalog.as_ref().and_then(|catalog| {
-            catalog
-                .skills
-                .iter()
-                .find(|skill| skill.primary().dir == primary_dir)
-                .cloned()
-        });
-        let name = entry
-            .as_ref()
-            .map(|skill| skill.name.clone())
-            .unwrap_or_else(|| {
-                primary_dir
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        let dirs = entry
-            .map(|skill| {
-                skill
-                    .installs
-                    .iter()
-                    .map(|install| install.dir.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|| vec![primary_dir.clone()]);
-        if self.skills_selected.as_ref() == Some(&primary_dir) {
+    /// Only trash the installations shown in the confirmation, even if a
+    /// background scan has found more copies since the prompt opened.
+    fn delete_skill(&mut self, name: String, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.skills_selected.as_ref() == dirs.first() {
             self.skills_selected = None;
         }
-        if let Some(catalog) = self.skills_catalog.as_ref() {
-            let mut updated = catalog.as_ref().clone();
-            updated
+        if let Some(catalog) = self.skills_catalog.as_mut() {
+            Rc::make_mut(catalog)
                 .skills
-                .retain(|skill| skill.primary().dir != primary_dir);
-            self.skills_catalog = Some(Rc::new(updated));
+                .retain(|skill| Some(&skill.primary().dir) != dirs.first());
         }
-        self.skills_delete_arming = None;
         self.skills_scan_generation += 1;
         self.skills_scan_pending = false;
         let daemon = self.daemon.client();
@@ -284,18 +233,7 @@ impl Raku {
         cx.notify();
     }
 
-    fn select_skill(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        self.skills_selected = Some(dir);
-        self.skills_delete_arming = None;
-        // Each skill's detail starts at its own top; a scroll position
-        // carried over would land mid-document.
-        self.skills_detail_scroll.set_offset(gpui::Point::default());
-        cx.notify();
-    }
-
-    /// Walk the selection through the visible rows, the way a mailbox walks
-    /// its message list. The search field keeps focus so typing keeps
-    /// narrowing.
+    /// Keep the search field focused while walking the filtered list.
     fn step_skill_selection(&mut self, key: &str, cx: &mut Context<Self>) {
         let rows = self.skills_rows.borrow();
         let entries: Vec<(usize, usize)> = rows
@@ -329,8 +267,6 @@ impl Raku {
             return;
         };
         self.skills_selected = Some(skill.primary().dir.clone());
-        self.skills_delete_arming = None;
-        self.skills_detail_scroll.set_offset(gpui::Point::default());
         self.skills_list_state.scroll_to_reveal_item(row_index);
         cx.notify();
     }
@@ -355,47 +291,9 @@ impl Raku {
         }
 
         let indices = self.visible_skill_indices(&catalog, &query);
-        // The detail pane never sits empty while skills exist: the stored
-        // selection wins when visible, the first visible row otherwise.
-        let effective = self
-            .skills_selected
-            .as_ref()
-            .filter(|selected| {
-                indices.iter().any(|index| {
-                    catalog
-                        .skills
-                        .get(*index)
-                        .is_some_and(|skill| &&skill.primary().dir == selected)
-                })
-            })
-            .cloned()
-            .or_else(|| {
-                indices
-                    .first()
-                    .and_then(|index| catalog.skills.get(*index))
-                    .map(|skill| skill.primary().dir.clone())
-            });
-        let rows = self.skills_rows_from(&catalog, &indices, effective.as_deref());
+        let rows = self.skills_rows_from(&catalog, &indices, self.skills_selected.as_deref());
         self.sync_skills_rows(&rows);
-
-        let detail: AnyElement = if let Some(skill) = effective.as_ref().and_then(|dir| {
-            catalog
-                .skills
-                .iter()
-                .find(|skill| &skill.primary().dir == dir)
-        }) {
-            self.render_skill_detail_pane(skill, &theme, cx)
-                .into_any_element()
-        } else {
-            skills_detail_placeholder(&theme).into_any_element()
-        };
-
-        div()
-            .size_full()
-            .min_h_0()
-            .flex()
-            .child(self.render_skills_list_column(&catalog, &query, &rows, &theme, cx))
-            .child(div().flex_1().min_w_0().flex().flex_col().child(detail))
+        self.render_skills_list_column(&catalog, &query, &rows, &theme, cx)
             .into_any_element()
     }
 
@@ -445,7 +343,7 @@ impl Raku {
                 .min_h_0()
                 .relative()
                 .child(
-                    div().px(px(8.0)).size_full().child(
+                    div().px(px(15.0)).size_full().child(
                         list(self.skills_list_state.clone(), move |index, _window, cx| {
                             entity
                                 .upgrade()
@@ -472,29 +370,41 @@ impl Raku {
             .on_action(cx.listener(|this, _: &SelectPreviousEntry, _, cx| {
                 this.step_skill_selection("up", cx);
             }))
-            .w(px(SKILLS_LIST_WIDTH))
-            .flex_none()
+            .on_action(cx.listener(|this, _: &ConfirmEntry, window, cx| {
+                // Enter moves from search to the highlighted row's controls.
+                if this
+                    .skills_rows
+                    .borrow()
+                    .iter()
+                    .any(|row| matches!(row, SkillsRow::Skill { selected: true, .. }))
+                {
+                    window.focus(&this.skill_toggle_focus, cx);
+                }
+            }))
+            .size_full()
             .flex()
             .flex_col()
-            .border_r_1()
-            .border_color(theme.border)
             .child(
                 div()
                     .flex_none()
-                    .px(px(10.0))
-                    // Level with the detail pane's header: its icon tile spans
-                    // 18–56, so the 28px search row centers on the same axis.
-                    .pt(px(22.0))
+                    .px(px(24.0))
                     .pb(px(8.0))
                     .flex()
-                    .flex_col()
-                    .gap(px(7.0))
+                    .items_center()
+                    .gap(px(10.0))
                     .child(
-                        TextField::new("skills-search-field", self.skills_search.clone())
-                            .icon("icons/search.svg", 13.0)
-                            .w_full(),
+                        div().flex_1().min_w_0().child(
+                            TextField::new("skills-search-field", self.skills_search.clone())
+                                .icon("icons/search.svg", 13.0)
+                                .w_full(),
+                        ),
                     )
-                    .child(self.render_skills_source_filter(catalog, theme, cx)),
+                    .child(
+                        div()
+                            .w(px(154.0))
+                            .flex_none()
+                            .child(self.render_skills_source_filter(catalog, theme, cx)),
+                    ),
             )
             .child(body)
             .child(
@@ -538,7 +448,7 @@ impl Raku {
             }
         }
         let weak = cx.entity().downgrade();
-        let handle = self.menu_handle("skills-source-filter", cx);
+        let handle = self.settings_menu_handle("skills-source-filter", cx);
         let sources = [
             SkillSource::Shared,
             SkillSource::Provider(ProviderKind::Claude),
@@ -557,7 +467,7 @@ impl Raku {
                 )
                 .label(chip_label)
                 .outlined()
-                .background(theme.raised)
+                .background(theme.settings_card())
                 .height(px(26.0))
                 .selected(handle.is_open())
                 .w_full()
@@ -572,6 +482,7 @@ impl Raku {
                     items.push(
                         MenuItem::new(tr!("skills.filter_all"), move |_, cx| {
                             let _ = weak.update(cx, |this, cx| {
+                                this.skills_selected = None;
                                 this.skills_source_filter = None;
                                 cx.notify();
                             });
@@ -591,6 +502,7 @@ impl Raku {
                     items.push(
                         MenuItem::new(label, move |_, cx| {
                             let _ = weak.update(cx, |this, cx| {
+                                this.skills_selected = None;
                                 this.skills_source_filter = Some(source);
                                 cx.notify();
                             });
@@ -767,528 +679,154 @@ impl Raku {
     ) -> AnyElement {
         let dir = skill.primary().dir.clone();
         let enabled = skill.enabled;
-        div()
-            .w_full()
-            .pb(px(1.0))
-            .child(
-                div()
-                    .id(SharedString::from(format!("skill-item-{}", skill.row_key)))
-                    .tab_index(0)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
-                    .w_full()
-                    .px(px(9.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .cursor_default()
-                    .when(selected, |element| {
-                        element.bg(theme.sidebar_item_background)
-                    })
-                    .when(!selected, |element| {
-                        element.hover(|element| element.bg(theme.overlay))
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .child(
-                        div()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .flex_none()
-                            .rounded(px(6.0))
-                            .bg(theme.overlay)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(
-                                skill_icon(skill),
-                                13.0,
-                                theme
-                                    .text_secondary
-                                    .opacity(if enabled { 1.0 } else { 0.45 }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(sp(SMALL_UI_FONT_SIZE))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if enabled {
-                                                theme.text
-                                            } else {
-                                                theme.text_secondary
-                                            })
-                                            .child(SharedString::from(skill.name.clone())),
-                                    )
-                                    .when(!enabled, |element| {
-                                        element.child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(sp(SMALL_UI_FONT_SIZE))
-                                                .text_color(theme.warning)
-                                                .child(tr!("skills.disabled_badge")),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(1.0))
-                                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                                    .text_color(theme.text_tertiary)
-                                    .truncate()
-                                    .child(SharedString::from(if skill.description.is_empty() {
-                                        skill.sources_label()
-                                    } else {
-                                        skill.description.clone()
-                                    })),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_skill(dir.clone(), cx);
-                    })),
-            )
-            .into_any_element()
-    }
-
-    // ── Detail pane ────────────────────────────────────────────────────────
-
-    fn render_skill_detail_pane(
-        &self,
-        skill: &SkillEntry,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let dir = skill.primary().dir.clone();
-        let skill_file = skill.primary().skill_file.clone();
-        let enabled = skill.enabled;
-        let armed = self.skills_delete_arming.as_ref() == Some(&dir);
-
-        let scope_caption = match &skill.project {
-            Some(project) => tr!("skills.scope_in_project", project = project),
-            None => tr!("skills.scope_user_detail"),
-        };
-        let caption = format!("{} · {}", skill.sources_label(), scope_caption);
-
+        let id = dir.to_string_lossy();
         let toggle = toggle_switch(
-            SharedString::from(format!("skill-enabled-{}", skill.row_key)),
+            SharedString::from(format!("skill-enabled-{id}")),
             enabled,
             false,
             *theme,
             cx,
             {
                 let dir = dir.clone();
-                move |this, _, cx| {
-                    this.toggle_skill_enabled(dir.clone(), !enabled, cx);
-                }
-            },
-        );
-
-        let mut contents = Vec::new();
-        if skill.supporting_files == 1 {
-            contents.push(tr!("skills.file_count_one"));
-        } else if skill.supporting_files > 1 {
-            contents.push(tr!(
-                "skills.file_count_many",
-                count = skill.supporting_files
-            ));
-        }
-        contents.push(format_bytes(skill.total_bytes));
-
-        let mono_value = |value: String, size: f32| {
-            div()
-                .min_w_0()
-                .truncate()
-                .font_family(crate::md::render::MONO_FAMILY)
-                .text_size(sp(size.max(SMALL_UI_FONT_SIZE)))
-                .text_color(theme.text_secondary)
-                .child(SharedString::from(value))
-                .into_any_element()
-        };
-        let mut info_rows: Vec<(String, AnyElement)> = vec![(
-            tr!("skills.detail_invoke"),
-            mono_value(format!("/{}", skill.name), 10.5),
-        )];
-        // One location line per copy; a grouped skill labels each line with
-        // the ecosystem that reads it.
-        let grouped = skill.installs.len() > 1;
-        for install in &skill.installs {
-            info_rows.push((
-                if grouped {
-                    install.source.label()
-                } else {
-                    tr!("skills.detail_location")
-                },
-                mono_value(compact_path(&install.dir), 10.0),
-            ));
-        }
-        info_rows.push((
-            tr!("skills.detail_contents"),
-            plain_info_value(theme, contents.join(" · ")),
-        ));
-        if let Some(modified_at) = skill.modified_at {
-            info_rows.push((
-                tr!("skills.detail_updated"),
-                plain_info_value(
-                    theme,
-                    updated_label(unix_time().saturating_sub(modified_at)),
-                ),
-            ));
-        }
-        if let Some(tools) = &skill.allowed_tools {
-            info_rows.push((tr!("skills.allowed_tools"), mono_value(tools.clone(), 10.0)));
-        }
-        let info_count = info_rows.len();
-        let mut info = div().mt(px(16.0)).flex().flex_col();
-        for (index, (label, value)) in info_rows.into_iter().enumerate() {
-            info = info.child(skill_info_row(theme, label, value, index + 1 == info_count));
-        }
-
-        let action_button = |id: SharedString, icon_path: &'static str, label: String| {
-            div()
-                .id(id)
-                .tab_index(0)
-                .focus_visible(|style| style.border_color(theme.accent))
-                .h(px(26.0))
-                .px(px(10.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(theme.border_strong)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(5.0))
-                .cursor_default()
-                .text_size(sp(SMALL_UI_FONT_SIZE))
-                .text_color(theme.text_secondary)
-                .hover(|element| element.bg(theme.overlay))
-                .child(icon(icon_path, 11.0, theme.text_tertiary))
-                .child(SharedString::from(label))
-        };
-
-        let open_button = action_button(
-            SharedString::from(format!("skill-open-{}", skill.row_key)),
-            "icons/pencil.svg",
-            tr!("skills.open_file"),
-        )
-        .on_activation(cx, {
-            let skill_file = skill_file.clone();
-            move |_, _, cx| {
-                crate::platform::open_with_default_app(&skill_file, cx);
-            }
-        });
-
-        let reveal_button = action_button(
-            SharedString::from(format!("skill-reveal-{}", skill.row_key)),
-            "icons/folder.svg",
-            crate::platform::reveal_label(),
-        )
-        .on_activation(cx, {
-            let skill_file = skill_file.clone();
-            move |_, _, cx| {
-                crate::platform::reveal_in_file_manager(&skill_file, cx);
-            }
-        });
-
-        let copy_feedback_id = format!("skill-copy-{}", skill.row_key);
-        let copied = self.control_was_copied(&copy_feedback_id);
-        let copy_button = action_button(
-            SharedString::from(copy_feedback_id.clone()),
-            if copied {
-                "icons/check.svg"
-            } else {
-                "icons/copy.svg"
-            },
-            if copied {
-                tr!("common.copied")
-            } else {
-                tr!("skills.copy_path")
+                move |this, _, cx| this.toggle_skill_enabled(dir.clone(), !enabled, cx)
             },
         )
-        .on_activation(cx, {
-            let dir = dir.clone();
-            let copy_feedback_id = copy_feedback_id.clone();
-            move |this, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(dir.display().to_string()));
-                this.show_control_copied(copy_feedback_id.clone(), cx);
-            }
+        .aria_label(if enabled {
+            tr!("skills.disable_named", name = skill.name)
+        } else {
+            tr!("skills.enable_named", name = skill.name)
+        })
+        .when(selected, |toggle| {
+            toggle.track_focus(&self.skill_toggle_focus)
         });
 
-        let delete_button = div()
-            .id(SharedString::from(format!(
-                "skill-delete-{}",
-                skill.row_key
-            )))
-            .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent))
-            .h(px(26.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(if armed {
-                theme.danger
-            } else {
-                theme.border_strong
-            })
-            .when(armed, |element| element.bg(theme.danger.opacity(0.12)))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(5.0))
-            .cursor_default()
-            .text_size(sp(SMALL_UI_FONT_SIZE))
-            .text_color(if armed {
-                theme.danger
-            } else {
-                theme.text_secondary
-            })
-            .hover(|element| element.bg(theme.overlay).text_color(theme.danger))
-            .child(icon(
-                "icons/trash.svg",
-                11.0,
-                if armed {
-                    theme.danger
-                } else {
-                    theme.text_tertiary
-                },
-            ))
-            .child(if armed {
-                tr!("skills.confirm_delete")
-            } else {
-                tr!("skills.delete")
-            })
-            .on_activation(cx, {
-                let dir = dir.clone();
-                move |this, _, cx| {
-                    if this.skills_delete_arming.as_ref() == Some(&dir) {
-                        this.delete_skill(dir.clone(), cx);
-                    } else {
-                        this.skills_delete_arming = Some(dir.clone());
-                        cx.notify();
-                    }
-                }
-            })
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if !event.keystroke.modifiers.modified()
-                    && event.keystroke.key == "escape"
-                    && this.skills_delete_arming.take().is_some()
-                {
+        let menu = self.settings_menu_handle(format!("skill-actions-{id}"), cx);
+        let highlighted = selected || menu.is_open();
+        let keyboard_menu = menu.clone();
+        let row = div()
+            .id(SharedString::from(format!("skill-item-{}", skill.row_key)))
+            .w_full()
+            .h(px(SKILL_ROW_HEIGHT))
+            .px(px(9.0))
+            .rounded(px(8.0))
+            .when(highlighted, |row| row.bg(theme.sidebar_item_background))
+            .when(!highlighted, |row| row.hover(|row| row.bg(theme.overlay)))
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "f10" && event.keystroke.modifiers.shift {
+                    keyboard_menu.open_context_menu(window, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
-            }))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if this.skills_delete_arming.take().is_some() {
-                    cx.notify();
-                }
-            }));
-
-        // The skill's document, rendered with the transcript's own markdown
-        // engine. The parse is cached per selected skill; re-rendering an
-        // unchanged document costs `Rc` clones, not a re-parse.
-        let palette = MarkdownPalette::from_theme(theme);
-        let document: Option<AnyElement> = (!skill.body.is_empty()).then(|| {
-            let mut cache = self.skills_detail_markdown.borrow_mut();
-            let primary_dir = skill.primary().dir.clone();
-            if !matches!(cache.as_ref(), Some((cached, _)) if cached == &primary_dir) {
-                *cache = Some((primary_dir, MarkdownView::new()));
-            }
-            let (_, view) = cache.as_mut().expect("entry ensured above");
-            view.set_text(&skill.body, false);
-            let ctx = MarkdownCtx::new(
-                format!("skill-md-{}", skill.row_key),
-                &palette,
-                self.chrome_markdown_metrics(MarkdownMetrics::COMPACT),
-                self.skills_selection.clone(),
+            })
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(icon(skill_icon(skill), 16.0, theme.text_secondary))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(sp(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(skill.name.clone()),
             )
-            .with_font_family(self.fonts.interface.clone())
-            .with_code_font_family(self.fonts.code.clone())
-            .with_font_fallbacks(self.fonts.fallbacks())
-            .with_math_enabled(self.state.render_math)
-            .with_math_context_menu(self.menu_handle("skill-detail-math", cx));
-            div()
-                .mt(px(18.0))
-                .pt(px(14.0))
-                .border_t_1()
-                .border_color(theme.border)
-                .child(
+            .when(!enabled, |row| {
+                row.child(
                     div()
-                        .font_family(crate::md::render::MONO_FAMILY)
+                        .flex_none()
                         .text_size(sp(SMALL_UI_FONT_SIZE))
-                        .text_color(theme.text_ghost)
-                        .child("SKILL.md"),
-                )
-                .child(
-                    div()
-                        .mt(px(10.0))
                         .text_color(theme.text_secondary)
-                        .children(md::render::markdown(view, &ctx)),
-                )
-                .into_any_element()
-        });
-        let selection_input = {
-            let selection = self.skills_selection.clone();
-            let scroll = md::render::SelectionScroll::Handle(self.skills_detail_scroll.clone());
-            canvas(
-                |_, _, _| (),
-                move |_, _, window, _| {
-                    md::render::install_selection_input_with_scroll(
-                        window,
-                        &selection,
-                        None,
-                        Some(scroll.clone()),
-                    )
-                },
-            )
-            .absolute()
-            .w(px(0.0))
-            .h(px(0.0))
-        };
-
-        let content = div()
-            .id("skill-detail-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.skills_detail_scroll)
-            .px(px(24.0))
-            .pt(px(18.0))
-            .pb(px(20.0))
-            // Painted before the document, so the frame's selection registry
-            // holds exactly the text elements this frame put on screen.
-            .child(md::render::frame_reset(self.skills_selection.clone()))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .w(px(38.0))
-                            .h(px(38.0))
-                            .flex_none()
-                            .rounded(px(9.0))
-                            .bg(theme.overlay)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(
-                                skill_icon(skill),
-                                18.0,
-                                theme
-                                    .text_secondary
-                                    .opacity(if enabled { 1.0 } else { 0.45 }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(sp(15.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if enabled {
-                                                theme.text
-                                            } else {
-                                                theme.text_secondary
-                                            })
-                                            .child(SharedString::from(skill.name.clone())),
-                                    )
-                                    .when(!enabled, |element| {
-                                        element.child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(sp(SMALL_UI_FONT_SIZE))
-                                                .text_color(theme.warning)
-                                                .child(tr!("skills.disabled_badge")),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(2.0))
-                                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                                    .text_color(theme.text_tertiary)
-                                    .truncate()
-                                    .child(SharedString::from(caption)),
-                            ),
-                    )
-                    .child(toggle),
-            )
-            .child(
-                div()
-                    .mt(px(14.0))
-                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                    .line_height(sp(17.0))
-                    .text_color(theme.text_secondary)
-                    .child(SharedString::from(if skill.description.is_empty() {
-                        tr!("skills.no_description")
-                    } else {
-                        skill.description.clone()
-                    })),
-            )
-            .child(info)
-            .when(skill.duplicates > 0, |element| {
-                element.child(
-                    div()
-                        .mt(px(12.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(icon("icons/alert.svg", 11.0, theme.warning))
-                        .child(
-                            div()
-                                .text_size(sp(SMALL_UI_FONT_SIZE))
-                                .text_color(theme.warning)
-                                .child(SharedString::from(if skill.duplicates == 1 {
-                                    tr!("skills.duplicate_one")
-                                } else {
-                                    tr!("skills.duplicate_many", count = skill.duplicates)
-                                })),
-                        ),
+                        .child(tr!("skills.disabled_badge")),
                 )
             })
             .child(
                 div()
-                    .mt(px(16.0))
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(7.0))
-                    .child(open_button)
-                    .child(reveal_button)
-                    .child(copy_button)
-                    .child(div().flex_1())
-                    .child(delete_button),
+                    .max_w(px(160.0))
+                    .truncate()
+                    .text_size(sp(SMALL_UI_FONT_SIZE))
+                    .text_color(theme.text_secondary)
+                    .child(skill.sources_label()),
             )
-            .children(document)
-            .child(selection_input);
+            .child(toggle);
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .child(content)
-            .child(scrollbar::vertical(
-                &self.skills_detail_scroll,
-                &self.skills_detail_scrollbar,
-            ))
+        let file = skill.primary().skill_file.clone();
+        let weak = cx.weak_entity();
+        context_menu(
+            row,
+            SharedString::from(format!("skill-menu-{id}")),
+            &menu,
+            move |_| {
+                let open = file.clone();
+                let reveal = file.clone();
+                let copy = dir.clone();
+                let delete = dir.clone();
+                let copied = weak.clone();
+                let remove = weak.clone();
+                vec![
+                    MenuItem::new(tr!("skills.open_file"), move |_, cx| {
+                        crate::platform::open_with_default_app(&open, cx);
+                    })
+                    .icon("icons/pencil.svg"),
+                    MenuItem::new(crate::platform::reveal_label(), move |_, cx| {
+                        crate::platform::reveal_in_file_manager(&reveal, cx);
+                    })
+                    .icon("icons/folder.svg"),
+                    MenuItem::new(tr!("skills.copy_path"), move |_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            copy.display().to_string(),
+                        ));
+                        let _ = copied.update(cx, |this, cx| {
+                            this.show_success_toast(tr!("skills.path_copied"));
+                            cx.notify();
+                        });
+                    })
+                    .icon("icons/copy.svg"),
+                    MenuItem::Separator,
+                    MenuItem::new(tr!("skills.delete"), move |window, cx| {
+                        let _ = remove.update(cx, |this, cx| {
+                            this.confirm_delete_skill(&delete, window, cx);
+                        });
+                    })
+                    .icon("icons/trash.svg")
+                    .destructive(),
+                ]
+            },
+        )
+    }
+
+    fn confirm_delete_skill(&self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(skill) = self.skills_catalog.as_ref().and_then(|catalog| {
+            catalog
+                .skills
+                .iter()
+                .find(|skill| skill.primary().dir == dir)
+        }) else {
+            return;
+        };
+        let name = skill.name.clone();
+        let dirs: Vec<_> = skill
+            .installs
+            .iter()
+            .map(|install| install.dir.clone())
+            .collect();
+        let paths = dirs
+            .iter()
+            .map(|dir| compact_path(dir))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("{} — {}", tr!("skills.confirm_delete"), skill.name),
+            Some(&paths),
+            &[tr!("common.cancel").as_str(), tr!("skills.delete").as_str()],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() == Some(1) {
+                let _ = this.update(cx, |this, cx| this.delete_skill(name, dirs, cx));
+            }
+        })
+        .detach();
     }
 }
 
@@ -1331,53 +869,6 @@ fn skills_empty_state(theme: &Theme) -> Div {
         )
 }
 
-fn skills_detail_placeholder(theme: &Theme) -> Div {
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(8.0))
-        .child(icon("icons/package.svg", 22.0, theme.text_ghost))
-        .child(
-            div()
-                .text_size(sp(SMALL_UI_FONT_SIZE))
-                .text_color(theme.text_ghost)
-                .child(tr!("skills.select_placeholder")),
-        )
-}
-
-/// One label/value line of the detail pane's info table.
-fn skill_info_row(theme: &Theme, label: String, value: AnyElement, last: bool) -> Div {
-    div()
-        .py(px(8.0))
-        .when(!last, |element| {
-            element.border_b_1().border_color(theme.border)
-        })
-        .flex()
-        .items_baseline()
-        .gap(px(12.0))
-        .child(
-            div()
-                .w(px(84.0))
-                .flex_none()
-                .text_size(sp(SMALL_UI_FONT_SIZE))
-                .text_color(theme.text_tertiary)
-                .child(SharedString::from(label)),
-        )
-        .child(div().flex_1().min_w_0().flex().child(value))
-}
-
-fn plain_info_value(theme: &Theme, value: String) -> AnyElement {
-    div()
-        .text_size(sp(SMALL_UI_FONT_SIZE))
-        .text_color(theme.text_secondary)
-        .child(SharedString::from(value))
-        .into_any_element()
-}
-
 /// Fill in a section header's count now that its span is known.
 fn backfill_section_count(rows: &mut [SkillsRow], start: usize) {
     let count = rows.len() - start - 1;
@@ -1408,46 +899,16 @@ fn skills_status_row(theme: &Theme, message: String) -> Div {
         .child(SharedString::from(message))
 }
 
-fn format_bytes(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
-
-/// Bare relative time for the Updated row. Precision beyond the day is noise.
 fn skills_row_height_hint(rows: &[SkillsRow], index: usize) -> Pixels {
     match rows.get(index) {
         Some(SkillsRow::Section { .. }) => px(if index == 0 { 31.0 } else { 39.0 }),
-        Some(SkillsRow::Skill { .. }) | None => px(51.0),
-    }
-}
-
-fn updated_label(elapsed_seconds: u64) -> String {
-    if elapsed_seconds < 90 {
-        tr!("skills.updated_just_now")
-    } else if elapsed_seconds < 3600 {
-        tr!("skills.updated_minutes", count = elapsed_seconds / 60)
-    } else if elapsed_seconds < 86_400 {
-        tr!("skills.updated_hours", count = elapsed_seconds / 3600)
-    } else {
-        tr!("skills.updated_days", count = elapsed_seconds / 86_400)
+        Some(SkillsRow::Skill { .. }) | None => px(SKILL_ROW_HEIGHT),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bytes_format_compactly() {
-        assert_eq!(format_bytes(412), "412 B");
-        assert_eq!(format_bytes(3_300), "3.2 KB");
-        assert_eq!(format_bytes(1_200_000), "1.1 MB");
-    }
 
     #[gpui::test]
     fn skills_list_size_hints_report_full_extent_before_scrolling(cx: &mut gpui::TestAppContext) {

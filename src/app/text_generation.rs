@@ -320,20 +320,14 @@ impl Raku {
             .collect::<Vec<_>>();
 
         let weak = cx.entity().downgrade();
-        let provider_handle = self.menu_handle("text-generation-provider-selector", cx);
-        let provider_selector = dropdown_menu(
-            MenuChip::new("text-generation-provider-selector")
-                .label(provider.map_or_else(
-                    || tr!("text_generation.off"),
-                    |provider| provider.display_name().to_owned(),
-                ))
-                .outlined()
-                .selected(provider_handle.is_open())
-                .w(px(180.0))
-                .justify_between(),
+        let provider_handle = self.settings_menu_handle("text-generation-provider-selector", cx);
+        let provider_selector = settings::dropdown(
+            MenuChip::new("text-generation-provider-selector").label(provider.map_or_else(
+                || tr!("text_generation.off"),
+                |provider| provider.display_name().to_owned(),
+            )),
             "text-generation-provider-selector-menu",
             &provider_handle,
-            MenuAlign::BelowRight,
             move |_| {
                 let off = {
                     let weak = weak.clone();
@@ -381,19 +375,14 @@ impl Raku {
                 })
                 .unwrap_or_default();
             let weak = cx.entity().downgrade();
-            let handle = self.menu_handle("text-generation-model-selector", cx);
+            let handle = self.settings_menu_handle("text-generation-model-selector", cx);
             let label = self.model_display_name(provider, selected_model.as_deref());
-            scrollable_dropdown_menu(
+            settings::dropdown(
                 MenuChip::new("text-generation-model-selector")
                     .label(label)
-                    .outlined()
-                    .disabled(models.is_empty())
-                    .selected(handle.is_open())
-                    .w(px(220.0))
-                    .justify_between(),
+                    .disabled(models.is_empty()),
                 "text-generation-model-selector-menu",
                 &handle,
-                MenuAlign::BelowRight,
                 move |_| {
                     models
                         .iter()
@@ -415,7 +404,6 @@ impl Raku {
                         .collect()
                 },
             )
-            .into_any_element()
         });
 
         let effort_selector = resolved.as_ref().and_then(|(provider, model)| {
@@ -433,39 +421,27 @@ impl Raku {
             let selected_effort = selected_effort.to_owned();
             let efforts = model.reasoning_efforts.clone();
             let weak = cx.entity().downgrade();
-            let handle = self.menu_handle("text-generation-effort-selector", cx);
-            Some(
-                dropdown_menu(
-                    MenuChip::new("text-generation-effort-selector")
-                        .label(label)
-                        .outlined()
-                        .selected(handle.is_open())
-                        .w(px(180.0))
-                        .justify_between(),
-                    "text-generation-effort-selector-menu",
-                    &handle,
-                    MenuAlign::BelowRight,
-                    move |_| {
-                        efforts
-                            .iter()
-                            .map(|option| {
-                                let weak = weak.clone();
-                                let effort = option.id.clone();
-                                MenuItem::new(option.label.clone(), move |_, cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        this.set_text_generation_reasoning_effort(
-                                            effort.clone(),
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .selected(option.id == selected_effort)
+            let handle = self.settings_menu_handle("text-generation-effort-selector", cx);
+            Some(settings::dropdown(
+                MenuChip::new("text-generation-effort-selector").label(label),
+                "text-generation-effort-selector-menu",
+                &handle,
+                move |_| {
+                    efforts
+                        .iter()
+                        .map(|option| {
+                            let weak = weak.clone();
+                            let effort = option.id.clone();
+                            MenuItem::new(option.label.clone(), move |_, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.set_text_generation_reasoning_effort(effort.clone(), cx);
+                                });
                             })
-                            .collect()
-                    },
-                )
-                .into_any_element(),
-            )
+                            .selected(option.id == selected_effort)
+                        })
+                        .collect()
+                },
+            ))
         });
 
         let row = |title: String, control: AnyElement| {
@@ -503,7 +479,7 @@ impl Raku {
                     .flex_col()
                     .rounded(px(13.0))
                     .overflow_hidden()
-                    .bg(theme.raised)
+                    .bg(theme.settings_card())
                     .child(row(
                         tr!("side_chat.provider"),
                         provider_selector.into_any_element(),
@@ -536,7 +512,7 @@ impl Raku {
                     .flex_col()
                     .rounded(px(13.0))
                     .overflow_hidden()
-                    .bg(theme.raised)
+                    .bg(theme.settings_card())
                     .child(row(
                         tr!("composer_predictions.settings_title"),
                         toggle_switch(

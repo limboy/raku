@@ -9,9 +9,13 @@ gpui::actions!(
     [CloseSettings, NextSettingsFocus, PreviousSettingsFocus]
 );
 
+const SELECTOR_WIDTH: Pixels = px(180.0);
 const SETTINGS_CONTENT_MAX_WIDTH: f32 = 760.0;
-const SETTINGS_POPUP_MAX_WIDTH: f32 = 1120.0;
-const SETTINGS_POPUP_MAX_HEIGHT: f32 = 760.0;
+const SETTINGS_WINDOW_WIDTH: f32 = 860.0;
+const SETTINGS_WINDOW_HEIGHT: f32 = 680.0;
+// A 14pt traffic light sits centered in the same row as the page heading.
+const SETTINGS_HEADER_HEIGHT: f32 = 52.0;
+const TRAFFIC_LIGHT_INSET: f32 = (SETTINGS_HEADER_HEIGHT - 14.0) / 2.0;
 const SETTINGS_CONTEXT: &str = "Settings";
 
 #[derive(Clone, Copy)]
@@ -57,10 +61,11 @@ const SETTINGS_PAGES: [(SettingsPage, &str, &str); 7] = [
     ),
 ];
 
-/// Bind dismissal and focus traversal for the settings popup.
+/// Bind dismissal and focus traversal for the settings window.
 pub fn init(cx: &mut App) {
     use gpui::KeyBinding;
     cx.bind_keys([
+        KeyBinding::new("ctrl-secondary-d", LookUp, Some(SETTINGS_CONTEXT)),
         KeyBinding::new("escape", CloseSettings, Some(SETTINGS_CONTEXT)),
         KeyBinding::new("tab", NextSettingsFocus, Some(SETTINGS_CONTEXT)),
         KeyBinding::new("shift-tab", PreviousSettingsFocus, Some(SETTINGS_CONTEXT)),
@@ -75,18 +80,191 @@ pub(super) fn visible_settings_pages() -> impl Iterator<Item = (SettingsPage, St
         .map(|(page, label_key, icon)| (page, crate::i18n::translate(label_key), icon))
 }
 
-fn settings_popup_size(viewport_width: f32, viewport_height: f32) -> (f32, f32) {
-    (
-        (viewport_width - 48.0).clamp(0.0, SETTINGS_POPUP_MAX_WIDTH),
-        (viewport_height - 64.0).clamp(0.0, SETTINGS_POPUP_MAX_HEIGHT),
+fn selector_chip(trigger: MenuChip, handle: &ContextMenuHandle) -> MenuChip {
+    trigger
+        .outlined()
+        .selected(handle.is_open())
+        .flex_none()
+        .w(SELECTOR_WIDTH)
+        .justify_between()
+}
+
+/// Align the option list with its field, independent of label length.
+pub(super) fn dropdown(
+    trigger: MenuChip,
+    menu_id: &'static str,
+    handle: &ContextMenuHandle,
+    items: impl Fn(&mut App) -> Vec<MenuItem> + 'static,
+) -> AnyElement {
+    crate::ui::menu::scrollable_dropdown_menu_with_priority(
+        selector_chip(trigger, handle),
+        menu_id,
+        handle,
+        MenuAlign::BelowRight,
+        1,
+        SELECTOR_WIDTH,
+        items,
     )
 }
 
+/// The window owns its focus and listeners. Preferences and editor state
+/// stay with the workspace so changes take effect in both windows immediately.
+pub(super) struct SettingsWindow {
+    workspace: WeakEntity<Raku>,
+}
+
+impl SettingsWindow {
+    fn new(workspace: Entity<Raku>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window.set_rem_size(px(raku_client::persistence::DEFAULT_UI_FONT_SIZE));
+        let preference = workspace.read(cx).state.theme;
+        crate::theme::apply_theme_preference(preference, window, cx);
+        let focus = workspace.read(cx).settings_focus.clone();
+        window.focus(&focus, cx);
+        for input in workspace.read(cx).settings_inputs() {
+            input.update(cx, |input, cx| input.attach_to_window(window, cx));
+        }
+        let weak = workspace.downgrade();
+        crate::platform::install_quick_look_handler(window, cx, move |position, window, cx| {
+            weak.upgrade()?
+                .read(cx)
+                .resolve_look_up_at(position, window, cx)
+        });
+        cx.on_focus_lost(window, move |_, window, cx| window.focus(&focus, cx))
+            .detach();
+        cx.observe(&workspace, |_, workspace, cx| {
+            if !workspace.read(cx).panels_sliding() {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            let _ = this.workspace.update(cx, |raku, cx| {
+                raku.settings_active = window.is_window_active();
+                if raku.settings_active {
+                    if raku.settings_page == SettingsPage::Skills {
+                        raku.ensure_skills_catalog(true, cx);
+                    }
+                } else {
+                    raku.commit_settings_edits(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        let handle = window.window_handle();
+        cx.on_release(move |this, cx| {
+            crate::platform::remove_quick_look_handler(handle);
+            let _ = this.workspace.update(cx, |raku, cx| {
+                raku.commit_settings_edits(cx);
+                for input in raku.settings_inputs() {
+                    input.update(cx, TextInput::detach_from_window);
+                }
+                raku.settings_menus.get_mut().clear();
+                raku.settings_active = false;
+                raku.settings_page = SettingsPage::Appearance;
+                raku.settings_scroll.set_offset(Point::default());
+                cx.notify();
+            });
+        })
+        .detach();
+        Self {
+            workspace: workspace.downgrade(),
+        }
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.workspace
+            .update(cx, |raku, cx| raku.render_settings_window(cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
 impl Raku {
-    pub(super) fn open_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+    pub(super) fn open_settings_action(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let display_id = window.display(cx).map(|display| display.id());
+        let workspace = cx.entity();
+        // Opening a window draws it synchronously. Release the workspace
+        // update first, since that initial draw reads the shared settings.
+        cx.defer(move |cx| {
+            if let Some(existing) = cx
+                .windows()
+                .into_iter()
+                .find_map(|handle| handle.downcast::<SettingsWindow>())
+            {
+                let _ = existing.update(cx, |_, window, _| window.activate_window());
+                return;
+            }
+            let bounds = Bounds::centered(
+                display_id,
+                gpui::size(px(SETTINGS_WINDOW_WIDTH), px(SETTINGS_WINDOW_HEIGHT)),
+                cx,
+            );
+            let options = gpui::WindowOptions {
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(tr!("common.settings").into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(
+                        px(TRAFFIC_LIGHT_INSET),
+                        px(TRAFFIC_LIGHT_INSET),
+                    )),
+                }),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(gpui::size(px(720.0), px(460.0))),
+                display_id,
+                ..Default::default()
+            };
+            if let Err(error) = cx.open_window(options, |window, cx| {
+                cx.new(|cx| SettingsWindow::new(workspace.clone(), window, cx))
+            }) {
+                workspace.update(cx, |raku, cx| {
+                    raku.show_toast(error.to_string());
+                    cx.notify();
+                });
+            }
+        });
+    }
+
+    fn settings_inputs(&self) -> [Entity<TextInput>; 7] {
+        [
+            self.skills_search.clone(),
+            self.provider_path_input.clone(),
+            self.provider_prompts.provider_text.clone(),
+            self.provider_prompts.model_text.clone(),
+            self.subagents.settings.name.clone(),
+            self.subagents.settings.description.clone(),
+            self.subagents.settings.instructions.clone(),
+        ]
+    }
+
+    // Workspace menus also manage composer focus and webview visibility.
+    // Settings dropdowns must never participate in that registry.
+    pub(super) fn settings_menu_handle(
+        &self,
+        id: impl Into<SharedString>,
+        cx: &mut App,
+    ) -> ContextMenuHandle {
+        self.settings_menus
+            .borrow_mut()
+            .entry(id.into())
+            .or_insert_with(|| ContextMenuHandle::new(cx))
+            .clone()
+    }
+
+    fn commit_settings_edits(&mut self, cx: &mut Context<Self>) {
         self.commit_subagent_settings(cx);
         self.commit_provider_prompts(cx);
-        self.settings_page = Some(page);
+    }
+
+    pub(super) fn open_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.commit_settings_edits(cx);
+        self.settings_page = page;
         // Each page starts at its own top; a scroll position carried over
         // from the previous page would land mid-content.
         self.settings_scroll.set_offset(gpui::Point::default());
@@ -99,151 +277,41 @@ impl Raku {
         cx.notify();
     }
 
-    pub(super) fn settings_pane_content(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        div()
-            .size_full()
-            .relative()
-            .children(self.render_settings_popup(window, cx))
-            .into_any_element()
-    }
-
-    pub(super) fn render_settings_popup(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        self.settings_page?;
+    fn render_settings_window(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
-        let (width, height) = settings_popup_size(
-            f32::from(window.viewport_size().width),
-            f32::from(window.viewport_size().height),
-        );
-        let close = div()
-            .id("settings-close")
-            .track_focus(&self.settings_close_focus)
-            .tab_index(2)
-            .absolute()
-            .top(px(14.0))
-            .right(px(14.0))
-            .size(px(28.0))
-            .rounded(px(7.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay))
-            .active(|style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr_cow!("settings.close")))
-            .child(icon("icons/x.svg", 14.0, theme.text_tertiary))
-            .on_activation(cx, |this, window, cx| this.close_settings_popup(window, cx));
-        let card = div()
-            .id("settings-popup")
+        let toast = self
+            .settings_active
+            .then(|| self.render_active_toast(cx))
+            .flatten();
+        div()
+            .id("settings-window")
             .key_context(SETTINGS_CONTEXT)
             .track_focus(&self.settings_focus)
             .tab_index(0)
             .tab_group()
             .tab_stop(false)
-            .on_action(cx.listener(|this, _: &CloseSettings, window, cx| {
-                this.close_settings_popup(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
-                this.close_settings_popup(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &NextSettingsFocus, window, cx| {
-                this.cycle_settings_focus(false, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &PreviousSettingsFocus, window, cx| {
-                this.cycle_settings_focus(true, window, cx)
-            }))
-            .w(px(width))
-            .h(px(height))
+            .on_action(|_: &CloseSettings, window, _| window.remove_window())
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(|_: &OpenSettings, window, _| window.activate_window())
+            .on_action(|_: &NextSettingsFocus, window, cx| window.focus_next(cx))
+            .on_action(|_: &PreviousSettingsFocus, window, cx| window.focus_prev(cx))
+            .on_action(cx.listener(Self::look_up_action))
+            .on_mouse_pressure(cx.listener(Self::mouse_pressure_look_up))
+            .size_full()
             .relative()
             .flex()
-            .rounded(px(14.0))
-            .overflow_hidden()
-            .border_1()
-            .border_color(theme.border)
+            .font(self.fonts.interface_font())
+            .text_color(theme.text)
             .bg(theme.surface)
-            .shadow_xl()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(self.render_settings_sidebar(cx))
             .child(self.render_settings_content(cx))
-            .child(close);
-        let layer = div()
-            .id("settings-popup-layer")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::hsla(
-                0.0,
-                0.0,
-                0.0,
-                if theme.is_dark { 0.32 } else { 0.16 },
-            ))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_settings_popup(window, cx)),
-            )
-            .child(card);
-        Some(gpui::deferred(layer).into_any_element())
-    }
-
-    pub(super) fn close_settings_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_page.take().is_none() {
-            return;
-        }
-        self.commit_subagent_settings(cx);
-        self.commit_provider_prompts(cx);
-        self.settings_focus_generation = self.settings_focus_generation.wrapping_add(1);
-        let menus = self
-            .menus
-            .borrow()
-            .values()
-            .filter(|menu| menu.is_open())
-            .cloned()
-            .collect::<Vec<_>>();
-        if !menus.is_empty() {
-            window.defer(cx, move |window, cx| {
-                for menu in menus {
-                    menu.close(window, cx);
-                }
-            });
-        }
-        let focus = self
-            .settings_previous_focus
-            .take()
-            .unwrap_or_else(|| self.composer_focus(cx));
-        window.focus(&focus, cx);
-        cx.notify();
-    }
-
-    fn cycle_settings_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if reverse {
-            window.focus_prev(cx);
-        } else {
-            window.focus_next(cx);
-        }
-        if !self.settings_focus.contains_focused(window, cx) {
-            let focus = if reverse {
-                self.settings_close_focus.clone()
-            } else {
-                self.settings_tab_focus[SettingsPage::Appearance as usize].clone()
-            };
-            window.focus(&focus, cx);
-        }
+            .children(toast)
+            .into_any_element()
     }
 
     fn render_settings_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
-        let current_page = self.settings_page.unwrap_or(SettingsPage::Appearance);
+        let current_page = self.settings_page;
         let mut navigation = div().flex().flex_col().gap(px(3.0));
         for (page, label, icon_path) in visible_settings_pages() {
             let selected = current_page == page;
@@ -265,8 +333,10 @@ impl Raku {
                     .text_size(sp(13.0))
                     .text_color(if selected {
                         theme.text
-                    } else {
+                    } else if theme.is_dark {
                         theme.text_secondary
+                    } else {
+                        theme.text.opacity(0.82)
                     })
                     .focus_visible(|style| style.border_1().border_color(theme.accent))
                     .when(selected, |style| style.bg(theme.sidebar_item_background))
@@ -299,9 +369,7 @@ impl Raku {
                             } else {
                                 this.cycle_settings_page(key, cx);
                             }
-                            if let Some(page) = this.settings_page {
-                                window.focus(&this.settings_tab_focus[page as usize], cx);
-                            }
+                            window.focus(&this.settings_tab_focus[this.settings_page as usize], cx);
                             cx.stop_propagation();
                         }
                     })),
@@ -311,24 +379,15 @@ impl Raku {
             .tab_index(0)
             .tab_group()
             .tab_stop(false)
-            .w(px(200.0))
+            .w(px(184.0))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
-            .rounded_l(px(13.0))
             .bg(theme.sidebar)
-            .child(
-                div()
-                    .h(px(58.0))
-                    .px(px(18.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .text_size(sp(16.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(tr!("common.settings")),
-            )
+            // Leave the entire native drag region clear of navigation targets.
+            .pt(px(SETTINGS_HEADER_HEIGHT))
+            .pb(px(12.0))
             .child(
                 div()
                     .id("settings-navigation")
@@ -345,7 +404,7 @@ impl Raku {
         let pages = visible_settings_pages()
             .map(|(page, ..)| page)
             .collect::<Vec<_>>();
-        let current_page = self.settings_page.unwrap_or(SettingsPage::Appearance);
+        let current_page = self.settings_page;
         let current = pages.iter().position(|page| *page == current_page);
         let Some(next) = next_picker_highlight(current, pages.len(), key) else {
             return;
@@ -355,7 +414,7 @@ impl Raku {
 
     fn render_settings_content(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
-        let page = self.settings_page.unwrap_or(SettingsPage::Appearance);
+        let page = self.settings_page;
         let title = match page {
             SettingsPage::Appearance => tr!("settings.appearance"),
             SettingsPage::Providers => tr!("settings.providers"),
@@ -366,10 +425,9 @@ impl Raku {
             SettingsPage::TextGeneration => tr!("text_generation.settings_title"),
         };
         let header = div()
-            .h(px(58.0))
+            .h(px(SETTINGS_HEADER_HEIGHT))
             .flex_none()
-            .pl(px(24.0))
-            .pr(px(52.0))
+            .px(px(24.0))
             .flex()
             .items_center()
             .text_size(sp(16.0))
@@ -422,7 +480,6 @@ impl Raku {
             .tab_index(1)
             .tab_group()
             .tab_stop(false)
-            .rounded_r(px(13.0))
             .border_l_1()
             .border_color(theme.sidebar_border)
             .bg(theme.surface)
@@ -439,17 +496,11 @@ impl Raku {
         let code_font_selector = self.render_font_selector(FontTarget::Code, cx);
         let fallback_font_selector = self.render_font_selector(FontTarget::Fallback, cx);
         let weak = cx.entity().downgrade();
-        let theme_handle = self.menu_handle("theme-selector", cx);
-        let theme_selector = dropdown_menu(
-            MenuChip::new("theme-selector")
-                .label(selected_theme.label())
-                .outlined()
-                .selected(theme_handle.is_open())
-                .w(px(116.0))
-                .justify_between(),
+        let theme_handle = self.settings_menu_handle("theme-selector", cx);
+        let theme_selector = dropdown(
+            MenuChip::new("theme-selector").label(selected_theme.label()),
             "theme-selector-menu",
             &theme_handle,
-            MenuAlign::BelowRight,
             move |_| {
                 ThemePreference::ALL
                     .into_iter()
@@ -468,17 +519,13 @@ impl Raku {
 
         let selected_transcript_font_size = self.state.transcript_font_size;
         let weak = cx.entity().downgrade();
-        let transcript_font_size_handle = self.menu_handle("transcript-font-size-selector", cx);
-        let transcript_font_size_selector = dropdown_menu(
+        let transcript_font_size_handle =
+            self.settings_menu_handle("transcript-font-size-selector", cx);
+        let transcript_font_size_selector = dropdown(
             MenuChip::new("transcript-font-size-selector")
-                .label(font_size_label(selected_transcript_font_size))
-                .outlined()
-                .selected(transcript_font_size_handle.is_open())
-                .w(px(116.0))
-                .justify_between(),
+                .label(font_size_label(selected_transcript_font_size)),
             "transcript-font-size-selector-menu",
             &transcript_font_size_handle,
-            MenuAlign::BelowRight,
             move |_| {
                 TranscriptFontSize::ALL
                     .into_iter()
@@ -497,17 +544,12 @@ impl Raku {
 
         let selected_code_font_size = self.state.code_font_size;
         let weak = cx.entity().downgrade();
-        let code_font_size_handle = self.menu_handle("code-font-size-selector", cx);
-        let code_font_size_selector = dropdown_menu(
+        let code_font_size_handle = self.settings_menu_handle("code-font-size-selector", cx);
+        let code_font_size_selector = dropdown(
             MenuChip::new("code-font-size-selector")
-                .label(code_font_size_label(selected_code_font_size))
-                .outlined()
-                .selected(code_font_size_handle.is_open())
-                .w(px(116.0))
-                .justify_between(),
+                .label(code_font_size_label(selected_code_font_size)),
             "code-font-size-selector-menu",
             &code_font_size_handle,
-            MenuAlign::BelowRight,
             move |_| {
                 TranscriptFontSize::ALL
                     .into_iter()
@@ -526,17 +568,11 @@ impl Raku {
         );
 
         let weak = cx.entity().downgrade();
-        let language_handle = self.menu_handle("language-selector", cx);
-        let language_selector = dropdown_menu(
-            MenuChip::new("language-selector")
-                .label(selected_language.label())
-                .outlined()
-                .selected(language_handle.is_open())
-                .w(px(116.0))
-                .justify_between(),
+        let language_handle = self.settings_menu_handle("language-selector", cx);
+        let language_selector = dropdown(
+            MenuChip::new("language-selector").label(selected_language.label()),
             "language-selector-menu",
             &language_handle,
-            MenuAlign::BelowRight,
             move |_| {
                 crate::i18n::AppLanguage::ALL
                     .into_iter()
@@ -560,7 +596,7 @@ impl Raku {
             .flex_col()
             .rounded(px(13.0))
             .overflow_hidden()
-            .bg(theme.raised)
+            .bg(theme.settings_card())
             .child(
                 div()
                     .w_full()
@@ -817,16 +853,10 @@ impl Raku {
                 )
             }
         };
-        let handle = self.menu_handle(id, cx);
+        let handle = self.settings_menu_handle(id, cx);
         let weak = cx.entity().downgrade();
         crate::ui::menu::font_dropdown_menu(
-            MenuChip::new(id)
-                .label(label)
-                .outlined()
-                .selected(handle.is_open())
-                .w(px(200.0))
-                .flex_none()
-                .justify_between(),
+            selector_chip(MenuChip::new(id).label(label), &handle),
             &handle,
             families.clone(),
             special_label.into(),
@@ -1095,7 +1125,7 @@ impl Raku {
                                 .h(px(10.0))
                                 .rounded_full()
                                 .border_2()
-                                .border_color(theme.raised)
+                                .border_color(theme.settings_card())
                                 .bg(dot_color),
                         ),
                 )
@@ -1161,7 +1191,7 @@ impl Raku {
             .px(px(20.0))
             .py(px(14.0))
             .rounded(px(13.0))
-            .bg(theme.raised)
+            .bg(theme.settings_card())
             .child(
                 div()
                     .flex()
@@ -1425,6 +1455,9 @@ impl Raku {
         }
         self.state.theme = preference;
         crate::theme::apply_theme_preference(preference, window, cx);
+        let _ = self.window_handle.update(cx, |_, main, cx| {
+            crate::theme::apply_theme_preference(preference, main, cx);
+        });
         self.save();
         cx.notify();
     }
@@ -1494,7 +1527,8 @@ impl Raku {
             .is_some();
         crate::set_app_menus(cx, updater_available);
         self.save();
-        window.refresh();
+        window.set_window_title(&tr!("common.settings"));
+        cx.refresh_windows();
         cx.notify();
     }
 }

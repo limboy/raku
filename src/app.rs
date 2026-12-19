@@ -49,7 +49,6 @@ use crate::md::render::{
 use crate::ui::menu::{
     ConfirmEntry, ContextMenuHandle, DismissMenu, MenuAlign, MenuItem, SelectNextEntry,
     SelectNextTab, SelectPreviousEntry, SelectPreviousTab, context_menu, dropdown_menu, popover,
-    scrollable_dropdown_menu,
 };
 use crate::ui::scrollbar::{self, ScrollbarState};
 use crate::ui::tooltip::Tooltip;
@@ -1186,11 +1185,8 @@ pub struct Raku {
     task_switcher: task_switcher::TaskSwitcherUi,
     model_search: Entity<TextInput>,
     settings_focus: FocusHandle,
-    settings_close_focus: FocusHandle,
     settings_tab_focus: [FocusHandle; SettingsPage::COUNT],
     backup_settings: backup_settings::BackupSettings,
-    settings_previous_focus: Option<FocusHandle>,
-    settings_focus_generation: u64,
     sidebar_update_focus: FocusHandle,
     right_panel_toggle_focus: FocusHandle,
     /// Updater events maintain this snapshot; frames never take its locks.
@@ -1463,7 +1459,9 @@ pub struct Raku {
     /// When the overlay could not be enabled, the browser falls back to
     /// swapping in frozen page pixels while an overlay is open.
     scene_overlay_enabled: bool,
-    settings_page: Option<SettingsPage>,
+    settings_page: SettingsPage,
+    settings_active: bool,
+    settings_menus: RefCell<HashMap<SharedString, ContextMenuHandle>>,
     /// The Skills page's library snapshot, scanned off-thread. Frames read
     /// only this; `None` means the first scan has not landed yet.
     skills_catalog: Option<Rc<crate::skills::SkillsCatalog>>,
@@ -1480,25 +1478,11 @@ pub struct Raku {
     /// The rows the list currently draws — sections and catalog indices —
     /// refreshed once per frame rather than per row.
     skills_rows: RefCell<Vec<skills_page::SkillsRow>>,
-    /// The skill directory the detail pane shows. `None` falls back to the
-    /// first visible row, so the pane never opens empty.
+    /// Row highlighted by arrow keys in the search field.
     skills_selected: Option<PathBuf>,
-    /// Parsed markdown for the selected skill's document, keyed by the skill
-    /// directory it was built from. One entry: only one detail shows at once.
-    skills_detail_markdown: RefCell<Option<(PathBuf, MarkdownView)>>,
-    /// Text selection over the detail pane's rendered document. Its own
-    /// registry, like the toast's, so it can never join a drag to another
-    /// surface's text.
-    skills_selection: TranscriptSelection,
-    /// Scroll position of the detail pane, tracked so it can draw a
-    /// scrollbar and land at the top when the selection moves.
-    skills_detail_scroll: ScrollHandle,
-    skills_detail_scrollbar: Rc<ScrollbarState>,
+    skill_toggle_focus: FocusHandle,
     /// Source the list is narrowed to; `None` shows every ecosystem.
     skills_source_filter: Option<crate::skills::SkillSource>,
-    /// The skill directory whose delete button is armed for its confirming
-    /// second click.
-    skills_delete_arming: Option<PathBuf>,
     /// Scroll position of the settings content column, tracked so the pane
     /// can draw a scrollbar and mark the titlebar boundary once content
     /// slides under it.
@@ -1686,7 +1670,6 @@ pub struct Raku {
     sidebar_pane: Entity<RakuPane>,
     transcript_pane: Entity<RakuPane>,
     right_panel: Entity<RightPanel>,
-    settings_pane: Entity<RakuPane>,
     /// The unix second the pending time-label wake-up targets, or `None` when
     /// none is armed. See `schedule_time_label_wake`.
     time_label_wake: Cell<Option<u64>>,
@@ -2014,8 +1997,8 @@ impl Raku {
             composer.set_text_size(transcript_text_size, cx);
             composer
         });
-        let subagents = subagents::SubagentsState::new(window, cx);
-        let provider_prompts = provider_prompts::ProviderPromptEditor::new(window, cx);
+        let subagents = subagents::SubagentsState::new(cx);
+        let provider_prompts = provider_prompts::ProviderPromptEditor::new(cx);
         let side_chat_composer = cx.new(|cx| {
             let mut composer = ComposerInput::new(window, cx).padding_x(px(12.0), cx);
             composer.set_text_size(transcript_text_size, cx);
@@ -2057,13 +2040,13 @@ impl Raku {
                 .placeholder(tr!("input.search_projects"))
         });
         let skills_search = cx.new(|cx| {
-            TextInput::new(window, cx)
+            TextInput::new_detached(cx)
                 .clear_on_escape()
                 .placeholder(tr!("skills.search"))
         });
         let session_rename_input = cx.new(|cx| TextInput::new(window, cx));
         let provider_path_input = cx.new(|cx| {
-            TextInput::new(window, cx)
+            TextInput::new_detached(cx)
                 .select_all_on_focus_click()
                 .placeholder(tr!("input.detected_automatically"))
         });
@@ -2073,7 +2056,6 @@ impl Raku {
         let navigation_rail = cx.new(ConversationNavigationRail::new);
         let sidebar_pane = RakuPane::new(Raku::sidebar_pane_content, cx);
         let transcript_pane = RakuPane::new(Raku::transcript_pane_content, cx);
-        let settings_pane = RakuPane::new(Raku::settings_pane_content, cx);
         let workspace_client = raku_client::WorkspaceClient::new(daemon.client());
         let (projectless_migrated, projectless_migration_error) =
             migrate_legacy_projectless_projects(&mut state, &workspace_client);
@@ -2373,11 +2355,6 @@ impl Raku {
                     // app had focus — a checkout in a terminal, an edit in an
                     // editor. Coming back is the moment to re-check.
                     this.invalidate_workspace_queries(cx);
-                    // Skill files are routinely edited in another app; coming
-                    // back to the window is the moment to re-read them.
-                    if this.settings_page == Some(SettingsPage::Skills) {
-                        this.ensure_skills_catalog(true, cx);
-                    }
                 }
             })
             .detach();
@@ -2389,11 +2366,7 @@ impl Raku {
             // dies with its element, send it home to the composer, the way
             // Zed's workspace refocuses itself.
             cx.on_focus_lost(window, |this: &mut Self, window, cx| {
-                let focus = if let Some(page) = this.settings_page {
-                    this.settings_tab_focus[page as usize].clone()
-                } else {
-                    this.composer_focus(cx)
-                };
+                let focus = this.composer_focus(cx);
                 window.focus(&focus, cx);
             })
             .detach();
@@ -2645,8 +2618,9 @@ impl Raku {
                 },
             )
             .detach();
-            cx.subscribe(&skills_search, |_: &mut Self, _, event: &InputEvent, cx| {
+            cx.subscribe(&skills_search, |this: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Edited) {
+                    this.skills_selected = None;
                     cx.notify();
                 }
             })
@@ -2852,11 +2826,8 @@ impl Raku {
                 branch_search,
                 project_search,
                 settings_focus,
-                settings_close_focus: cx.focus_handle(),
                 settings_tab_focus: std::array::from_fn(|_| cx.focus_handle()),
                 backup_settings: backup_settings::BackupSettings::new(cx),
-                settings_previous_focus: None,
-                settings_focus_generation: 0,
                 sidebar_update_focus: cx.focus_handle(),
                 right_panel_toggle_focus: cx.focus_handle(),
                 update_status,
@@ -2989,7 +2960,9 @@ impl Raku {
                 workspace_queries_stale: false,
                 quit_prompt_open: false,
                 scene_overlay_enabled,
-                settings_page: None,
+                settings_page: SettingsPage::Appearance,
+                settings_active: false,
+                settings_menus: RefCell::default(),
                 skills_catalog: None,
                 skills_scan_generation: 0,
                 skills_scan_pending: false,
@@ -2999,12 +2972,8 @@ impl Raku {
                 skills_scrollbar: ScrollbarState::new(),
                 skills_rows: RefCell::new(Vec::new()),
                 skills_selected: None,
-                skills_detail_markdown: RefCell::new(None),
-                skills_selection: TranscriptSelection::default(),
-                skills_detail_scroll: ScrollHandle::new(),
-                skills_detail_scrollbar: ScrollbarState::new(),
+                skill_toggle_focus: cx.focus_handle(),
                 skills_source_filter: None,
-                skills_delete_arming: None,
                 settings_scroll: ScrollHandle::new(),
                 settings_scrollbar: ScrollbarState::new(),
                 header_drag_armed: false,
@@ -3094,7 +3063,6 @@ impl Raku {
                 sidebar_pane: sidebar_pane.clone(),
                 transcript_pane: transcript_pane.clone(),
                 right_panel: right_panel.clone(),
-                settings_pane: settings_pane.clone(),
                 time_label_wake: Cell::new(None),
                 time_label_wake_generation: Cell::new(0),
                 fps_last_frame: Instant::now(),
@@ -3103,15 +3071,15 @@ impl Raku {
             }
         });
         navigation_rail.update(cx, |rail, _| rail.set_raku(entity.downgrade()));
-        for pane in [&sidebar_pane, &transcript_pane, &settings_pane] {
+        for pane in [&sidebar_pane, &transcript_pane] {
             pane.update(cx, |pane, cx| pane.bind(&entity, cx));
         }
         right_panel.update(cx, |panel, cx| panel.bind(&entity, cx));
         let quick_look_raku = entity.downgrade();
-        crate::platform::install_quick_look_handler(window, cx, move |position, _window, cx| {
+        crate::platform::install_quick_look_handler(window, cx, move |position, window, cx| {
             quick_look_raku
                 .upgrade()
-                .and_then(|entity| entity.read(cx).resolve_look_up_at(position, cx))
+                .and_then(|entity| entity.read(cx).resolve_look_up_at(position, window, cx))
         });
         let initial_row_count = entity.read(cx).transcript_row_count();
         entity.read(cx).reset_transcript_rows(initial_row_count);
