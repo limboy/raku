@@ -20,7 +20,6 @@ pub struct FittedImage {
     source: ImageSource,
     max_size: Size<Pixels>,
     radius: Pixels,
-    fixed_height: bool,
 }
 
 pub fn fitted_image(
@@ -32,24 +31,6 @@ pub fn fitted_image(
         source: source.into(),
         max_size,
         radius,
-        fixed_height: false,
-    }
-}
-
-/// An image exactly `height` tall whose width follows its own ratio up to
-/// `max_width`, so a row of them lines up. A wider image is cropped to the
-/// cap rather than shrunk; before it decodes it holds a square.
-pub fn fixed_height_image(
-    source: impl Into<ImageSource>,
-    height: Pixels,
-    max_width: Pixels,
-    radius: Pixels,
-) -> FittedImage {
-    FittedImage {
-        source: source.into(),
-        max_size: size(max_width, height),
-        radius,
-        fixed_height: true,
     }
 }
 
@@ -84,26 +65,6 @@ impl Element for FittedImage {
             image.size(0).map(|dimension| px(dimension.0 as f32))
         });
         let max_size = self.max_size;
-        if self.fixed_height {
-            // Size both axes definitely. An aspect ratio here would let a
-            // capped width pull the height back down with it.
-            let height = max_size.height;
-            let width = if image.is_some() && intrinsic.height > px(0.0) {
-                (height * (intrinsic.width / intrinsic.height)).min(max_size.width)
-            } else {
-                height.min(max_size.width)
-            };
-            let layout = window.request_layout(
-                gpui::Style {
-                    size: size(width.into(), height.into()),
-                    flex_shrink: 0.0,
-                    ..Default::default()
-                },
-                [],
-                cx,
-            );
-            return (layout, image);
-        }
         let layout = window.request_measured_layout(
             gpui::Style {
                 aspect_ratio: Some(intrinsic.width / intrinsic.height),
@@ -143,11 +104,7 @@ impl Element for FittedImage {
                 .w(bounds.size.width)
                 .h(bounds.size.height)
                 .rounded(self.radius)
-                .object_fit(if self.fixed_height {
-                    ObjectFit::Cover
-                } else {
-                    ObjectFit::Contain
-                })
+                .object_fit(ObjectFit::Contain)
                 .into_any_element()
         } else {
             div()

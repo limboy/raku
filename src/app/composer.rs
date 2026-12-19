@@ -5,9 +5,10 @@ use super::composer_prediction::{
 use super::*;
 
 use crate::ui::ActivationExt as _;
-use crate::ui::image::fixed_height_image;
 use anyhow::Context as _;
 use base64::Engine as _;
+
+const COMPOSER_ATTACHMENT_SIZE: f32 = 64.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ComposerSubmitAction {
@@ -2215,7 +2216,7 @@ impl Raku {
                 .id(SharedString::from(format!("composer-attachment-{index}")))
                 .relative()
                 .flex_none()
-                .h(px(COMPOSER_ATTACHMENT_SIZE))
+                .size(px(COMPOSER_ATTACHMENT_SIZE))
                 .rounded(px(8.0))
                 .overflow_hidden()
                 .border_1()
@@ -2241,17 +2242,12 @@ impl Raku {
                     .flatten()
             });
             let can_reveal = true;
-            // A loaded image shows whole at the row's shared height, and is
-            // its own affordance; everything else is a square labeled chip.
-            let shows_image = attachment.is_image && attachment_image.is_some();
-            if !shows_image {
-                tile = tile
-                    .w(px(COMPOSER_ATTACHMENT_SIZE))
-                    .tooltip(Tooltip::text(if preview_file.is_some() {
-                        tr!("attachments.open_preview", name = attachment.name)
-                    } else {
-                        format!("@{}", attachment.mention)
-                    }));
+            if !attachment.is_image || attachment_image.is_none() {
+                tile = tile.tooltip(Tooltip::text(if preview_file.is_some() {
+                    tr!("attachments.open_preview", name = attachment.name)
+                } else {
+                    format!("@{}", attachment.mention)
+                }));
             }
             if attachment.is_image {
                 if let Some(attachment_image) = attachment_image.as_ref() {
@@ -2263,6 +2259,7 @@ impl Raku {
                             .id(SharedString::from(format!(
                                 "composer-attachment-{index}-preview"
                             )))
+                            .size_full()
                             .cursor_zoom_in()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_image_preview(
@@ -2274,13 +2271,12 @@ impl Raku {
                                 );
                                 cx.stop_propagation();
                             }))
-                            .child(fixed_height_image(
-                                attachment_image.clone(),
-                                // Inside the tile's 1px border.
-                                px(COMPOSER_ATTACHMENT_SIZE - 2.0),
-                                px(COMPOSER_IMAGE_ATTACHMENT_MAX_WIDTH),
-                                px(7.0),
-                            )),
+                            .child(
+                                img(attachment_image.clone())
+                                    .size_full()
+                                    .rounded(px(7.0))
+                                    .object_fit(ObjectFit::Cover),
+                            ),
                     );
                 } else {
                     tile = tile.child(
@@ -3779,11 +3775,6 @@ pub(super) fn visible_branch_entries(
 // Base64 keeps the authenticated JSON transport browser-compatible but adds
 // one third of wire overhead. Stay comfortably below tungstenite's default
 // message limit until uploads move to a streaming content endpoint.
-/// Composer attachment tiles share this height; non-image chips are square.
-const COMPOSER_ATTACHMENT_SIZE: f32 = 64.0;
-/// A wider image is cropped to this width instead of shrinking.
-const COMPOSER_IMAGE_ATTACHMENT_MAX_WIDTH: f32 = 128.0;
-
 const MAX_ATTACHMENT_BYTES: u64 = raku_client::attachments::MAX_ATTACHMENT_BYTES as u64;
 
 /// Reads a client-local drop into an upload payload. This is the explicit

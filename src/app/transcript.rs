@@ -2377,17 +2377,23 @@ pub(super) fn estimate_row_height_with(inputs: TranscriptRowEstimateInputs<'_>) 
                         let visible = message.visible_content();
                         let content_non_empty = !visible.trim().is_empty();
                         let bubble_h = if content_non_empty {
-                            let bubble_width = (content_width.min(540.0) - 24.0).max(80.0);
+                            let bubble_width =
+                                (content_width.min(USER_MESSAGE_MAX_WIDTH) - 24.0).max(80.0);
                             (estimate_markdown_height(visible, bubble_width, user_metrics) + 16.0)
                                 .min(super::components::USER_MESSAGE_MAX_HEIGHT)
                         } else {
                             0.0
                         };
                         let reply_h = if message.reply_to.is_some() { 31.0 } else { 0.0 };
-                        let attachments_h = if message.attachments.is_empty() {
+                        let image_count = message.attachments.iter().filter(|a| a.is_image).count();
+                        let attachments_h = if image_count > 0 {
+                            let stride = SENT_ATTACHMENT_TILE_WIDTH + SENT_ATTACHMENT_GAP;
+                            let width = content_width.min(USER_MESSAGE_MAX_WIDTH);
+                            let columns = ((width + SENT_ATTACHMENT_GAP) / stride) as usize;
+                            let rows = image_count.div_ceil(columns.max(1));
+                            rows as f32 * stride - SENT_ATTACHMENT_GAP + 3.0
+                        } else if message.attachments.is_empty() {
                             0.0
-                        } else if message.attachments.iter().any(|a| a.is_image) {
-                            67.0
                         } else {
                             35.0
                         };

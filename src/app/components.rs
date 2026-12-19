@@ -1,11 +1,11 @@
 use super::*;
 use crate::ui::ActivationExt;
-use crate::ui::image::fixed_height_image;
 
 use chrono::{Datelike, Days};
 use gpui::RenderOnce;
 use std::path::Path;
 
+pub(super) const USER_MESSAGE_MAX_WIDTH: f32 = 540.0;
 pub(super) const USER_MESSAGE_MAX_HEIGHT: f32 = 400.0;
 const USER_MESSAGE_VIEWPORT_MAX_HEIGHT: f32 = USER_MESSAGE_MAX_HEIGHT - 16.0;
 
@@ -925,7 +925,7 @@ fn render_sent_reply_reference(
     reply: &crate::model::MessageReply,
 ) -> impl IntoElement {
     div()
-        .max_w(px(540.0))
+        .max_w(px(USER_MESSAGE_MAX_WIDTH))
         .min_w_0()
         .flex()
         .items_center()
@@ -1110,29 +1110,29 @@ pub(super) fn pasted_text_view_id(reference: Option<&str>, text: &str) -> Uuid {
         })
 }
 
-/// Sent image attachments share one height and take their width from the
-/// image's own ratio; only an unusually wide image is cropped to the cap.
-const SENT_IMAGE_ATTACHMENT_HEIGHT: f32 = 200.0;
-const SENT_IMAGE_ATTACHMENT_MAX_WIDTH: f32 = 360.0;
+pub(super) const SENT_ATTACHMENT_GAP: f32 = 8.0;
+pub(super) const SENT_ATTACHMENT_TILE_WIDTH: f32 = 96.0;
 
 fn render_sent_message_attachments(
-    message_id: Uuid,
-    attachments: &[MessageAttachment],
+    message: &Message,
     attachment_menus: &[ContextMenuHandle],
     attachment_images: &[Option<Arc<gpui::Image>>],
     can_reveal: bool,
     raku: &gpui::WeakEntity<Raku>,
     theme: &Theme,
 ) -> Option<AnyElement> {
+    let attachments = &message.attachments;
     if attachments.is_empty() {
         return None;
     }
+    let message_id = message.id;
     let mut row = div()
-        .max_w(px(540.0))
+        .w_full()
+        .max_w(px(USER_MESSAGE_MAX_WIDTH))
         .flex()
         .flex_wrap()
         .justify_end()
-        .gap(px(8.0));
+        .gap(px(SENT_ATTACHMENT_GAP));
     for (index, attachment) in attachments.iter().enumerate() {
         let Some(menu) = attachment_menus.get(index) else {
             continue;
@@ -1246,6 +1246,7 @@ fn render_sent_message_attachments(
             .id(SharedString::from(format!(
                 "message-{message_id}-attachment-{index}"
             )))
+            .w(px(SENT_ATTACHMENT_TILE_WIDTH))
             .rounded(px(9.0))
             .overflow_hidden()
             .border_1()
@@ -1255,10 +1256,9 @@ fn render_sent_message_attachments(
             .tab_index(0)
             .focus_visible(|style| style.border_color(theme.accent));
         if attachment.is_image {
+            tile = tile.flex_none().h(px(SENT_ATTACHMENT_TILE_WIDTH));
             let key_menu = menu.clone();
             if let Some(attachment_image) = attachment_image.as_ref() {
-                // Show the whole image at its own ratio. The image itself is
-                // the affordance, so it carries no filename tooltip.
                 let source_path = can_reveal.then(|| attachment.path.clone());
                 let preview_raku = raku.clone();
                 let key_raku = raku.clone();
@@ -1271,7 +1271,6 @@ fn render_sent_message_attachments(
                 let menu_image = attachment_image.clone();
                 let menu_raku = raku.clone();
                 let tile = tile
-                    .flex_none()
                     .cursor_zoom_in()
                     .hover(|style| style.border_color(theme.border_strong))
                     .on_click(move |_, window, cx| {
@@ -1306,12 +1305,12 @@ fn render_sent_message_attachments(
                             cx.stop_propagation();
                         }
                     })
-                    .child(fixed_height_image(
-                        attachment_image.clone(),
-                        px(SENT_IMAGE_ATTACHMENT_HEIGHT),
-                        px(SENT_IMAGE_ATTACHMENT_MAX_WIDTH),
-                        px(8.0),
-                    ));
+                    .child(
+                        img(attachment_image.clone())
+                            .size_full()
+                            .rounded(px(8.0))
+                            .object_fit(ObjectFit::Cover),
+                    );
                 row = row.child(context_menu(
                     tile,
                     SharedString::from(format!("message-{message_id}-attachment-{index}-menu")),
@@ -1327,8 +1326,6 @@ fn render_sent_message_attachments(
                 continue;
             } else {
                 tile = tile
-                    .w(px(96.0))
-                    .h(px(80.0))
                     .child(
                         div()
                             .size_full()
@@ -1347,7 +1344,6 @@ fn render_sent_message_attachments(
         } else {
             let key_menu = menu.clone();
             tile = tile
-                .w(px(96.0))
                 .h(px(80.0))
                 .tooltip(Tooltip::text(if preview_file.is_some() {
                     tr!("attachments.open_preview", name = attachment.name)
@@ -1609,8 +1605,7 @@ pub(super) fn render_message(
                 column = column.child(render_sent_reply_reference(theme, reply));
             }
             if let Some(attachments) = render_sent_message_attachments(
-                message_id,
-                &message.attachments,
+                message,
                 &attachment_menus,
                 &attachment_images,
                 attachments_can_reveal,
@@ -1629,7 +1624,7 @@ pub(super) fn render_message(
                 column = column.child(
                     div()
                         .w_full()
-                        .max_w(px(540.0))
+                        .max_w(px(USER_MESSAGE_MAX_WIDTH))
                         .tab_group()
                         .rounded(px(12.0))
                         .bg(theme.raised)
@@ -1753,7 +1748,7 @@ pub(super) fn render_message(
                             .id(SharedString::from(format!(
                                 "user-message-bubble-{message_id}"
                             )))
-                            .max_w(px(540.0))
+                            .max_w(px(USER_MESSAGE_MAX_WIDTH))
                             .max_h(px(USER_MESSAGE_MAX_HEIGHT))
                             .min_w_0()
                             .relative()
@@ -3070,6 +3065,76 @@ pub(super) fn activity_preview(activity: &ActivityItem) -> String {
         return tr!("activity.image_output");
     }
     detail.to_owned()
+}
+
+#[gpui::test]
+fn wide_sent_images_share_a_row_as_square_thumbnails(cx: &mut gpui::TestAppContext) {
+    struct Harness {
+        width: f32,
+        message: Message,
+        menus: Vec<ContextMenuHandle>,
+        images: Vec<Option<Arc<gpui::Image>>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(self.width)).flex().flex_col().items_end().child(
+                render_sent_message_attachments(
+                    &self.message,
+                    &self.menus,
+                    &self.images,
+                    true,
+                    &WeakEntity::new_invalid(),
+                    &Theme::light(),
+                )
+                .unwrap(),
+            )
+        }
+    }
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(40, 10)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image = Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        png.into_inner(),
+    ));
+    let attachment = MessageAttachment {
+        path: "wide.png".into(),
+        mention: "wide.png".into(),
+        name: "wide.png".into(),
+        is_image: true,
+        is_dir: false,
+        blob_reference: None,
+        pasted_text: None,
+        session_id: None,
+    };
+    for (width, count) in [(720.0, 1), (720.0, 2), (320.0, 3), (540.0, 5)] {
+        let (view, window) = cx.add_window_view(|_, cx| Harness {
+            width,
+            message: Message::new(MessageRole::User, "")
+                .with_presentation(None, vec![attachment.clone(); count]),
+            menus: (0..count).map(|_| ContextMenuHandle::new(cx)).collect(),
+            images: vec![Some(image.clone()); count],
+        });
+        // Measure the decoded previews, not the initial square placeholders.
+        window.run_until_parked();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        window.read_entity(&view, |view, _| {
+            let mut right = px(0.0);
+            for menu in &view.menus {
+                let bounds = menu.trigger_bounds().unwrap();
+                assert_eq!(bounds.size.width, px(SENT_ATTACHMENT_TILE_WIDTH - 2.0));
+                assert_eq!(bounds.size.height, bounds.size.width);
+                assert_eq!(bounds.origin.y, px(1.0));
+                assert!(bounds.origin.x >= right);
+                right = bounds.right();
+            }
+            assert_eq!(right, px(width - 1.0));
+        });
+    }
 }
 
 #[cfg(test)]
