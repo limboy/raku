@@ -308,7 +308,19 @@ impl Raku {
 
 #[cfg(test)]
 mod tests {
-    use super::composer_card_key_context;
+    use gpui::{
+        AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render,
+        TestAppContext, Window, div,
+    };
+
+    use super::{
+        AcceptPrediction, ComposerPredictionState, DismissPrediction, composer_card_key_context,
+        init,
+    };
+    use crate::app::composer_history::{HistoryNext, HistoryPrevious};
+    use crate::app::follow_up::split_follow_up;
+    use crate::input::ComposerInput;
+    use crate::ui::menu::{ConfirmEntry, DismissMenu, SelectNextEntry, SelectPreviousEntry};
 
     #[test]
     fn composite_key_context_preserves_history_and_prediction_precedence() {
@@ -333,5 +345,170 @@ mod tests {
             Some("ComposerPrediction")
         );
         assert_eq!(composer_card_key_context(false, false, false, false), None);
+    }
+
+    #[gpui::test]
+    fn composer_prediction_key_dispatch_coexists_with_history_and_autocomplete(
+        cx: &mut TestAppContext,
+    ) {
+        struct Harness {
+            composer: gpui::Entity<ComposerInput>,
+            card_context: Option<&'static str>,
+            events: Vec<&'static str>,
+        }
+
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let mut card = div();
+                if let Some(context) = self.card_context {
+                    card = card.key_context(context);
+                }
+                div()
+                    .key_context("Raku")
+                    .on_action(cx.listener(|this, _: &crate::CancelTurn, _, _| {
+                        this.events.push("cancel-turn");
+                    }))
+                    .child(
+                        card.on_action(cx.listener(|this, _: &AcceptPrediction, _, _| {
+                            this.events.push("accept-prediction");
+                        }))
+                        .on_action(cx.listener(|this, _: &DismissPrediction, _, _| {
+                            this.events.push("dismiss-prediction");
+                        }))
+                        .on_action(cx.listener(|this, _: &HistoryPrevious, _, _| {
+                            this.events.push("history-prev");
+                        }))
+                        .on_action(cx.listener(|this, _: &HistoryNext, _, _| {
+                            this.events.push("history-next");
+                        }))
+                        .on_action(cx.listener(|this, _: &SelectNextEntry, _, _| {
+                            this.events.push("ac-next");
+                        }))
+                        .on_action(cx.listener(|this, _: &SelectPreviousEntry, _, _| {
+                            this.events.push("ac-prev");
+                        }))
+                        .on_action(cx.listener(|this, _: &ConfirmEntry, _, _| {
+                            this.events.push("ac-confirm");
+                        }))
+                        .on_action(cx.listener(|this, _: &DismissMenu, _, _| {
+                            this.events.push("ac-dismiss");
+                        }))
+                        .child(self.composer.clone()),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            crate::input::init(cx);
+            crate::app::autocomplete::init(cx);
+            crate::app::composer_history::init(cx);
+            init(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "escape",
+                crate::CancelTurn,
+                Some("Raku"),
+            )]);
+        });
+
+        let (harness, cx) = cx.add_window_view(|window, cx| Harness {
+            composer: cx.new(|cx| ComposerInput::new(window, cx)),
+            card_context: composer_card_key_context(false, false, true, true),
+            events: Vec::new(),
+        });
+        let focus = cx.read_entity(&harness, |harness, cx| {
+            harness.composer.read(cx).focus()
+        });
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.run_until_parked();
+
+        // Simultaneous ComposerHistory + ComposerPrediction:
+        // arrows/ctrl-p/ctrl-n hit history; tab/right accept; escape dismisses;
+        // enter and shift-tab do NOT accept or dismiss predictions.
+        cx.simulate_keystrokes("up down ctrl-p ctrl-n tab right escape enter shift-tab");
+        assert_eq!(
+            cx.read_entity(&harness, |harness, _| harness.events.clone()),
+            [
+                "history-prev",
+                "history-next",
+                "history-prev",
+                "history-next",
+                "accept-prediction",
+                "accept-prediction",
+                "dismiss-prediction",
+            ]
+        );
+
+        // Autocomplete loading takes priority over prediction for Escape and suppresses Tab.
+        harness.update(cx, |harness, cx| {
+            harness.card_context = composer_card_key_context(false, true, true, true);
+            harness.events.clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab escape");
+        assert_eq!(
+            cx.read_entity(&harness, |harness, _| harness.events.clone()),
+            ["ac-dismiss"]
+        );
+
+        // Actionable autocomplete takes Tab, Enter, and Escape.
+        harness.update(cx, |harness, cx| {
+            harness.card_context = composer_card_key_context(true, false, true, true);
+            harness.events.clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab enter escape");
+        assert_eq!(
+            cx.read_entity(&harness, |harness, _| harness.events.clone()),
+            ["ac-confirm", "ac-confirm", "ac-dismiss"]
+        );
+    }
+
+    #[gpui::test]
+    fn prediction_one_shot_undo_and_follow_up_suppression(cx: &mut TestAppContext) {
+        // Both `follow-up` and `followup` fences (including unclosed) suppress permanently.
+        for reply in [
+            "Done.\n```follow-up\nRun tests?\n- Yes\n- No\n```",
+            "Done.\n```followup\nRun tests?\n- Yes\n```",
+            "Done.\n```follow-up\nRun tests?\n- Yes",
+        ] {
+            let suppressed = split_follow_up(reply).1.is_some();
+            assert!(suppressed, "expected follow-up detection for {reply:?}");
+            let mut state = ComposerPredictionState::new(1, suppressed);
+            // Late suggestion for the suppressed token stays consumed.
+            if !state.consumed {
+                state.text = Some("should not appear".into());
+            }
+            assert!(state.consumed);
+            assert!(state.text.is_none());
+        }
+
+        // One-shot acceptance via replace_range followed by Cmd-Z undo never resurrects ghost.
+        cx.update(crate::input::init);
+        let (composer, cx) = cx.add_window_view(|window, cx| ComposerInput::new(window, cx));
+        let focus = cx.read_entity(&composer, |composer, _| composer.focus());
+        cx.update(|window, cx| window.focus(&focus, cx));
+
+        let mut state = ComposerPredictionState::new(2, false);
+        state.text = Some("run the tests".into());
+        let accepted = state.text.take().unwrap();
+        state.consumed = true;
+        composer.update(cx, |composer, cx| {
+            composer.set_prediction(None, cx);
+            composer.replace_range(0..0, &accepted, cx);
+        });
+        cx.run_until_parked();
+        cx.read_entity(&composer, |composer, cx| {
+            assert_eq!(composer.content(cx), "run the tests");
+        });
+
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        cx.read_entity(&composer, |composer, cx| {
+            assert_eq!(composer.content(cx), "");
+        });
+        assert!(state.consumed);
+        assert!(state.text.is_none());
     }
 }

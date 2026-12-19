@@ -2683,7 +2683,13 @@ mod tests {
         });
         let composer = cx.read_entity(&harness, |harness, _| harness.composer.clone());
         cx.update(|window, cx| window.focus(&composer.read(cx).focus(), cx));
-        for composer_context in ["Composer", "ComposerHistory", "ComposerAutocomplete"] {
+        for composer_context in [
+            "Composer",
+            "ComposerHistory",
+            "ComposerPrediction",
+            "ComposerHistory ComposerPrediction",
+            "ComposerAutocomplete",
+        ] {
             harness.update(cx, |harness, cx| {
                 harness.composer_context = composer_context;
                 harness.received.clear();

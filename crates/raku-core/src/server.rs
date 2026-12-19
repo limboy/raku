@@ -3641,4 +3641,58 @@ mod tests {
         }
         assert!(saw_ht3);
     }
+
+    #[test]
+    fn prompt_suggestion_ephemeral_event_is_live_only_and_never_replayed() {
+        let hub = Arc::new(Hub::default());
+        let (live_tx, live_rx) = unbounded();
+        let _live_id = hub.subscribe(&[], Subscriber::new(live_tx).0);
+
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        hub.begin_runtime(session_id, runtime_id);
+        let sink = hub.event_sink(session_id, runtime_id);
+
+        let finished = raku_protocol::event_to_wire(crate::model::DriverEvent::TurnFinished {
+            success: true,
+            summary: None,
+            completion_token: Some(1),
+        })
+        .unwrap();
+        let suggestion =
+            raku_protocol::event_to_wire(crate::model::DriverEvent::PromptSuggestionUpdated {
+                completion_token: 1,
+                text: Some("run the tests".into()),
+            })
+            .unwrap();
+
+        sink.send(finished).unwrap();
+        sink.send_ephemeral(suggestion).unwrap();
+
+        let live_events: Vec<_> = std::iter::from_fn(|| live_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                ServerMessage::Event(ev) => Some((ev.sequence, ev.event.kind)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            live_events,
+            vec![
+                (1, "turnFinished".to_owned()),
+                (2, "promptSuggestionUpdated".to_owned()),
+            ]
+        );
+
+        // A reconnecting client resuming from sequence 0 must receive turnFinished
+        // but NEVER the ephemeral promptSuggestionUpdated.
+        let (replay_tx, replay_rx) = unbounded();
+        let _replay_id = hub.subscribe(&[], Subscriber::new(replay_tx).0);
+        let replayed: Vec<_> = std::iter::from_fn(|| replay_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                ServerMessage::Event(ev) => Some((ev.sequence, ev.event.kind)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replayed, vec![(1, "turnFinished".to_owned())]);
+    }
 }

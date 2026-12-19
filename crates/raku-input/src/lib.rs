@@ -6298,4 +6298,66 @@ mod tests {
             assert_eq!(input.cursor_line(), 0);
         });
     }
+
+    #[gpui::test]
+    fn composer_prediction_avoids_reflow_and_accepts_with_undo(cx: &mut TestAppContext) {
+        cx.update(super::init);
+        let (composer, cx) = cx.add_window_view(|window, cx| {
+            let mut composer = ComposerInput::new(window, cx);
+            composer.set_placeholder("Do anything...", cx);
+            composer
+        });
+        let focus = cx.read_entity(&composer, |composer, _| composer.focus());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.run_until_parked();
+
+        let inner = cx.read_entity(&composer, |composer, _| composer.input.clone());
+        let baseline_lines = cx.read_entity(&inner, |input, _| input.line_count());
+        assert_eq!(baseline_lines, 1);
+
+        // Long prediction must not overwrite placeholder or grow layout line count.
+        let long_prediction = "word ".repeat(30);
+        composer.update(cx, |composer, cx| {
+            composer.set_prediction(Some(long_prediction.into()), cx);
+        });
+        cx.run_until_parked();
+        cx.read_entity(&composer, |composer, cx| {
+            assert!(composer.content(cx).is_empty());
+            assert!(!composer.has_marked_text(cx));
+        });
+        cx.read_entity(&inner, |input, _| {
+            assert_eq!(input.placeholder.as_ref(), "Do anything...");
+            assert_eq!(input.line_count(), baseline_lines);
+        });
+
+        // IME marked range is surfaced accurately to the eligibility guard.
+        inner.update(cx, |input, cx| {
+            input.marked_range = Some(0..0);
+            cx.notify();
+        });
+        cx.read_entity(&composer, |composer, cx| {
+            assert!(composer.has_marked_text(cx));
+        });
+        inner.update(cx, |input, cx| {
+            input.marked_range = None;
+            cx.notify();
+        });
+
+        // Accepting via replace_range creates a discrete undo step and moves caret to end.
+        composer.update(cx, |composer, cx| {
+            composer.set_prediction(None, cx);
+            composer.replace_range(0..0, "run the unit tests", cx);
+        });
+        cx.run_until_parked();
+        cx.read_entity(&composer, |composer, cx| {
+            assert_eq!(composer.content(cx), "run the unit tests");
+            assert_eq!(composer.cursor(cx), "run the unit tests".len());
+        });
+
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        cx.read_entity(&composer, |composer, cx| {
+            assert_eq!(composer.content(cx), "");
+        });
+    }
 }
