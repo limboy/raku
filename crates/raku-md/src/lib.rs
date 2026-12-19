@@ -1,6 +1,7 @@
 #[macro_use]
 extern crate raku_protocol;
 
+pub mod code_theme;
 pub mod file_links;
 pub mod highlight;
 mod math;

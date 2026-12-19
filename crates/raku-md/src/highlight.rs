@@ -26,6 +26,8 @@ pub enum TokenClass {
     String,
     Comment,
     Number,
+    /// A primitive type supplied by the language.
+    Builtin,
     /// A type-shaped identifier (leading uppercase) or a declared type name.
     Type,
     /// An identifier immediately followed by `(`.
@@ -334,6 +336,7 @@ fn spec(lang: Lang) -> LangSpec {
                 "yield",
             ],
             literals: &["true", "false", "null", "undefined", "NaN", "Infinity"],
+            types: &["string", "number", "boolean", "symbol", "bigint", "unknown", "never", "any", "object"],
             extra_identifier: &['_', '$'],
             ..DEFAULT_SPEC
         },
@@ -971,7 +974,7 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
             } else if spec.literals.contains(&word) {
                 Some(TokenClass::Literal)
             } else if spec.types.contains(&word) {
-                Some(TokenClass::Type)
+                Some(TokenClass::Builtin)
             } else if spec.call_functions && next == Some('(') {
                 Some(TokenClass::Function)
             } else if spec.capitalized_types && word.starts_with(char::is_uppercase) {
@@ -1537,7 +1540,7 @@ mod tests {
                 ("compute", TokenClass::Function),
                 ("42", TokenClass::Number),
                 ("as", TokenClass::Keyword),
-                ("u32", TokenClass::Type),
+                ("u32", TokenClass::Builtin),
                 ("// note", TokenClass::Comment),
             ]
         );

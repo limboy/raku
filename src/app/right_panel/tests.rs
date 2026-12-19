@@ -358,6 +358,7 @@ fn diff_row_selection_keys_are_unique_even_without_line_numbers() {
         kind: crate::review_diff::LineKind::Context,
         content: "kept".into(),
         tokens: Vec::new(),
+        emphasis: Vec::new(),
     };
     assert_eq!(
         diff_row_selection_key("review-diff", &numbered, 9),
@@ -2703,6 +2704,7 @@ fn estimate_diff_line_height_handles_all_row_kinds_and_wrapping() {
         kind: LineKind::FileHeader,
         content: "src/lib.rs".into(),
         tokens: Vec::new(),
+        emphasis: Vec::new(),
     };
     assert_eq!(estimate_diff_line_height(&file_header, 480.0, 13.0), 36.0);
 
@@ -2740,6 +2742,7 @@ index 1111111..2222222 100644
         kind: LineKind::HunkHeader,
         content: "@@ -1,3 +1,3 @@".into(),
         tokens: Vec::new(),
+        emphasis: Vec::new(),
     };
     let wrapped_hunk = Line {
         content: format!("@@ -1,3 +1,3 @@ {}", "fn very_long_symbol_name() ".repeat(8)),
@@ -2755,6 +2758,7 @@ index 1111111..2222222 100644
         kind: LineKind::Meta,
         content: "Binary files differ".into(),
         tokens: Vec::new(),
+        emphasis: Vec::new(),
     };
     let wrapped_meta = Line {
         content: "meta information ".repeat(12),
@@ -2770,6 +2774,7 @@ index 1111111..2222222 100644
         kind: LineKind::Context,
         content: "let x = 1;".into(),
         tokens: Vec::new(),
+        emphasis: Vec::new(),
     };
     let short_add = Line {
         kind: LineKind::Addition,
@@ -2837,6 +2842,7 @@ fn diff_list_size_hints_report_full_extent_and_update_on_gap_splice(cx: &mut gpu
                 kind,
                 content,
                 tokens: Vec::new(),
+                emphasis: Vec::new(),
             }
         })
         .collect::<Vec<_>>();
@@ -2904,4 +2910,20 @@ fn diff_list_size_hints_report_full_extent_and_update_on_gap_splice(cx: &mut gpu
     });
     cx.run_until_parked();
     assert_eq!(tree_list.max_offset_for_scrollbar().y, px(50.0 * 30.0 - 300.0));
+}
+
+#[test]
+fn split_breadcrumb_path_formats_parent_directories_and_filename() {
+    assert_eq!(
+        files::split_breadcrumb_path("src/app.rs"),
+        (Some("src".into()), "app.rs".into())
+    );
+    assert_eq!(
+        files::split_breadcrumb_path("src/app/right_panel/editor.rs"),
+        (Some("src / app / right_panel".into()), "editor.rs".into())
+    );
+    assert_eq!(
+        files::split_breadcrumb_path("Cargo.toml"),
+        (None, "Cargo.toml".into())
+    );
 }

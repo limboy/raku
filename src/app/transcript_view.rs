@@ -4242,6 +4242,7 @@ impl Raku {
             .max(2) as f32;
         let gutter = (mono_size * 0.62 * digits + 24.0).round();
         let palette = MarkdownPalette::from_theme(theme);
+        let code = palette.code;
         let code_font = default_font(self.fonts.code.clone());
         let mut rows = div()
             .id(SharedString::from(format!("activity-read-scroll-{id}")))
@@ -4258,13 +4259,13 @@ impl Raku {
             .line_height(px(mono_line))
             .on_scroll_wheel(move |_, _, cx| contain_scroll(&wheel_scroll, cx));
         for (index, line) in preview.lines.iter().enumerate() {
-            let flat = read_line_flat_text(line, theme, &palette, &code_font);
+            let flat = read_line_flat_text(line, &palette, &code_font);
             let selectable = md::render::selectable_flat_text(
                 &flat,
                 crate::md::selection::TextKey::new(format!("activity-read-{id}-{index}"), 0),
                 self.transcript_selection.clone(),
                 theme.code_wash,
-                theme.selection,
+                code.selection(),
                 false,
             );
             rows = rows.child(
@@ -4278,9 +4279,9 @@ impl Raku {
                         div()
                             .w(px(gutter))
                             .flex_none()
-                            .pr(px(10.0))
+                            .pr(px(14.0))
                             .text_right()
-                            .text_color(theme.text_ghost)
+                            .text_color(code.line_number())
                             .child(line.label.clone()),
                     )
                     .child(
@@ -4288,7 +4289,7 @@ impl Raku {
                             .min_w_0()
                             .flex_1()
                             .whitespace_normal()
-                            .text_color(theme.text_secondary)
+                            .text_color(code.foreground())
                             .child(selectable),
                     ),
             );
@@ -4329,17 +4330,18 @@ impl Raku {
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(theme.border)
+                .bg(code.background())
                 .overflow_hidden()
                 .child(rows)
                 .child(scrollbar::edge_fade(
                     viewport.scroll_handle.clone(),
                     scrollbar::FadeEdge::Top,
-                    theme.surface,
+                    code.background(),
                 ))
                 .child(scrollbar::edge_fade(
                     viewport.scroll_handle.clone(),
                     scrollbar::FadeEdge::Bottom,
-                    theme.surface,
+                    code.background(),
                 ))
                 .child(scrollbar::vertical(
                     &viewport.scroll_handle,
@@ -4359,10 +4361,11 @@ impl Raku {
         id: Uuid,
         diff: &activity_diff::Diff,
         path: Option<String>,
-        surface: Hsla,
+        _surface: Hsla,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let code = crate::md::code_theme::CodeTheme::from_theme(theme);
         let viewport = self
             .activity_diff_viewports
             .borrow_mut()
@@ -4421,17 +4424,18 @@ impl Raku {
             .rounded(px(8.0))
             .border_1()
             .border_color(theme.border)
+            .bg(code.background())
             .overflow_hidden()
             .child(rows)
             .child(scrollbar::edge_fade(
                 viewport.scroll_handle.clone(),
                 scrollbar::FadeEdge::Top,
-                surface,
+                code.background(),
             ))
             .child(scrollbar::edge_fade(
                 viewport.scroll_handle.clone(),
                 scrollbar::FadeEdge::Bottom,
-                surface,
+                code.background(),
             ))
             .child(scrollbar::vertical(
                 &viewport.scroll_handle,
@@ -4468,6 +4472,7 @@ impl Raku {
                 let Some(file) = snapshot.files.get(line.file_index) else {
                     return div().into_any_element();
                 };
+                let code = crate::md::code_theme::CodeTheme::from_theme(theme);
                 div()
                     .w_full()
                     .min_w_0()
@@ -4478,10 +4483,10 @@ impl Raku {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .bg(theme.overlay)
+                    .bg(code.active_line())
                     .border_b_1()
                     .border_color(theme.border)
-                    .text_color(theme.text_secondary)
+                    .text_color(code.foreground())
                     .font_weight(FontWeight::MEDIUM)
                     .child(
                         div()
@@ -4567,10 +4572,10 @@ fn activity_chevron(expanded: bool, theme: &Theme) -> impl IntoElement {
 /// the runs tile the text exactly.
 fn read_line_flat_text(
     line: &activity_read::ReadLine,
-    theme: &Theme,
     palette: &MarkdownPalette,
     code_font: &gpui::Font,
 ) -> md::render::FlatText {
+    let plain_color = palette.code.foreground();
     let mut runs = Vec::with_capacity(line.tokens.len() * 2 + 1);
     let mut offset = 0;
     let mut push = |len: usize, color: Hsla| {
@@ -4588,13 +4593,13 @@ fn read_line_flat_text(
     };
     for token in &line.tokens {
         if token.range.start > offset {
-            push(token.range.start - offset, theme.text_secondary);
+            push(token.range.start - offset, plain_color);
         }
         push(token.range.len(), palette.token(token.class));
         offset = token.range.end;
     }
     if offset < line.content.len() {
-        push(line.content.len() - offset, theme.text_secondary);
+        push(line.content.len() - offset, plain_color);
     }
     md::render::FlatText {
         text: line.content.clone(),
@@ -4608,6 +4613,7 @@ fn read_line_flat_text(
 
 /// The separator between two hunks of the same file.
 fn activity_diff_break_row(label: Option<String>, theme: &Theme) -> AnyElement {
+    let code = crate::md::code_theme::CodeTheme::from_theme(theme);
     div()
         .w_full()
         .min_w_0()
@@ -4618,8 +4624,8 @@ fn activity_diff_break_row(label: Option<String>, theme: &Theme) -> AnyElement {
         // Fixed like the Review panel's gap and hunk captions: a caption in
         // the code surface follows neither font setting.
         .text_size(sp(SMALL_UI_FONT_SIZE))
-        .bg(theme.overlay)
-        .text_color(theme.text_ghost)
+        .bg(code.active_line())
+        .text_color(code.line_number())
         .child(
             div()
                 .w(px(ACTIVITY_DIFF_GUTTER_WIDTH))
@@ -4628,8 +4634,6 @@ fn activity_diff_break_row(label: Option<String>, theme: &Theme) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .border_r_1()
-                .border_color(theme.border)
                 .child("⋯"),
         )
         .children(label.map(|label| {

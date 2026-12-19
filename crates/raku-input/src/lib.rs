@@ -731,6 +731,17 @@ pub struct TextInput {
     focus_click_select_all: bool,
     /// Language for paint-only syntax colouring, in code mode.
     language: Option<Lang>,
+    /// Paint code-editor chrome: GitHub foreground/caret/selection, active-line
+    /// band, and cached indent guides.
+    code_editor: bool,
+    /// Cached byte offset where each logical line starts (always starts with 0).
+    line_starts: Vec<usize>,
+    /// Detected indentation width for spaces when `code_editor` is enabled.
+    indent_step: u16,
+    /// Whether indentation uses tabs rather than spaces.
+    indent_uses_tabs: bool,
+    /// Cached indent guide count per logical line.
+    indent_guides: Vec<u16>,
     /// Cached token spans over `content`, as absolute byte ranges. Recomputed
     /// only when the content changes, so painting a large file is free.
     highlight: Vec<(Range<usize>, TokenClass)>,
@@ -861,6 +872,11 @@ impl TextInput {
             select_all_on_focus_click: false,
             focus_click_select_all: false,
             language: None,
+            code_editor: false,
+            line_starts: vec![0],
+            indent_step: 4,
+            indent_uses_tabs: false,
+            indent_guides: vec![0],
             highlight: Vec::new(),
             search_matches: Vec::new(),
             active_search_match: None,
@@ -1009,6 +1025,34 @@ impl TextInput {
         self
     }
 
+    /// Enable code-editor styling: GitHub colors, active-line wash, and cached
+    /// indent guides.
+    pub fn code_editor(mut self) -> Self {
+        self.code_editor = true;
+        self
+    }
+
+    /// Number of logical lines in the content (O(1) once cached).
+    pub fn line_count(&self) -> usize {
+        if self.code_editor {
+            self.line_starts.len().max(1)
+        } else {
+            self.content.split('\n').count().max(1)
+        }
+    }
+
+    /// Zero-based logical line index containing the caret.
+    pub fn cursor_line(&self) -> usize {
+        let offset = self.cursor_offset();
+        self.line_starts
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1)
+    }
+
+    pub fn has_empty_selection(&self) -> bool {
+        self.selected_range.is_empty()
+    }
+
     /// Make Enter submit this multi-line field instead of inserting a
     /// newline; Shift+Enter still breaks the line.
     pub fn submit_on_enter(mut self) -> Self {
@@ -1155,9 +1199,26 @@ impl TextInput {
         self.content_offset_to_display(self.content.len())
     }
 
+    fn refresh_code_metadata(&mut self) {
+        self.line_starts.clear();
+        self.line_starts.push(0);
+        for (idx, byte) in self.content.bytes().enumerate() {
+            if byte == b'\n' {
+                self.line_starts.push(idx + 1);
+            }
+        }
+        if self.code_editor {
+            let (uses_tabs, step, guides) = compute_indent_guides(&self.content);
+            self.indent_uses_tabs = uses_tabs;
+            self.indent_step = step;
+            self.indent_guides = guides;
+        }
+    }
+
     /// Re-tokenize after a content change. Cheap for a composer (no language),
     /// one linear pass for a code editor.
     fn refresh_highlight(&mut self) {
+        self.refresh_code_metadata();
         let Some(language) = self.language else {
             return;
         };
@@ -1412,6 +1473,12 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.vertical_navigation = None;
+        self.line_starts.clear();
+        self.line_starts.push(0);
+        self.indent_step = 4;
+        self.indent_uses_tabs = false;
+        self.indent_guides.clear();
+        self.indent_guides.push(0);
         self.highlight.clear();
         // A programmatic clear is a new baseline, not an edit to step back
         // over — a submitted prompt should not resurface via the undo shortcut.
@@ -3589,6 +3656,8 @@ impl Element for InputElement {
         let display_marked = (!content_is_empty)
             .then(|| input.marked_range.as_ref().map(|range| input.content_range_to_display(range)))
             .flatten();
+        let code_editor = input.code_editor;
+        let code_theme = raku_md::code_theme::CodeTheme::from_theme(&theme);
         let (display_text, text_color, selected_range, marked_range) = if content_is_empty {
             (
                 input.placeholder.clone(),
@@ -3599,14 +3668,22 @@ impl Element for InputElement {
         } else if masked {
             (
                 SharedString::from(masked_display_text(&content)),
-                style.color,
+                if code_editor {
+                    code_theme.foreground()
+                } else {
+                    style.color
+                },
                 display_selected.as_ref(),
                 display_marked.as_ref(),
             )
         } else {
             (
                 content,
-                style.color,
+                if code_editor {
+                    code_theme.foreground()
+                } else {
+                    style.color
+                },
                 display_selected.as_ref(),
                 display_marked.as_ref(),
             )
@@ -3639,7 +3716,11 @@ impl Element for InputElement {
             base_run,
             selected_range,
             marked_range,
-            theme.inverse.opacity(0.18),
+            if code_editor {
+                code_theme.selection()
+            } else {
+                theme.inverse.opacity(0.18)
+            },
             if content_is_empty || masked {
                 &[]
             } else {
@@ -3706,13 +3787,18 @@ impl Element for InputElement {
                     )
                 })
                 .or_else(|| layout.position_for_index(input.content_offset_to_display(cursor)));
+            let caret_color = if input.code_editor {
+                raku_md::code_theme::CodeTheme::from_theme(&theme).caret()
+            } else {
+                theme.accent
+            };
             let quad = (input.selected_range.is_empty() && cursor_visible)
                 .then_some(cursor_position)
                 .flatten()
                 .map(|cursor_position| {
                     fill(
                         Bounds::new(cursor_position, size(px(1.5), layout.line_height())),
-                        theme.accent,
+                        caret_color,
                     )
                 });
             let follow = input.auto_height.then(|| {
@@ -3778,6 +3864,71 @@ impl Element for InputElement {
                 }
             }
         });
+        let text_layout = layout_state.text.layout().clone();
+        let clip_bounds = window.content_mask().bounds;
+        let text_style = window.text_style();
+        let font_family = text_style.font_family.clone();
+        if input.code_editor {
+            let theme = Theme::current(cx);
+            let code = raku_md::code_theme::CodeTheme::from_theme(&theme);
+            let line_height = text_layout.line_height();
+            let active_line = input.cursor_line();
+            let paint_active = input.selected_range.is_empty();
+            let has_content = !input.content.is_empty();
+            let indent_unit_px = if has_content {
+                let sample: SharedString = if input.indent_uses_tabs {
+                    "\t".into()
+                } else {
+                    " ".repeat(input.indent_step as usize).into()
+                };
+                let font_size = text_style.font_size.to_pixels(window.rem_size());
+                let run = TextRun {
+                    len: sample.len(),
+                    font: text_style.font(),
+                    color: code.guide(),
+                    ..Default::default()
+                };
+                window
+                    .text_system()
+                    .shape_line(sample, font_size, &[run], None)
+                    .width()
+            } else {
+                Pixels::ZERO
+            };
+            let active_left = bounds.left() - px(6.0);
+            let active_width = (clip_bounds.right().max(bounds.right()) - active_left).max(Pixels::ZERO);
+            let mut y = bounds.origin.y;
+            for (line_ix, line) in text_layout.line_layouts().iter().enumerate() {
+                let row_count = line.wrap_boundaries().len() + 1;
+                let line_h = line_height * row_count as f32;
+                if y > clip_bounds.bottom() {
+                    break;
+                }
+                if y + line_h >= clip_bounds.top() {
+                    if paint_active && line_ix == active_line {
+                        window.paint_quad(fill(
+                            Bounds::new(point(active_left, y), size(active_width, line_h)),
+                            code.active_line(),
+                        ));
+                    }
+                    if has_content
+                        && indent_unit_px > Pixels::ZERO
+                        && let Some(&guides) = input.indent_guides.get(line_ix)
+                    {
+                        for level in 0..guides {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.left() + indent_unit_px * level as f32, y),
+                                    size(px(1.0), line_height),
+                                ),
+                                code.guide(),
+                            ));
+                        }
+                    }
+                }
+                y += line_h;
+            }
+        }
         layout_state.text.paint(
             None,
             None,
@@ -3787,15 +3938,12 @@ impl Element for InputElement {
             window,
             cx,
         );
-        let text_layout = layout_state.text.layout().clone();
         if let Some(hint) = trailing_hint {
             paint_trailing_hint(hint, content_len, &text_layout, bounds, window, cx);
         }
         if visually_focused && let Some(cursor) = prepaint.cursor.take() {
             window.paint_quad(cursor);
         }
-        let clip_bounds = window.content_mask().bounds;
-        let font_family = window.text_style().font_family;
         self.input.update(cx, |input, _| {
             input.last_layout = Some(text_layout);
             input.last_clip_bounds = Some(clip_bounds);
@@ -4313,6 +4461,102 @@ impl EventEmitter<ComposerEvent> for ComposerInput {}
 impl EventEmitter<ComposerAttachmentPaste> for ComposerInput {}
 impl EventEmitter<ComposerTextSnippetPaste> for ComposerInput {}
 impl EventEmitter<ComposerSessionLinkPaste> for ComposerInput {}
+
+/// Compute indentation unit and per-line indent guide levels for a code buffer.
+/// Blank lines bridge the shallower of their surrounding non-blank lines.
+fn compute_indent_guides(content: &str) -> (bool, u16, Vec<u16>) {
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    let mut step_2 = 0usize;
+    let mut step_4 = 0usize;
+    let mut sampled = 0usize;
+
+    for line in content.split('\n') {
+        if sampled >= 256 {
+            break;
+        }
+        let bytes = line.as_bytes();
+        let mut spaces = 0usize;
+        let mut tabs = 0usize;
+        for &b in bytes {
+            match b {
+                b' ' => spaces += 1,
+                b'\t' => tabs += 1,
+                _ => break,
+            }
+        }
+        let idx = spaces + tabs;
+        if idx == bytes.len() || idx == 0 {
+            continue;
+        }
+        sampled += 1;
+        if tabs > 0 && spaces == 0 {
+            tab_lines += 1;
+        } else if spaces > 0 && tabs == 0 {
+            space_lines += 1;
+            if spaces % 4 == 2 {
+                step_2 += 1;
+            } else if spaces % 4 == 0 {
+                step_4 += 1;
+            }
+        }
+    }
+
+    let uses_tabs = tab_lines > space_lines;
+    let indent_step: u16 = if !uses_tabs && step_2 > 0 && step_2 * 3 >= step_4 {
+        2
+    } else {
+        4
+    };
+
+    let mut raw: Vec<Option<u16>> = Vec::new();
+    for line in content.split('\n') {
+        let bytes = line.as_bytes();
+        let mut spaces = 0usize;
+        let mut tabs = 0usize;
+        for &b in bytes {
+            match b {
+                b' ' => spaces += 1,
+                b'\t' => tabs += 1,
+                _ => break,
+            }
+        }
+        let idx = spaces + tabs;
+        if idx == bytes.len() {
+            raw.push(None);
+        } else if uses_tabs {
+            raw.push(Some(tabs.min(u16::MAX as usize) as u16));
+        } else {
+            raw.push(Some((spaces / indent_step as usize).min(u16::MAX as usize) as u16));
+        }
+    }
+
+    let len = raw.len();
+    let mut prev_level = vec![0u16; len];
+    let mut last = 0u16;
+    for (i, &level) in raw.iter().enumerate() {
+        if let Some(level) = level {
+            last = level;
+        }
+        prev_level[i] = last;
+    }
+
+    let mut guides = vec![0u16; len];
+    let mut next = 0u16;
+    for i in (0..len).rev() {
+        match raw[i] {
+            Some(level) => {
+                next = level;
+                guides[i] = level;
+            }
+            None => {
+                guides[i] = prev_level[i].min(next);
+            }
+        }
+    }
+
+    (uses_tabs, indent_step, guides)
+}
 
 #[cfg(test)]
 mod tests {
@@ -5918,6 +6162,56 @@ mod tests {
         });
         cx.read_entity(&input, |input, _| {
             assert_eq!(&input.content()[input.selected_range()], "alpha beta");
+        });
+    }
+
+    #[test]
+    fn indent_guides_detect_step_and_bridge_blank_lines() {
+        let rust = "\nfn main() {\n    let x = 1;\n\n    if true {\n        work();\n    }\n}\n";
+        let (tabs, step, guides) = super::compute_indent_guides(rust);
+        assert!(!tabs);
+        assert_eq!(step, 4);
+        assert_eq!(guides, vec![0, 0, 1, 1, 1, 2, 1, 0, 0]);
+
+        let ts = "function f() {\n  if (a) {\n\n    return 1;\n  }\n}";
+        let (tabs, step, guides) = super::compute_indent_guides(ts);
+        assert!(!tabs);
+        assert_eq!(step, 2);
+        assert_eq!(guides, vec![0, 1, 1, 2, 1, 0]);
+
+        let tabbed = "all:\n\techo hi\n\n\techo bye";
+        let (tabs, _step, guides) = super::compute_indent_guides(tabbed);
+        assert!(tabs);
+        assert_eq!(guides, vec![0, 1, 1, 1]);
+
+        let edge_blanks = "\n\n    indented\n\n";
+        let (_tabs, _step, guides) = super::compute_indent_guides(edge_blanks);
+        assert_eq!(guides, vec![0, 0, 1, 0, 0]);
+    }
+
+    #[gpui::test]
+    fn code_editor_line_count_and_cursor_line_track_edits(cx: &mut TestAppContext) {
+        let (input, cx) = cx.add_window_view(|window, cx| {
+            let mut field = TextInput::new(window, cx).multi_line().code_editor();
+            field.set_content("one\ntwo\nthree", cx);
+            field
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.line_count(), 3);
+            assert_eq!(input.cursor_line(), 2);
+            assert!(input.has_empty_selection());
+        });
+        input.update(cx, |input, cx| {
+            input.selected_range = 4..4;
+            cx.notify();
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.cursor_line(), 1);
+        });
+        input.update(cx, |input, cx| input.clear(cx));
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.line_count(), 1);
+            assert_eq!(input.cursor_line(), 0);
         });
     }
 }

@@ -1009,6 +1009,7 @@ impl RightPanel {
             let mut input = TextInput::new(window, cx)
                 .multi_line()
                 .syntax(Some(language))
+                .code_editor()
                 .read_only(true);
             // Source mode offers the same chat actions as the rendered
             // preview's menu, after the field's own editing entries.
@@ -1347,8 +1348,11 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        const GUTTER_PAD_RIGHT: f32 = 8.0;
-        const CONTENT_PAD_TOP: f32 = 6.0;
+        const GUTTER_PAD_LEFT: f32 = 16.0;
+        const GUTTER_PAD_RIGHT: f32 = 22.0;
+        const CONTENT_PAD_TOP: f32 = 10.0;
+        const CONTENT_PAD_BOTTOM: f32 = 16.0;
+        const CONTENT_PAD_RIGHT: f32 = 16.0;
 
         let line_height = (text_size * 1.5).round();
 
@@ -1359,12 +1363,15 @@ impl RightPanel {
         let find_bar = self.render_file_search_bar(pane_width, writable, window, cx);
 
         let theme = Theme::current(cx);
+        let code = crate::md::code_theme::CodeTheme::from_theme(&theme);
         let field = editor_state.read(cx);
-        let line_count = field.content().split('\n').count().max(1);
+        let line_count = field.line_count();
+        let active_line = field.cursor_line();
         let heights = field.wrapped_line_heights();
         // A mono digit advances ~0.6em, so the gutter tracks the font size.
         let digit_width = (text_size * 0.6).ceil();
-        let gutter_width = 20.0 + digit_width * (line_count.to_string().len() as f32);
+        let digits = line_count.to_string().len().max(2) as f32;
+        let gutter_numbers_width = GUTTER_PAD_LEFT + digit_width * digits;
         let content_height = if heights.is_empty() {
             px(line_height) * line_count as f32
         } else {
@@ -1372,7 +1379,8 @@ impl RightPanel {
         };
 
         let viewport = self.editor_scroll_handle.clone();
-        let number_color = theme.text_ghost;
+        let number_color = code.line_number();
+        let active_number_color = code.active_line_number();
         let code_family = crate::theme::Fonts::code_family(cx);
         let number_font = default_font(code_family.clone());
         let gutter = canvas(
@@ -1394,7 +1402,11 @@ impl RightPanel {
                         let run = gpui::TextRun {
                             len: text.len(),
                             font: number_font.clone(),
-                            color: number_color,
+                            color: if number - 1 == active_line {
+                                active_number_color
+                            } else {
+                                number_color
+                            },
                             ..Default::default()
                         };
                         let line =
@@ -1416,7 +1428,7 @@ impl RightPanel {
             },
         )
         .flex_none()
-        .w(px(gutter_width - GUTTER_PAD_RIGHT))
+        .w(px(gutter_numbers_width))
         .h(content_height);
 
         // The find bar sits in normal flow above the scroll region — Zed's
@@ -1428,7 +1440,8 @@ impl RightPanel {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(theme.surface)
+            .bg(code.background())
+            .text_color(code.foreground())
             .font_family(code_family)
             .text_size(px(text_size))
             .line_height(px(line_height))
@@ -1448,7 +1461,7 @@ impl RightPanel {
                                 div()
                                     .w_full()
                                     .pt(px(CONTENT_PAD_TOP))
-                                    .pb(px(CONTENT_PAD_TOP))
+                                    .pb(px(CONTENT_PAD_BOTTOM))
                                     .flex()
                                     .items_start()
                                     .child(gutter)
@@ -1457,7 +1470,7 @@ impl RightPanel {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .pr(px(10.0))
+                                            .pr(px(CONTENT_PAD_RIGHT))
                                             .child(editor_state.clone()),
                                     ),
                             ),

@@ -4,6 +4,7 @@
 //! that returned data off the UI thread; a frame only indexes stored rows.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 
 use uuid::Uuid;
@@ -114,6 +115,9 @@ pub struct Line {
     pub content: String,
     /// Paint-only syntax spans over `content`, computed off the UI thread.
     pub tokens: Vec<Token>,
+    /// Changed byte spans within `content` relative to a paired edit line,
+    /// computed off the UI thread.
+    pub emphasis: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -269,6 +273,7 @@ fn push_remaining_gap(replacement: &mut Vec<Line>, file_index: usize, mut gap: G
         kind: LineKind::Gap(gap),
         content: String::new(),
         tokens: Vec::new(),
+        emphasis: Vec::new(),
     });
 }
 
@@ -418,6 +423,7 @@ fn parse_patch(
                 kind: LineKind::FileHeader,
                 content: String::new(),
                 tokens: Vec::new(),
+                emphasis: Vec::new(),
             });
             continue;
         }
@@ -442,6 +448,7 @@ fn parse_patch(
                 kind: LineKind::Meta,
                 content: "Binary file changed".into(),
                 tokens: Vec::new(),
+                emphasis: Vec::new(),
             });
             continue;
         }
@@ -470,6 +477,7 @@ fn parse_patch(
                     kind: LineKind::HunkHeader,
                     content: String::new(),
                     tokens: Vec::new(),
+                    emphasis: Vec::new(),
                 });
             }
             old_carry = Carry::None;
@@ -500,6 +508,7 @@ fn parse_patch(
                     }),
                     content: String::new(),
                     tokens: Vec::new(),
+                    emphasis: Vec::new(),
                 });
                 next_gap_id = next_gap_id.wrapping_add(1);
             } else if !complete_context && (previous_old_next != 1 || previous_new_next != 1) {
@@ -510,6 +519,7 @@ fn parse_patch(
                     kind: LineKind::HunkHeader,
                     content: raw.to_owned(),
                     tokens: Vec::new(),
+                    emphasis: Vec::new(),
                 });
             }
             old_line = next_old;
@@ -564,9 +574,12 @@ fn parse_patch(
             kind,
             content,
             tokens,
+            emphasis: Vec::new(),
         });
     }
 
+    let mut lines = lines;
+    populate_inline_emphasis(&mut lines);
     let lines = if complete_context {
         let targets = findings
             .iter()
@@ -713,8 +726,157 @@ fn push_context_gap(
         }),
         content: String::new(),
         tokens: Vec::new(),
+        emphasis: Vec::new(),
     });
     *next_gap_id = next_gap_id.wrapping_add(1);
+}
+
+const MAX_EMPHASIS_BLOCK_LINES: usize = 32;
+const MAX_EMPHASIS_LINE_BYTES: usize = 2048;
+const MAX_EMPHASIS_PIECES: usize = 256;
+
+/// Compute word-level changed byte ranges for 1-to-1 paired deletion/addition
+/// blocks so diff renderers only paint precomputed spans on each frame.
+fn populate_inline_emphasis(lines: &mut [Line]) {
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index].kind != LineKind::Deletion {
+            index += 1;
+            continue;
+        }
+        let file_index = lines[index].file_index;
+        let del_start = index;
+        while index < lines.len()
+            && lines[index].file_index == file_index
+            && lines[index].kind == LineKind::Deletion
+        {
+            index += 1;
+        }
+        let del_end = index;
+        let add_start = index;
+        while index < lines.len()
+            && lines[index].file_index == file_index
+            && lines[index].kind == LineKind::Addition
+        {
+            index += 1;
+        }
+        let add_end = index;
+        let del_len = del_end - del_start;
+        let add_len = add_end - add_start;
+        if del_len == add_len && del_len <= MAX_EMPHASIS_BLOCK_LINES {
+            for offset in 0..del_len {
+                let (old_ranges, new_ranges) =
+                    inline_emphasis_pair(&lines[del_start + offset].content, &lines[add_start + offset].content);
+                lines[del_start + offset].emphasis = old_ranges;
+                lines[add_start + offset].emphasis = new_ranges;
+            }
+        }
+    }
+}
+
+fn inline_emphasis_pair(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    if old.is_empty()
+        || new.is_empty()
+        || old.len() > MAX_EMPHASIS_LINE_BYTES
+        || new.len() > MAX_EMPHASIS_LINE_BYTES
+        || old == new
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let old_pieces = split_emphasis_pieces(old);
+    let new_pieces = split_emphasis_pieces(new);
+    if old_pieces.len() > MAX_EMPHASIS_PIECES || new_pieces.len() > MAX_EMPHASIS_PIECES {
+        return (Vec::new(), Vec::new());
+    }
+    let m = old_pieces.len();
+    let n = new_pieces.len();
+    let stride = n + 1;
+    let mut dp = vec![0u16; (m + 1) * stride];
+    for i in (0..m).rev() {
+        let old_slice = &old[old_pieces[i].clone()];
+        for j in (0..n).rev() {
+            dp[i * stride + j] = if old_slice == &new[new_pieces[j].clone()] {
+                dp[(i + 1) * stride + j + 1] + 1
+            } else {
+                dp[(i + 1) * stride + j].max(dp[i * stride + j + 1])
+            };
+        }
+    }
+
+    let mut old_common = vec![false; m];
+    let mut new_common = vec![false; n];
+    let mut common_bytes = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < m && j < n {
+        if &old[old_pieces[i].clone()] == &new[new_pieces[j].clone()] {
+            old_common[i] = true;
+            new_common[j] = true;
+            common_bytes += old_pieces[i].len();
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * stride + j] >= dp[i * stride + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+
+    let max_len = old.len().max(new.len());
+    if common_bytes * 4 < max_len {
+        return (Vec::new(), Vec::new());
+    }
+
+    (
+        merge_unmatched_pieces(&old_pieces, &old_common),
+        merge_unmatched_pieces(&new_pieces, &new_common),
+    )
+}
+
+fn split_emphasis_pieces(text: &str) -> Vec<Range<usize>> {
+    let mut pieces = Vec::new();
+    let mut iter = text.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        if ch.is_alphanumeric() || ch == '_' {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_idx, next_ch)) = iter.peek() {
+                if next_ch.is_alphanumeric() || next_ch == '_' {
+                    end = next_idx + next_ch.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            pieces.push(start..end);
+        } else if matches!(ch, ' ' | '\t') {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_idx, next_ch)) = iter.peek() {
+                if matches!(next_ch, ' ' | '\t') {
+                    end = next_idx + next_ch.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            pieces.push(start..end);
+        } else {
+            pieces.push(start..start + ch.len_utf8());
+        }
+    }
+    pieces
+}
+
+fn merge_unmatched_pieces(pieces: &[Range<usize>], common: &[bool]) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (piece, &is_common) in pieces.iter().zip(common) {
+        if is_common {
+            continue;
+        }
+        match ranges.last_mut() {
+            Some(last) if last.end == piece.start => last.end = piece.end,
+            _ => ranges.push(piece.clone()),
+        }
+    }
+    ranges
 }
 
 fn is_change_line(line: &Line) -> bool {
@@ -1058,6 +1220,105 @@ index 1111111..2222222 100644
         assert_eq!(
             snapshot.file_headers_around(shifted_second_header),
             Some((shifted_second_header, None))
+        );
+    }
+
+    #[test]
+    fn inline_emphasis_highlights_changed_spans_in_paired_edit() {
+        let patch = "\
+diff --git a/greet.ts b/greet.ts
+--- a/greet.ts
++++ b/greet.ts
+@@ -1,3 +1,3 @@
+ function greet(name: string) {
+-  return \"Hello, \" + name;
++  return `Hello, ${name}!`;
+ }
+";
+        let snapshot = parse(Source::Uncommitted, "1\t1\tgreet.ts\n", patch, false);
+        let del = snapshot
+            .lines
+            .iter()
+            .find(|line| line.kind == LineKind::Deletion)
+            .unwrap();
+        let add = snapshot
+            .lines
+            .iter()
+            .find(|line| line.kind == LineKind::Addition)
+            .unwrap();
+        let del_slices: Vec<&str> = del
+            .emphasis
+            .iter()
+            .map(|r| &del.content[r.clone()])
+            .collect();
+        let add_slices: Vec<&str> = add
+            .emphasis
+            .iter()
+            .map(|r| &add.content[r.clone()])
+            .collect();
+        assert_eq!(del_slices, vec!["\"", "\" + "]);
+        assert_eq!(add_slices, vec!["`", "${", "}!`"]);
+    }
+
+    #[test]
+    fn inline_emphasis_skips_unrelated_lines_and_preserves_unicode_boundaries() {
+        let (old_em, new_em) = inline_emphasis_pair("let alpha = 1;", "completely_different();");
+        assert!(old_em.is_empty());
+        assert!(new_em.is_empty());
+
+        let old_u = "let msg = \"你好世界\";";
+        let new_u = "let msg = \"你好朋友\";";
+        let (old_em, new_em) = inline_emphasis_pair(old_u, new_u);
+        for range in &old_em {
+            assert!(old_u.is_char_boundary(range.start) && old_u.is_char_boundary(range.end));
+        }
+        for range in &new_em {
+            assert!(new_u.is_char_boundary(range.start) && new_u.is_char_boundary(range.end));
+        }
+        assert!(!old_em.is_empty());
+        assert!(!new_em.is_empty());
+    }
+
+    #[test]
+    fn inline_emphasis_pairs_multiline_hunks_one_to_one() {
+        let patch = "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,2 +1,2 @@
+-let first = old_one();
+-let second = old_two();
++let first = new_one();
++let second = new_two();
+";
+        let snapshot = parse(Source::Uncommitted, "2\t2\ta.rs\n", patch, false);
+        let dels: Vec<&Line> = snapshot
+            .lines
+            .iter()
+            .filter(|line| line.kind == LineKind::Deletion)
+            .collect();
+        let adds: Vec<&Line> = snapshot
+            .lines
+            .iter()
+            .filter(|line| line.kind == LineKind::Addition)
+            .collect();
+        assert_eq!(dels.len(), 2);
+        assert_eq!(adds.len(), 2);
+        assert_eq!(
+            dels[0].emphasis.iter().map(|r| &dels[0].content[r.clone()]).collect::<Vec<_>>(),
+            vec!["old_one"]
+        );
+        assert_eq!(
+            adds[0].emphasis.iter().map(|r| &adds[0].content[r.clone()]).collect::<Vec<_>>(),
+            vec!["new_one"]
+        );
+        assert_eq!(
+            dels[1].emphasis.iter().map(|r| &dels[1].content[r.clone()]).collect::<Vec<_>>(),
+            vec!["old_two"]
+        );
+        assert_eq!(
+            adds[1].emphasis.iter().map(|r| &adds[1].content[r.clone()]).collect::<Vec<_>>(),
+            vec!["new_two"]
         );
     }
 }

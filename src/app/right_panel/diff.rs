@@ -10,6 +10,7 @@ const REVIEW_DIFF_CHROME_MIN_HEIGHT: f32 = 24.0;
 const REVIEW_DIFF_CHROME_LINE_HEIGHT: f32 = 16.0;
 const REVIEW_DIFF_CHROME_PAD_Y: f32 = 8.0;
 const REVIEW_DIFF_FALLBACK_WIDTH: f32 = 480.0;
+const DIFF_EDGE_WIDTH: f32 = 4.0;
 
 fn estimate_mono_wrapped_lines(text: &str, max_width: f32, font_size: f32) -> usize {
     let ascii_advance = font_size * 0.60;
@@ -46,7 +47,7 @@ pub(super) fn estimate_diff_line_height(
         crate::review_diff::LineKind::Gap(_) => REVIEW_DIFF_GAP_HEIGHT,
         crate::review_diff::LineKind::HunkHeader => {
             let style = DiffRowStyle::review(code_font_size);
-            let text_width = (diff_width - style.gutter_width - 24.0).max(80.0);
+            let text_width = (diff_width - DIFF_EDGE_WIDTH - style.gutter_width - 24.0).max(80.0);
             (REVIEW_DIFF_CHROME_PAD_Y
                 + estimate_mono_wrapped_lines(&line.content, text_width, SMALL_UI_FONT_SIZE) as f32
                     * REVIEW_DIFF_CHROME_LINE_HEIGHT)
@@ -54,7 +55,7 @@ pub(super) fn estimate_diff_line_height(
         }
         crate::review_diff::LineKind::Meta => {
             let style = DiffRowStyle::review(code_font_size);
-            let text_width = (diff_width - style.gutter_width - 10.0).max(80.0);
+            let text_width = (diff_width - DIFF_EDGE_WIDTH - style.gutter_width - 10.0).max(80.0);
             (REVIEW_DIFF_CHROME_PAD_Y
                 + estimate_mono_wrapped_lines(&line.content, text_width, SMALL_UI_FONT_SIZE) as f32
                     * REVIEW_DIFF_CHROME_LINE_HEIGHT)
@@ -64,15 +65,7 @@ pub(super) fn estimate_diff_line_height(
         | crate::review_diff::LineKind::Addition
         | crate::review_diff::LineKind::Deletion => {
             let style = DiffRowStyle::review(code_font_size);
-            let border_l = if matches!(
-                line.kind,
-                crate::review_diff::LineKind::Addition | crate::review_diff::LineKind::Deletion
-            ) {
-                2.0
-            } else {
-                0.0
-            };
-            let text_width = (diff_width - border_l - style.gutter_width - 22.0).max(80.0);
+            let text_width = (diff_width - DIFF_EDGE_WIDTH - style.gutter_width - 22.0).max(80.0);
             estimate_mono_wrapped_lines(&line.content, text_width, style.text_size) as f32
                 * style.row_height
         }
@@ -288,61 +281,84 @@ pub(in crate::app) fn render_diff_code_row(
     code_family: &SharedString,
     theme: &Theme,
 ) -> AnyElement {
-    let semantic_body_opacity = if theme.is_dark { 0.20 } else { 0.12 };
-    let semantic_gutter_opacity = if theme.is_dark { 0.15 } else { 0.09 };
-    let (marker, body_background, gutter_background, edge, number_color) = match &line.kind {
-        crate::review_diff::LineKind::Addition => (
-            "+",
-            Some(theme.success.opacity(semantic_body_opacity)),
-            Some(theme.success.opacity(semantic_gutter_opacity)),
-            Some(theme.success),
-            theme.success,
-        ),
-        crate::review_diff::LineKind::Deletion => (
-            "-",
-            Some(theme.danger.opacity(semantic_body_opacity)),
-            Some(theme.danger.opacity(semantic_gutter_opacity)),
-            Some(theme.danger),
-            theme.danger,
-        ),
-        _ => (" ", None, None, None, theme.text_tertiary),
-    };
+    let code = crate::md::code_theme::CodeTheme::from_theme(theme);
+    let (marker, body_background, emphasis_color, edge, number_color, marker_color) =
+        match &line.kind {
+            crate::review_diff::LineKind::Addition => {
+                let (line_bg, word_bg) = code.addition();
+                (
+                    "+",
+                    Some(line_bg),
+                    word_bg,
+                    div()
+                        .w(px(DIFF_EDGE_WIDTH))
+                        .self_stretch()
+                        .flex_none()
+                        .bg(code.addition_bar())
+                        .into_any_element(),
+                    code.diff_line_number(),
+                    code.token(crate::md::highlight::TokenClass::Added),
+                )
+            }
+            crate::review_diff::LineKind::Deletion => {
+                let (line_bg, word_bg) = code.deletion();
+                (
+                    "-",
+                    Some(line_bg),
+                    word_bg,
+                    render_deletion_edge_bar(code.deletion_bar()),
+                    code.diff_line_number(),
+                    code.token(crate::md::highlight::TokenClass::Removed),
+                )
+            }
+            _ => (
+                " ",
+                None,
+                gpui::transparent_black(),
+                div()
+                    .w(px(DIFF_EDGE_WIDTH))
+                    .self_stretch()
+                    .flex_none()
+                    .into_any_element(),
+                code.line_number(),
+                code.line_number(),
+            ),
+        };
     let shown_line = line.new_line.or(line.old_line);
     let flat = review_diff_flat_text(line, theme, code_family);
-    let selectable = md::render::selectable_flat_text(
+    let selectable = md::render::selectable_flat_text_with_highlights(
         &flat,
         crate::md::selection::TextKey::new(diff_row_selection_key(key_prefix, line, index), 0),
         selection.clone(),
         theme.code_wash,
-        theme.selection,
+        code.selection(),
+        &line.emphasis,
+        emphasis_color,
         false,
     );
+    let gutter_text = shown_line
+        .map(|line| (line.to_string(), number_color))
+        .or_else(|| style.marker_fallback.then(|| (marker.to_owned(), marker_color)));
     let gutter = div()
         .w(px(style.gutter_width))
         .min_h(px(style.row_height))
         .self_stretch()
         .flex_none()
-        .pr(px(9.0))
+        .pr(px(12.0))
         .flex()
         .items_start()
         .justify_end()
-        .border_r_1()
-        .border_color(theme.border)
-        .text_color(number_color)
-        .when_some(gutter_background, |gutter, background| {
-            gutter.bg(background)
-        })
+        .text_color(
+            gutter_text
+                .as_ref()
+                .map_or(number_color, |(_, color)| *color),
+        )
         .when(style.finding, |g| {
             g.bg(theme.inverse)
                 .text_color(theme.on_inverse)
                 .font_weight(FontWeight::BOLD)
         })
-        .child(
-            shown_line
-                .map(|line| line.to_string())
-                .or_else(|| style.marker_fallback.then(|| marker.to_owned()))
-                .unwrap_or_default(),
-        );
+        .child(gutter_text.map(|(text, _)| text).unwrap_or_default());
     let body = div()
         .min_h(px(style.row_height))
         .self_stretch()
@@ -351,7 +367,6 @@ pub(in crate::app) fn render_diff_code_row(
         .pl(px(12.0))
         .flex()
         .items_start()
-        .when_some(body_background, |body, background| body.bg(background))
         .child(
             div()
                 .id(SharedString::from(format!(
@@ -381,7 +396,8 @@ pub(in crate::app) fn render_diff_code_row(
         .font_family(code_family.clone())
         .text_size(px(style.text_size))
         .line_height(px(style.row_height))
-        .when_some(edge, |row, edge| row.border_l_2().border_color(edge))
+        .when_some(body_background, |row, background| row.bg(background))
+        .child(edge)
         .child(gutter)
         .child(body)
         .into_any_element()
@@ -394,6 +410,7 @@ fn review_diff_flat_text(
 ) -> md::render::FlatText {
     let text = line.content.clone();
     let palette = MarkdownPalette::from_theme(theme);
+    let plain_color = palette.code.foreground();
     let code_font = default_font(code_family.clone());
     let mut runs = Vec::with_capacity(line.tokens.len() * 2 + 1);
     let mut offset = 0;
@@ -411,13 +428,13 @@ fn review_diff_flat_text(
     };
     for token in &line.tokens {
         if token.range.start > offset {
-            push(token.range.start - offset, theme.text_secondary);
+            push(token.range.start - offset, plain_color);
         }
         push(token.range.len(), palette.token(token.class));
         offset = token.range.end;
     }
     if offset < text.len() {
-        push(text.len() - offset, theme.text_secondary);
+        push(text.len() - offset, plain_color);
     }
     md::render::FlatText {
         text: text.into(),
@@ -427,6 +444,45 @@ fn review_diff_flat_text(
         math: None,
         active_link: None,
     }
+}
+
+/// Paints 45° up-right diagonal stripes down a deletion row's left edge bar.
+fn render_deletion_edge_bar(color: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds: gpui::Bounds<Pixels>, _, window: &mut Window, _| {
+            let clip = bounds.intersect(&window.content_mask().bounds);
+            if clip.is_empty() {
+                return;
+            }
+            const PITCH: f32 = 6.0;
+            const STRIPE: f32 = 3.0;
+            let x0 = f32::from(bounds.left());
+            let x1 = f32::from(bounds.right());
+            let w = x1 - x0;
+            let top = f32::from(bounds.top()) - PITCH;
+            let bottom = f32::from(bounds.bottom()) + w + PITCH;
+            window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+                let mut builder = gpui::PathBuilder::fill();
+                let mut y = top;
+                while y < bottom {
+                    builder.move_to(point(px(x0), px(y)));
+                    builder.line_to(point(px(x1), px(y - w)));
+                    builder.line_to(point(px(x1), px(y - w + STRIPE)));
+                    builder.line_to(point(px(x0), px(y + STRIPE)));
+                    builder.close();
+                    y += PITCH;
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            });
+        },
+    )
+    .w(px(DIFF_EDGE_WIDTH))
+    .self_stretch()
+    .flex_none()
+    .into_any_element()
 }
 
 impl RightPanel {
@@ -723,6 +779,8 @@ impl RightPanel {
                 )
                 .into_any_element();
         }
+        let theme = Theme::current(cx);
+        let code = crate::md::code_theme::CodeTheme::from_theme(&theme);
         let sticky_header = self.render_right_panel_diff_sticky_header(&snapshot, cx);
         let entity = cx.entity().downgrade();
         div()
@@ -731,6 +789,7 @@ impl RightPanel {
             .min_w_0()
             .relative()
             .overflow_hidden()
+            .bg(code.background())
             .child(
                 list(self.diff_list_state.clone(), move |index, _window, cx| {
                     entity
@@ -795,11 +854,54 @@ impl RightPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current(cx);
+        let code = crate::md::code_theme::CodeTheme::from_theme(&theme);
+        let (parent_dirs, file_name) = super::files::split_breadcrumb_path(&file.path);
         let id_prefix = if sticky {
             "review-diff-sticky-file"
         } else {
             "review-diff-file"
         };
+        let mut path_el = div()
+            .id(SharedString::from(format!("{id_prefix}-path-{index}")))
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .text_size(sp(SMALL_UI_FONT_SIZE))
+            .font_weight(FontWeight::MEDIUM)
+            .tooltip(Tooltip::text(file.path.clone()));
+        if let Some(parent_dirs) = parent_dirs {
+            path_el = path_el
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .truncate()
+                        .text_color(theme.text_tertiary)
+                        .child(parent_dirs),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme.text_tertiary)
+                        .child(" / "),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(code.foreground())
+                        .child(file_name),
+                );
+        } else {
+            path_el = path_el.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(code.foreground())
+                    .child(file_name),
+            );
+        }
         div()
             .id(SharedString::from(format!("{id_prefix}-{index}")))
             .w_full()
@@ -811,21 +913,10 @@ impl RightPanel {
             .gap(px(8.0))
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.surface)
+            .bg(code.active_line())
             .when(sticky, |header| header.block_mouse_except_scroll())
             .child(file_icon(file_icon_for_path(&file.path), 14.0))
-            .child(
-                div()
-                    .id(SharedString::from(format!("{id_prefix}-path-{index}")))
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_secondary)
-                    .tooltip(Tooltip::text(file.path.clone()))
-                    .child(file.path.clone()),
-            )
+            .child(path_el)
             .child(
                 div()
                     .text_size(sp(SMALL_UI_FONT_SIZE))
@@ -857,6 +948,7 @@ impl RightPanel {
             return div().into_any_element();
         };
         let theme = Theme::current(cx);
+        let code = crate::md::code_theme::CodeTheme::from_theme(&theme);
         let code_family = crate::theme::Fonts::code_family(cx);
         let mut style = DiffRowStyle::review(code_font_size);
         if let Some(walk) = &self.review_walk {
@@ -864,7 +956,7 @@ impl RightPanel {
             style.finding = line.new_line == Some(finding.line) && file.path == finding.path;
         }
         // Chrome rows keep their gutters flush with the code rows'.
-        let gutter_width = style.gutter_width();
+        let gutter_width = DIFF_EDGE_WIDTH + style.gutter_width();
 
         match &line.kind {
             crate::review_diff::LineKind::FileHeader => {
@@ -883,7 +975,7 @@ impl RightPanel {
                     .when(two_directions, |gutter| gutter.flex_col())
                     .border_r_1()
                     .border_color(theme.border)
-                    .bg(theme.overlay)
+                    .bg(code.active_line())
                     .when(expandable, |mut gutter| {
                         for (button_index, direction) in directions.iter().copied().enumerate() {
                             gutter = gutter.child(self.render_right_panel_diff_gap_action(
@@ -913,7 +1005,7 @@ impl RightPanel {
                     .px(px(12.0))
                     .flex()
                     .items_center()
-                    .bg(theme.overlay)
+                    .bg(code.active_line())
                     .child(tr!("diff.unmodified_lines", count = gap.count()))
                     .when(expandable, |label| {
                         label
@@ -925,7 +1017,7 @@ impl RightPanel {
                                     .bg(theme.overlay_strong)
                                     .text_color(theme.text_secondary)
                             })
-                            .active(|style| style.bg(theme.overlay))
+                            .active(|style| style.bg(code.active_line()))
                             .tooltip(Tooltip::text(tr!("diff.expand_context")))
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                                 let direction = if event.modifiers().shift {
@@ -955,7 +1047,7 @@ impl RightPanel {
                     .flex()
                     .items_center()
                     .text_size(sp(SMALL_UI_FONT_SIZE))
-                    .text_color(theme.text_tertiary)
+                    .text_color(code.line_number())
                     .child(gutter)
                     .child(label)
                     .into_any_element()
@@ -969,16 +1061,14 @@ impl RightPanel {
                 .font_family(code_family)
                 .text_size(sp(SMALL_UI_FONT_SIZE))
                 .line_height(px(16.0))
-                .text_color(theme.text_tertiary)
+                .text_color(code.line_number())
+                .bg(code.active_line())
                 .child(
                     div()
                         .w(px(gutter_width))
                         .min_h(px(24.0))
                         .self_stretch()
-                        .flex_none()
-                        .border_r_1()
-                        .border_color(theme.border)
-                        .bg(theme.overlay),
+                        .flex_none(),
                 )
                 .child(
                     div()
@@ -991,7 +1081,6 @@ impl RightPanel {
                         .items_start()
                         .overflow_hidden()
                         .whitespace_normal()
-                        .bg(theme.overlay)
                         .child(line.content.clone()),
                 )
                 .into_any_element(),
@@ -1004,7 +1093,7 @@ impl RightPanel {
                 .font_family(code_family)
                 .text_size(sp(SMALL_UI_FONT_SIZE))
                 .line_height(px(16.0))
-                .text_color(theme.text_tertiary)
+                .text_color(code.line_number())
                 .child(
                     div()
                         .w(px(gutter_width))

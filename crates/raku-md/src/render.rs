@@ -532,7 +532,7 @@ pub struct Palette {
     pub accent: Hsla,
     pub added: Hsla,
     pub removed: Hsla,
-    is_dark: bool,
+    pub code: crate::code_theme::CodeTheme,
 }
 
 impl Palette {
@@ -568,32 +568,13 @@ impl Palette {
             accent: theme.accent,
             added: theme.success,
             removed: theme.danger,
-            is_dark: theme.is_dark,
+            code: crate::code_theme::CodeTheme::from_theme(theme),
         }
     }
 
-    /// Token colors. Deliberately restrained: three hues plus muted comments,
-    /// so a code block still reads as part of a graphite transcript. Shared with
-    /// the code editor, so both surfaces colour code identically.
     pub fn token(&self, class: TokenClass) -> Hsla {
-        let dark = self.is_dark;
-        match class {
-            TokenClass::Keyword => hue(dark, 0xC98BC0, 0x9A4B92),
-            TokenClass::Literal => hue(dark, 0xD9A05B, 0x9A6019),
-            TokenClass::String => hue(dark, 0x94C08A, 0x3F7A36),
-            TokenClass::Comment => self.ghost,
-            TokenClass::Number => hue(dark, 0xD9A05B, 0x9A6019),
-            TokenClass::Type => hue(dark, 0x8FB8D9, 0x2F6690),
-            TokenClass::Function => hue(dark, 0x8FB8D9, 0x2F6690),
-            TokenClass::Meta => self.tertiary,
-            TokenClass::Added => self.added,
-            TokenClass::Removed => self.removed,
-        }
+        self.code.token(class)
     }
-}
-
-fn hue(is_dark: bool, dark: u32, light: u32) -> Hsla {
-    gpui::rgb(if is_dark { dark } else { light }).into()
 }
 
 // ── Flattened inline text ──────────────────────────────────────────────────
@@ -1489,6 +1470,7 @@ fn text_element_with_selection(
     separator: SpanBreak,
     dashed: Vec<Range<usize>>,
     dashed_color: Hsla,
+    emphasis: (Rc<[Range<usize>]>, Hsla),
     cell_padding: Option<(f32, f32)>,
 ) -> AnyElement {
     let font_family = runs
@@ -1563,6 +1545,18 @@ fn text_element_with_selection(
             for range in &dashed {
                 for rect in geometry.range_rects(range, 0.0, 0.0) {
                     paint_dashed_underline(window, rect, dashed_color);
+                }
+            }
+            for range in emphasis.0.iter() {
+                for rect in geometry.range_rects(range, 1.0, 1.0) {
+                    window.paint_quad(quad(
+                        rect,
+                        px(3.0),
+                        emphasis.1,
+                        px(0.0),
+                        gpui::transparent_black(),
+                        BorderStyle::default(),
+                    ));
                 }
             }
             if let Some(range) = selection.selection.borrow().wash_range(&key) {
@@ -1730,6 +1724,7 @@ fn text_element_with_padding(
         ctx.take_separator(),
         dashed,
         ctx.palette.accent,
+        (Rc::from([]), gpui::transparent_black()),
         cell_padding,
     )
 }
@@ -1765,6 +1760,31 @@ pub fn selectable_flat_text(
     selection_wash: Hsla,
     block_break: bool,
 ) -> AnyElement {
+    selectable_flat_text_with_highlights(
+        flat,
+        key,
+        selection,
+        code_wash,
+        selection_wash,
+        &[],
+        gpui::transparent_black(),
+        block_break,
+    )
+}
+
+/// Like [`selectable_flat_text`], painting rounded emphasis pills behind the
+/// given byte ranges underneath the selection wash and glyphs.
+#[allow(clippy::too_many_arguments)]
+pub fn selectable_flat_text_with_highlights(
+    flat: &FlatText,
+    key: TextKey,
+    selection: TranscriptSelection,
+    code_wash: Hsla,
+    selection_wash: Hsla,
+    emphasis_ranges: &[Range<usize>],
+    emphasis_color: Hsla,
+    block_break: bool,
+) -> AnyElement {
     text_element_with_selection(
         flat,
         flat.runs.clone(),
@@ -1781,6 +1801,7 @@ pub fn selectable_flat_text(
         SpanBreak::from_block_break(block_break),
         Vec::new(),
         gpui::transparent_black(),
+        (Rc::from(emphasis_ranges), emphasis_color),
         None,
     )
 }
@@ -3112,7 +3133,7 @@ impl gpui::RenderOnce for MermaidPreviewButton {
             .child(raku_ui::ui::icon(
                 "icons/eye-bold.svg",
                 CODE_HEADER_ICON_SIZE,
-                self.palette.ghost,
+                self.palette.code.line_number(),
             ))
             .tooltip(Tooltip::text(tr!("mermaid.preview")))
             .on_click(move |_, window, cx| {
@@ -3140,7 +3161,7 @@ fn render_code_block(language: Option<&str>, code: &str, runnable: bool, ctx: &C
         code_font.weight = DEFAULT_FONT_WEIGHT;
         FlatText {
             text: SharedString::from(code.to_owned()),
-            runs: code_runs(code, lang, &code_font, ctx.palette.secondary, ctx.palette),
+            runs: code_runs(code, lang, &code_font, ctx.palette.code.foreground(), ctx.palette),
             links: Rc::from([]),
             code_ranges: Rc::from([]),
             math: None,
@@ -3199,7 +3220,7 @@ fn render_code_block(language: Option<&str>, code: &str, runnable: bool, ctx: &C
                 "icons/copy-bold.svg"
             },
             CODE_HEADER_ICON_SIZE,
-            ctx.palette.ghost,
+            ctx.palette.code.line_number(),
         ))
         .tooltip(Tooltip::text(if copied {
             tr!("common.copied")
@@ -3243,6 +3264,8 @@ fn render_code_block(language: Option<&str>, code: &str, runnable: bool, ctx: &C
                 .pr(px(2.0))
                 .flex()
                 .items_center()
+                .bg(ctx.palette.code.active_line())
+                .rounded_t(px(7.0))
                 .border_b_1()
                 .border_color(ctx.palette.border)
                 .child(
@@ -3253,7 +3276,7 @@ fn render_code_block(language: Option<&str>, code: &str, runnable: bool, ctx: &C
                         .text_size(sp(SMALL_UI_FONT_SIZE))
                         .line_height(px(14.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(ctx.palette.ghost)
+                        .text_color(ctx.palette.code.line_number())
                         .when_some(label, |element, label| {
                             element.child(SharedString::from(label))
                         }),
@@ -3272,6 +3295,8 @@ fn render_code_block(language: Option<&str>, code: &str, runnable: bool, ctx: &C
                 .min_w_0()
                 .px(px(10.0))
                 .py(px(8.0))
+                .bg(ctx.palette.code.background())
+                .rounded_b(px(7.0))
                 .child(
                     div()
                         .w_full()
@@ -3279,7 +3304,7 @@ fn render_code_block(language: Option<&str>, code: &str, runnable: bool, ctx: &C
                         .whitespace_normal()
                         .text_size(px(ctx.metrics.code_text_size))
                         .line_height(px(ctx.metrics.code_line_height))
-                        .text_color(ctx.palette.secondary)
+                        .text_color(ctx.palette.code.foreground())
                         .child(text_element(&flat, key, ctx)),
                 ),
         );
@@ -3334,7 +3359,7 @@ fn render_code_run_button(
             .child(raku_ui::ui::motion::spin_slow(raku_ui::ui::icon(
                 "icons/loader-circle-bold.svg",
                 CODE_HEADER_ICON_SIZE,
-                palette.ghost,
+                palette.code.line_number(),
             )))
             .tooltip(Tooltip::text(tr!("code_run.running")))
             .into_any_element();
@@ -3347,7 +3372,7 @@ fn render_code_run_button(
         .child(raku_ui::ui::icon(
             "icons/play-bold.svg",
             CODE_HEADER_ICON_SIZE,
-            palette.ghost,
+            palette.code.line_number(),
         ))
         .tooltip(Tooltip::text(tr!("code_run.run_tooltip")))
         .on_click(move |_, window, cx| {

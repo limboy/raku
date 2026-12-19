@@ -565,6 +565,21 @@ pub(super) fn visible_working_tree_entries(
     entries
 }
 
+pub(super) fn split_breadcrumb_path(path: &str) -> (Option<String>, String) {
+    match path.rsplit_once('/') {
+        Some((parent, name)) if !parent.is_empty() && !name.is_empty() => {
+            let formatted = parent.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" / ");
+            if formatted.is_empty() {
+                (None, name.to_owned())
+            } else {
+                (Some(formatted), name.to_owned())
+            }
+        }
+        Some((_, name)) if !name.is_empty() => (None, name.to_owned()),
+        _ => (None, path.to_owned()),
+    }
+}
+
 impl RightPanel {
     pub(super) fn open_right_panel_file(
         &mut self,
@@ -769,6 +784,59 @@ impl RightPanel {
         // Reserve space for four buttons, five gaps, padding and a short title.
         let compact = pane_width
             < 4.0 * RIGHT_PANEL_TOGGLE_SIZE + 5.0 * 8.0 + 32.0 + RIGHT_PANEL_ICON_SIZE + 32.0;
+        let show_folder_icon = !compact && display_path.is_none();
+        let path_element: AnyElement = match display_path {
+            Some(path) => {
+                let (parent_dirs, file_name) = split_breadcrumb_path(&path);
+                let mut container = div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .text_size(sp(SMALL_UI_FONT_SIZE));
+                if let Some(parent_dirs) = parent_dirs {
+                    container = container
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_shrink(1.0)
+                                .truncate()
+                                .text_color(theme.text_tertiary)
+                                .child(parent_dirs),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.text_tertiary)
+                                .child(" / "),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.text)
+                                .child(file_name),
+                        );
+                } else {
+                    container = container.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text)
+                            .child(file_name),
+                    );
+                }
+                container.into_any_element()
+            }
+            None => div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .text_color(theme.text_secondary)
+                .child("/")
+                .into_any_element(),
+        };
         div()
             .h(px(42.0))
             .flex_none()
@@ -778,26 +846,14 @@ impl RightPanel {
             .gap(px(if compact { 0.0 } else { 8.0 }))
             .border_b_1()
             .border_color(theme.border)
-            .when(!compact, |header| match &display_path {
-                Some(path) => header.child(file_icon(
-                    file_icon_for_path(path),
-                    RIGHT_PANEL_FILE_ICON_SIZE,
-                )),
-                None => header.child(icon(
+            .when(show_folder_icon, |header| {
+                header.child(icon(
                     "icons/folder.svg",
                     RIGHT_PANEL_FOLDER_ICON_SIZE,
                     theme.text_tertiary,
-                )),
+                ))
             })
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                    .text_color(theme.text_secondary)
-                    .child(display_path.unwrap_or_else(|| "/".into())),
-            )
+            .child(path_element)
     }
 
     pub(super) fn file_header_button(
@@ -1271,6 +1327,7 @@ impl RightPanel {
             .get(&id)
             .expect("the viewer was just ensured")
             .clone();
+        let code = crate::md::code_theme::CodeTheme::from_theme(&theme);
         let line_height = (code_font_size * 1.5).round();
         let scroll = self.pasted_text_scroll.clone();
         div()
@@ -1278,7 +1335,8 @@ impl RightPanel {
             .min_h_0()
             .min_w_0()
             .relative()
-            .bg(theme.surface)
+            .bg(code.background())
+            .text_color(code.foreground())
             .font_family(crate::theme::Fonts::code_family(cx))
             .text_size(px(code_font_size))
             .line_height(px(line_height))
