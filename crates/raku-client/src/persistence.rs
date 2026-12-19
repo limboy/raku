@@ -307,6 +307,8 @@ pub struct AppSettings {
     /// An unset family follows the platform's system font.
     pub interface_font: Option<String>,
     pub transcript_font: Option<String>,
+    /// An unset code family uses the bundled JetBrains Mono.
+    pub code_font: Option<String>,
     /// Family that supplies glyphs the interface and transcript fonts lack.
     /// Unset follows the interface language.
     pub fallback_font: Option<String>,
@@ -378,6 +380,7 @@ impl Default for AppSettings {
             language: AppLanguage::default(),
             interface_font: None,
             transcript_font: None,
+            code_font: None,
             fallback_font: None,
             transcript_font_size: TranscriptFontSize::default(),
             code_font_size: DEFAULT_CODE_FONT_SIZE,
@@ -558,6 +561,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub transcript_font: Option<String>,
     #[serde(default)]
+    pub code_font: Option<String>,
+    #[serde(default)]
     pub fallback_font: Option<String>,
     #[serde(default, deserialize_with = "lenient_transcript_font_size")]
     pub transcript_font_size: TranscriptFontSize,
@@ -660,6 +665,7 @@ impl PersistedState {
             language: AppLanguage::default(),
             interface_font: None,
             transcript_font: None,
+            code_font: None,
             fallback_font: None,
             transcript_font_size: TranscriptFontSize::default(),
             code_font_size: DEFAULT_CODE_FONT_SIZE,
@@ -932,6 +938,7 @@ impl PersistedState {
             language: self.language,
             interface_font: self.interface_font.clone(),
             transcript_font: self.transcript_font.clone(),
+            code_font: self.code_font.clone(),
             fallback_font: self.fallback_font.clone(),
             transcript_font_size: self.transcript_font_size,
             code_font_size: self.code_font_size,
@@ -987,6 +994,7 @@ impl PersistedState {
         self.language = settings.language;
         self.interface_font = settings.interface_font;
         self.transcript_font = settings.transcript_font;
+        self.code_font = settings.code_font;
         self.fallback_font = settings.fallback_font;
         self.transcript_font_size = settings.transcript_font_size;
         self.code_font_size = sanitized_code_font_size(settings.code_font_size);
@@ -2452,6 +2460,7 @@ mod tests {
         state.transcript_font_size = TranscriptFontSize::Large;
         state.interface_font = Some("Avenir Next".into());
         state.transcript_font = Some("Georgia".into());
+        state.code_font = Some("Menlo".into());
         state.backup_directory = Some(PathBuf::from("/old-machine/backups"));
         state.selected_project = Some(Uuid::new_v4());
         let documents = state.desktop_backup().unwrap();
@@ -2469,6 +2478,7 @@ mod tests {
         assert_eq!(settings.transcript_font_size, TranscriptFontSize::Large);
         assert_eq!(settings.interface_font, state.interface_font);
         assert_eq!(settings.transcript_font, state.transcript_font);
+        assert_eq!(settings.code_font, state.code_font);
         assert_eq!(settings.backup_directory, current.backup_directory);
         let restored: AppState = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
         assert_eq!(restored.selected_project, state.selected_project);
@@ -2504,11 +2514,13 @@ mod tests {
         let defaults: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(defaults.interface_font, None);
         assert_eq!(defaults.transcript_font, None);
+        assert_eq!(defaults.code_font, None);
         assert_eq!(defaults.fallback_font, None);
 
         let mut state = PersistedState::empty();
         state.interface_font = Some("Avenir Next".into());
         state.transcript_font = Some("Georgia".into());
+        state.code_font = Some("Menlo".into());
         state.fallback_font = Some("Hiragino Sans".into());
         let settings = serde_json::to_string(&state.app_settings()).unwrap();
         let mut restored = PersistedState::empty();
@@ -2516,6 +2528,7 @@ mod tests {
         assert_eq!(restored.interface_font, state.interface_font);
         assert_eq!(restored.transcript_font, state.transcript_font);
         assert_eq!(restored.fallback_font, state.fallback_font);
+        assert_eq!(restored.code_font, state.code_font);
 
         restored.transcript_font = None;
         let settings = serde_json::to_string(&restored.app_settings()).unwrap();
@@ -2523,6 +2536,7 @@ mod tests {
         assert_eq!(restored.interface_font, state.interface_font);
         assert_eq!(restored.transcript_font, None);
         assert_eq!(restored.fallback_font, state.fallback_font);
+        assert_eq!(restored.code_font, state.code_font);
     }
 
     #[test]

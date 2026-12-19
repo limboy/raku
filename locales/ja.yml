@@ -141,6 +141,8 @@ settings.interface_font: インターフェースのフォント
 settings.interface_font_description: メニュー、設定、アプリの操作部に使うフォント
 settings.transcript_font: 会話のフォント
 settings.transcript_font_description: メッセージと入力欄に使うフォント
+settings.code_font: コードのフォント
+settings.code_font_description: ファイルエディタ、差分表示、コードブロック、ツール出力に使う等幅フォント
 settings.font_system: システム
 settings.font_auto: 自動
 settings.fallback_font: フォールバックフォント

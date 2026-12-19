@@ -285,6 +285,7 @@ pub(in crate::app) fn render_diff_code_row(
     key_prefix: &str,
     selection: &TranscriptSelection,
     style: DiffRowStyle,
+    code_family: &SharedString,
     theme: &Theme,
 ) -> AnyElement {
     let semantic_body_opacity = if theme.is_dark { 0.20 } else { 0.12 };
@@ -307,7 +308,7 @@ pub(in crate::app) fn render_diff_code_row(
         _ => (" ", None, None, None, theme.text_tertiary),
     };
     let shown_line = line.new_line.or(line.old_line);
-    let flat = review_diff_flat_text(line, theme);
+    let flat = review_diff_flat_text(line, theme, code_family);
     let selectable = md::render::selectable_flat_text(
         &flat,
         crate::md::selection::TextKey::new(diff_row_selection_key(key_prefix, line, index), 0),
@@ -377,7 +378,7 @@ pub(in crate::app) fn render_diff_code_row(
         .flex_none()
         .flex()
         .items_stretch()
-        .font_family(md::render::MONO_FAMILY)
+        .font_family(code_family.clone())
         .text_size(px(style.text_size))
         .line_height(px(style.row_height))
         .when_some(edge, |row, edge| row.border_l_2().border_color(edge))
@@ -386,10 +387,14 @@ pub(in crate::app) fn render_diff_code_row(
         .into_any_element()
 }
 
-fn review_diff_flat_text(line: &crate::review_diff::Line, theme: &Theme) -> md::render::FlatText {
+fn review_diff_flat_text(
+    line: &crate::review_diff::Line,
+    theme: &Theme,
+    code_family: &SharedString,
+) -> md::render::FlatText {
     let text = line.content.clone();
     let palette = MarkdownPalette::from_theme(theme);
-    let code_font = default_font(md::render::MONO_FAMILY);
+    let code_font = default_font(code_family.clone());
     let mut runs = Vec::with_capacity(line.tokens.len() * 2 + 1);
     let mut offset = 0;
     let mut push = |len: usize, color: Hsla| {
@@ -852,6 +857,7 @@ impl RightPanel {
             return div().into_any_element();
         };
         let theme = Theme::current(cx);
+        let code_family = crate::theme::Fonts::code_family(cx);
         let mut style = DiffRowStyle::review(code_font_size);
         if let Some(walk) = &self.review_walk {
             let finding = &walk.review.findings[walk.current];
@@ -960,7 +966,7 @@ impl RightPanel {
                 .min_w_0()
                 .flex()
                 .items_stretch()
-                .font_family(md::render::MONO_FAMILY)
+                .font_family(code_family)
                 .text_size(sp(SMALL_UI_FONT_SIZE))
                 .line_height(px(16.0))
                 .text_color(theme.text_tertiary)
@@ -995,7 +1001,7 @@ impl RightPanel {
                 .min_w_0()
                 .flex()
                 .items_stretch()
-                .font_family(md::render::MONO_FAMILY)
+                .font_family(code_family)
                 .text_size(sp(SMALL_UI_FONT_SIZE))
                 .line_height(px(16.0))
                 .text_color(theme.text_tertiary)
@@ -1026,6 +1032,7 @@ impl RightPanel {
                 "review-diff",
                 &self.diff_selection,
                 style,
+                &code_family,
                 &theme,
             ),
         }

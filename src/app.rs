@@ -1165,6 +1165,9 @@ pub struct Raku {
     font_families: Rc<Vec<SharedString>>,
     font_family_indexes: HashMap<SharedString, usize>,
     font_menu_lists: [ListState; 3],
+    code_font_families: Rc<Vec<SharedString>>,
+    code_font_family_indexes: HashMap<SharedString, usize>,
+    code_font_menu_list: ListState,
     store: StateStore,
     /// Cached before rendering so path labels can abbreviate the home prefix
     /// without consulting the environment or account database in a frame.
@@ -1988,6 +1991,7 @@ impl Raku {
         let fonts = crate::theme::Fonts::new(
             state.interface_font.as_deref(),
             state.transcript_font.as_deref(),
+            state.code_font.as_deref(),
             state.fallback_font.as_deref(),
             state.language,
             cx,
@@ -2821,6 +2825,9 @@ impl Raku {
                 fonts_generation: 0,
                 font_families: Rc::new(Vec::new()),
                 font_family_indexes: HashMap::new(),
+                code_font_families: Rc::new(Vec::new()),
+                code_font_family_indexes: HashMap::new(),
+                code_font_menu_list: ListState::new(1, ListAlignment::Top, px(100.0)),
                 font_menu_lists: std::array::from_fn(|_| {
                     ListState::new(1, ListAlignment::Top, px(100.0))
                 }),

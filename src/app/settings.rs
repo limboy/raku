@@ -1,5 +1,6 @@
 use super::composer::next_picker_highlight;
 use super::*;
+use crate::theme::{DEFAULT_CODE_FAMILY, is_code_font_family};
 use crate::ui::ActivationExt;
 use raku_client::persistence::{DEFAULT_CODE_FONT_SIZE, TranscriptFontSize};
 
@@ -17,6 +18,7 @@ const SETTINGS_CONTEXT: &str = "Settings";
 enum FontTarget {
     Interface,
     Transcript,
+    Code,
     Fallback,
 }
 
@@ -434,6 +436,7 @@ impl Raku {
         let selected_language = self.state.language;
         let interface_font_selector = self.render_font_selector(FontTarget::Interface, cx);
         let transcript_font_selector = self.render_font_selector(FontTarget::Transcript, cx);
+        let code_font_selector = self.render_font_selector(FontTarget::Code, cx);
         let fallback_font_selector = self.render_font_selector(FontTarget::Fallback, cx);
         let weak = cx.entity().downgrade();
         let theme_handle = self.menu_handle("theme-selector", cx);
@@ -675,6 +678,13 @@ impl Raku {
                     .child(transcript_font_size_selector),
             )
             .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
+            .child(self.render_font_setting_row(
+                tr!("settings.code_font"),
+                tr!("settings.code_font_description"),
+                code_font_selector,
+                theme,
+            ))
+            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
             .child(
                 div()
                     .w_full()
@@ -748,10 +758,15 @@ impl Raku {
     }
 
     fn render_font_selector(&self, target: FontTarget, cx: &mut Context<Self>) -> AnyElement {
-        let (id, list_index) = match target {
-            FontTarget::Interface => ("interface-font-selector", 0),
-            FontTarget::Transcript => ("transcript-font-selector", 1),
-            FontTarget::Fallback => ("fallback-font-selector", 2),
+        let (id, list) = match target {
+            FontTarget::Interface => ("interface-font-selector", &self.font_menu_lists[0]),
+            FontTarget::Transcript => ("transcript-font-selector", &self.font_menu_lists[1]),
+            FontTarget::Code => ("code-font-selector", &self.code_font_menu_list),
+            FontTarget::Fallback => ("fallback-font-selector", &self.font_menu_lists[2]),
+        };
+        let families = match target {
+            FontTarget::Code => &self.code_font_families,
+            _ => &self.font_families,
         };
         let (special_label, selected_index, label) = match target {
             FontTarget::Interface | FontTarget::Transcript => {
@@ -768,6 +783,18 @@ impl Raku {
                     selected
                         .cloned()
                         .unwrap_or_else(|| tr!("settings.font_system").into()),
+                )
+            }
+            FontTarget::Code => {
+                let index = if self.fonts.code == DEFAULT_CODE_FAMILY {
+                    Some(0)
+                } else {
+                    self.code_font_family_indexes.get(&self.fonts.code).copied()
+                };
+                (
+                    DEFAULT_CODE_FAMILY.to_owned(),
+                    index,
+                    self.fonts.code.clone(),
                 )
             }
             FontTarget::Fallback => {
@@ -801,10 +828,10 @@ impl Raku {
                 .flex_none()
                 .justify_between(),
             &handle,
-            self.font_families.clone(),
+            families.clone(),
             special_label.into(),
             selected_index,
-            self.font_menu_lists[list_index].clone(),
+            list.clone(),
             move |family, _, cx| {
                 let _ = weak.update(cx, |this, cx| this.set_font(target, family, cx));
             },
@@ -826,19 +853,30 @@ impl Raku {
                 .into_iter()
                 .map(SharedString::from)
                 .collect::<Vec<_>>();
-            let indexes = fonts
+            // The first row is reserved for each menu's default.
+            let indexes = |families: &[SharedString]| {
+                families
+                    .iter()
+                    .enumerate()
+                    .map(|(index, family)| (family.clone(), index + 1))
+                    .collect::<HashMap<_, _>>()
+            };
+            let code_fonts = fonts
                 .iter()
-                .enumerate()
-                .map(|(index, family)| (family.clone(), index + 1))
-                .collect();
-            (fonts, indexes)
+                .filter(|name| name.as_ref() != DEFAULT_CODE_FAMILY && is_code_font_family(name))
+                .cloned()
+                .collect::<Vec<_>>();
+            (indexes(&fonts), fonts, indexes(&code_fonts), code_fonts)
         });
         cx.spawn(async move |this, cx| {
-            let (fonts, indexes) = task.await;
+            let (indexes, fonts, code_indexes, code_fonts) = task.await;
             let _ = this.update(cx, |this, cx| {
                 for list in &this.font_menu_lists {
                     crate::ui::menu::reset_font_menu_list(list, fonts.len());
                 }
+                crate::ui::menu::reset_font_menu_list(&this.code_font_menu_list, code_fonts.len());
+                this.code_font_families = Rc::new(code_fonts);
+                this.code_font_family_indexes = code_indexes;
                 this.font_families = Rc::new(fonts);
                 this.font_family_indexes = indexes;
                 cx.notify();
@@ -851,6 +889,7 @@ impl Raku {
         let preference = match target {
             FontTarget::Interface => &mut self.state.interface_font,
             FontTarget::Transcript => &mut self.state.transcript_font,
+            FontTarget::Code => &mut self.state.code_font,
             FontTarget::Fallback => &mut self.state.fallback_font,
         };
         if *preference == family {
@@ -860,6 +899,7 @@ impl Raku {
         self.fonts = crate::theme::Fonts::new(
             self.state.interface_font.as_deref(),
             self.state.transcript_font.as_deref(),
+            self.state.code_font.as_deref(),
             self.state.fallback_font.as_deref(),
             self.state.language,
             cx,
@@ -1405,6 +1445,7 @@ impl Raku {
         self.fonts = crate::theme::Fonts::new(
             self.state.interface_font.as_deref(),
             self.state.transcript_font.as_deref(),
+            self.state.code_font.as_deref(),
             self.state.fallback_font.as_deref(),
             self.state.language,
             cx,

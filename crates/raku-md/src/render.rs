@@ -87,6 +87,7 @@ pub struct AlignedTextLayout {
     layout: TextLayout,
     metrics: Rc<Cell<AlignedPaintMetrics>>,
     font_family: SharedString,
+    code_family: SharedString,
     code_ranges: Rc<[Range<usize>]>,
     links: Option<Rc<[(Range<usize>, String)]>>,
 }
@@ -95,6 +96,7 @@ impl AlignedTextLayout {
     fn new(
         layout: TextLayout,
         font_family: SharedString,
+        code_family: SharedString,
         code_ranges: Rc<[Range<usize>]>,
         links: Option<Rc<[(Range<usize>, String)]>>,
     ) -> Self {
@@ -102,6 +104,7 @@ impl AlignedTextLayout {
             layout,
             metrics: Rc::default(),
             font_family,
+            code_family,
             code_ranges,
             links,
         }
@@ -122,7 +125,7 @@ impl AlignedTextLayout {
 
     fn font_family_at(&self, offset: usize) -> &str {
         if self.code_ranges.iter().any(|range| range.contains(&offset)) {
-            MONO_FAMILY
+            self.code_family.as_ref()
         } else {
             self.font_family.as_ref()
         }
@@ -477,7 +480,7 @@ pub const SANS_FAMILY: &str = ".SystemUIFont";
 /// The bundled mono face. "SF Mono" only exists on machines that installed it
 /// with Xcode or Terminal, and silently falls back to the sans face when it
 /// does not — which reads as proportional code.
-pub const MONO_FAMILY: &str = "JetBrains Mono";
+pub const MONO_FAMILY: &str = raku_ui::theme::DEFAULT_CODE_FAMILY;
 /// Inline `code` in prose. A GPUI paragraph is shaped at one font size, so an
 /// inline run cannot be set smaller than the text around it: this is the same
 /// mono design drawn at 0.9 em inside an unchanged em box (ascender and
@@ -819,7 +822,7 @@ pub fn flatten(
 /// A flat string with uniform styling, for non-markdown transcript text.
 pub fn flatten_plain(
     text: impl Into<SharedString>,
-    family: &'static str,
+    family: impl Into<SharedString>,
     weight: FontWeight,
     color: Hsla,
 ) -> FlatText {
@@ -850,6 +853,15 @@ pub fn flatten_plain(
 
 // ── Per-message state ──────────────────────────────────────────────────────
 
+#[derive(PartialEq)]
+struct CachedStyle {
+    palette: Palette,
+    metrics: Metrics,
+    font_family: SharedString,
+    code_family: SharedString,
+    fallbacks: Option<FontFallbacks>,
+}
+
 /// Everything the renderer keeps between frames for one markdown body.
 ///
 /// The flatten cache is keyed by element ordinal and pruned only back to the
@@ -868,7 +880,7 @@ pub struct MarkdownView {
     /// Style the cached flats were built for. Colors live inside `TextRun`s, so
     /// a theme or font switch has to drop them or the transcript keeps the old
     /// colors or glyph geometry.
-    style: RefCell<Option<(Palette, Metrics, SharedString, Option<FontFallbacks>)>>,
+    style: RefCell<Option<CachedStyle>>,
     /// Index changes refresh settled links once. A weak reference preserves
     /// identity without off-screen rows keeping obsolete file indexes alive.
     file_links: RefCell<Option<Weak<FileLinks>>>,
@@ -988,19 +1000,14 @@ impl MarkdownView {
     }
 
     /// Drop cached flats if the style they were built for no longer applies.
-    fn sync_style(
-        &self,
-        palette: &Palette,
-        metrics: &Metrics,
-        font_family: &SharedString,
-        font_fallbacks: Option<&FontFallbacks>,
-    ) {
-        let current = (
-            *palette,
-            *metrics,
-            font_family.clone(),
-            font_fallbacks.cloned(),
-        );
+    fn sync_style(&self, ctx: &Ctx) {
+        let current = CachedStyle {
+            palette: *ctx.palette,
+            metrics: ctx.metrics,
+            font_family: ctx.font_family.clone(),
+            code_family: ctx.code_family.clone(),
+            fallbacks: ctx.font_fallbacks.clone(),
+        };
         let mut style = self.style.borrow_mut();
         if style.as_ref() != Some(&current) {
             *style = Some(current);
@@ -1058,6 +1065,7 @@ pub struct Ctx<'a> {
     palette: &'a Palette,
     metrics: Metrics,
     font_family: SharedString,
+    code_family: SharedString,
     font_fallbacks: Option<FontFallbacks>,
     selection: TranscriptSelection,
     search: Option<SearchHighlights>,
@@ -1095,6 +1103,7 @@ impl<'a> Ctx<'a> {
             palette,
             metrics,
             font_family: SANS_FAMILY.into(),
+            code_family: MONO_FAMILY.into(),
             font_fallbacks: None,
             selection,
             search: None,
@@ -1120,6 +1129,11 @@ impl<'a> Ctx<'a> {
 
     pub fn with_font_family(mut self, family: SharedString) -> Self {
         self.font_family = family;
+        self
+    }
+
+    pub fn with_code_font_family(mut self, family: SharedString) -> Self {
+        self.code_family = family;
         self
     }
 
@@ -1193,6 +1207,7 @@ impl<'a> Ctx<'a> {
             palette: self.palette,
             metrics: self.metrics,
             font_family: self.font_family.clone(),
+            code_family: self.code_family.clone(),
             font_fallbacks: self.font_fallbacks.clone(),
             selection: self.selection.clone(),
             search: self.search.clone(),
@@ -1226,12 +1241,18 @@ impl<'a> Ctx<'a> {
     /// string and `TextRun`s untouched, so an unchanged paragraph costs one
     /// `Rc` clone per frame instead of a fresh allocation.
     fn flat(&self, ordinal: usize, build: impl FnOnce() -> FlatText) -> Rc<FlatText> {
-        // Apply prose families only on a cache miss; code keeps its mono face.
+        // Resolve the authored families once per cache miss. Only the bundled
+        // code face has a separate optical cut for inline code.
         let build = || {
             let mut flat = build();
+            let custom_code = self.code_family != MONO_FAMILY;
             for run in &mut flat.runs {
                 if run.font.family == SANS_FAMILY {
                     run.font.family = self.font_family.clone();
+                } else if custom_code
+                    && matches!(run.font.family.as_ref(), MONO_FAMILY | INLINE_MONO_FAMILY)
+                {
+                    run.font.family = self.code_family.clone();
                 }
                 run.font.fallbacks = self.font_fallbacks.clone();
             }
@@ -1455,6 +1476,7 @@ impl gpui::RenderOnce for LinkableTextElement {
 fn text_element_with_selection(
     flat: &FlatText,
     runs: Vec<TextRun>,
+    code_family: SharedString,
     key: TextKey,
     selection: TranscriptSelection,
     search: Option<SearchHighlights>,
@@ -1479,6 +1501,7 @@ fn text_element_with_selection(
     let aligned = AlignedTextLayout::new(
         styled.layout().clone(),
         font_family,
+        code_family,
         flat.code_ranges.clone(),
         links_rc.clone(),
     );
@@ -1694,6 +1717,7 @@ fn text_element_with_padding(
     text_element_with_selection(
         anchored.as_ref().unwrap_or(flat),
         runs,
+        ctx.code_family.clone(),
         key,
         ctx.selection.clone(),
         ctx.search.clone(),
@@ -1744,6 +1768,7 @@ pub fn selectable_flat_text(
     text_element_with_selection(
         flat,
         flat.runs.clone(),
+        MONO_FAMILY.into(),
         key,
         selection,
         None,
@@ -2635,12 +2660,7 @@ fn markdown_capped<'a>(
         return None;
     };
 
-    view.sync_style(
-        ctx.palette,
-        &ctx.metrics,
-        &ctx.font_family,
-        ctx.font_fallbacks.as_ref(),
-    );
+    view.sync_style(ctx);
     view.sync_file_links(ctx.file_links.as_ref());
     let ctx = ctx.with_cache(view);
     if ctx.animate_streaming && view.streaming.get() {
@@ -4435,12 +4455,18 @@ mod tests {
         let dark = Palette::from_theme(&Theme::dark());
         let light = Palette::from_theme(&Theme::light());
 
-        view.sync_style(&dark, &Metrics::BODY, &SANS_FAMILY.into(), None);
+        let dark_ctx = Ctx::new(
+            "style",
+            &dark,
+            Metrics::BODY,
+            TranscriptSelection::default(),
+        );
+        view.sync_style(&dark_ctx);
         let cached = view.flat(0, || {
             flatten_plain("a", SANS_FAMILY, FontWeight::NORMAL, dark.text)
         });
 
-        view.sync_style(&dark, &Metrics::BODY, &SANS_FAMILY.into(), None);
+        view.sync_style(&dark_ctx);
         assert!(
             Rc::ptr_eq(
                 &cached,
@@ -4449,7 +4475,12 @@ mod tests {
             "re-syncing the same style must not invalidate"
         );
 
-        view.sync_style(&light, &Metrics::BODY, &SANS_FAMILY.into(), None);
+        view.sync_style(&Ctx::new(
+            "style",
+            &light,
+            Metrics::BODY,
+            TranscriptSelection::default(),
+        ));
         let relit = view.flat(0, || {
             flatten_plain("a", SANS_FAMILY, FontWeight::NORMAL, light.text)
         });
@@ -4458,7 +4489,7 @@ mod tests {
     }
 
     #[test]
-    fn changing_prose_font_rebuilds_cached_runs_and_preserves_code_font() {
+    fn prose_and_code_font_changes_refresh_cached_runs_independently() {
         let palette = palette();
         let view = MarkdownView::new();
         let runs = vec![
@@ -4482,7 +4513,7 @@ mod tests {
             TranscriptSelection::default(),
         )
         .with_font_family("Georgia".into());
-        view.sync_style(&palette, &Metrics::BODY, &first.font_family, None);
+        view.sync_style(&first);
         let first = first.with_cache(&view).flat(0, build);
         assert_eq!(first.runs[0].font.family.as_ref(), "Georgia");
         assert_eq!(first.runs[1].font.family.as_ref(), INLINE_MONO_FAMILY);
@@ -4494,11 +4525,36 @@ mod tests {
             TranscriptSelection::default(),
         )
         .with_font_family("Avenir Next".into());
-        view.sync_style(&palette, &Metrics::BODY, &next.font_family, None);
+        view.sync_style(&next);
         let next = next.with_cache(&view).flat(0, build);
         assert!(!Rc::ptr_eq(&first, &next));
         assert_eq!(next.runs[0].font.family.as_ref(), "Avenir Next");
         assert_eq!(next.runs[1].font.family.as_ref(), INLINE_MONO_FAMILY);
+
+        let custom = Ctx::new(
+            "font-change",
+            &palette,
+            Metrics::BODY,
+            TranscriptSelection::default(),
+        )
+        .with_font_family("Avenir Next".into())
+        .with_code_font_family("Menlo".into());
+        view.sync_style(&custom);
+        let custom = custom.with_cache(&view);
+        let changed = custom.flat(0, build);
+        assert_eq!(changed.runs[0].font.family.as_ref(), "Avenir Next");
+        assert_eq!(changed.runs[1].font.family.as_ref(), "Menlo");
+        let block = custom.flat(1, || {
+            flatten_tinted(
+                "let x = 1;",
+                Some(Lang::Rust),
+                MONO_FAMILY,
+                FontWeight::NORMAL,
+                palette.text,
+                &palette,
+            )
+        });
+        assert!(block.runs.iter().all(|run| run.font.family == "Menlo"));
     }
 
     /// Reasoning text goes through the same view as a response, so a plain

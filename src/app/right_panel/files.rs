@@ -1279,7 +1279,7 @@ impl RightPanel {
             .min_w_0()
             .relative()
             .bg(theme.surface)
-            .font_family(md::render::MONO_FAMILY)
+            .font_family(crate::theme::Fonts::code_family(cx))
             .text_size(px(code_font_size))
             .line_height(px(line_height))
             .child(

@@ -714,6 +714,7 @@ impl Raku {
                 panel.selection.clone(),
             )
             .with_font_family(self.fonts.transcript.clone())
+            .with_code_font_family(self.fonts.code.clone())
             .with_font_fallbacks(self.fonts.fallbacks())
             .with_streaming_animation(false)
             .with_math_enabled(false)

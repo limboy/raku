@@ -1727,6 +1727,7 @@ impl Raku {
     ) -> MarkdownCtx<'a> {
         MarkdownCtx::new(row, palette, metrics, self.transcript_selection.clone())
             .with_font_family(self.fonts.transcript.clone())
+            .with_code_font_family(self.fonts.code.clone())
             .with_font_fallbacks(self.fonts.fallbacks())
             .with_math_enabled(self.state.render_math)
             .with_link_handler(self.markdown_link_handler.clone())
@@ -3556,7 +3557,7 @@ impl Raku {
                                 .text_color(theme.text)
                                 .flex_1()
                                 .when(monospace_detail, |detail| {
-                                    detail.font_family(md::render::MONO_FAMILY)
+                                    detail.font_family(self.fonts.code.clone())
                                 })
                                 .tooltip(Tooltip::text(row_detail.clone()))
                                 .child(row_detail),
@@ -3838,7 +3839,7 @@ impl Raku {
                         card.px(px(8.0))
                             .py(px(8.0))
                             .gap(px(8.0))
-                            .font_family(md::render::MONO_FAMILY)
+                            .font_family(self.fonts.code.clone())
                             .text_size(px(mono_size))
                             .line_height(px(mono_line))
                     })
@@ -3858,7 +3859,7 @@ impl Raku {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_family(md::render::MONO_FAMILY)
+                        .font_family(self.fonts.code.clone())
                         .text_size(px(mono_size))
                         .line_height(px(mono_line))
                         .child(md::render::plain_text(
@@ -4139,7 +4140,7 @@ impl Raku {
                                                 output
                                                     .px(px(12.0))
                                                     .py(px(8.0))
-                                                    .font_family(md::render::MONO_FAMILY)
+                                                    .font_family(self.fonts.code.clone())
                                                     .text_size(px(mono_size))
                                                     .line_height(px(mono_line))
                                             })
@@ -4241,7 +4242,7 @@ impl Raku {
             .max(2) as f32;
         let gutter = (mono_size * 0.62 * digits + 24.0).round();
         let palette = MarkdownPalette::from_theme(theme);
-        let code_font = default_font(md::render::MONO_FAMILY);
+        let code_font = default_font(self.fonts.code.clone());
         let mut rows = div()
             .id(SharedString::from(format!("activity-read-scroll-{id}")))
             .w_full()
@@ -4252,7 +4253,7 @@ impl Raku {
             .py(px(8.0))
             .flex()
             .flex_col()
-            .font_family(md::render::MONO_FAMILY)
+            .font_family(self.fonts.code.clone())
             .text_size(px(mono_size))
             .line_height(px(mono_line))
             .on_scroll_wheel(move |_, _, cx| contain_scroll(&wheel_scroll, cx));
@@ -4382,7 +4383,7 @@ impl Raku {
             .py(px(6.0))
             .flex()
             .flex_col()
-            .font_family(md::render::MONO_FAMILY)
+            .font_family(self.fonts.code.clone())
             .text_size(px(diff_mono_size))
             .line_height(px(diff_mono_line))
             .on_scroll_wheel(move |_, _, cx| contain_scroll(&wheel_scroll, cx));
@@ -4528,6 +4529,7 @@ impl Raku {
                 &format!("activity-diff-{id}"),
                 &self.transcript_selection,
                 DiffRowStyle::activity(self.state.code_font_size),
+                &self.fonts.code,
                 theme,
             ),
         }
@@ -4613,7 +4615,6 @@ fn activity_diff_break_row(label: Option<String>, theme: &Theme) -> AnyElement {
         .flex_none()
         .flex()
         .items_center()
-        .font_family(md::render::MONO_FAMILY)
         // Fixed like the Review panel's gap and hunk captions: a caption in
         // the code surface follows neither font setting.
         .text_size(sp(SMALL_UI_FONT_SIZE))

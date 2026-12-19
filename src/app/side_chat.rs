@@ -1630,6 +1630,7 @@ impl Raku {
                     self.side_chat.selection.clone(),
                 )
                 .with_font_family(self.fonts.transcript.clone())
+                .with_code_font_family(self.fonts.code.clone())
                 .with_font_fallbacks(self.fonts.fallbacks())
                 .with_math_enabled(self.state.render_math)
                 .with_context_menu(msg_menu.clone())

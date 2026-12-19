@@ -1533,7 +1533,7 @@ impl Raku {
                     .child(
                         div()
                             .text_size(sp(SMALL_UI_FONT_SIZE))
-                            .font_family(md::render::MONO_FAMILY)
+                            .font_family(self.fonts.code.clone())
                             .text_color(theme.text_secondary)
                             .child(value),
                     ),
@@ -1542,7 +1542,7 @@ impl Raku {
         let output = output.unwrap_or_else(|| SharedString::from(tr!("background.no_output")));
         let output_flat = md::render::flatten_plain(
             output,
-            md::render::MONO_FAMILY,
+            self.fonts.code.clone(),
             DEFAULT_FONT_WEIGHT,
             theme.text_secondary,
         );
@@ -1605,7 +1605,7 @@ impl Raku {
                                 .p(px(8.0))
                                 .text_size(sp(12.5))
                                 .line_height(sp(15.0))
-                                .font_family(md::render::MONO_FAMILY)
+                                .font_family(self.fonts.code.clone())
                                 .text_color(theme.text_secondary)
                                 .child(output_text),
                         )

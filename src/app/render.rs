@@ -545,6 +545,7 @@ impl Raku {
             self.toast_selection.clone(),
         )
         .with_font_family(self.fonts.interface.clone())
+        .with_code_font_family(self.fonts.code.clone())
         .with_font_fallbacks(self.fonts.fallbacks());
         let message = md::render::plain_text(
             message,

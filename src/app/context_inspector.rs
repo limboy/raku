@@ -706,7 +706,7 @@ impl Raku {
             }
             body = body.children(raku_additions_view(inspection, state, &theme, cx));
             if let Some(manifest) = &inspection.recorded.manifest {
-                body = body.child(launch_view(manifest, &theme));
+                body = body.child(launch_view(manifest, &theme, cx));
             }
         }
 
@@ -1321,7 +1321,7 @@ fn saved_usage_view(usage: ContextUsage, theme: &Theme) -> Div {
         )
 }
 
-fn mono_block(theme: &Theme, text: impl Into<SharedString>) -> Div {
+fn mono_block(theme: &Theme, cx: &App, text: impl Into<SharedString>) -> Div {
     let text = text.into();
     div()
         .w_full()
@@ -1329,7 +1329,7 @@ fn mono_block(theme: &Theme, text: impl Into<SharedString>) -> Div {
         .py(px(8.0))
         .rounded(px(8.0))
         .bg(theme.code_wash)
-        .font_family(md::render::MONO_FAMILY)
+        .font_family(crate::theme::Fonts::code_family(cx))
         .text_size(sp(12.0))
         .line_height(sp(18.0))
         .text_color(theme.text_secondary)
@@ -1651,7 +1651,7 @@ fn raku_additions_view(
                 ));
             }
             if expanded {
-                view = view.child(mono_block(theme, definition.clone()));
+                view = view.child(mono_block(theme, cx, definition.clone()));
             }
         } else if tools.source == RakuToolContextSource::PromptUpdate {
             view = view.child(
@@ -1699,7 +1699,7 @@ fn raku_additions_view(
             ));
         }
         if expanded {
-            view = view.child(mono_block(theme, instructions.to_owned()));
+            view = view.child(mono_block(theme, cx, instructions.to_owned()));
         }
     }
     for (index, injection) in inspection.recorded.injections.iter().enumerate().rev() {
@@ -1731,13 +1731,13 @@ fn raku_additions_view(
             ));
         }
         if expanded {
-            view = view.child(mono_block(theme, injection.text.clone()));
+            view = view.child(mono_block(theme, cx, injection.text.clone()));
         }
     }
     Some(view.into_any_element())
 }
 
-fn launch_view(manifest: &LaunchManifest, theme: &Theme) -> AnyElement {
+fn launch_view(manifest: &LaunchManifest, theme: &Theme, cx: &App) -> AnyElement {
     let command = std::iter::once(manifest.program.as_str())
         .chain(manifest.args.iter().map(String::as_str))
         .map(shell_quote)
@@ -1752,7 +1752,7 @@ fn launch_view(manifest: &LaunchManifest, theme: &Theme) -> AnyElement {
             tr!("context_inspector.section_launch"),
             None,
         ))
-        .child(mono_block(theme, command));
+        .child(mono_block(theme, cx, command));
     if !manifest.env.is_empty() {
         let env = manifest
             .env
@@ -1767,7 +1767,7 @@ fn launch_view(manifest: &LaunchManifest, theme: &Theme) -> AnyElement {
                     .text_color(theme.text_tertiary)
                     .child(tr!("context_inspector.environment")),
             )
-            .child(mono_block(theme, env));
+            .child(mono_block(theme, cx, env));
     }
     view.into_any_element()
 }

@@ -29,11 +29,49 @@ pub struct FontSource(pub Arc<dyn PlatformTextSystem>);
 
 impl Global for FontSource {}
 
+pub const DEFAULT_CODE_FAMILY: &str = "JetBrains Mono";
+
+/// Recognize installed programming families, including common Nerd Font builds.
+/// Skip symbol-only fonts and the bundled optical cut reserved for inline code.
+pub fn is_code_font_family(name: &str) -> bool {
+    if name.starts_with("Symbols ") || name.starts_with('.') || name.ends_with(" Propo") {
+        return false;
+    }
+    name.ends_with("Mono")
+        || name.ends_with("Nerd Font")
+        || name.starts_with("Maple Mono ")
+        || (name.starts_with("Iosevka") && !name.contains("Aile") && !name.contains("Etoile"))
+        || matches!(
+            name,
+            "Anonymous Pro"
+                | "Cascadia Code"
+                | "Consolas"
+                | "Courier"
+                | "Courier New"
+                | "Fira Code"
+                | "Hack"
+                | "Inconsolata"
+                | "Lucida Console"
+                | "Menlo"
+                | "Monaco"
+                | "MonoLisa"
+                | "PragmataPro"
+                | "Source Code Pro"
+        )
+}
+
+fn resolve_code_family(name: Option<&str>, available: impl FnOnce(&str) -> bool) -> SharedString {
+    name.filter(|name| is_code_font_family(name) && available(name))
+        .map(|name| SharedString::from(name.to_owned()))
+        .unwrap_or_else(|| DEFAULT_CODE_FAMILY.into())
+}
+
 /// Shared family names keep font reads allocation-free on rendering paths.
 #[derive(Clone)]
 pub struct Fonts {
     pub interface: SharedString,
     pub transcript: SharedString,
+    pub code: SharedString,
     /// Family that supplies glyphs the chosen families lack. Resolved here so
     /// every render path shares one answer.
     pub fallback_family: SharedString,
@@ -47,6 +85,7 @@ impl Fonts {
     pub fn new(
         interface: Option<&str>,
         transcript: Option<&str>,
+        code: Option<&str>,
         fallback_family: Option<&str>,
         language: AppLanguage,
         cx: &App,
@@ -60,6 +99,7 @@ impl Fonts {
         Self {
             interface: family(interface),
             transcript: family(transcript),
+            code: resolve_code_family(code, &available),
             fallbacks: Some(FontFallbacks::from_fonts(vec![fallback_family.to_string()])),
             fallback_family,
         }
@@ -68,7 +108,14 @@ impl Fonts {
     pub fn current(cx: &App) -> Self {
         cx.try_global::<Self>()
             .cloned()
-            .unwrap_or_else(|| Self::new(None, None, None, AppLanguage::System, cx))
+            .unwrap_or_else(|| Self::new(None, None, None, None, AppLanguage::System, cx))
+    }
+
+    /// Read just the code family for virtualized rows outside the root view.
+    pub fn code_family(cx: &App) -> SharedString {
+        cx.try_global::<Self>()
+            .map(|fonts| fonts.code.clone())
+            .unwrap_or_else(|| DEFAULT_CODE_FAMILY.into())
     }
 
     /// Interface chrome text: the selected family with the fallback chain
@@ -354,6 +401,39 @@ pub fn apply_theme_preference(preference: ThemePreference, window: &mut Window, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_fonts_are_recognized_and_missing_fonts_fall_back_to_the_bundle() {
+        for name in [
+            "Menlo",
+            "Fira Code",
+            "Berkeley Mono",
+            "CommitMono",
+            "MonoLisa",
+            "Iosevka Term",
+            "Hack Nerd Font Mono",
+        ] {
+            assert_eq!(resolve_code_family(Some(name), |_| true).as_ref(), name);
+        }
+        for name in [
+            "Georgia",
+            "Arial Unicode MS",
+            "JetBrains Mono Small",
+            "Symbols Nerd Font Mono",
+            "Hack Nerd Font Propo",
+            ".SF NS Mono",
+        ] {
+            assert!(!is_code_font_family(name));
+        }
+        assert_eq!(
+            resolve_code_family(Some("Menlo"), |_| false),
+            DEFAULT_CODE_FAMILY
+        );
+        assert_eq!(
+            resolve_code_family(None, |_| panic!("no lookup")),
+            DEFAULT_CODE_FAMILY
+        );
+    }
 
     #[test]
     fn unavailable_font_uses_the_system_family_instead_of_emergency_fallback() {

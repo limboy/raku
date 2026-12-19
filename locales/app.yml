@@ -279,6 +279,10 @@ settings.transcript_font:
   en: Transcript font
 settings.transcript_font_description:
   en: Font used for messages and the composer
+settings.code_font:
+  en: Code font
+settings.code_font_description:
+  en: Monospaced font for the file editor, diffs, code blocks, and tool output
 settings.font_system:
   en: System
 settings.font_auto:

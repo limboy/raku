@@ -1373,6 +1373,8 @@ impl RightPanel {
 
         let viewport = self.editor_scroll_handle.clone();
         let number_color = theme.text_ghost;
+        let code_family = crate::theme::Fonts::code_family(cx);
+        let number_font = default_font(code_family.clone());
         let gutter = canvas(
             |_, _, _| (),
             move |bounds: gpui::Bounds<Pixels>, _, window: &mut Window, cx: &mut App| {
@@ -1391,7 +1393,7 @@ impl RightPanel {
                         let text = SharedString::from(number.to_string());
                         let run = gpui::TextRun {
                             len: text.len(),
-                            font: default_font(md::render::MONO_FAMILY),
+                            font: number_font.clone(),
                             color: number_color,
                             ..Default::default()
                         };
@@ -1427,7 +1429,7 @@ impl RightPanel {
             .flex()
             .flex_col()
             .bg(theme.surface)
-            .font_family(md::render::MONO_FAMILY)
+            .font_family(code_family)
             .text_size(px(text_size))
             .line_height(px(line_height))
             .children(find_bar)
@@ -2018,7 +2020,7 @@ impl RightPanel {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .font_family(md::render::MONO_FAMILY)
+                    .font_family(crate::theme::Fonts::code_family(cx))
                     .text_size(sp(SMALL_UI_FONT_SIZE))
                     .text_color(theme.text_ghost)
                     .child("#"),
@@ -2462,7 +2464,7 @@ impl RightPanel {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .font_family(md::render::MONO_FAMILY)
+                    .font_family(crate::theme::Fonts::code_family(cx))
                     .text_size(sp(12.0))
                     .text_color(theme.text_ghost)
                     .on_mouse_down(MouseButton::Right, move |_, _, _| {
@@ -2603,6 +2605,7 @@ impl RightPanel {
             self.file_preview_selection.clone(),
         )
         .with_font_family(fonts.transcript.clone())
+        .with_code_font_family(fonts.code.clone())
         .with_font_fallbacks(fonts.fallbacks())
         .with_math_enabled(host.render_math)
         .with_context_menu(preview_menu.clone())
