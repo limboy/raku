@@ -192,12 +192,6 @@ enum StreamDeltaKind {
     ReasoningBlock,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ModelPickerTab {
-    Favorites,
-    Provider(ProviderKind),
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum BranchPickerAction {
     Checkout(String),
@@ -1246,12 +1240,7 @@ pub struct Raku {
     plan_usage_checked_at: HashMap<usage_meter::PlanUsageKey, Instant>,
     /// Meters whose turn settled since the last fetch, so their quotas moved.
     plan_usage_stale: HashSet<usage_meter::PlanUsageKey>,
-    model_picker_tab: ModelPickerTab,
-    /// Keyboard cursor over the model picker's filtered rows. `None` means the
-    /// keyboard has not moved yet, so `enter` takes the first row.
-    model_picker_highlight: Option<usize>,
-    model_picker_scroll: ScrollHandle,
-    model_picker_scrollbar: Rc<ScrollbarState>,
+    model_picker: model_picker::ModelPicker,
     /// Focus for the picker's no-providers state. The panel takes focus on
     /// open so `escape` has a focused descendant to dispatch up from, and
     /// normally that is the filter field — which the empty state does not
@@ -1709,6 +1698,7 @@ mod goal_dialog;
 mod group_chat;
 mod host_tools;
 mod image_preview;
+mod model_picker;
 mod project_list;
 mod project_picker;
 mod provider_prompts;
@@ -2226,17 +2216,6 @@ impl Raku {
             save_outcomes_tx.clone(),
             event_wake_tx.clone(),
         );
-        let model_picker_tab = if state.model_picker_favorites_only {
-            ModelPickerTab::Favorites
-        } else {
-            ModelPickerTab::Provider(
-                state
-                    .selected_session
-                    .and_then(|id| state.sessions.iter().find(|session| session.id == id))
-                    .map(|session| session.provider)
-                    .unwrap_or_else(|| state.new_session_provider(state.selected_project)),
-            )
-        };
         let mut session_navigation = SessionNavigation::default();
         if let Some(session_id) = state.selected_session.filter(|session_id| {
             state
@@ -2557,22 +2536,11 @@ impl Raku {
             })
             .detach();
 
-            // A changed query re-filters the picker rows and renumbers them,
-            // so the drawn selection cannot carry over. While a filter is
-            // active the cursor lands on the first match so `enter` has a
-            // visible target; clearing the query returns to the opening
-            // state — nothing highlighted, the current model's row in view.
             cx.subscribe(
                 &model_search,
-                |this: &mut Self, search, event: &InputEvent, cx| {
+                |this: &mut Self, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Edited) {
-                        if search.read(cx).content().trim().is_empty() {
-                            this.model_picker_highlight = None;
-                            this.reveal_selected_picker_model();
-                        } else {
-                            this.model_picker_highlight = Some(0);
-                            this.model_picker_scroll.scroll_to_item(0);
-                        }
+                        this.sync_model_picker(true, cx);
                         cx.notify();
                     }
                 },
@@ -2857,10 +2825,7 @@ impl Raku {
                 plan_usage_unconfigured: HashSet::new(),
                 plan_usage_checked_at: HashMap::new(),
                 plan_usage_stale: HashSet::new(),
-                model_picker_tab,
-                model_picker_highlight: None,
-                model_picker_scroll: ScrollHandle::new(),
-                model_picker_scrollbar: ScrollbarState::new(),
+                model_picker: model_picker::ModelPicker::default(),
                 model_picker_empty_focus,
                 branch_picker_highlight: None,
                 branch_picker_list_state,

@@ -1440,6 +1440,7 @@ impl Raku {
                 }
             }
         }
+        self.refresh_open_model_picker(cx);
         self.save();
         cx.notify();
     }

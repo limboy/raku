@@ -156,7 +156,7 @@ settings.theme_system: 跟随系统
 settings.theme_light: 浅色
 settings.theme_dark: 深色
 input.do_anything: 做什么都可以…
-input.search_models: 搜索模型
+input.search_models: 搜索模型…
 input.search_branches: 搜索分支
 input.search_projects: 搜索项目
 input.detected_automatically: 自动检测
@@ -495,9 +495,10 @@ common.close: 关闭
 common.default: 默认
 composer.no_providers: 请安装或启用一个服务商后再发送
 models.none_found: 未找到模型
-models.favorite_hint: 为模型加星标即可固定在这里
+models.claude_subscription: Claude 订阅
+models.chatgpt_subscription: ChatGPT 订阅
 models.loading: 正在加载模型…
-models.none_reported: 此服务商未提供任何模型
+models.none_reported: 暂无可用模型
 models.no_providers: 无可用服务商
 models.no_providers_title: 没有可用的服务商
 models.no_providers_description: 请安装一个智能体 CLI，或在服务商设置中重新启用。

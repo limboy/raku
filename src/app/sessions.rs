@@ -1101,9 +1101,6 @@ impl Raku {
             session.service_tier = service_tier;
             session.context_window = context_window;
             self.state.remember_session_model_selection(session_id);
-            if !self.state.model_picker_favorites_only {
-                self.model_picker_tab = ModelPickerTab::Provider(provider);
-            }
             // A different provider is a different binary and protocol; only a
             // model change within one provider can be applied in session.
             if provider_changed {
@@ -1158,47 +1155,6 @@ impl Raku {
         });
     }
 
-    /// Discovery is not requested here: launch already requested it for every
-    /// installed provider, so tabs only ever switch between loaded lists.
-    pub(super) fn select_model_picker_tab(&mut self, tab: ModelPickerTab, cx: &mut Context<Self>) {
-        if self.model_picker_tab != tab {
-            self.model_picker_tab = tab;
-            let favorites_only = tab == ModelPickerTab::Favorites;
-            if self.state.model_picker_favorites_only != favorites_only {
-                self.state.model_picker_favorites_only = favorites_only;
-                self.save();
-            }
-            if let ModelPickerTab::Provider(provider) = tab {
-                // Selecting a rail re-runs that provider's catalog discovery,
-                // so each tab is fresh when viewed without probing every
-                // provider on open.
-                self.refresh_provider_model_discovery(provider);
-            }
-            // A different tab renumbers the rows under the keyboard cursor,
-            // and would otherwise inherit the old tab's scroll offset.
-            self.model_picker_highlight = None;
-            self.reveal_selected_picker_model();
-            cx.notify();
-        }
-    }
-
-    /// A sidebar rail click is an explicit "show me this tab": it exits search
-    /// mode even when the clicked tab is already selected. A live query spans
-    /// every provider and hides which tab is selected, so a click that left
-    /// the query in place would visibly do nothing — `select_model_picker_tab`
-    /// also bails when the tab is unchanged, which is exactly the state that
-    /// query leaves it in. Clearing the field first emits an edit, which
-    /// resets the keyboard highlight and re-reveals the current model under
-    /// the now-unfiltered list.
-    pub(super) fn select_model_picker_tab_from_rail(
-        &mut self,
-        tab: ModelPickerTab,
-        cx: &mut Context<Self>,
-    ) {
-        self.model_search.update(cx, |input, cx| input.clear(cx));
-        self.select_model_picker_tab(tab, cx);
-    }
-
     pub(super) fn toggle_favorite_model(
         &mut self,
         provider: ProviderKind,
@@ -1217,6 +1173,7 @@ impl Raku {
                 .favorite_models
                 .push(FavoriteModel { provider, model });
         }
+        self.refresh_open_model_picker(cx);
         self.save();
         cx.notify();
     }

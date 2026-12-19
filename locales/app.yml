@@ -319,7 +319,7 @@ settings.theme_dark:
 input.do_anything:
   en: Do anything…
 input.search_models:
-  en: Search models
+  en: Search models…
 input.search_branches:
   en: Search branches
 input.search_projects:
@@ -1011,12 +1011,14 @@ composer.no_providers:
 
 models.none_found:
   en: No models found
-models.favorite_hint:
-  en: Star a model to keep it here
+models.claude_subscription:
+  en: Claude Subscription
+models.chatgpt_subscription:
+  en: ChatGPT Subscription
 models.loading:
   en: Loading models…
 models.none_reported:
-  en: No models reported by this provider
+  en: No models reported
 models.no_providers:
   en: No providers
 models.no_providers_title:

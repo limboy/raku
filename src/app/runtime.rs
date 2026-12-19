@@ -1490,7 +1490,7 @@ impl Raku {
             .selected_session()
             .filter(|session| !session.messages.is_empty())
             .map(|session| session.provider);
-        super::composer::picker_has_no_providers(
+        super::model_picker::picker_has_no_providers(
             &self.probes,
             &self.state.disabled_providers,
             locked_provider,
@@ -3807,6 +3807,9 @@ impl Raku {
         // queues just because its own drain reported a change first.
         let probes_changed = self.drain_provider_probe_events();
         let detection_changed = self.drain_provider_detection_events();
+        if probes_changed || detection_changed {
+            self.refresh_open_model_picker(cx);
+        }
         let driver_changed = self.drain_driver_events(cx);
         let owner_changed = self.drain_owner_request_events(cx);
         let host_tools_changed = self.drain_host_tool_requests(cx);
