@@ -336,8 +336,8 @@ fn review_diff_flat_text(line: &crate::review_diff::Line, theme: &Theme) -> md::
     md::render::FlatText {
         text: text.into(),
         runs,
-        links: Vec::new(),
-        code_ranges: Vec::new(),
+        links: Rc::from([]),
+        code_ranges: Rc::from([]),
         math: None,
         active_link: None,
     }
@@ -989,9 +989,17 @@ impl RightPanel {
     /// the virtualized Review list paints this frame.
     fn right_panel_diff_selection_input(&self) -> impl IntoElement {
         let selection = self.diff_selection.clone();
+        let scroll = md::render::SelectionScroll::List(self.diff_list_state.clone());
         canvas(
             |_, _, _| (),
-            move |_, _, window, _| md::render::install_selection_input(window, &selection),
+            move |_, _, window, _| {
+                md::render::install_selection_input_with_scroll(
+                    window,
+                    &selection,
+                    None,
+                    Some(scroll.clone()),
+                )
+            },
         )
         .absolute()
         .w(px(0.0))

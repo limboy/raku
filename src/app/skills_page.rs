@@ -1118,9 +1118,17 @@ impl Raku {
         });
         let selection_input = {
             let selection = self.skills_selection.clone();
+            let scroll = md::render::SelectionScroll::Handle(self.skills_detail_scroll.clone());
             canvas(
                 |_, _, _| (),
-                move |_, _, window, _| md::render::install_selection_input(window, &selection),
+                move |_, _, window, _| {
+                    md::render::install_selection_input_with_scroll(
+                        window,
+                        &selection,
+                        None,
+                        Some(scroll.clone()),
+                    )
+                },
             )
             .absolute()
             .w(px(0.0))

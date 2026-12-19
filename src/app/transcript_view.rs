@@ -233,6 +233,7 @@ impl Raku {
         // asks when the thumb is let go: did the reader come to rest on the
         // tail?
         let scrollbar_dragging = self.transcript_scrollbar.is_grabbed();
+        let selection_dragging = self.transcript_selection.selection.borrow().is_dragging();
         if self
             .transcript_scrollbar_dragging
             .replace(scrollbar_dragging)
@@ -248,6 +249,7 @@ impl Raku {
         }
         let anchor_end_space = self.update_transcript_anchor_end_space(window);
         if self.transcript_anchor_following.get()
+            && !selection_dragging
             && anchor_end_space <= Pixels::ZERO
             && self
                 .selected_transcript_anchor_row()
@@ -422,7 +424,7 @@ impl Raku {
                 &scrollbar_handle,
                 &self.transcript_scrollbar,
             ))
-            .child(self.transcript_selection_input())
+            .child(self.transcript_selection_input(&scrollbar_handle))
             .children(search_bar)
             .into_any_element()
     }
@@ -514,7 +516,10 @@ impl Raku {
         position: Point<Pixels>,
         cx: &App,
     ) -> Option<crate::platform::LookUpRequest> {
-        if self.image_preview.is_some() || self.task_switcher.is_open() {
+        if self.image_preview.is_some()
+            || self.task_switcher.is_open()
+            || self.menus.borrow().values().any(ContextMenuHandle::is_open)
+        {
             return None;
         }
         if let Some(dialog) = &self.group_chat.dialog {
@@ -764,16 +769,18 @@ impl Raku {
     /// A zero-size canvas that installs the frame's selection mouse listeners.
     /// One set for the whole transcript: the registry already knows every
     /// painted element's geometry, so per-element listeners would be redundant.
-    fn transcript_selection_input(&self) -> impl IntoElement {
+    fn transcript_selection_input(&self, scroll_list: &ListState) -> impl IntoElement {
         let selection = self.transcript_selection.clone();
         let focus = self.transcript_focus.clone();
+        let scroll = md::render::SelectionScroll::List(scroll_list.clone());
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                md::render::install_selection_input_with_focus(
+                md::render::install_selection_input_with_scroll(
                     window,
                     &selection,
                     Some(focus.clone()),
+                    Some(scroll.clone()),
                 )
             },
         )
@@ -4584,8 +4591,8 @@ fn read_line_flat_text(
     md::render::FlatText {
         text: line.content.clone(),
         runs,
-        links: Vec::new(),
-        code_ranges: Vec::new(),
+        links: Rc::from([]),
+        code_ranges: Rc::from([]),
         math: None,
         active_link: None,
     }

@@ -567,10 +567,6 @@ common.copy_image:
   en: Copy image
 common.copy_link:
   en: Copy Link
-common.look_up:
-  en: Look Up
-common.look_up_text:
-  en: "Look Up “%{text}”"
 code_run.run_tooltip:
   en: Run in terminal and send output to the agent
 code_run.running:

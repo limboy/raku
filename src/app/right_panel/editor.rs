@@ -467,11 +467,6 @@ pub(super) fn markdown_preview_menu_items(
     raku: WeakEntity<Raku>,
 ) -> Vec<MenuItem> {
     let mut items = Vec::new();
-    if let Some((request, preview)) = md::render::look_up_selection(&selection) {
-        items.push(super::super::components::look_up_menu_item(
-            request, &preview,
-        ));
-    }
     items.push(super::super::components::copy_text_menu_item(
         selected.clone(),
     ));
@@ -2616,9 +2611,18 @@ impl RightPanel {
 
         let selection_input = {
             let selection = self.file_preview_selection.clone();
+            let scroll =
+                md::render::SelectionScroll::Handle(self.file_preview_scroll_handle.clone());
             canvas(
                 |_, _, _| (),
-                move |_, _, window, _| md::render::install_selection_input(window, &selection),
+                move |_, _, window, _| {
+                    md::render::install_selection_input_with_scroll(
+                        window,
+                        &selection,
+                        None,
+                        Some(scroll.clone()),
+                    )
+                },
             )
             .absolute()
             .w(px(0.0))

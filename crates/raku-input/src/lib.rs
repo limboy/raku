@@ -12,7 +12,7 @@ use raku_client::composer_complete::PromptToken;
 use raku_md::highlight::{self, Lang, TokenClass};
 use raku_md::selection::{SelectionGranularity, word_range as md_word_range};
 use raku_ui::platform::{
-    LookUpRequest, look_up_label, show_definition, utf16_offset_to_utf8, utf8_offset_to_utf16,
+    LookUpRequest, utf16_offset_to_utf8, utf8_offset_to_utf16,
 };
 use raku_ui::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
 use raku_ui::ui::scrollbar::{self, ScrollbarState};
@@ -777,6 +777,7 @@ pub struct TextInput {
     caret_reconciled: Option<(usize, usize, Pixels)>,
     last_layout: Option<TextLayout>,
     last_clip_bounds: Option<Bounds<Pixels>>,
+    last_font_family: Option<SharedString>,
     /// Horizontal goal and soft-wrap affinity for consecutive Up/Down
     /// presses. A byte offset at a wrap boundary can mean either the end of
     /// one visual row or the start of the next, so the offset alone is not
@@ -878,6 +879,7 @@ impl TextInput {
             caret_reconciled: None,
             last_layout: None,
             last_clip_bounds: None,
+            last_font_family: None,
             vertical_navigation: None,
             is_selecting: false,
             selection_granularity: SelectionGranularity::Character,
@@ -2536,6 +2538,7 @@ impl TextInput {
                 text: slice_text,
                 target_utf16: target_start..target_end,
                 font_size,
+                font_family: self.last_font_family.as_deref().map(str::to_owned),
                 baseline_origin,
             },
             preview,
@@ -2601,6 +2604,7 @@ impl TextInput {
                 text: slice_text,
                 target_utf16: utf16_pos..utf16_pos,
                 font_size,
+                font_family: self.last_font_family.as_deref().map(str::to_owned),
                 baseline_origin,
             },
             self.content[word].to_owned(),
@@ -3791,9 +3795,13 @@ impl Element for InputElement {
             window.paint_quad(cursor);
         }
         let clip_bounds = window.content_mask().bounds;
+        let font_family = window.text_style().font_family;
         self.input.update(cx, |input, _| {
             input.last_layout = Some(text_layout);
             input.last_clip_bounds = Some(clip_bounds);
+            if input.last_font_family.as_ref() != Some(&font_family) {
+                input.last_font_family = Some(font_family);
+            }
         });
     }
 }
@@ -3896,26 +3904,13 @@ impl Render for TextInput {
             "composer-context-menu",
             &self.context_menu,
             move |cx| {
-                let (has_selection, has_content, all_selected, read_only, masked, look_up, extras) = {
+                let (has_selection, has_content, all_selected, read_only, masked, extras) = {
                     let input = context_menu_input.read(cx);
                     let has_selection = !input.selected_range.is_empty();
                     let has_content = !input.content.is_empty();
                     let all_selected = has_content
                         && input.selected_range.start == 0
                         && input.selected_range.end == input.content.len();
-                    let look_up = if input.masked {
-                        None
-                    } else {
-                        input
-                            .context_menu
-                            .context_position()
-                            .and_then(|pos| input.look_up_request_at(pos))
-                            .or_else(|| {
-                                has_selection
-                                    .then(|| input.look_up_request_at_selection())
-                                    .flatten()
-                            })
-                    };
                     let extras = input
                         .context_menu_extras
                         .clone()
@@ -3932,7 +3927,6 @@ impl Render for TextInput {
                         all_selected,
                         input.read_only,
                         input.masked,
-                        look_up,
                         extras,
                     )
                 };
@@ -3959,16 +3953,6 @@ impl Render for TextInput {
                 };
 
                 let mut items = Vec::new();
-                if let Some((request, preview)) = look_up {
-                    items.push(
-                        MenuItem::new(look_up_label(&preview), move |window, cx| {
-                            let req = request.clone();
-                            window.defer(cx, move |window, _| show_definition(window, req));
-                        })
-                        .icon("icons/ant/search.svg"),
-                    );
-                    items.push(MenuItem::Separator);
-                }
                 // A read-only field cannot cut or paste; offering the entries
                 // disabled would only advertise edits it never takes.
                 // A masked secret field never leaks characters through cut or copy.
@@ -5841,6 +5825,7 @@ mod tests {
                 .look_up_request_at(char_pos)
                 .expect("point inside visible input text resolves word");
             assert_eq!(preview, "hello");
+            assert!(req.font_family.is_some());
             let origin = (req.baseline_origin)(req.target_utf16);
             assert!(bounds.contains(&origin));
         });

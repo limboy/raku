@@ -394,6 +394,10 @@ fn drag_offset_for_thumb_top(thumb_top_offset: Pixels, travel: Pixels, drag: &Dr
 /// offset as a non-positive y; implementations report a downward distance so the
 /// geometry above reads the obvious way.
 pub trait Scrollable {
+    /// Bounds of the visible viewport in window coordinates.
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        Bounds::default()
+    }
     /// Height of the visible area.
     fn viewport_height(&self) -> Pixels;
     /// Content height beyond the viewport.
@@ -409,6 +413,10 @@ pub trait Scrollable {
 }
 
 impl Scrollable for ListState {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        ListState::viewport_bounds(self)
+    }
+
     fn viewport_height(&self) -> Pixels {
         self.viewport_bounds().size.height
     }
@@ -444,6 +452,10 @@ impl Scrollable for ListState {
 }
 
 impl Scrollable for ScrollHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.bounds()
+    }
+
     fn viewport_height(&self) -> Pixels {
         self.bounds().size.height
     }

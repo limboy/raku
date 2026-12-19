@@ -1508,16 +1508,30 @@ impl Raku {
                             &output_viewport.scroll_handle,
                             &output_viewport.scrollbar,
                         ))
-                        .child(background_work_selection_input(selection)),
+                        .child(background_work_selection_input(
+                            selection,
+                            output_viewport.scroll_handle.clone(),
+                        )),
                 ),
         )
     }
 }
 
-fn background_work_selection_input(selection: TranscriptSelection) -> impl IntoElement {
+fn background_work_selection_input(
+    selection: TranscriptSelection,
+    scroll_handle: ScrollHandle,
+) -> impl IntoElement {
+    let scroll = md::render::SelectionScroll::Handle(scroll_handle);
     canvas(
         |_, _, _| (),
-        move |_, _, window, _| md::render::install_selection_input(window, &selection),
+        move |_, _, window, _| {
+            md::render::install_selection_input_with_scroll(
+                window,
+                &selection,
+                None,
+                Some(scroll.clone()),
+            )
+        },
     )
     .absolute()
     .w(px(0.0))

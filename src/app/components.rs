@@ -2027,22 +2027,6 @@ pub(super) fn render_message(
     )
 }
 
-pub(super) fn look_up_menu_item(
-    request: crate::platform::LookUpRequest,
-    preview: &str,
-) -> MenuItem {
-    MenuItem::new(
-        crate::platform::look_up_label(preview),
-        move |window, cx| {
-            let req = request.clone();
-            window.defer(cx, move |window, _| {
-                crate::platform::show_definition(window, req);
-            });
-        },
-    )
-    .icon("icons/ant/search.svg")
-}
-
 pub(super) fn copy_text_menu_item(text: String) -> MenuItem {
     MenuItem::new(tr!("menu.copy"), move |_, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -2084,9 +2068,6 @@ pub(super) fn unselected_text_menu_items(
     position: Point<Pixels>,
 ) -> Vec<MenuItem> {
     let mut items = Vec::new();
-    if let Some((request, preview)) = md::render::look_up_at(selection, position) {
-        items.push(look_up_menu_item(request, &preview));
-    }
     if let Some(url) = md::render::link_at(selection, position) {
         items.push(
             MenuItem::new(tr!("common.copy_link"), move |_, cx| {
@@ -2113,9 +2094,6 @@ fn selection_menu_items(
     let add_raku = raku.clone();
     let side_raku = raku.clone();
     let mut items = Vec::new();
-    if let Some((request, preview)) = md::render::look_up_selection(selection) {
-        items.push(look_up_menu_item(request, &preview));
-    }
     items.push(copy_text_menu_item(selected.clone()));
     items.push(MenuItem::Separator);
     items.push(

@@ -14,7 +14,7 @@
 //! This half is pure and gpui-free so it can be unit-tested; the geometry and
 //! mouse listeners live in [`super::render`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
@@ -90,6 +90,12 @@ pub struct Selection<T = Rc<str>> {
     dragging: bool,
     /// Resolved spans in document order. Empty until a drag moves.
     spans: Vec<Span<T>>,
+    /// Spans belonging to an active drag whose anchor or earlier rows scrolled
+    /// out of a virtualized registry above the viewport.
+    offscreen_before: Vec<Span<T>>,
+    /// Spans belonging to an active drag whose anchor or later rows scrolled
+    /// out of a virtualized registry below the viewport.
+    offscreen_after: Vec<Span<T>>,
 }
 
 impl<T> Default for Selection<T> {
@@ -100,6 +106,8 @@ impl<T> Default for Selection<T> {
             granularity: SelectionGranularity::Character,
             dragging: false,
             spans: Vec::new(),
+            offscreen_before: Vec::new(),
+            offscreen_after: Vec::new(),
         }
     }
 }
@@ -109,6 +117,10 @@ impl<T> Selection<T> {
         self.spans.iter().all(|span| span.range.is_empty())
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
     /// Begin a drag anchored at `offset` in `key`.
     pub fn begin(&mut self, key: TextKey, offset: usize) {
         self.anchor = Some(key);
@@ -116,6 +128,8 @@ impl<T> Selection<T> {
         self.granularity = SelectionGranularity::Character;
         self.dragging = true;
         self.spans.clear();
+        self.offscreen_before.clear();
+        self.offscreen_after.clear();
     }
 
     /// Begin with an immediate span: double- or triple-click in one element.
@@ -135,6 +149,8 @@ impl<T> Selection<T> {
         self.anchor_range = range.clone();
         self.granularity = granularity;
         self.dragging = true;
+        self.offscreen_before.clear();
+        self.offscreen_after.clear();
         self.spans = vec![Span {
             key,
             range,
@@ -166,7 +182,8 @@ impl<T: PartialEq> Selection<T> {
 
 impl<T: Clone + AsRef<str> + PartialEq> Selection<T> {
     /// Extend an active drag to `head` `(element index, byte offset)`, honoring
-    /// the drag's granularity. Returns true when spans changed.
+    /// the drag's granularity and preserving scrolled-off spans when the anchor
+    /// unmounts from a virtualized list. Returns true when spans changed.
     pub fn extend_to<G>(
         &mut self,
         registry: &SelectionRegistry<G, T>,
@@ -175,38 +192,92 @@ impl<T: Clone + AsRef<str> + PartialEq> Selection<T> {
         if !self.dragging || registry.entries().is_empty() {
             return false;
         }
-        let Some(anchor_index) = self
-            .anchor
-            .as_ref()
-            .and_then(|key| registry.position(key))
-        else {
+        let Some(anchor_key) = self.anchor.as_ref() else {
             return false;
         };
         let head_index = head.0.min(registry.entries().len() - 1);
         let head_text = registry.entries()[head_index].text.as_ref();
-        let anchor_start = (anchor_index, self.anchor_range.start);
-        let anchor_end = (anchor_index, self.anchor_range.end);
-        let (start, end) = match self.granularity {
-            SelectionGranularity::Character => {
-                let head_pt = (head_index, head.1);
-                (anchor_start.min(head_pt), anchor_end.max(head_pt))
-            }
+        let (head_start, head_end) = match self.granularity {
+            SelectionGranularity::Character => (head.1, head.1),
             SelectionGranularity::Word => {
-                let head_word = word_range(head_text, head.1);
-                (
-                    anchor_start.min((head_index, head_word.start)),
-                    anchor_end.max((head_index, head_word.end)),
-                )
+                let word = word_range(head_text, head.1);
+                (word.start, word.end)
             }
             SelectionGranularity::Line => {
-                let head_line = line_range(head_text, head.1);
-                (
-                    anchor_start.min((head_index, head_line.start)),
-                    anchor_end.max((head_index, head_line.end)),
-                )
+                let line = line_range(head_text, head.1);
+                (line.start, line.end)
             }
         };
-        self.set_spans(registry.resolve(start, end))
+
+        if let Some(anchor_index) = registry.position(anchor_key) {
+            self.offscreen_before.clear();
+            self.offscreen_after.clear();
+            let anchor_start = (anchor_index, self.anchor_range.start);
+            let anchor_end = (anchor_index, self.anchor_range.end);
+            let start = anchor_start.min((head_index, head_start));
+            let end = anchor_end.max((head_index, head_end));
+            return self.set_spans(registry.resolve(start, end));
+        }
+
+        let anchor_is_before = !self.offscreen_before.is_empty()
+            || self
+                .spans
+                .first()
+                .is_some_and(|span| span.key == *anchor_key);
+        if anchor_is_before {
+            let prefix_end = self
+                .spans
+                .iter()
+                .position(|span| registry.position(&span.key).is_some())
+                .unwrap_or(self.spans.len());
+            let mut prefix = self.spans[..prefix_end].to_vec();
+            for span in &mut prefix {
+                let len = span.text.as_ref().len();
+                let start = if span.key == *anchor_key {
+                    clamp_boundary(span.text.as_ref(), self.anchor_range.start)
+                } else {
+                    0
+                };
+                span.range = start..len;
+            }
+            let visible = registry.resolve((0, 0), (head_index, head_end));
+            let mut combined = prefix.clone();
+            combined.extend(visible);
+            self.offscreen_before = prefix;
+            self.offscreen_after.clear();
+            return self.set_spans(combined);
+        }
+
+        let anchor_is_after = !self.offscreen_after.is_empty()
+            || self
+                .spans
+                .last()
+                .is_some_and(|span| span.key == *anchor_key);
+        if anchor_is_after {
+            let suffix_start = self
+                .spans
+                .iter()
+                .rposition(|span| registry.position(&span.key).is_some())
+                .map_or(0, |index| index + 1);
+            let mut suffix = self.spans[suffix_start..].to_vec();
+            for span in &mut suffix {
+                let end = if span.key == *anchor_key {
+                    clamp_boundary(span.text.as_ref(), self.anchor_range.end)
+                } else {
+                    span.text.as_ref().len()
+                };
+                span.range = 0..end;
+            }
+            let last_ix = registry.entries().len() - 1;
+            let last_len = registry.entries()[last_ix].text.as_ref().len();
+            let mut combined = registry.resolve((head_index, head_start), (last_ix, last_len));
+            combined.extend(suffix.clone());
+            self.offscreen_after = suffix;
+            self.offscreen_before.clear();
+            return self.set_spans(combined);
+        }
+
+        false
     }
 
     /// Shift+Click from a settled non-empty selection: re-arms drag from the
@@ -219,13 +290,15 @@ impl<T: Clone + AsRef<str> + PartialEq> Selection<T> {
         if self.is_empty() {
             return false;
         }
-        let Some(_) = self
-            .anchor
-            .as_ref()
-            .and_then(|key| registry.position(key))
-        else {
+        let Some(anchor_key) = self.anchor.as_ref() else {
             return false;
         };
+        let anchor_reachable = registry.position(anchor_key).is_some()
+            || !self.offscreen_before.is_empty()
+            || !self.offscreen_after.is_empty();
+        if !anchor_reachable {
+            return false;
+        }
         self.dragging = true;
         self.granularity = SelectionGranularity::Character;
         self.extend_to(registry, head);
@@ -240,6 +313,8 @@ impl<T> Selection<T> {
         self.granularity = SelectionGranularity::Character;
         self.dragging = false;
         self.spans.clear();
+        self.offscreen_before.clear();
+        self.offscreen_after.clear();
     }
 
     /// The wash range for `key` this frame. `None` means nothing to paint.
@@ -367,16 +442,11 @@ impl<G, T: Clone + AsRef<str>> SelectionRegistry<G, T> {
             // but keeping its span preserves the blank line when copying.
             let crossed_empty = text.is_empty() && index > start.0 && index < end.0;
             if from < to || crossed_empty {
-                let separator = if spans.is_empty() {
-                    SpanBreak::Line
-                } else {
-                    entry.separator
-                };
                 spans.push(Span {
                     key: entry.key.clone(),
                     range: from..to,
                     text: entry.text.clone(),
-                    separator,
+                    separator: entry.separator,
                 });
             }
         }
@@ -398,6 +468,9 @@ fn clamp_boundary(text: &str, offset: usize) -> usize {
 pub struct SelectionState<G = (), T = Rc<str>> {
     pub selection: Rc<RefCell<Selection<T>>>,
     pub registry: Rc<RefCell<SelectionRegistry<G, T>>>,
+    /// Last known pointer position `(x, y)` during an active drag, used for
+    /// edge-driven autoscroll across frames.
+    pub drag_pointer: Rc<Cell<Option<(f32, f32)>>>,
 }
 
 impl<G, T> Clone for SelectionState<G, T> {
@@ -405,6 +478,7 @@ impl<G, T> Clone for SelectionState<G, T> {
         Self {
             selection: self.selection.clone(),
             registry: self.registry.clone(),
+            drag_pointer: self.drag_pointer.clone(),
         }
     }
 }
@@ -414,6 +488,7 @@ impl<G, T> Default for SelectionState<G, T> {
         Self {
             selection: Rc::default(),
             registry: Rc::default(),
+            drag_pointer: Rc::new(Cell::new(None)),
         }
     }
 }
@@ -423,6 +498,7 @@ impl<G, T> SelectionState<G, T> {
     pub fn clear(&self) {
         self.selection.borrow_mut().clear();
         self.registry.borrow_mut().clear();
+        self.drag_pointer.set(None);
     }
 }
 
@@ -738,5 +814,62 @@ mod tests {
         let cjk_offset = text.find('世').unwrap();
         let cjk_word = word_range(text, cjk_offset);
         assert!(text[cjk_word.clone()].contains('世'));
+    }
+
+    #[test]
+    fn virtualized_offscreen_anchor_preserves_spans_and_recovers_when_scrolled_back() {
+        fn slice_registry(rows: &[(usize, &str)]) -> SelectionRegistry {
+            let mut reg = SelectionRegistry::default();
+            for (index, text) in rows {
+                reg.push(RegisteredText {
+                    key: TextKey::new(format!("row-{index}"), *index),
+                    text: Rc::from(*text),
+                    separator: SpanBreak::Paragraph,
+                    geometry: (),
+                });
+            }
+            reg
+        }
+
+        // Downward drag: anchor at row 0 scrolls out the top while dragging down.
+        let full = slice_registry(&[
+            (0, "zero zero"),
+            (1, "one one"),
+            (2, "two two"),
+            (3, "three three"),
+        ]);
+        let mut selection = Selection::default();
+        selection.begin(TextKey::new("row-0", 0), 5);
+        assert!(selection.extend_to(&full, (1, 3)));
+        assert_eq!(selection.text(), "zero\n\none");
+
+        // Rows 0 and 1 unmount; registry now holds rows 2 and 3.
+        let scrolled_down = slice_registry(&[(2, "two two"), (3, "three three")]);
+        assert!(selection.extend_to(&scrolled_down, (1, 5)));
+        assert_eq!(
+            selection.text(),
+            "zero\n\none one\n\ntwo two\n\nthree"
+        );
+
+        // Scrolling back so row 0 re-enters the registry resumes normal resolution.
+        assert!(selection.extend_to(&full, (1, 7)));
+        assert_eq!(selection.text(), "zero\n\none one");
+
+        // Upward drag: anchor at row 3 scrolls out the bottom while dragging up.
+        selection.clear();
+        selection.begin(TextKey::new("row-3", 3), 5);
+        assert!(selection.extend_to(&full, (2, 4)));
+        assert_eq!(selection.text(), "two\n\nthree");
+
+        let scrolled_up = slice_registry(&[(0, "zero zero"), (1, "one one")]);
+        assert!(selection.extend_to(&scrolled_up, (0, 5)));
+        assert_eq!(
+            selection.text(),
+            "zero\n\none one\n\ntwo two\n\nthree"
+        );
+
+        // Scrolling back down recovers the original anchor cleanly.
+        assert!(selection.extend_to(&full, (1, 4)));
+        assert_eq!(selection.text(), "one\n\ntwo two\n\nthree");
     }
 }

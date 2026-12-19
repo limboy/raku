@@ -1321,13 +1321,15 @@ impl Raku {
                 .child({
                     let selection = self.side_chat.selection.clone();
                     let focus = self.transcript_focus.clone();
+                    let scroll = md::render::SelectionScroll::List(list_state.clone());
                     canvas(
                         |_, _, _| (),
                         move |_, _, window, _| {
-                            md::render::install_selection_input_with_focus(
+                            md::render::install_selection_input_with_scroll(
                                 window,
                                 &selection,
                                 Some(focus.clone()),
+                                Some(scroll.clone()),
                             )
                         },
                     )
@@ -1711,16 +1713,7 @@ impl Raku {
                     &msg_menu,
                     move |_| {
                         if let Some(selected) = menu_selection.selection.borrow().selected_text() {
-                            let mut items = Vec::new();
-                            if let Some((request, preview)) =
-                                md::render::look_up_selection(&menu_selection)
-                            {
-                                items.push(super::components::look_up_menu_item(
-                                    request, &preview,
-                                ));
-                            }
-                            items.push(super::components::copy_text_menu_item(selected));
-                            return items;
+                            return vec![super::components::copy_text_menu_item(selected)];
                         }
                         menu_for_items
                             .context_position()

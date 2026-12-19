@@ -103,14 +103,31 @@ struct Flow {
     size: Size<Pixels>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
+struct MathPaintMetrics {
+    hit_bounds: Option<Bounds<Pixels>>,
+    clip_bounds: Option<Bounds<Pixels>>,
+    font_size: f32,
+}
+
+#[derive(Clone)]
 pub struct Geometry(
     Rc<RefCell<Option<(Bounds<Pixels>, Rc<Flow>)>>>,
-    Rc<Cell<Option<Bounds<Pixels>>>>,
-    Rc<Cell<Option<Bounds<Pixels>>>>,
-    Rc<Cell<f32>>,
+    Rc<Cell<MathPaintMetrics>>,
     Option<Rc<[(Range<usize>, String)]>>,
+    SharedString,
 );
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self(
+            Rc::default(),
+            Rc::default(),
+            None,
+            SharedString::from(SANS_FAMILY),
+        )
+    }
+}
 
 impl Geometry {
     pub fn is_missing(&self) -> bool {
@@ -125,31 +142,39 @@ impl Geometry {
     }
 
     pub(super) fn set_hit_bounds(&self, bounds: Bounds<Pixels>) {
-        self.1.set(Some(bounds));
+        let mut metrics = self.1.get();
+        metrics.hit_bounds = Some(bounds);
+        self.1.set(metrics);
     }
 
     pub fn visible_hit_bounds(&self) -> Option<Bounds<Pixels>> {
-        let hit = self.1.get().unwrap_or_else(|| self.bounds());
-        intersect_non_empty(hit, self.2.get())
+        let metrics = self.1.get();
+        let hit = metrics.hit_bounds.unwrap_or_else(|| self.bounds());
+        intersect_non_empty(hit, metrics.clip_bounds)
     }
 
     pub fn visible_text_bounds(&self) -> Option<Bounds<Pixels>> {
-        intersect_non_empty(self.bounds(), self.2.get())
+        intersect_non_empty(self.bounds(), self.1.get().clip_bounds)
     }
 
     pub fn link_at_offset(&self, offset: usize) -> Option<&str> {
-        self.4
+        self.2
             .as_deref()?
             .iter()
             .find(|(range, _)| range.contains(&offset))
             .map(|(_, url)| url.as_str())
     }
 
+    pub fn font_family_at(&self, _offset: usize) -> &str {
+        self.3.as_ref()
+    }
+
     pub fn baseline_origin_for_index(&self, index: usize) -> Option<(Point<Pixels>, f32)> {
         let frame = self.0.borrow();
         let (bounds, flow) = frame.as_ref()?;
-        let font_size = if self.3.get() > 0.0 {
-            self.3.get()
+        let stored_size = self.1.get().font_size;
+        let font_size = if stored_size > 0.0 {
+            stored_size
         } else {
             14.0
         };
@@ -317,14 +342,13 @@ pub(super) fn element(
     ctx: &Ctx,
     cell_padding: Option<(f32, f32)>,
 ) -> AnyElement {
-    let links_slice = (!flat.links.is_empty()).then(|| Rc::from(flat.links.as_slice()));
-    let geometry = Geometry(
-        Rc::default(),
-        Rc::default(),
-        Rc::default(),
-        Rc::default(),
-        links_slice,
-    );
+    let links_slice = (!flat.links.is_empty()).then(|| flat.links.clone());
+    let font_family = flat
+        .runs
+        .first()
+        .map(|run| run.font.family.clone())
+        .unwrap_or_else(|| SharedString::from(SANS_FAMILY));
+    let geometry = Geometry(Rc::default(), Rc::default(), links_slice, font_family);
     let mut wrapper = div()
         .relative()
         .w_full()
@@ -522,7 +546,9 @@ impl Element for MathText {
                 .to_pixels(px(font_size).into(), window.rem_size()),
         );
         let scale = window.scale_factor();
-        self.geometry.3.set(font_size);
+        let mut paint_metrics = self.geometry.1.get();
+        paint_metrics.font_size = font_size;
+        self.geometry.1.set(paint_metrics);
         let data = self.flat.math.as_ref().unwrap();
         let mut cache = data.cache.borrow_mut();
         if cache.style != Some((font_size, line_height, scale)) {
@@ -615,7 +641,9 @@ impl Element for MathText {
         if self.tracks_hit_bounds {
             self.geometry.set_hit_bounds(bounds);
         }
-        self.geometry.2.set(Some(window.content_mask().bounds));
+        let mut paint_metrics = self.geometry.1.get();
+        paint_metrics.clip_bounds = Some(window.content_mask().bounds);
+        self.geometry.1.set(paint_metrics);
         let wash = |rect: Bounds<Pixels>, color: Hsla, radius: f32, window: &mut Window| {
             window.paint_quad(quad(
                 rect,
@@ -626,7 +654,7 @@ impl Element for MathText {
                 BorderStyle::default(),
             ));
         };
-        for range in &self.flat.code_ranges {
+        for range in self.flat.code_ranges.iter() {
             for rect in self.geometry.range_rects(range) {
                 wash(rect, self.palette.code_wash, CODE_WASH_RADIUS, window);
             }

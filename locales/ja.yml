@@ -290,8 +290,6 @@ common.copy_code: コードをコピー
 common.add_to_chat: チャットに追加
 common.copy_image: 画像をコピー
 common.copy_link: リンクをコピー
-common.look_up: 調べる
-common.look_up_text: "“%{text}”を調べる"
 code_run.run_tooltip: ターミナルで実行し、出力をエージェントに送信
 code_run.running: ターミナルで実行中…
 code_run.queued_output: ターミナル出力

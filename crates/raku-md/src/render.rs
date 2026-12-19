@@ -63,24 +63,46 @@ fn intersect_non_empty(
     (visible.size.width > px(0.0) && visible.size.height > px(0.0)).then_some(visible)
 }
 
+#[derive(Clone, Copy)]
+struct AlignedPaintMetrics {
+    align: TextAlign,
+    hit_bounds: Option<Bounds<Pixels>>,
+    clip_bounds: Option<Bounds<Pixels>>,
+}
+
+impl Default for AlignedPaintMetrics {
+    fn default() -> Self {
+        Self {
+            align: TextAlign::Left,
+            hit_bounds: None,
+            clip_bounds: None,
+        }
+    }
+}
+
 /// Laid-out `TextLayout` paired with the alignment, hit-test box, clip mask,
-/// and link ranges recorded during paint.
+/// font family, code ranges, and link ranges recorded during paint.
 #[derive(Clone)]
 pub struct AlignedTextLayout {
     layout: TextLayout,
-    align: Rc<Cell<TextAlign>>,
-    hit_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    clip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    metrics: Rc<Cell<AlignedPaintMetrics>>,
+    font_family: SharedString,
+    code_ranges: Rc<[Range<usize>]>,
     links: Option<Rc<[(Range<usize>, String)]>>,
 }
 
 impl AlignedTextLayout {
-    fn new(layout: TextLayout, links: Option<Rc<[(Range<usize>, String)]>>) -> Self {
+    fn new(
+        layout: TextLayout,
+        font_family: SharedString,
+        code_ranges: Rc<[Range<usize>]>,
+        links: Option<Rc<[(Range<usize>, String)]>>,
+    ) -> Self {
         Self {
             layout,
-            align: Rc::new(Cell::new(TextAlign::Left)),
-            hit_bounds: Rc::new(Cell::new(None)),
-            clip_bounds: Rc::new(Cell::new(None)),
+            metrics: Rc::default(),
+            font_family,
+            code_ranges,
             links,
         }
     }
@@ -91,9 +113,19 @@ impl AlignedTextLayout {
         hit_bounds: Bounds<Pixels>,
         clip_bounds: Bounds<Pixels>,
     ) {
-        self.align.set(align);
-        self.hit_bounds.set(Some(hit_bounds));
-        self.clip_bounds.set(Some(clip_bounds));
+        self.metrics.set(AlignedPaintMetrics {
+            align,
+            hit_bounds: Some(hit_bounds),
+            clip_bounds: Some(clip_bounds),
+        });
+    }
+
+    fn font_family_at(&self, offset: usize) -> &str {
+        if self.code_ranges.iter().any(|range| range.contains(&offset)) {
+            MONO_FAMILY
+        } else {
+            self.font_family.as_ref()
+        }
     }
 
     fn is_missing(&self) -> bool {
@@ -109,16 +141,17 @@ impl AlignedTextLayout {
     }
 
     fn visible_hit_bounds(&self) -> Option<Bounds<Pixels>> {
-        let hit = self.hit_bounds.get().unwrap_or_else(|| self.bounds());
-        intersect_non_empty(hit, self.clip_bounds.get())
+        let metrics = self.metrics.get();
+        let hit = metrics.hit_bounds.unwrap_or_else(|| self.bounds());
+        intersect_non_empty(hit, metrics.clip_bounds)
     }
 
     fn visible_text_bounds(&self) -> Option<Bounds<Pixels>> {
-        intersect_non_empty(self.bounds(), self.clip_bounds.get())
+        intersect_non_empty(self.bounds(), self.metrics.get().clip_bounds)
     }
 
     fn range_rects(&self, range: &Range<usize>, pad_x: f32, inset_y: f32) -> Vec<Bounds<Pixels>> {
-        range_rects_aligned(&self.layout, self.align.get(), range, pad_x, inset_y)
+        range_rects_aligned(&self.layout, self.metrics.get().align, range, pad_x, inset_y)
     }
 
     fn index_for_position(&self, position: Point<Pixels>, closest: bool) -> Result<usize, usize> {
@@ -134,7 +167,7 @@ impl AlignedTextLayout {
             return Err(len);
         }
 
-        let align = self.align.get();
+        let align = self.metrics.get().align;
         let line_height = self.layout.line_height();
         let lines = self.layout.line_layouts();
         let mut row_top = bounds.top();
@@ -198,7 +231,7 @@ impl AlignedTextLayout {
             return None;
         }
         let bounds = self.layout.bounds();
-        let align = self.align.get();
+        let align = self.metrics.get().align;
         let line_height = self.layout.line_height();
         let lines = self.layout.line_layouts();
         let index = index.min(self.layout.len());
@@ -310,6 +343,13 @@ impl TextGeometry {
                 .find(|(range, _)| range.contains(&offset))
                 .map(|(_, url)| url.as_str()),
             Self::Math(layout) => layout.link_at_offset(offset),
+        }
+    }
+
+    pub fn font_family_at(&self, offset: usize) -> &str {
+        match self {
+            Self::Text(layout) => layout.font_family_at(offset),
+            Self::Math(layout) => layout.font_family_at(offset),
         }
     }
 
@@ -561,8 +601,8 @@ fn hue(is_dark: bool, dark: u32, light: u32) -> Hsla {
 pub struct FlatText {
     pub text: SharedString,
     pub runs: Vec<TextRun>,
-    pub links: Vec<(Range<usize>, String)>,
-    pub code_ranges: Vec<Range<usize>>,
+    pub links: Rc<[(Range<usize>, String)]>,
+    pub code_ranges: Rc<[Range<usize>]>,
     pub math: Option<Rc<math_text::MathData>>,
     pub active_link: Option<Rc<Cell<Option<usize>>>>,
 }
@@ -769,8 +809,8 @@ pub fn flatten(
     FlatText {
         text: text.into(),
         runs: out,
-        links,
-        code_ranges,
+        links: Rc::from(links),
+        code_ranges: Rc::from(code_ranges),
         math: (!math.is_empty()).then(|| Rc::new(math_text::MathData::new(math))),
         active_link,
     }
@@ -801,8 +841,8 @@ pub fn flatten_plain(
     FlatText {
         text,
         runs,
-        links: Vec::new(),
-        code_ranges: Vec::new(),
+        links: Rc::from([]),
+        code_ranges: Rc::from([]),
         math: None,
         active_link: None,
     }
@@ -1429,10 +1469,19 @@ fn text_element_with_selection(
     dashed_color: Hsla,
     cell_padding: Option<(f32, f32)>,
 ) -> AnyElement {
+    let font_family = runs
+        .first()
+        .map(|run| run.font.family.clone())
+        .unwrap_or_else(|| SharedString::from(SANS_FAMILY));
     let styled = StyledText::new(flat.text.clone()).with_runs(runs);
     let links_rc: Option<Rc<[(Range<usize>, String)]>> =
-        (!flat.links.is_empty()).then(|| Rc::from(flat.links.as_slice()));
-    let aligned = AlignedTextLayout::new(styled.layout().clone(), links_rc.clone());
+        (!flat.links.is_empty()).then(|| flat.links.clone());
+    let aligned = AlignedTextLayout::new(
+        styled.layout().clone(),
+        font_family,
+        flat.code_ranges.clone(),
+        links_rc.clone(),
+    );
     let link_focus: Rc<RefCell<Option<FocusHandle>>> = Rc::new(RefCell::new(None));
 
     let underlay = canvas(|_, _, _| (), {
@@ -1451,7 +1500,7 @@ fn text_element_with_selection(
                 bounds,
                 window.content_mask().bounds,
             );
-            for range in &code_ranges {
+            for range in code_ranges.iter() {
                 for rect in geometry.range_rects(range, CODE_WASH_PAD_X, CODE_WASH_INSET_Y) {
                     window.paint_quad(quad(
                         rect,
@@ -1622,7 +1671,7 @@ fn text_element_with_padding(
     let anchored = (!anchors.is_empty()).then(|| {
         // Anchors join the element's links so click, Tab and Enter reuse the
         // link path. Only the rare anchored element pays for this copy.
-        let mut links = flat.links.clone();
+        let mut links = flat.links.to_vec();
         links.extend(
             anchors
                 .iter()
@@ -1632,7 +1681,7 @@ fn text_element_with_padding(
         FlatText {
             text: flat.text.clone(),
             runs: flat.runs.clone(),
-            links,
+            links: Rc::from(links),
             code_ranges: flat.code_ranges.clone(),
             math: flat.math.clone(),
             active_link: Some(flat.active_link.clone().unwrap_or_default()),
@@ -1741,8 +1790,8 @@ pub fn flatten_tinted(
     FlatText {
         runs: code_runs(&text, lang, &run_font, color, palette),
         text,
-        links: Vec::new(),
-        code_ranges: Vec::new(),
+        links: Rc::from([]),
+        code_ranges: Rc::from([]),
         math: None,
         active_link: None,
     }
@@ -1935,6 +1984,83 @@ fn registry_point(
     Some((index, offset))
 }
 
+/// Scrollable container attached to a markdown selection surface so dragging
+/// past its top or bottom edge scrolls the surface and extends the selection.
+#[derive(Clone)]
+pub enum SelectionScroll {
+    List(gpui::ListState),
+    Handle(gpui::ScrollHandle),
+}
+
+impl raku_ui::ui::scrollbar::Scrollable for SelectionScroll {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        match self {
+            Self::List(list) => list.viewport_bounds(),
+            Self::Handle(handle) => handle.bounds(),
+        }
+    }
+
+    fn viewport_height(&self) -> Pixels {
+        match self {
+            Self::List(list) => raku_ui::ui::scrollbar::Scrollable::viewport_height(list),
+            Self::Handle(handle) => raku_ui::ui::scrollbar::Scrollable::viewport_height(handle),
+        }
+    }
+
+    fn max_offset(&self) -> Pixels {
+        match self {
+            Self::List(list) => raku_ui::ui::scrollbar::Scrollable::max_offset(list),
+            Self::Handle(handle) => raku_ui::ui::scrollbar::Scrollable::max_offset(handle),
+        }
+    }
+
+    fn scrolled(&self) -> Pixels {
+        match self {
+            Self::List(list) => raku_ui::ui::scrollbar::Scrollable::scrolled(list),
+            Self::Handle(handle) => raku_ui::ui::scrollbar::Scrollable::scrolled(handle),
+        }
+    }
+
+    fn scroll_to(&self, offset: Pixels) {
+        match self {
+            Self::List(list) => raku_ui::ui::scrollbar::Scrollable::scroll_to(list, offset),
+            Self::Handle(handle) => raku_ui::ui::scrollbar::Scrollable::scroll_to(handle, offset),
+        }
+    }
+}
+
+fn drag_autoscroll_delta(viewport: Bounds<Pixels>, pointer: Point<Pixels>) -> f32 {
+    const EDGE_ZONE: f32 = 24.0;
+    const MIN_STEP: f32 = 2.0;
+    const MAX_STEP: f32 = 26.0;
+    if viewport.size.height <= Pixels::ZERO {
+        return 0.0;
+    }
+    let top_edge = f32::from(viewport.top()) + EDGE_ZONE;
+    let bottom_edge = f32::from(viewport.bottom()) - EDGE_ZONE;
+    let y = f32::from(pointer.y);
+    if y < top_edge {
+        let depth = (top_edge - y).clamp(0.0, 120.0);
+        -(MIN_STEP + (MAX_STEP - MIN_STEP) * (depth / 120.0))
+    } else if y > bottom_edge {
+        let depth = (y - bottom_edge).clamp(0.0, 120.0);
+        MIN_STEP + (MAX_STEP - MIN_STEP) * (depth / 120.0)
+    } else {
+        0.0
+    }
+}
+
+fn can_autoscroll(scroll: &SelectionScroll, delta: f32) -> bool {
+    use raku_ui::ui::scrollbar::Scrollable;
+    if delta < 0.0 {
+        scroll.scrolled() > px(0.5)
+    } else if delta > 0.0 {
+        scroll.scrolled() + px(0.5) < scroll.max_offset()
+    } else {
+        false
+    }
+}
+
 /// Install the frame's selection mouse listeners.
 ///
 /// These live once per frame at the transcript root rather than once per
@@ -1942,7 +2068,7 @@ fn registry_point(
 /// so three closures replace three-per-element and a mouse move costs one
 /// registry scan instead of one dispatch per visible paragraph.
 pub fn install_selection_input(window: &mut Window, state: &TranscriptSelection) {
-    install_selection_input_with_focus(window, state, None);
+    install_selection_input_with_scroll(window, state, None, None);
 }
 
 /// Variant of [`install_selection_input`] that moves window focus to `focus`
@@ -1952,6 +2078,38 @@ pub fn install_selection_input_with_focus(
     state: &TranscriptSelection,
     focus: Option<FocusHandle>,
 ) {
+    install_selection_input_with_scroll(window, state, focus, None);
+}
+
+/// Variant of [`install_selection_input_with_focus`] that also drives
+/// edge-based autoscroll on `scroll` while dragging a selection.
+pub fn install_selection_input_with_scroll(
+    window: &mut Window,
+    state: &TranscriptSelection,
+    focus: Option<FocusHandle>,
+    scroll: Option<SelectionScroll>,
+) {
+    use raku_ui::ui::scrollbar::Scrollable;
+
+    if state.selection.borrow().is_dragging()
+        && let Some((px_x, px_y)) = state.drag_pointer.get()
+        && let Some(scroll) = &scroll
+    {
+        let pointer = point(px(px_x), px(px_y));
+        let delta = drag_autoscroll_delta(scroll.viewport_bounds(), pointer);
+        if can_autoscroll(scroll, delta) {
+            let max_offset = scroll.max_offset();
+            scroll.scroll_to((scroll.scrolled() + px(delta)).clamp(Pixels::ZERO, max_offset));
+            let registry = state.registry.borrow();
+            if let Some(head) = registry_point(&registry, pointer) {
+                state.selection.borrow_mut().extend_to(&registry, head);
+            }
+            drop(registry);
+            let view = window.current_view();
+            window.on_next_frame(move |_, cx| cx.notify(view));
+        }
+    }
+
     window.on_mouse_event({
         let state = state.clone();
         move |event: &MouseDownEvent, phase, window, cx| {
@@ -1982,6 +2140,9 @@ pub fn install_selection_input_with_focus(
                 if let Some(head) = shift_head
                     && selection.start_shift_extend(&registry, head)
                 {
+                    state
+                        .drag_pointer
+                        .set(Some((f32::from(event.position.x), f32::from(event.position.y))));
                     if let Some(focus) = &focus {
                         window.focus(focus, cx);
                     }
@@ -1993,6 +2154,9 @@ pub fn install_selection_input_with_focus(
             }
             match hit {
                 Some((_, entry)) => {
+                    state
+                        .drag_pointer
+                        .set(Some((f32::from(event.position.x), f32::from(event.position.y))));
                     if let Some(focus) = &focus {
                         window.focus(focus, cx);
                     }
@@ -2006,12 +2170,20 @@ pub fn install_selection_input_with_focus(
                             ),
                             Err(offset) => selection.begin(entry.key.clone(), offset),
                         },
-                        count if count >= 3 => {
+                        3 => {
                             let offset = entry.geometry.caret_index_for_position(event.position);
                             selection.begin_with_granularity(
                                 entry.key.clone(),
                                 entry.text.clone(),
                                 line_range(&entry.text, offset),
+                                SelectionGranularity::Line,
+                            );
+                        }
+                        count if count >= 4 => {
+                            selection.begin_with_granularity(
+                                entry.key.clone(),
+                                entry.text.clone(),
+                                0..entry.text.len(),
                                 SelectionGranularity::Line,
                             );
                         }
@@ -2025,6 +2197,7 @@ pub fn install_selection_input_with_focus(
                     window.refresh();
                 }
                 None => {
+                    state.drag_pointer.set(None);
                     let had_selection = !selection.is_empty();
                     selection.clear();
                     drop(selection);
@@ -2039,17 +2212,26 @@ pub fn install_selection_input_with_focus(
 
     window.on_mouse_event({
         let state = state.clone();
+        let scroll = scroll.clone();
         move |event: &MouseMoveEvent, phase, window, _| {
             if phase != DispatchPhase::Bubble || !event.dragging() {
                 return;
             }
-            let registry = state.registry.borrow();
-            let Some(head) = registry_point(&registry, event.position) else {
+            if !state.selection.borrow().is_dragging() {
                 return;
-            };
-            let changed = state.selection.borrow_mut().extend_to(&registry, head);
+            }
+            state
+                .drag_pointer
+                .set(Some((f32::from(event.position.x), f32::from(event.position.y))));
+            let registry = state.registry.borrow();
+            let changed = registry_point(&registry, event.position)
+                .is_some_and(|head| state.selection.borrow_mut().extend_to(&registry, head));
             drop(registry);
-            if changed {
+            let should_scroll = scroll.as_ref().is_some_and(|scroll| {
+                let delta = drag_autoscroll_delta(scroll.viewport_bounds(), event.position);
+                can_autoscroll(scroll, delta)
+            });
+            if should_scroll || changed {
                 window.refresh();
             }
         }
@@ -2061,6 +2243,7 @@ pub fn install_selection_input_with_focus(
             if phase != DispatchPhase::Bubble {
                 return;
             }
+            state.drag_pointer.set(None);
             let key = state.selection.borrow().anchor().cloned();
             if let Some(key) = key {
                 state.selection.borrow_mut().end_drag(&key);
@@ -2139,6 +2322,7 @@ fn build_look_up_range(
             text: slice_text,
             target_utf16: target_start..target_end,
             font_size,
+            font_family: Some(geometry.font_family_at(start).to_owned()),
             baseline_origin,
         },
         preview,
@@ -2211,6 +2395,7 @@ pub fn look_up_at(
             text: slice_text,
             target_utf16: utf16_pos..utf16_pos,
             font_size,
+            font_family: Some(entry.geometry.font_family_at(offset).to_owned()),
             baseline_origin,
         },
         entry.text[word].to_owned(),
@@ -2272,6 +2457,7 @@ pub fn look_up_selection(selection: &TranscriptSelection) -> Option<(LookUpReque
             text: preview.clone(),
             target_utf16: 0..target_end,
             font_size,
+            font_family: Some(entry.geometry.font_family_at(span_start).to_owned()),
             baseline_origin,
         },
         preview,
@@ -2935,8 +3121,8 @@ fn render_code_block(language: Option<&str>, code: &str, runnable: bool, ctx: &C
         FlatText {
             text: SharedString::from(code.to_owned()),
             runs: code_runs(code, lang, &code_font, ctx.palette.secondary, ctx.palette),
-            links: Vec::new(),
-            code_ranges: Vec::new(),
+            links: Rc::from([]),
+            code_ranges: Rc::from([]),
             math: None,
             active_link: None,
         }
@@ -3223,14 +3409,17 @@ fn render_table(
         return div().into_any_element();
     }
     let widths = column_widths(header, rows, columns);
+    let table_text_size = (ctx.metrics.text_size - 0.5).max(12.5);
+    let min_width = table_min_width(header, rows, columns, table_text_size);
+    let scroll_id = SharedString::from(format!(
+        "table-scroll-{}-{}",
+        ctx.row,
+        ctx.next_ordinal.get()
+    ));
 
     let mut table = div()
         .w_full()
-        .min_w_0()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(ctx.palette.border)
-        .overflow_hidden()
+        .min_w(px(min_width))
         .flex()
         .flex_col();
 
@@ -3262,7 +3451,22 @@ fn render_table(
         ));
         first_row = false;
     }
-    table.into_any_element()
+    div()
+        .w_full()
+        .min_w_0()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(ctx.palette.border)
+        .overflow_hidden()
+        .child(
+            div()
+                .id(scroll_id)
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .child(table),
+        )
+        .into_any_element()
 }
 
 fn table_row(
@@ -3318,16 +3522,12 @@ fn table_row(
     row
 }
 
-/// Content-proportional column widths as fractions of the table, floored so a
-/// narrow column stays readable.
-fn column_widths(
+fn column_content_lengths(
     header: &[Vec<InlineRun>],
     rows: &[Vec<Vec<InlineRun>>],
     columns: usize,
-) -> Vec<f32> {
-    const MIN_FRACTION_SCALE: f32 = 0.55;
-
-    let mut content = vec![0.0f32; columns];
+) -> Vec<usize> {
+    let mut content = vec![0usize; columns];
     let mut note = |index: usize, cell: &Vec<InlineRun>| {
         if let Some(slot) = content.get_mut(index) {
             // A `<br>` splits a cell into lines; its width follows the
@@ -3345,7 +3545,7 @@ fn column_widths(
                 }
             }
             let length = length.max(line);
-            *slot = slot.max(length as f32);
+            *slot = (*slot).max(length);
         }
     };
     for (index, cell) in header.iter().enumerate() {
@@ -3356,6 +3556,36 @@ fn column_widths(
             note(index, cell);
         }
     }
+    content
+}
+
+fn table_min_width(
+    header: &[Vec<InlineRun>],
+    rows: &[Vec<Vec<InlineRun>>],
+    columns: usize,
+    text_size: f32,
+) -> f32 {
+    column_content_lengths(header, rows, columns)
+        .into_iter()
+        .map(|longest_line_chars| {
+            (longest_line_chars as f32 * (text_size * 0.56) + 22.0).clamp(56.0, 120.0)
+        })
+        .sum()
+}
+
+/// Content-proportional column widths as fractions of the table, floored so a
+/// narrow column stays readable.
+fn column_widths(
+    header: &[Vec<InlineRun>],
+    rows: &[Vec<Vec<InlineRun>>],
+    columns: usize,
+) -> Vec<f32> {
+    const MIN_FRACTION_SCALE: f32 = 0.55;
+
+    let content = column_content_lengths(header, rows, columns)
+        .into_iter()
+        .map(|len| len as f32)
+        .collect::<Vec<_>>();
 
     let even = 1.0 / columns as f32;
     let floor = even * MIN_FRACTION_SCALE;
@@ -3463,8 +3693,8 @@ mod tests {
         let flat = flatten(runs, &palette, FontWeight::NORMAL, palette.text, None);
         assert_eq!(flat.text.as_ref(), source);
         assert_eq!(
-            flat.links,
-            vec![(9..17, format!("{AGENT_LINK_PREFIX}explore"))]
+            &*flat.links,
+            &[(9..17, format!("{AGENT_LINK_PREFIX}explore"))]
         );
         // A mention reads in the key colour, without a link underline.
         let mut offset = 0;
@@ -4742,5 +4972,305 @@ mod tests {
         let (_, ptr_sel_preview) =
             look_up_at(&selection, cjk_pos).expect("pointer inside active selection");
         assert_eq!(ptr_sel_preview, "hello 世界");
+    }
+
+    #[test]
+    fn drag_autoscroll_delta_scales_near_edges_and_stays_zero_inside() {
+        let viewport = Bounds::new(point(px(0.0), px(100.0)), size(px(400.0), px(200.0)));
+        assert_eq!(drag_autoscroll_delta(viewport, point(px(50.0), px(124.0))), 0.0);
+        assert_eq!(drag_autoscroll_delta(viewport, point(px(50.0), px(200.0))), 0.0);
+        assert_eq!(drag_autoscroll_delta(viewport, point(px(50.0), px(276.0))), 0.0);
+
+        let near_top = drag_autoscroll_delta(viewport, point(px(50.0), px(110.0)));
+        let far_top = drag_autoscroll_delta(viewport, point(px(50.0), px(-50.0)));
+        assert!(near_top < 0.0 && far_top < near_top && far_top >= -26.0);
+
+        let near_bottom = drag_autoscroll_delta(viewport, point(px(50.0), px(290.0)));
+        let far_bottom = drag_autoscroll_delta(viewport, point(px(50.0), px(450.0)));
+        assert!(near_bottom > 0.0 && far_bottom > near_bottom && far_bottom <= 26.0);
+    }
+
+    #[gpui::test]
+    fn drag_to_scroll_advances_scroll_handle_and_extends_selection(cx: &mut TestAppContext) {
+        struct ScrollDragHarness {
+            markdown: MarkdownView,
+            selection: TranscriptSelection,
+            scroll: gpui::ScrollHandle,
+        }
+
+        impl gpui::Render for ScrollDragHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let palette = palette();
+                let ctx = Ctx::new(
+                    "autoscroll-test",
+                    &palette,
+                    Metrics::BODY,
+                    self.selection.clone(),
+                );
+                let sel = self.selection.clone();
+                let scroll = SelectionScroll::Handle(self.scroll.clone());
+                div()
+                    .w(px(360.0))
+                    .h(px(120.0))
+                    .child(
+                        div()
+                            .id("autoscroll-viewport")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(frame_reset(self.selection.clone()))
+                            .children(markdown(&self.markdown, &ctx)),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                install_selection_input_with_scroll(
+                                    window,
+                                    &sel,
+                                    None,
+                                    Some(scroll.clone()),
+                                )
+                            },
+                        )
+                        .absolute()
+                        .size(px(0.0)),
+                    )
+            }
+        }
+
+        let content = (0..16)
+            .map(|i| format!("paragraph number {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mut view = MarkdownView::new();
+        view.set_text(&content, false);
+        let selection = TranscriptSelection::default();
+        let scroll = gpui::ScrollHandle::new();
+        let (_harness, cx) = cx.add_window_view(|_, _| ScrollDragHarness {
+            markdown: view,
+            selection: selection.clone(),
+            scroll: scroll.clone(),
+        });
+        cx.run_until_parked();
+
+        let start = {
+            let reg = selection.registry.borrow();
+            let rect = reg.entries()[0].geometry.range_rects(&(0..5), 0.0, 0.0)[0];
+            point(rect.left() + px(1.0), rect.center().y)
+        };
+        let bottom_edge = point(px(200.0), px(118.0));
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(bottom_edge, MouseButton::Left, gpui::Modifiers::none());
+        for _ in 0..80 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(bottom_edge, MouseButton::Left, gpui::Modifiers::none());
+
+        assert!(
+            f32::from(scroll.offset().y) < -10.0,
+            "dragging into bottom edge zone must scroll viewport downward: {:?}",
+            scroll.offset()
+        );
+        let selected = selection
+            .selection
+            .borrow()
+            .selected_text()
+            .expect("selection after autoscroll");
+        assert!(selected.starts_with("paragraph number 0"));
+        assert!(selected.contains("paragraph number 15"), "got: {selected}");
+    }
+
+    #[gpui::test]
+    fn wide_table_scrolls_horizontally_and_clips_offscreen_columns_from_lookup(
+        cx: &mut TestAppContext,
+    ) {
+        let narrow_header = vec![runs_of("ID"), runs_of("Name")];
+        let wide_header = (0..7)
+            .map(|i| runs_of(&format!("Column {i}")))
+            .collect::<Vec<_>>();
+        let narrow_min = table_min_width(&narrow_header, &[], 2, 13.5);
+        let wide_min = table_min_width(&wide_header, &[], 7, 13.5);
+        assert!(narrow_min < 240.0);
+        assert!(wide_min > 360.0);
+
+        struct WideTableHarness {
+            wide: MarkdownView,
+            narrow: MarkdownView,
+            selection: TranscriptSelection,
+        }
+
+        impl gpui::Render for WideTableHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let palette = palette();
+                let ctx_wide = Ctx::new(
+                    "wide-table",
+                    &palette,
+                    Metrics::BODY,
+                    self.selection.clone(),
+                );
+                let ctx_narrow = Ctx::new(
+                    "narrow-table",
+                    &palette,
+                    Metrics::BODY,
+                    self.selection.clone(),
+                );
+                div()
+                    .w(px(260.0))
+                    .flex()
+                    .flex_col()
+                    .child(frame_reset(self.selection.clone()))
+                    .children(markdown(&self.wide, &ctx_wide))
+                    .children(markdown(&self.narrow, &ctx_narrow))
+            }
+        }
+
+        let mut wide = MarkdownView::new();
+        wide.set_text(
+            "| ColA | ColB | ColC | ColD | ColE | ColF | ColG |\n| --- | --- | --- | --- | --- | --- | --- |\n| one | two | three | four | five | six | seven |",
+            false,
+        );
+        let mut narrow = MarkdownView::new();
+        narrow.set_text("| A | B |\n| --- | --- |\n| x | y |", false);
+        let selection = TranscriptSelection::default();
+        let (_harness, cx) = cx.add_window_view(|_, _| WideTableHarness {
+            wide,
+            narrow,
+            selection: selection.clone(),
+        });
+        cx.run_until_parked();
+
+        let reg = selection.registry.borrow();
+        let last_wide_cell = reg.entries().iter().find(|e| e.text.as_ref() == "seven").unwrap();
+        assert!(
+            last_wide_cell.geometry.bounds().right() > px(260.0),
+            "wide table must overflow container instead of crushing columns: {:?}",
+            last_wide_cell.geometry.bounds()
+        );
+        assert!(
+            last_wide_cell.geometry.visible_text_bounds().is_none(),
+            "offscreen column must be clipped out of visible_text_bounds"
+        );
+        drop(reg);
+        assert!(
+            look_up_at(
+                &selection,
+                point(px(300.0), px(40.0)),
+            )
+            .is_none()
+        );
+
+        let reg = selection.registry.borrow();
+        let narrow_last = reg.entries().iter().find(|e| e.text.as_ref() == "y").unwrap();
+        assert!(
+            narrow_last.geometry.bounds().right() <= px(260.5),
+            "narrow table should fit container width without horizontal overflow: {:?}",
+            narrow_last.geometry.bounds()
+        );
+    }
+
+    #[gpui::test]
+    fn quadruple_click_selects_entire_multiline_code_block_and_look_up_uses_mono_font(
+        cx: &mut TestAppContext,
+    ) {
+        struct CodeHarness {
+            markdown: MarkdownView,
+            selection: TranscriptSelection,
+        }
+
+        impl gpui::Render for CodeHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let palette = palette();
+                let ctx = Ctx::new(
+                    "code-select-test",
+                    &palette,
+                    Metrics::BODY,
+                    self.selection.clone(),
+                );
+                let sel = self.selection.clone();
+                div()
+                    .w(px(400.0))
+                    .child(frame_reset(self.selection.clone()))
+                    .children(markdown(&self.markdown, &ctx))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| install_selection_input(window, &sel),
+                        )
+                        .absolute()
+                        .size(px(0.0)),
+                    )
+            }
+        }
+
+        let code = "let alpha = 1;\nlet beta = 2;\nlet gamma = 3;";
+        let mut view = MarkdownView::new();
+        view.set_text(&format!("Prose with `inline_sym` here.\n\n```rust\n{code}\n```"), false);
+        let selection = TranscriptSelection::default();
+        let (_harness, cx) = cx.add_window_view(|_, _| CodeHarness {
+            markdown: view,
+            selection: selection.clone(),
+        });
+        cx.run_until_parked();
+
+        let (prose_pos, inline_code_pos, code_pos) = {
+            let reg = selection.registry.borrow();
+            let prose = &reg.entries()[0];
+            let block = &reg.entries()[1];
+            let inline_start = prose.text.find("inline_sym").unwrap();
+            let prose_rect = prose.geometry.range_rects(&(0..5), 0.0, 0.0)[0];
+            let inline_rect = prose
+                .geometry
+                .range_rects(&(inline_start..inline_start + 10), 0.0, 0.0)[0];
+            let code_rect = block.geometry.range_rects(&(0..9), 0.0, 0.0)[0];
+            (prose_rect.center(), inline_rect.center(), code_rect.center())
+        };
+
+        let (prose_req, _) = look_up_at(&selection, prose_pos).expect("prose lookup");
+        assert_eq!(prose_req.font_family.as_deref(), Some(SANS_FAMILY));
+        let (inline_req, _) =
+            look_up_at(&selection, inline_code_pos).expect("inline code lookup");
+        assert_eq!(inline_req.font_family.as_deref(), Some(MONO_FAMILY));
+        let (code_req, _) = look_up_at(&selection, code_pos).expect("code block lookup");
+        assert_eq!(code_req.font_family.as_deref(), Some(MONO_FAMILY));
+
+        // 3-click selects only line 1.
+        cx.simulate_event(MouseDownEvent {
+            position: code_pos,
+            modifiers: gpui::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: code_pos,
+            modifiers: gpui::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 3,
+        });
+        assert_eq!(
+            selection.selection.borrow().selected_text().as_deref(),
+            Some("let alpha = 1;")
+        );
+
+        // 4-click selects the entire code block.
+        cx.simulate_event(MouseDownEvent {
+            position: code_pos,
+            modifiers: gpui::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 4,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: code_pos,
+            modifiers: gpui::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 4,
+        });
+        assert_eq!(
+            selection.selection.borrow().selected_text().as_deref(),
+            Some(code)
+        );
     }
 }

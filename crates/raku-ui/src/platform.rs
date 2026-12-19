@@ -254,6 +254,8 @@ pub struct LookUpRequest {
     pub target_utf16: std::ops::Range<usize>,
     /// Font size in points matching the rendered text.
     pub font_size: f32,
+    /// Font family name matching the rendered text, when known.
+    pub font_family: Option<String>,
     /// Maps an adjusted UTF-16 range inside `text` to the GPUI window-local
     /// baseline origin `(x, baseline_y)` of its first character.
     pub baseline_origin: std::rc::Rc<dyn Fn(std::ops::Range<usize>) -> gpui::Point<gpui::Pixels>>,
@@ -279,25 +281,6 @@ pub fn utf16_offset_to_utf8(text: &str, utf16_offset: usize) -> usize {
         utf16 = next_utf16;
     }
     text.len()
-}
-
-/// Format a localized `Look Up “…”` menu label for `preview`.
-pub fn look_up_label(preview: &str) -> String {
-    const MAX_PREVIEW_CHARS: usize = 24;
-    let collapsed = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return tr!("common.look_up");
-    }
-    let truncated = if collapsed.chars().count() > MAX_PREVIEW_CHARS {
-        let head = collapsed
-            .chars()
-            .take(MAX_PREVIEW_CHARS)
-            .collect::<String>();
-        format!("{head}…")
-    } else {
-        collapsed
-    };
-    tr!("common.look_up_text", text = truncated)
 }
 
 fn native_ns_view(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
@@ -353,11 +336,45 @@ pub fn show_definition(window: &Window, request: LookUpRequest) {
     show_definition_on_view(&ns_view, request);
 }
 
+fn resolve_ns_font(
+    family: Option<&str>,
+    size: f64,
+) -> objc2::rc::Retained<objc2_app_kit::NSFont> {
+    use objc2_app_kit::NSFont;
+    use objc2_foundation::NSString;
+
+    let normalized = family.map(|name| {
+        if name == "JetBrains Mono Small" {
+            "JetBrains Mono"
+        } else {
+            name
+        }
+    });
+    if let Some(name) = normalized
+        && !name.is_empty()
+        && name != ".SystemUIFont"
+        && name != ".AppleSystemUIFont"
+    {
+        if let Some(font) = NSFont::fontWithName_size(&NSString::from_str(name), size) {
+            return font;
+        }
+        if (name.contains("Mono")
+            || name.contains("Code")
+            || name.contains("Menlo")
+            || name.contains("Courier"))
+            && let Some(font) = NSFont::userFixedPitchFontOfSize(size)
+        {
+            return font;
+        }
+    }
+    NSFont::systemFontOfSize(size)
+}
+
 fn show_definition_on_view(ns_view: &objc2_app_kit::NSView, request: LookUpRequest) {
     use block2::RcBlock;
     use objc2::AnyThread;
     use objc2::runtime::AnyObject;
-    use objc2_app_kit::{NSFont, NSFontAttributeName};
+    use objc2_app_kit::NSFontAttributeName;
     use objc2_foundation::{
         NSAttributedString, NSDictionary, NSNotFound, NSPoint, NSRange, NSString,
     };
@@ -371,7 +388,10 @@ fn show_definition_on_view(ns_view: &objc2_app_kit::NSView, request: LookUpReque
     let end = request.target_utf16.end.clamp(start, total_utf16);
     let target_range = NSRange::new(start, end - start);
 
-    let ns_font = NSFont::systemFontOfSize(f64::from(request.font_size.max(9.0)));
+    let ns_font = resolve_ns_font(
+        request.font_family.as_deref(),
+        f64::from(request.font_size.max(9.0)),
+    );
     let font_key = unsafe { NSFontAttributeName };
     let font_obj: &AnyObject = ns_font.as_ref();
     let attrs = NSDictionary::from_slices(&[font_key], &[font_obj]);
