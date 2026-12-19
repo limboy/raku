@@ -1110,11 +1110,13 @@ impl Raku {
                         .iter()
                         .find(|session| session.id == session_id)
                         .is_some_and(|session| session.status != SessionStatus::Working);
+                let mut settled_failed = false;
                 if let Some(session) = self.state.session_mut(session_id)
                     && has_active_turn
                 {
                     if session.status != SessionStatus::Working {
                         session.status = SessionStatus::Failed;
+                        settled_failed = true;
                     }
                     if should_append {
                         let provider = session.provider.display_name();
@@ -1123,6 +1125,9 @@ impl Raku {
                             Some(error),
                         );
                     }
+                }
+                if settled_failed {
+                    self.settle_foreground_work(session_id, BackgroundWorkStatus::Failed);
                 }
             }
             DriverEvent::ProcessExited => {

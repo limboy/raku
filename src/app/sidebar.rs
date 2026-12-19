@@ -1210,6 +1210,20 @@ impl Raku {
         }
         for session in &self.state.sessions {
             if !session.is_listed_task() {
+                if session.is_child() && session.is_busy() {
+                    fingerprint = mix_uuid(fingerprint, session.id);
+                    if let Some(parent_id) = session.parent_session() {
+                        fingerprint = mix_uuid(fingerprint, parent_id);
+                    }
+                    fingerprint = mix(
+                        fingerprint,
+                        sidebar_session_status_fingerprint(
+                            session.status,
+                            session.active_compaction.is_some(),
+                            false,
+                        ),
+                    );
+                }
                 continue;
             }
             let waiting_on_subagent = session.status == SessionStatus::Working
@@ -1259,6 +1273,18 @@ impl Raku {
                 u64::from(self.state.removed_project_ids.contains(&project.id)),
             );
         }
+        let mut bg_live_count: u64 = 0;
+        let mut bg_hash: u64 = 0;
+        for (id, work) in &self.background_work {
+            let procs = work.live_detached_process_count() as u64;
+            let parking = u64::from(work.has_live_parking_work());
+            if procs > 0 || parking > 0 {
+                bg_live_count += 1;
+                let entry = mix(mix(mix_uuid(0, *id), procs), parking);
+                bg_hash ^= entry;
+            }
+        }
+        fingerprint = mix(mix(fingerprint, bg_live_count), bg_hash);
         if self.sidebar_rows_fingerprint.get() != Some(fingerprint) {
             *self.sidebar_rows_snapshot.borrow_mut() = Rc::new(self.sidebar_rows());
             self.sidebar_rows_fingerprint.set(Some(fingerprint));
@@ -1527,7 +1553,7 @@ impl Raku {
         // Detached processes and monitors never park a turn (a dev watcher
         // may run forever), so an idle task that still has one running shows
         // a terminal glyph instead of the parked turn's hourglass.
-        let running_processes = if status == SessionStatus::Idle {
+        let running_processes = if matches!(status, SessionStatus::Idle | SessionStatus::Failed) {
             self.session_live_detached_process_count(session_id)
         } else {
             0

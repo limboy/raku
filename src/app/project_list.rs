@@ -32,6 +32,7 @@ pub(super) struct Navigation {
     pub(super) history_offsets: RefCell<HashMap<Filter, ListOffset>>,
     pub(super) names: RefCell<HashMap<Uuid, SharedString>>,
     pub(super) projectless_root: Option<PathBuf>,
+    pub(super) signals: RefCell<Rc<TaskSignals>>,
     rows: RefCell<Rc<Vec<ProjectRow>>>,
     list: ListState,
     scrollbar: Rc<ScrollbarState>,
@@ -54,7 +55,7 @@ impl ProjectRow {
         &self,
         index: usize,
         selected: Filter,
-        cursor: Option<Filter>,
+        focused_row: Option<Filter>,
         menu_open: bool,
         theme: Theme,
     ) -> Stateful<Div> {
@@ -68,7 +69,9 @@ impl ProjectRow {
             .id(("project-list-row", index))
             .w_full()
             .h(px(ROW_HEIGHT))
-            .px(px(7.))
+            .px(px(6.))
+            .border_1()
+            .border_color(gpui::transparent_black())
             .rounded(px(7.))
             .flex()
             .items_center()
@@ -85,7 +88,12 @@ impl ProjectRow {
             })
             .when(selected != filter && !menu_open, |el| {
                 el.hover(|style| style.bg(theme.sidebar_item_hover))
-                    .when(cursor == Some(filter), |el| el.bg(theme.sidebar_item_hover))
+                    .when(focused_row == Some(filter), |el| {
+                        el.bg(theme.sidebar_item_hover)
+                    })
+            })
+            .when(focused_row == Some(filter), |el| {
+                el.border_color(theme.accent)
             })
             .child(icon(
                 glyph,
@@ -175,6 +183,7 @@ impl Navigation {
             history_offsets: RefCell::default(),
             names: RefCell::default(),
             projectless_root: crate::projectless::workspace_root(),
+            signals: RefCell::default(),
             rows: RefCell::default(),
             list: ListState::new(0, ListAlignment::Top, px(128.)),
             scrollbar: ScrollbarState::new(),
@@ -214,12 +223,103 @@ fn project_width(
 
 #[derive(Default)]
 pub(super) struct TaskSignals {
-    waiting: HashSet<Uuid>,
-    live: HashSet<Uuid>,
+    pub(super) waiting: HashSet<Uuid>,
+    pub(super) live: HashSet<Uuid>,
     /// Busy tasks whose session row shows the hourglass.
-    background: HashSet<Uuid>,
+    pub(super) background: HashSet<Uuid>,
+    pub(super) finished: HashSet<Uuid>,
+    pub(super) detached_processes: HashMap<Uuid, usize>,
+}
+
+pub(super) fn resolve_session_indicator_status(
+    session: &AgentSession,
+    signals: &TaskSignals,
+) -> SessionStatus {
+    if session.status == SessionStatus::Waiting || signals.waiting.contains(&session.id) {
+        return SessionStatus::Waiting;
+    }
+    if signals.background.contains(&session.id) {
+        return SessionStatus::Background;
+    }
+    if matches!(
+        session.status,
+        SessionStatus::Connecting | SessionStatus::Working
+    ) {
+        return session.status;
+    }
+    if session.active_compaction.is_some() || signals.live.contains(&session.id) {
+        return SessionStatus::Working;
+    }
+    session.status
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_task_signals(
+    sessions: &[AgentSession],
+    approval_owners: impl IntoIterator<Item = Uuid>,
+    pending_subagent_parents: impl IntoIterator<Item = Uuid>,
+    blocking_subagent_parent: impl Fn(Uuid) -> bool,
+    foreground_subagent: impl Fn(Uuid) -> bool,
+    detached_parking_work: impl Fn(Uuid) -> bool,
+    detached_process_count: impl Fn(Uuid) -> usize,
     finished: HashSet<Uuid>,
-    detached_processes: HashMap<Uuid, usize>,
+) -> TaskSignals {
+    let mut waiting: HashSet<Uuid> = approval_owners.into_iter().collect();
+    let mut child_working = HashSet::new();
+    let mut child_background: HashSet<Uuid> = pending_subagent_parents.into_iter().collect();
+    let mut detached_processes = HashMap::new();
+
+    for session in sessions {
+        let owner_id = session.parent_session().unwrap_or(session.id);
+        let processes = detached_process_count(session.id);
+        if processes > 0 {
+            *detached_processes.entry(owner_id).or_insert(0) += processes;
+        }
+        if detached_parking_work(session.id) {
+            child_background.insert(owner_id);
+        }
+        if session.is_child() {
+            if session.status == SessionStatus::Waiting {
+                waiting.insert(owner_id);
+            } else if session.is_busy() {
+                if session.is_subagent() || session.status == SessionStatus::Background {
+                    child_background.insert(owner_id);
+                } else {
+                    child_working.insert(owner_id);
+                }
+            }
+        }
+    }
+
+    let mut background = HashSet::new();
+    for task in sessions {
+        if !task.is_listed_task() {
+            continue;
+        }
+        if task.status == SessionStatus::Waiting
+            || waiting.contains(&task.id)
+            || child_working.contains(&task.id)
+            || task.active_compaction.is_some()
+        {
+            continue;
+        }
+        let is_background = task.status == SessionStatus::Background
+            || (task.status == SessionStatus::Working
+                && (blocking_subagent_parent(task.id) || foreground_subagent(task.id)))
+            || (matches!(task.status, SessionStatus::Idle | SessionStatus::Failed)
+                && child_background.contains(&task.id));
+        if is_background {
+            background.insert(task.id);
+        }
+    }
+
+    TaskSignals {
+        waiting,
+        live: child_working,
+        background,
+        finished,
+        detached_processes,
+    }
 }
 
 struct SortableProjectRow {
@@ -288,9 +388,13 @@ pub(super) fn project_snapshot<'a>(
         } else if signals.finished.contains(&task.id) {
             activity.unread += 1;
         }
-        // Match the session row. An idle task can have both an unread
-        // reply and a long-lived shell process without being a running turn.
-        if task.status == SessionStatus::Idle && !signals.live.contains(&task.id) {
+        // Match the session row. An idle or failed task can have a
+        // long-lived shell process without showing a busy indicator.
+        let busy_indicator = task.is_busy()
+            || signals.waiting.contains(&task.id)
+            || signals.background.contains(&task.id)
+            || signals.live.contains(&task.id);
+        if !busy_indicator {
             activity.processes += signals
                 .detached_processes
                 .get(&task.id)
@@ -558,50 +662,47 @@ impl Raku {
         }
     }
 
-    /// Rebuild only on a sidebar snapshot miss. Return membership for the
-    /// selected history so its list and the badges agree on child approvals.
-    pub(super) fn refresh_project_rows(&self, filter: Filter) -> Vec<&AgentSession> {
-        let waiting: HashSet<_> = self
+    fn build_task_signals(&self) -> TaskSignals {
+        let approval_owners = self
             .runtimes
             .iter()
             .filter(|(_, runtime)| !runtime.pending_approvals.is_empty())
-            .filter_map(|(id, _)| self.approval_owner_of(*id))
-            .collect();
-        let live: HashSet<_> = self.live_subagent_parents().collect();
-        // Resolve the same indicator the session row draws, so a parked task
-        // shows the hourglass here too. Only busy tasks can be parked.
-        let background = self
-            .state
-            .sessions
-            .iter()
-            .filter(|task| {
-                task.is_listed_task()
-                    && (task.is_busy() || live.contains(&task.id))
-                    && !waiting.contains(&task.id)
-                    && self.session_indicator_status(task) == SessionStatus::Background
-            })
-            .map(|task| task.id)
-            .collect();
+            .filter_map(|(id, _)| self.approval_owner_of(*id));
+        collect_task_signals(
+            &self.state.sessions,
+            approval_owners,
+            self.live_subagent_parents(),
+            |id| self.has_blocking_subagent_calls(id),
+            |id| {
+                self.background_work
+                    .get(&id)
+                    .is_some_and(BackgroundWorkRegistry::has_live_foreground_subagent)
+            },
+            |id| {
+                self.background_work
+                    .get(&id)
+                    .is_some_and(BackgroundWorkRegistry::has_live_parking_work)
+            },
+            |id| {
+                self.background_work
+                    .get(&id)
+                    .map_or(0, BackgroundWorkRegistry::live_detached_process_count)
+            },
+            self.finished_session_ids.clone(),
+        )
+    }
+
+    /// Rebuild only on a sidebar snapshot miss. Return membership for the
+    /// selected history so its list and the badges agree on child approvals.
+    pub(super) fn refresh_project_rows(&self, filter: Filter) -> Vec<&AgentSession> {
+        let signals = Rc::new(self.build_task_signals());
         let (rows, members) = project_snapshot(
             &self.state.sessions,
             &self.state.projects,
             &self.state.removed_project_ids,
             self.navigation.projectless_root.as_deref(),
             filter,
-            &TaskSignals {
-                waiting,
-                live,
-                background,
-                finished: self.finished_session_ids.clone(),
-                detached_processes: self
-                    .background_work
-                    .iter()
-                    .filter_map(|(&id, work)| {
-                        let count = work.live_detached_process_count();
-                        (count > 0).then_some((id, count))
-                    })
-                    .collect(),
-            },
+            &signals,
             self.state.project_sort_by,
             self.state.project_sort_direction,
         );
@@ -613,6 +714,7 @@ impl Raku {
                 _ => None,
             }));
         }
+        *self.navigation.signals.borrow_mut() = signals;
         *self.navigation.rows.borrow_mut() = Rc::new(rows);
         members
     }
@@ -707,10 +809,8 @@ impl Raku {
                 }
             }
         }
-        let cursor = nav
-            .cursor
-            .get()
-            .filter(|_| nav.focus.is_focused(window) && window.last_input_was_keyboard());
+        let focused_row = (nav.focus.is_focused(window) && window.last_input_was_keyboard())
+            .then(|| nav.cursor.get().unwrap_or(selected));
         let weak = cx.entity().downgrade();
         let menu_weak = weak.clone();
         // The sidebar is a cached pane, so toggling the sort menu needs a
@@ -745,7 +845,6 @@ impl Raku {
                     .px(px(7.))
                     .track_focus(&nav.focus)
                     .tab_index(0)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
                     .on_key_down(cx.listener(Self::project_list_key))
                     .child(
                         list(nav.list.clone(), move |index, _window, cx| {
@@ -774,11 +873,13 @@ impl Raku {
                             let menu_open = project_menu
                                 .as_ref()
                                 .is_some_and(ContextMenuHandle::is_open);
-                            let item = row.render(index, selected, cursor, menu_open, theme);
+                            let item = row.render(index, selected, focused_row, menu_open, theme);
                             let click_weak = weak.clone();
                             let item = item.on_click(move |_, window, cx| {
                                 let _ = click_weak.update(cx, |this, cx| {
-                                    window.focus(&this.navigation.focus, cx);
+                                    if this.navigation.focus.is_focused(window) {
+                                        window.blur();
+                                    }
                                     this.browse_project(filter, cx);
                                 });
                             });
@@ -1300,5 +1401,152 @@ mod tests {
             }
             _ => panic!("expected remove entry"),
         }
+    }
+
+    #[test]
+    fn task_signals_roll_up_children_detached_work_compaction_and_failed_processes() {
+        use crate::model::SideChatOrigin;
+
+        let project_a = Project::from_path(PathBuf::from("/work/alpha"));
+        let project_b = Project::from_path(PathBuf::from("/work/beta"));
+        let project_c = Project::from_path(PathBuf::from("/work/gamma"));
+        let project_d = Project::from_path(PathBuf::from("/work/delta"));
+        let project_e = Project::from_path(PathBuf::from("/work/epsilon"));
+        let projects = [
+            project_a.clone(),
+            project_b.clone(),
+            project_c.clone(),
+            project_d.clone(),
+            project_e.clone(),
+        ];
+
+        let started = |project_id, status| {
+            let mut session = AgentSession::new(project_id, ProviderKind::Codex);
+            session.push_message(MessageRole::User, "hi");
+            session.status = status;
+            session
+        };
+
+        let parent_side_working = started(project_a.id, SessionStatus::Idle);
+        let mut side_working = AgentSession::new(project_a.id, ProviderKind::Codex);
+        side_working.side_chat = Some(SideChatOrigin {
+            parent_session_id: parent_side_working.id,
+            anchor: None,
+        });
+        side_working.status = SessionStatus::Working;
+
+        let parent_side_waiting = started(project_b.id, SessionStatus::Idle);
+        let mut side_waiting = AgentSession::new(project_b.id, ProviderKind::Codex);
+        side_waiting.side_chat = Some(SideChatOrigin {
+            parent_session_id: parent_side_waiting.id,
+            anchor: None,
+        });
+        side_waiting.status = SessionStatus::Waiting;
+
+        let parent_detached_subagent_idle = started(project_c.id, SessionStatus::Idle);
+        let parent_detached_subagent_failed = started(project_c.id, SessionStatus::Failed);
+        let mut child_with_detached_subagent = AgentSession::new(project_c.id, ProviderKind::Codex);
+        child_with_detached_subagent.side_chat = Some(SideChatOrigin {
+            parent_session_id: parent_detached_subagent_failed.id,
+            anchor: None,
+        });
+        child_with_detached_subagent.status = SessionStatus::Idle;
+
+        let mut compacting_idle = started(project_d.id, SessionStatus::Idle);
+        compacting_idle.active_compaction = Some("compact-1".into());
+
+        let failed_with_proc = started(project_e.id, SessionStatus::Failed);
+        let mut child_with_proc = AgentSession::new(project_e.id, ProviderKind::Codex);
+        child_with_proc.side_chat = Some(SideChatOrigin {
+            parent_session_id: failed_with_proc.id,
+            anchor: None,
+        });
+        child_with_proc.status = SessionStatus::Idle;
+
+        let sessions = [
+            parent_side_working.clone(),
+            side_working,
+            parent_side_waiting.clone(),
+            side_waiting,
+            parent_detached_subagent_idle.clone(),
+            parent_detached_subagent_failed.clone(),
+            child_with_detached_subagent.clone(),
+            compacting_idle.clone(),
+            failed_with_proc.clone(),
+            child_with_proc.clone(),
+        ];
+
+        let parking_ids = HashSet::from([
+            parent_detached_subagent_idle.id,
+            child_with_detached_subagent.id,
+        ]);
+        let proc_counts = HashMap::from([
+            (failed_with_proc.id, 1usize),
+            (child_with_proc.id, 2usize),
+        ]);
+
+        let signals = collect_task_signals(
+            &sessions,
+            Vec::new(),
+            Vec::new(),
+            |_| false,
+            |_| false,
+            |id| parking_ids.contains(&id),
+            |id| proc_counts.get(&id).copied().unwrap_or(0),
+            HashSet::new(),
+        );
+
+        assert_eq!(
+            resolve_session_indicator_status(&parent_side_working, &signals),
+            SessionStatus::Working
+        );
+        assert_eq!(
+            resolve_session_indicator_status(&parent_side_waiting, &signals),
+            SessionStatus::Waiting
+        );
+        assert_eq!(
+            resolve_session_indicator_status(&parent_detached_subagent_idle, &signals),
+            SessionStatus::Background
+        );
+        assert_eq!(
+            resolve_session_indicator_status(&parent_detached_subagent_failed, &signals),
+            SessionStatus::Background
+        );
+        assert_eq!(
+            resolve_session_indicator_status(&compacting_idle, &signals),
+            SessionStatus::Working
+        );
+        assert_eq!(
+            resolve_session_indicator_status(&failed_with_proc, &signals),
+            SessionStatus::Failed
+        );
+        assert_eq!(signals.detached_processes.get(&failed_with_proc.id), Some(&3));
+
+        let (rows, _) = project_snapshot(
+            &sessions,
+            &projects,
+            &HashSet::new(),
+            None,
+            Filter::All,
+            &signals,
+            ProjectSortBy::default(),
+            ProjectSortDirection::default(),
+        );
+        let activity_by_filter: HashMap<_, _> = rows
+            .into_iter()
+            .map(|row| (row.filter, row.activity))
+            .collect();
+
+        assert_eq!(activity_by_filter[&Filter::Project(project_a.id)].running, 1);
+        assert_eq!(activity_by_filter[&Filter::Project(project_b.id)].waiting, 1);
+        assert_eq!(
+            activity_by_filter[&Filter::Project(project_c.id)].background,
+            2
+        );
+        assert_eq!(activity_by_filter[&Filter::Project(project_d.id)].running, 1);
+        assert_eq!(
+            activity_by_filter[&Filter::Project(project_e.id)].processes,
+            3
+        );
     }
 }

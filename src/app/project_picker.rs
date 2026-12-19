@@ -565,6 +565,36 @@ impl Raku {
         {
             return;
         }
+        let removed_sessions: Vec<(Uuid, bool)> = self
+            .state
+            .sessions
+            .iter()
+            .filter_map(|session| {
+                if session.project_id != project_id {
+                    return None;
+                }
+                let busy = session.is_busy();
+                let active = busy
+                    || self.runtimes.contains_key(&session.id)
+                    || self.session_has_live_background_work(session.id);
+                active.then_some((session.id, busy))
+            })
+            .collect();
+        for (session_id, busy) in removed_sessions {
+            if busy {
+                self.cancel_session_turn(session_id, cx);
+            }
+            self.reset_session_runtime(session_id);
+            self.mark_background_work_lost(session_id);
+            if !self.submission_preparations.contains(&session_id)
+                && let Some(session) = self.state.session_mut(session_id)
+            {
+                if session.status.is_busy() {
+                    session.status = SessionStatus::Idle;
+                }
+                session.interrupt_compactions(unix_time_millis());
+            }
+        }
         self.finished_project_ids.remove(&project_id);
         self.finished_session_ids.retain(|id| {
             self.state

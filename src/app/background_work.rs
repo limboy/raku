@@ -232,8 +232,13 @@ impl BackgroundWorkRegistry {
     /// or foreground subagent waiting state). Output is frequent and can only
     /// settle a single item, so avoid rescanning the registry on every chunk.
     fn apply(&mut self, event: BackgroundWorkEvent) -> bool {
-        let before = (!matches!(event, BackgroundWorkEvent::OutputDelta { .. }))
-            .then(|| (self.live_detached_process_count(), self.has_live_foreground_subagent()));
+        let before = (!matches!(event, BackgroundWorkEvent::OutputDelta { .. })).then(|| {
+            (
+                self.live_detached_process_count(),
+                self.has_live_parking_work(),
+                self.has_live_foreground_subagent(),
+            )
+        });
         let mut settled_sidebar_item = false;
         match event {
             BackgroundWorkEvent::Upsert(item) => self.upsert(item),
@@ -270,6 +275,7 @@ impl BackgroundWorkRegistry {
             || before.is_some_and(|prev| {
                 prev != (
                     self.live_detached_process_count(),
+                    self.has_live_parking_work(),
                     self.has_live_foreground_subagent(),
                 )
             })
@@ -508,7 +514,7 @@ impl BackgroundWorkRegistry {
     /// Detached work that can hold a turn parked (`SessionStatus::Background`).
     /// Background shell processes (such as dev servers or watchers) and
     /// monitors may run indefinitely and never park a turn.
-    fn has_live_parking_work(&self) -> bool {
+    pub(super) fn has_live_parking_work(&self) -> bool {
         self.items.values().any(|item| {
             item.background
                 && item.status.is_live()
@@ -762,7 +768,9 @@ impl Raku {
 
     pub(super) fn mark_background_work_lost(&mut self, session_id: Uuid) {
         if let Some(registry) = self.background_work.get_mut(&session_id) {
-            if registry.live_detached_process_count() > 0 || registry.has_live_foreground_subagent()
+            if registry.live_detached_process_count() > 0
+                || registry.has_live_parking_work()
+                || registry.has_live_foreground_subagent()
             {
                 self.sidebar_rows_fingerprint.set(None);
             }
@@ -801,41 +809,23 @@ impl Raku {
             .is_some_and(BackgroundWorkRegistry::has_live_parking_work)
     }
 
-    /// Detached processes and monitors still running for a task. Reads one
-    /// small in-memory map, so rows may call it.
+    /// Detached processes and monitors still running for a task (including its
+    /// child sessions). Reads the cached sidebar signal map, so rows may call it.
     pub(super) fn session_live_detached_process_count(&self, session_id: Uuid) -> usize {
-        self.background_work
+        self.navigation
+            .signals
+            .borrow()
+            .detached_processes
             .get(&session_id)
-            .map_or(0, BackgroundWorkRegistry::live_detached_process_count)
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// The status a task's indicator shows. A task whose agent is only
-    /// waiting on subagents — blocked on a call, or settled with Raku
-    /// subagents still running in the background — shows the hourglass a
-    /// parked turn does, and a subagent's pending approval shows as the
-    /// task's own. Reads small in-memory maps only, so rows may call it.
+    /// The status a task's indicator shows. Reads the cached sidebar signal
+    /// map built in one pass per snapshot, so rows stay O(1).
     pub(super) fn session_indicator_status(&self, session: &AgentSession) -> SessionStatus {
-        if session.is_busy() && self.awaits_child_approval(session.id) {
-            return SessionStatus::Waiting;
-        }
-        match session.status {
-            SessionStatus::Working
-                if self.has_blocking_subagent_calls(session.id)
-                    || self
-                        .background_work
-                        .get(&session.id)
-                        .is_some_and(BackgroundWorkRegistry::has_live_foreground_subagent) =>
-            {
-                SessionStatus::Background
-            }
-            SessionStatus::Idle
-                if session.active_compaction.is_none()
-                    && self.live_subagent_count(session.id) > 0 =>
-            {
-                SessionStatus::Background
-            }
-            status => status,
-        }
+        let signals = self.navigation.signals.borrow();
+        project_list::resolve_session_indicator_status(session, &signals)
     }
 
     /// Live processes and agents for the header badge. Agents include the
@@ -2522,5 +2512,30 @@ mod tests {
         );
         assert!(registry.apply(BackgroundWorkEvent::Upsert(completed)));
         assert!(!registry.has_live_foreground_subagent());
+    }
+
+    #[test]
+    fn sidebar_cache_invalidates_when_detached_subagent_starts_and_settles() {
+        let mut registry = BackgroundWorkRegistry::default();
+        let mut running = BackgroundWorkItem::new(
+            BackgroundWorkKind::Subagent,
+            "agent-bg",
+            "Explore repo",
+            BackgroundWorkStatus::Running,
+        );
+        running.background = true;
+        assert!(registry.apply(BackgroundWorkEvent::Upsert(running.clone())));
+        assert!(registry.has_live_parking_work());
+        assert!(!registry.apply(BackgroundWorkEvent::Upsert(running)));
+
+        let mut completed = BackgroundWorkItem::new(
+            BackgroundWorkKind::Subagent,
+            "agent-bg",
+            "Explore repo",
+            BackgroundWorkStatus::Completed,
+        );
+        completed.background = true;
+        assert!(registry.apply(BackgroundWorkEvent::Upsert(completed)));
+        assert!(!registry.has_live_parking_work());
     }
 }

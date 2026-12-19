@@ -651,6 +651,7 @@ quit.running_title: 仍有任务在运行
 quit.running_detail_one: 有 1 个任务的智能体或后台命令仍在运行。退出将停止它。
 quit.running_detail_other: "有 %{count} 个任务的智能体或后台命令仍在运行。退出将全部停止。"
 quit.quit_anyway: 仍然退出
+quit.running_more: 另有 %{count} 个任务
 transcript.waiting_background: 正在等待后台任务
 session.stopped_before_response: 智能体在返回回复前停止了
 session.codex_exited_before_response: Codex app-server 在返回回复前退出了

@@ -1332,6 +1332,8 @@ quit.running_detail_other:
   en: Agents or background commands are still running in %{count} tasks. Quitting will stop them.
 quit.quit_anyway:
   en: Quit Anyway
+quit.running_more:
+  en: …and %{count} more
 transcript.waiting_background:
   en: Waiting for background tasks
 session.stopped_before_response:

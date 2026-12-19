@@ -697,6 +697,7 @@ impl Raku {
         if !self.task_switcher.open {
             return None;
         }
+        let _ = self.sidebar_rows_cached();
         self.task_switcher
             .configure_columns(f32::from(window.viewport_size().width));
         let count = self.task_switcher.ordered_session_ids.len();
