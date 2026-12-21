@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.10.1] - 2026-12-21
+
+- Refine the session search palette layout, shortcut hints, and keyboard navigation
+- Limit message highlighting to direct message jumps so jumping from search no longer leaves a persistent highlight
+- Remove the bookmark indicator from saved messages and simplify the save confirmation
+
 ## [3.10.0] - 2026-12-19
 
 - Add opt-in Prompt Predictions: an empty composer suggests the next prompt after a completed turn for Claude Code and Codex, with Tab or Right to insert and Escape to dismiss
