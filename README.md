@@ -45,7 +45,7 @@ structured protocol and session continuity.
 
 ### Finding and saving messages
 
-Press `⌘K` to search. Click a session or use `↑` and `↓` to preview matching text and nearby messages. Title-only results show the latest exchange. Double-click, press `Enter`, or choose Open to jump to the match in the conversation. Press `Esc` to clear the highlight.
+Press `⌘K` to search. Click a session or use `↑` and `↓` to preview matching text and nearby messages. Title-only results show the latest exchange. Double-click, press `Enter`, or choose Open to jump to the match in the conversation.
 
 Use the Project, Date, and Saved controls above the results or type filters directly. `Tab` and `Shift+Tab` move between the search field, controls, and preview.
 

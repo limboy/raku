@@ -2210,7 +2210,7 @@ fn render_automation_output_row(
         handle.close(window, cx);
         window.refresh();
         let _ = weak.update(cx, |raku, cx| {
-            raku.reveal_history_message(message_id, String::new(), cx);
+            raku.reveal_history_message(message_id, None, cx);
         });
     });
     let key_open = open.clone();

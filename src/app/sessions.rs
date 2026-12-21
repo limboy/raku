@@ -32,7 +32,7 @@ impl Raku {
         &mut self,
         session_id: Uuid,
         message_id: Uuid,
-        query: String,
+        query: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if !self
@@ -914,8 +914,12 @@ impl Raku {
         if self.cancel_selected_group_reply(window, cx) {
             return;
         }
-        // Dismiss the history highlight before Escape can arm a turn stop.
-        if self.message_reveal.take().is_some() {
+        // Only direct message links leave a visible highlight to dismiss.
+        if self
+            .message_reveal
+            .take()
+            .is_some_and(|jump| jump.highlighted_message.is_some())
+        {
             cx.notify();
             return;
         }

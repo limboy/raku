@@ -368,7 +368,7 @@ fn run() {
                 while let Ok((session_id, message_id)) = session_links_rx.recv().await {
                     let _ = window.update(cx, |raku, window, cx| {
                         if let Some(id) = message_id {
-                            raku.select_message(session_id, id, String::new(), cx);
+                            raku.select_message(session_id, id, None, cx);
                         } else {
                             raku.open_session_link(session_id, cx);
                         }

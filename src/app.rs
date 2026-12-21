@@ -1104,9 +1104,16 @@ impl SessionNavigation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SessionActivationTransition {
     Visit,
-    Message { message_id: Uuid, query: String },
-    Back { from: Uuid },
-    Forward { from: Uuid },
+    Message {
+        message_id: Uuid,
+        query: Option<String>,
+    },
+    Back {
+        from: Uuid,
+    },
+    Forward {
+        from: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2741,7 +2748,7 @@ impl Raku {
                     if let Some((session, Some(message))) = crate::session_link::destination(target)
                     {
                         let _ = raku.update(cx, |raku, cx| {
-                            raku.select_message(session, message, String::new(), cx)
+                            raku.select_message(session, message, None, cx)
                         });
                         return;
                     }

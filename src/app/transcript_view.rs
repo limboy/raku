@@ -1945,9 +1945,7 @@ impl Raku {
                     if message.role == MessageRole::Assistant && !message.streaming {
                         ctx = ctx.with_code_run(self.shell_runs.hooks(message.id));
                     }
-                    if let Some(highlights) =
-                        self.transcript_search_highlights(message_index, message.id)
-                    {
+                    if let Some(highlights) = self.transcript_search_highlights(message_index) {
                         ctx = ctx.with_search_highlights(highlights);
                     }
                     // Quotes that started a side chat: dashed and clickable,
@@ -1985,7 +1983,7 @@ impl Raku {
                             revealed: self
                                 .message_reveal
                                 .as_ref()
-                                .is_some_and(|jump| jump.message_id == message.id),
+                                .is_some_and(|jump| jump.highlighted_message == Some(message.id)),
                             assistant_footer_copy_content: assistant_footer.copy_content,
                             assistant_footer_time: assistant_footer.time,
                             copied,
