@@ -40,13 +40,13 @@ const MESSAGE_SEARCH_CACHE_CAPACITY: usize = 24;
 const PAGE_STEP: isize = 7;
 const MESSAGE_SEARCH_DEBOUNCE: Duration = Duration::from_millis(90);
 const SEARCH_ROW_HEIGHT: f32 = 60.0;
+const SESSION_ROW_HEIGHT: f32 = 54.0;
 const SECTION_HEADER_HEIGHT: f32 = 30.0;
 const SECTION_TOP_MARGIN: f32 = 8.0;
 const RESULT_ROW_HEIGHT: f32 = 44.0;
 /// Space between search-view rows, where hover and selection are independent
 /// and their backgrounds would otherwise touch.
 const SEARCH_ROW_GAP: f32 = 3.0;
-const CONTENT_RESULT_ROW_HEIGHT: f32 = 60.0;
 const EMPTY_RESULTS_HEIGHT: f32 = 180.0;
 const RESULTS_BOTTOM_PADDING: f32 = 8.0;
 const MAX_CARD_HEIGHT: f32 = 480.0;
@@ -492,67 +492,43 @@ fn palette_title_text(
     };
     let mut emphasized_font = normal_font.clone();
     emphasized_font.weight = FontWeight::SEMIBOLD;
-    let normal_color = if highlighted {
-        theme.text
-    } else {
-        theme.text_secondary
-    };
     let mut runs = Vec::new();
     push_highlighted_runs(
         &mut runs,
         title,
         query,
-        (normal_font, normal_color),
+        (normal_font, theme.text),
         (emphasized_font, theme.text),
         MarkdownPalette::from_theme(&theme).search_match,
     );
     StyledText::new(title.to_owned()).with_runs(runs)
 }
 
-fn palette_content_match_text(
-    matched: &crate::persistence::SessionMessageMatch,
-    query: &str,
-    window: &Window,
-    theme: Theme,
-) -> StyledText {
-    let (source_label, source_color) = match matched.source {
-        MessageRole::User => (tr!("command_palette.you"), theme.gauge),
-        MessageRole::Assistant | MessageRole::System => {
-            (tr!("command_palette.agent"), theme.success)
-        }
-    };
-    let label = format!("{source_label}: ");
-    let mut text = String::with_capacity(label.len() + matched.snippet.len());
-    text.push_str(&label);
-    text.push_str(&matched.snippet);
-
-    let mut normal_font = window.text_style().font();
-    normal_font.weight = DEFAULT_FONT_WEIGHT;
-    let mut emphasized_font = normal_font.clone();
-    emphasized_font.weight = FontWeight::SEMIBOLD;
-    let mut runs = vec![TextRun {
-        len: label.len(),
-        font: emphasized_font.clone(),
-        color: source_color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    }];
-
-    push_highlighted_runs(
-        &mut runs,
-        &matched.snippet,
-        query,
-        (normal_font, theme.text_tertiary),
-        (emphasized_font, theme.text),
-        MarkdownPalette::from_theme(&theme).search_match,
-    );
-    StyledText::new(text).with_runs(runs)
+fn session_metadata(item: &CommandPaletteItem, now: u64, theme: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .text_size(sp(12.))
+        .line_height(sp(16.))
+        .text_color(theme.text_secondary)
+        .when_some(item.detail.as_ref(), |row, project| {
+            row.child(icon("icons/ant/folder.svg", 12., theme.text_secondary))
+                .child(div().min_w_0().truncate().child(project.clone()))
+        })
+        .when(item.recency > 0, |row| {
+            row.child(
+                div()
+                    .ml_auto()
+                    .flex_none()
+                    .child(sidebar::format_time_ago(now.saturating_sub(item.recency))),
+            )
+        })
 }
 
 fn command_palette_row_height(item: &CommandPaletteItem) -> f32 {
-    if item.content_match.is_some() {
-        CONTENT_RESULT_ROW_HEIGHT
+    if matches!(item.action, PaletteAction::SelectTask(_)) {
+        SESSION_ROW_HEIGHT
     } else {
         RESULT_ROW_HEIGHT
     }
@@ -644,6 +620,7 @@ pub(super) struct CommandPaletteUi {
     provider_session_generation: u64,
     selected: usize,
     scroll: ScrollHandle,
+    results_scrollbar: Rc<ScrollbarState>,
     matcher: Matcher,
 }
 
@@ -672,6 +649,7 @@ impl CommandPaletteUi {
             provider_session_generation: 0,
             selected: 0,
             scroll: ScrollHandle::new(),
+            results_scrollbar: ScrollbarState::new(),
             matcher: palette_matcher(),
         }
     }
@@ -764,6 +742,7 @@ impl Raku {
             &self.state.projects,
             self.navigation.projectless_root.as_deref(),
         );
+        self.command_palette.results_scrollbar.reset();
         self.command_palette.open = true;
         self.command_palette.view = CommandPaletteView::Search;
         self.command_palette.focus_generation =
@@ -1817,8 +1796,8 @@ impl Raku {
         let theme = Theme::current(cx);
         let search_view = self.command_palette.view == CommandPaletteView::Search;
         let card_width = (f32::from(window.viewport_size().width) - 48.)
-            .clamp(0., if search_view { 1040. } else { 680. });
-        let sidebar_width = (card_width * 0.36).clamp(306., 375.).min(card_width * 0.5);
+            .clamp(0., if search_view { 880. } else { 680. });
+        let sidebar_width = (card_width * 0.36).max(306.).min(card_width * 0.5);
         let viewport_height = f32::from(window.viewport_size().height);
         let top = (viewport_height * 0.09).clamp(48.0, 72.0);
         let card_max_height = (viewport_height - top - 36.0)
@@ -1856,13 +1835,13 @@ impl Raku {
                 self.command_palette.results.is_empty()
             };
         let show_placeholder_state = show_empty_state || show_loading_state;
-        let available = (card_max_height - SEARCH_ROW_HEIGHT - RESULTS_BOTTOM_PADDING).max(0.);
         let (results_height, card_height) = if search_view {
             (
-                (available - preview::FILTER_HEIGHT).max(0.),
+                (card_max_height - SEARCH_ROW_HEIGHT - preview::FOOTER_HEIGHT).max(0.),
                 card_max_height,
             )
         } else {
+            let available = (card_max_height - SEARCH_ROW_HEIGHT - RESULTS_BOTTOM_PADDING).max(0.);
             let height = command_palette_results_height(
                 &self.command_palette.results,
                 show_placeholder_state,
@@ -1878,6 +1857,7 @@ impl Raku {
             .overflow_y_scroll()
             .track_scroll(&self.command_palette.scroll)
             .px(px(8.0))
+            .when(search_view, |list| list.pb(px(RESULTS_BOTTOM_PADDING)))
             .when(
                 !show_placeholder_state
                     && self
@@ -1952,7 +1932,11 @@ impl Raku {
             let empty_icon = icon(icon_path, 18.0, theme.text_ghost);
             results = results.child(
                 div()
-                    .h(px(EMPTY_RESULTS_HEIGHT))
+                    .h(px(if search_view {
+                        (results_height - RESULTS_BOTTOM_PADDING).max(0.)
+                    } else {
+                        EMPTY_RESULTS_HEIGHT
+                    }))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -2038,6 +2022,7 @@ impl Raku {
                     }),
             );
         } else {
+            let now = unix_time();
             let mut previous_section = None;
             for (index, item) in self.command_palette.results.iter().enumerate() {
                 let starts_section = previous_section != Some(item.section);
@@ -2068,19 +2053,16 @@ impl Raku {
                         .is_some_and(|cursor| same_provider_session(cursor, &summary.cursor)),
                     _ => false,
                 };
-                let detail = if importing {
+                let previewable =
+                    search_view && matches!(item.action, PaletteAction::SelectTask(_));
+                let detail = if previewable {
+                    None
+                } else if importing {
                     Some(tr!("command_palette.loading_selected_session"))
                 } else {
                     item.detail.clone()
                 };
-                let content_match = item.content_match.clone();
-                let previewable =
-                    search_view && matches!(item.action, PaletteAction::SelectTask(_));
-                let subtitle = if previewable && content_match.is_none() {
-                    detail.clone()
-                } else {
-                    None
-                };
+
                 results = results.child(
                     div()
                         .id(SharedString::from(format!("command-palette-row-{index}")))
@@ -2096,11 +2078,7 @@ impl Raku {
                             starts_section && !item.section.shows_header() && index > 0,
                             |row| row.mt(px(SECTION_TOP_MARGIN)),
                         )
-                        .h(px(if previewable {
-                            CONTENT_RESULT_ROW_HEIGHT
-                        } else {
-                            command_palette_row_height(item)
-                        }))
+                        .h(px(command_palette_row_height(item)))
                         .px(px(11.0))
                         .rounded(px(9.0))
                         .border_1()
@@ -2158,6 +2136,7 @@ impl Raku {
                                 .flex_col()
                                 .justify_center()
                                 .gap(px(2.0))
+                                .when(previewable, |col| col.line_height(sp(18.)))
                                 .child(
                                     div()
                                         .min_w_0()
@@ -2176,7 +2155,7 @@ impl Raku {
                                                 } else {
                                                     DEFAULT_FONT_WEIGHT
                                                 })
-                                                .text_color(if highlighted {
+                                                .text_color(if highlighted || search_view {
                                                     theme.text
                                                 } else {
                                                     theme.text_secondary
@@ -2196,54 +2175,29 @@ impl Raku {
                                                     },
                                                 ),
                                         )
-                                        .when_some(
-                                            detail.filter(|_| !previewable),
-                                            |row, detail| {
-                                                row.child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .when(search_view, |detail| {
-                                                            detail.flex_none().max_w(px(160.0))
-                                                        })
-                                                        .truncate()
-                                                        .text_size(sp(SMALL_UI_FONT_SIZE))
-                                                        .text_color(theme.text_tertiary)
-                                                        .child(detail),
-                                                )
-                                            },
-                                        ),
+                                        .when_some(detail, |row, detail| {
+                                            row.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .when(search_view, |detail| {
+                                                        detail.flex_none().max_w(px(160.0))
+                                                    })
+                                                    .truncate()
+                                                    .text_size(sp(SMALL_UI_FONT_SIZE))
+                                                    .text_color(theme.text_tertiary)
+                                                    .child(detail),
+                                            )
+                                        }),
                                 )
-                                .when_some(subtitle, |column, label| {
-                                    column.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(sp(SMALL_UI_FONT_SIZE))
-                                            .text_color(theme.text_tertiary)
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(content_match, |column, matched| {
-                                    column.child(
-                                        div()
-                                            .min_w_0()
-                                            .w_full()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_size(sp(SMALL_UI_FONT_SIZE))
-                                            .child(palette_content_match_text(
-                                                &matched,
-                                                search_query,
-                                                window,
-                                                theme,
-                                            )),
-                                    )
+                                .when(previewable, |column| {
+                                    column.child(session_metadata(item, now, theme))
                                 }),
                         ),
                 );
             }
         }
 
-        let content = if search_view {
+        let content = if search_view && !show_placeholder_state {
             div()
                 .w_full()
                 .flex_1()
@@ -2257,12 +2211,15 @@ impl Raku {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .bg(theme.sidebar)
+                        .relative()
+                        .bg(theme.surface.blend(theme.overlay.opacity(0.55)))
                         .border_r_1()
                         .border_color(theme.border)
-                        .rounded_bl(px(15.))
-                        .child(self.palette_filters(theme, cx))
-                        .child(results),
+                        .child(results)
+                        .child(scrollbar::vertical(
+                            &self.command_palette.scroll,
+                            &self.command_palette.results_scrollbar,
+                        )),
                 )
                 .child(self.palette_preview(theme, window, cx))
                 .into_any_element()
@@ -2324,6 +2281,7 @@ impl Raku {
                     div()
                         .h(px(SEARCH_ROW_HEIGHT))
                         .px(px(19.0))
+                        .gap(px(8.))
                         .flex_none()
                         .flex()
                         .items_center()
@@ -2336,9 +2294,15 @@ impl Raku {
                                 .min_w_0()
                                 .flex_1()
                                 .child(self.command_palette.search.clone()),
-                        ),
+                        )
+                        .when(search_view, |row| {
+                            row.child(self.palette_toolbar(theme, cx))
+                        }),
                 )
-                .child(content);
+                .child(content)
+                .when(search_view, |card| {
+                    card.child(self.command_palette.search_footer(theme, window, cx))
+                });
 
         let scrim = if theme.is_dark {
             gpui::hsla(0.0, 0.0, 0.0, 0.26)
@@ -2399,7 +2363,22 @@ mod tests {
             label: format!("Item {order}"),
             detail: None,
             provider: None,
-            action: PaletteAction::SelectTask(Uuid::from_u128(order as u128)),
+            action: match section {
+                PaletteSection::Tasks => PaletteAction::SelectTask(Uuid::from_u128(order as u128)),
+                PaletteSection::Commands => PaletteAction::OpenSettings,
+                PaletteSection::Providers => PaletteAction::ChooseResumeProvider,
+                PaletteSection::Sessions => {
+                    PaletteAction::ResumeProviderSession(ProviderSessionSummary {
+                        cursor: ProviderResumeCursor::Codex {
+                            thread_id: order.to_string(),
+                        },
+                        title: format!("Item {order}"),
+                        cwd: PathBuf::new(),
+                        created_at: 0,
+                        updated_at: 0,
+                    })
+                }
+            },
             content_match: None,
             search_text: String::new(),
             search_aliases: &[],
@@ -2728,7 +2707,7 @@ mod tests {
     }
 
     #[test]
-    fn result_height_hugs_flat_session_rows_and_message_excerpts() {
+    fn message_matches_use_the_same_height_as_title_matches() {
         let mut excerpt = item(PaletteSection::Tasks, 1);
         excerpt.content_match = Some(SessionMessageMatch {
             message_id: Uuid::new_v4(),
@@ -2739,7 +2718,7 @@ mod tests {
         let items = [item(PaletteSection::Tasks, 0), excerpt];
         assert_eq!(
             command_palette_results_height(&items, false),
-            SECTION_TOP_MARGIN + RESULT_ROW_HEIGHT + CONTENT_RESULT_ROW_HEIGHT
+            SECTION_TOP_MARGIN + SESSION_ROW_HEIGHT * 2.0
         );
         assert_eq!(
             command_palette_results_height(&[], true),

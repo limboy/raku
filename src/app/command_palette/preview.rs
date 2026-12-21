@@ -7,7 +7,7 @@ use crate::ui::ActivationExt;
 use crate::ui::menu::{dropdown_menu_with_priority, scrollable_dropdown_menu_with_priority};
 use raku_protocol::persistence::SessionPreviewMessage;
 
-pub(super) const FILTER_HEIGHT: f32 = 62.;
+pub(super) const FOOTER_HEIGHT: f32 = 38.;
 
 #[derive(Clone, PartialEq, Eq)]
 struct PreviewKey {
@@ -32,6 +32,7 @@ enum Preview {
 }
 
 pub(super) struct SearchPanel {
+    clear_query: FocusHandle,
     project: ContextMenuHandle,
     date: ContextMenuHandle,
     saved: FocusHandle,
@@ -75,6 +76,7 @@ fn project_filter_options(projects: &[Project], root: Option<&Path>) -> Vec<Opti
 impl SearchPanel {
     pub(super) fn new(cx: &mut App) -> Self {
         Self {
+            clear_query: cx.focus_handle(),
             project: ContextMenuHandle::new(cx),
             date: ContextMenuHandle::new(cx),
             saved: cx.focus_handle(),
@@ -97,6 +99,36 @@ impl SearchPanel {
 
     pub(super) fn selection(&self) -> &TranscriptSelection {
         &self.selection
+    }
+
+    fn controls<'a>(
+        &'a self,
+        search: &'a FocusHandle,
+        has_query: bool,
+        action: Option<&PaletteAction>,
+        reverse_from_search: bool,
+    ) -> Vec<&'a FocusHandle> {
+        let mut controls = vec![search];
+        if has_query {
+            controls.push(&self.clear_query);
+        }
+        controls.extend([
+            self.project.trigger_focus_handle(),
+            self.date.trigger_focus_handle(),
+            &self.saved,
+        ]);
+        match action {
+            // Shift-Tab from the query stays in the toolbar. Forward Tab
+            // still reaches the preview for keyboard scrolling and copying.
+            Some(PaletteAction::SelectTask(_)) => {
+                if !reverse_from_search {
+                    controls.push(&self.body);
+                }
+            }
+            Some(_) => controls.push(&self.open),
+            None => {}
+        }
+        controls
     }
 
     fn clear(&mut self) {
@@ -296,25 +328,12 @@ impl Raku {
                 window.focus(menu.trigger_focus_handle(), cx);
             }
         }
-        let mut controls = vec![
+        let controls = panel.controls(
             &search,
-            panel.project.trigger_focus_handle(),
-            panel.date.trigger_focus_handle(),
-            &panel.saved,
-        ];
-        // Only command results render the Run button; session previews have
-        // no header, so their Open control is not on screen to focus.
-        if !palette.retained_results
-            && palette
-                .results
-                .get(palette.selected)
-                .is_some_and(|item| !matches!(item.action, PaletteAction::SelectTask(_)))
-        {
-            controls.push(&panel.open);
-        }
-        if matches!(panel.preview, Preview::Messages(_)) {
-            controls.push(&panel.body);
-        }
+            !palette.search.read(cx).content().is_empty(),
+            palette.search_result().map(|item| &item.action),
+            reverse && search.is_focused(window),
+        );
         let current = controls
             .iter()
             .position(|focus| focus.is_focused(window))
@@ -327,7 +346,7 @@ impl Raku {
         window.focus(controls[next % controls.len()], cx);
     }
 
-    pub(super) fn palette_filters(
+    pub(super) fn palette_toolbar(
         &self,
         theme: Theme,
         cx: &mut Context<Self>,
@@ -348,7 +367,7 @@ impl Raku {
             project.is_some(),
             theme,
         )
-        .flex_1()
+        .max_w(px(180.))
         .child(
             div()
                 .ml_auto()
@@ -367,10 +386,7 @@ impl Raku {
             &panel.project,
             MenuAlign::BelowLeft,
             5,
-            panel
-                .project
-                .trigger_bounds()
-                .map_or(px(176.), |b| b.size.width),
+            px(220.),
             move |_| {
                 let mut items = vec![filter_item(
                     tr!("sidebar.all_projects"),
@@ -448,17 +464,128 @@ impl Raku {
             this.apply_palette_filter(HistoryFilter::Saved, window, cx)
         });
         div()
+            .flex_none()
             .flex()
             .items_center()
             .gap(px(6.))
-            .h(px(FILTER_HEIGHT))
-            .px(px(12.))
-            .flex_none()
-            .border_b_1()
-            .border_color(theme.border)
+            .when(
+                !self.command_palette.search.read(cx).content().is_empty(),
+                |bar| {
+                    let label = tr!("session_search.clear");
+                    bar.child(
+                        icon_button("search-clear", "icons/ant/x-circle.svg", theme)
+                            .role(gpui::Role::Button)
+                            .aria_label(label.clone())
+                            .tooltip(Tooltip::text(label))
+                            .size(px(28.))
+                            .track_focus(&panel.clear_query)
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus_visible(|s| s.border_color(theme.accent))
+                            .on_activation(cx, |this, window, cx| {
+                                let input = &this.command_palette.search;
+                                window.focus(&input.read(cx).focus(), cx);
+                                input.update(cx, |input, cx| input.clear(cx));
+                            }),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(18.))
+                    .mx(px(6.))
+                    .bg(theme.border_strong),
+            )
             .child(project_menu)
             .child(date_menu)
             .child(saved)
+    }
+}
+
+fn shortcut(keys: &'static str, label: String, theme: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .min_w(px(20.))
+                .h(px(19.))
+                .px(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(theme.border_strong)
+                .text_size(sp(11.))
+                .child(keys),
+        )
+        .child(label)
+}
+
+impl CommandPaletteUi {
+    fn search_result(&self) -> Option<&CommandPaletteItem> {
+        self.results
+            .get(self.selected)
+            .filter(|_| !self.retained_results)
+    }
+
+    pub(super) fn search_footer(&self, theme: Theme, window: &Window, cx: &App) -> Div {
+        let input = self.search.read(cx);
+        let searching = input.focus().is_focused(window);
+        let reading = self.panel.body.is_focused(window);
+        let selected = self.search_result();
+        let mut bar = div()
+            .h(px(FOOTER_HEIGHT))
+            .flex_none()
+            .border_t_1()
+            .border_color(theme.border)
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .text_size(sp(12.))
+            .text_color(theme.text_secondary);
+        if self.message_search_pending && selected.is_some() {
+            bar = bar.child(tr!("session_search.searching"));
+        } else if selected.is_some() {
+            bar = bar.child(format!("{} / {}", self.selected + 1, self.results.len()));
+        }
+        if reading {
+            if matches!(self.panel.preview, Preview::Messages(_)) {
+                bar = bar.child(shortcut("↑ ↓", tr!("session_search.scroll"), theme));
+            }
+            bar = bar.child(shortcut("Tab", tr!("session_search.focus_search"), theme));
+        } else if searching {
+            if selected.is_some() {
+                bar = bar.child(shortcut("↑ ↓", tr!("session_search.navigate"), theme));
+            }
+        } else {
+            bar = bar.child(shortcut("Tab", tr!("session_search.next_control"), theme));
+        }
+        let escape = if searching && !input.content().is_empty() {
+            tr!("session_search.clear")
+        } else {
+            tr!("common.close")
+        };
+        bar = bar
+            .child(div().flex_1())
+            .child(shortcut("Esc", escape, theme));
+        if let Some(item) = selected.filter(|_| searching || reading) {
+            let action = match item.action {
+                PaletteAction::SelectTask(_) if item.content_match.is_some() => {
+                    tr!("session_search.jump")
+                }
+                PaletteAction::SelectTask(_) => tr!("session_search.open_session"),
+                _ => tr!("session_search.confirm"),
+            };
+            bar = bar.child(shortcut("↵", action, theme));
+        }
+        bar
     }
 }
 
@@ -470,7 +597,7 @@ fn chip(
     theme: Theme,
 ) -> Stateful<Div> {
     let color = if active {
-        theme.accent
+        theme.text
     } else {
         theme.text_secondary
     };
@@ -480,29 +607,29 @@ fn chip(
         .aria_label(label.clone())
         .h(px(28.))
         .min_w_0()
-        .px(px(7.))
+        .px(px(9.))
         .flex()
         .items_center()
         .gap(px(4.))
         .rounded(px(7.))
         .border_1()
         .border_color(if active {
-            theme.accent.opacity(0.35)
+            theme.border_strong
         } else {
             theme.border
         })
         .bg(if active {
-            theme.accent.opacity(0.09)
+            theme.overlay_strong
         } else {
             theme.surface
         })
-        .hover(|s| s.bg(theme.overlay_strong))
+        .hover(|s| s.bg(theme.overlay).border_color(theme.border_strong))
         .cursor_default()
         .focus_visible(|s| s.border_color(theme.accent))
         .text_color(color)
         .text_size(sp(12.))
         .font_weight(FontWeight::MEDIUM)
-        .child(icon(asset, 13., color))
+        .child(icon(asset, 13., if active { theme.accent } else { color }))
         .child(div().min_w_0().truncate().child(label))
 }
 
@@ -557,17 +684,10 @@ impl Raku {
                 .child(icon("icons/ant/search.svg", 24., theme.text_tertiary))
                 .child(label)
         };
-        let Some(item) = palette
-            .results
-            .get(palette.selected)
-            .filter(|_| !palette.retained_results)
-        else {
+        let Some(item) = palette.search_result() else {
+            // Only a retained, non-interactive snapshot reaches this pane.
             return pane
-                .child(placeholder(if palette.message_search_pending {
-                    tr!("session_search.searching")
-                } else {
-                    tr!("session_search.preview")
-                }))
+                .child(placeholder(tr!("session_search.searching")))
                 .into_any_element();
         };
         // Sessions preview their transcript with no header: the result row
@@ -609,6 +729,52 @@ impl Raku {
                 .child(open)
                 .into_any_element();
         }
+        let pane = pane
+            .id("search-preview")
+            .track_focus(&panel.body)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.command_palette.panel.body, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &CopySelection, _, cx| this.copy_preview_selection(cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::input::Copy, _, cx| this.copy_preview_selection(cx)),
+            )
+            .tab_index(0)
+            .tab_stop(true)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|s| s.border_color(theme.accent))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let scroll = &this.command_palette.panel.scroll;
+                let y = scroll.offset().y;
+                let page = scroll.bounds().size.height * 0.9;
+                let bottom = -scroll.max_offset().y;
+                let next = match event.keystroke.key.as_str() {
+                    "up" => y + px(40.),
+                    "down" => y - px(40.),
+                    "pageup" => y + page,
+                    "pagedown" | "space" => y - page,
+                    "home" => px(0.),
+                    "end" => bottom,
+                    "enter" => {
+                        this.execute_command_palette_selection(None, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => return,
+                };
+                scroll.set_offset(gpui::point(px(0.), next.clamp(bottom, px(0.))));
+                cx.notify();
+                cx.stop_propagation();
+            }));
         let rows = match &panel.preview {
             Preview::Loading => {
                 return pane
@@ -655,53 +821,11 @@ impl Raku {
             .id("search-preview-scroll")
             .size_full()
             .overflow_y_scroll()
-            .track_scroll(&panel.scroll)
-            .track_focus(&panel.body)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    window.focus(&this.command_palette.panel.body, cx);
-                }),
-            )
-            .on_action(
-                cx.listener(|this, _: &CopySelection, _, cx| this.copy_preview_selection(cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &crate::input::Copy, _, cx| this.copy_preview_selection(cx)),
-            )
-            .tab_index(0)
-            .tab_stop(true)
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .focus_visible(|s| s.border_color(theme.accent))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                let scroll = &this.command_palette.panel.scroll;
-                let y = scroll.offset().y;
-                let page = scroll.bounds().size.height * 0.9;
-                let bottom = -scroll.max_offset().y;
-                let next = match event.keystroke.key.as_str() {
-                    "up" => y + px(40.),
-                    "down" => y - px(40.),
-                    "pageup" => y + page,
-                    "pagedown" | "space" => y - page,
-                    "home" => px(0.),
-                    "end" => bottom,
-                    "enter" => {
-                        this.execute_command_palette_selection(None, window, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    _ => return,
-                };
-                scroll.set_offset(gpui::point(px(0.), next.clamp(bottom, px(0.))));
-                cx.notify();
-                cx.stop_propagation();
-            }));
-        let colors = MarkdownPalette::from_theme(&theme);
-        let metrics = self.transcript_markdown_metrics(MarkdownMetrics::BODY);
+            .track_scroll(&panel.scroll);
+        let mut colors = MarkdownPalette::from_theme(&theme);
+        // Keep dense runs of inline code legible without a wall of dark boxes.
+        colors.code_wash = colors.code_wash.opacity(0.6);
+        let metrics = self.transcript_markdown_metrics(MarkdownMetrics::COMPACT);
         for (index, row) in rows.iter().enumerate() {
             let (speaker, color) = match row.role {
                 MessageRole::User => (tr!("command_palette.you"), theme.gauge),
@@ -730,10 +854,9 @@ impl Raku {
                 .is_some_and(|hit| hit.message_id == row.id);
             body = body.child(
                 div()
-                    .w_full()
                     .min_w_0()
-                    .px(px(22.))
-                    .py(px(16.))
+                    .mx(px(22.))
+                    .py(px(17.))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -745,14 +868,13 @@ impl Raku {
                             .items_center()
                             .gap(px(8.))
                             .text_size(sp(12.))
-                            .text_color(theme.text_tertiary)
+                            .text_color(theme.text_secondary)
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(color)
                                     .child(speaker),
                             )
-                            .child(row.time.clone())
                             .when(target, |line| {
                                 line.child(icon(
                                     if palette.history_query.saved {
@@ -763,7 +885,8 @@ impl Raku {
                                     13.,
                                     theme.text_secondary,
                                 ))
-                            }),
+                            })
+                            .child(div().ml_auto().child(row.time.clone())),
                     )
                     .children(md::render::markdown(&row.view, &ctx)),
             );
@@ -785,6 +908,31 @@ impl Raku {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn tab_order_tracks_query_and_selection_even_while_loading(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let search = cx.focus_handle();
+            let mut panel = SearchPanel::new(cx);
+            let session = PaletteAction::SelectTask(Uuid::nil());
+            panel.preview = Preview::Loading;
+            let controls = panel.controls(&search, false, Some(&session), false);
+            assert_eq!(controls[1], panel.project.trigger_focus_handle());
+            assert_eq!(controls.last().copied(), Some(&panel.body));
+
+            let reverse = panel.controls(&search, false, Some(&session), true);
+            assert_eq!(reverse.last().copied(), Some(&panel.saved));
+
+            let controls = panel.controls(&search, true, Some(&PaletteAction::OpenSettings), false);
+            assert_eq!(controls[1], &panel.clear_query);
+            assert_eq!(controls.last().copied(), Some(&panel.open));
+            // Empty searches and retained stale results have no actionable preview.
+            assert_eq!(
+                panel.controls(&search, true, None, false).last().copied(),
+                Some(&panel.saved)
+            );
+        });
+    }
 
     #[test]
     fn projectless_workspaces_appear_once_above_the_named_projects() {

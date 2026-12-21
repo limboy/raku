@@ -124,8 +124,22 @@ session_search.older_week:
   en: "Over 7 days ago"
 session_search.run:
   en: "Run ↵"
-session_search.preview:
-  en: "Select a session to preview"
+session_search.clear:
+  en: "Clear search"
+session_search.navigate:
+  en: "Navigate"
+session_search.scroll:
+  en: "Scroll"
+session_search.focus_search:
+  en: "Search"
+session_search.next_control:
+  en: "Next control"
+session_search.open_session:
+  en: "Open session"
+session_search.jump:
+  en: "Go to message"
+session_search.confirm:
+  en: "Confirm"
 session_search.loading:
   en: "Loading preview…"
 session_search.preview_failed:
