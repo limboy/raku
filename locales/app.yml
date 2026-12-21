@@ -139,7 +139,7 @@ session_search.save:
 session_search.remove:
   en: "Remove from saved messages"
 session_search.saved_hint:
-  en: "Saved. Find this message with is:saved in Search."
+  en: "Message saved."
 session_search.copy_link:
   en: "Copy message link"
 session_search.message_missing:

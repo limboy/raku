@@ -1979,7 +1979,6 @@ impl Raku {
                             theme: &theme,
                             message: &message,
                             history_actions,
-                            bookmarked,
                             revealed: self
                                 .message_reveal
                                 .as_ref()

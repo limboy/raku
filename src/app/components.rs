@@ -698,7 +698,6 @@ pub(super) struct MessageRender<'a> {
     pub(super) theme: &'a Theme,
     pub(super) message: &'a Message,
     pub(super) history_actions: Option<MessageHistoryActions>,
-    pub(super) bookmarked: bool,
     pub(super) revealed: bool,
     pub(super) assistant_footer_copy_content: Option<SharedString>,
     pub(super) assistant_footer_time: Option<u64>,
@@ -1555,7 +1554,6 @@ pub(super) fn render_message(
         theme,
         message,
         mut history_actions,
-        bookmarked,
         revealed,
         assistant_footer_copy_content,
         assistant_footer_time,
@@ -2005,14 +2003,7 @@ pub(super) fn render_message(
 
     let element = element
         .id(message_id)
-        .when(revealed, |row| row.rounded(px(7.)).bg(theme.overlay))
-        .when(bookmarked, |row| {
-            row.child(div().absolute().top(px(5.)).left(px(-15.)).child(icon(
-                "icons/ant/bookmark-filled.svg",
-                13.,
-                theme.accent,
-            )))
-        });
+        .when(revealed, |row| row.rounded(px(7.)).bg(theme.overlay));
     let menu_for_items = menu.clone();
     context_menu(
         element,
