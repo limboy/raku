@@ -2329,13 +2329,6 @@ impl Raku {
                         .items_center()
                         .border_b_1()
                         .border_color(theme.border)
-                        .when(search_view, |row| {
-                            row.gap(px(10.)).child(icon(
-                                "icons/ant/search.svg",
-                                18.,
-                                theme.text_secondary,
-                            ))
-                        })
                         .text_size(sp(15.5))
                         .text_color(theme.text)
                         .child(
