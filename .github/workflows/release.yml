@@ -24,7 +24,7 @@ env:
 jobs:
   version:
     name: Resolve version
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
@@ -212,7 +212,7 @@ jobs:
     name: Publish GitHub release
     needs: [version, macos]
     if: needs.version.outputs.published != 'true'
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 15
     permissions:
       contents: write
