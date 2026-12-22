@@ -233,11 +233,19 @@ fn sort_sidebar_sessions(sessions: &mut Vec<&AgentSession>, ordering: SidebarOrd
 pub(super) enum SidebarProjectFilter {
     /// Every non-automation task, with and without a project, minus removed projects.
     All,
+    /// Starred tasks across all visible workspaces.
+    Favorites,
     /// Standalone scheduled automations, isolated from regular histories.
     Automations,
     Project(Uuid),
     /// Projectless tasks have separate workspaces but share one history.
     NoProject,
+}
+
+impl SidebarProjectFilter {
+    pub(super) fn is_cross_project_history(self) -> bool {
+        matches!(self, Self::All | Self::Favorites)
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +263,7 @@ fn selected_sidebar_sessions<'a>(
         removed_project_ids,
         projectless_root,
         filter,
+        &HashSet::new(),
         &Default::default(),
         ProjectSortBy::default(),
         ProjectSortDirection::default(),
@@ -284,6 +293,24 @@ pub(super) fn format_time_ago(seconds: u64) -> String {
         3_600..=86_399 => tr!("sidebar.hours_ago", count = seconds / 3_600),
         _ => tr!("sidebar.days_ago", count = seconds / 86_400),
     }
+}
+
+/// A context menu can outlive the task it was opened for.
+pub(super) fn toggle_listed_session(
+    sessions: &[AgentSession],
+    ids: &mut HashSet<Uuid>,
+    session_id: Uuid,
+) -> bool {
+    if !sessions
+        .iter()
+        .any(|session| session.id == session_id && session.is_listed_task())
+    {
+        return false;
+    }
+    if !ids.remove(&session_id) {
+        ids.insert(session_id);
+    }
+    true
 }
 
 /// One row of the virtualized sidebar session history.
@@ -938,8 +965,8 @@ impl Raku {
         )
     }
 
-    /// Global views stay selected across tasks. Automation sessions always
-    /// stay under Automations; project histories follow the active workspace.
+    /// Global views stay selected across matching tasks. Project histories
+    /// follow the active workspace.
     pub(super) fn sidebar_project_filter(&self) -> SidebarProjectFilter {
         if let Some(filter) = self.navigation.global {
             return filter;
@@ -973,6 +1000,7 @@ impl Raku {
     fn session_list_title(&self) -> String {
         match self.sidebar_project_filter() {
             SidebarProjectFilter::All => tr!("sidebar.all_sessions"),
+            SidebarProjectFilter::Favorites => tr!("sidebar.favorites"),
             SidebarProjectFilter::Automations => tr!("automation.title"),
             SidebarProjectFilter::NoProject => tr!("project.no_project_name"),
             SidebarProjectFilter::Project(project_id) => self
@@ -1130,15 +1158,15 @@ impl Raku {
                 ),
             )
             .when(empty, |sidebar| {
-                let empty_label =
-                    if self.sidebar_project_filter() == SidebarProjectFilter::Automations {
-                        tr!("automation.sidebar_empty")
-                    } else {
-                        tr!("sidebar.empty_sessions")
-                    };
+                let empty_label = match self.sidebar_project_filter() {
+                    SidebarProjectFilter::Automations => tr!("automation.sidebar_empty"),
+                    SidebarProjectFilter::Favorites => tr!("sidebar.empty_favorites"),
+                    _ => tr!("sidebar.empty_sessions"),
+                };
                 sidebar.child(
                     div()
                         .mt(px(22.))
+                        .px(px(14.))
                         .text_center()
                         .text_size(sp(13.))
                         .text_color(theme.text_secondary)
@@ -1213,6 +1241,7 @@ impl Raku {
                 SidebarProjectFilter::Project(_) => 1,
                 SidebarProjectFilter::NoProject => 2,
                 SidebarProjectFilter::Automations => 3,
+                SidebarProjectFilter::Favorites => 4,
             },
         );
         if let SidebarProjectFilter::Project(project_id) = filter {
@@ -1433,18 +1462,30 @@ impl Raku {
     }
 
     fn toggle_session_pin(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        if !self
-            .state
-            .sessions
-            .iter()
-            .any(|session| session.id == session_id && session.is_listed_task())
-        {
+        if !toggle_listed_session(
+            &self.state.sessions,
+            &mut self.state.pinned_session_ids,
+            session_id,
+        ) {
             return;
         }
-        if !self.state.pinned_session_ids.remove(&session_id) {
-            self.state.pinned_session_ids.insert(session_id);
-        }
         self.save();
+        cx.notify();
+    }
+
+    fn toggle_session_favorite(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        if !toggle_listed_session(
+            &self.state.sessions,
+            &mut self.state.favorite_session_ids,
+            session_id,
+        ) {
+            return;
+        }
+        // Only explicit edits change membership independently of the session
+        // catalog. Invalidate once instead of scanning all favorites per frame.
+        self.sidebar_rows_fingerprint.set(None);
+        let sequence = self.save_status.next_sequence();
+        self.write_desktop_documents(sequence);
         cx.notify();
     }
 
@@ -1575,6 +1616,7 @@ impl Raku {
         );
         let working = matches!(status, SessionStatus::Connecting | SessionStatus::Working);
         let pinned = self.state.pinned_session_ids.contains(&session_id);
+        let favorite = self.state.favorite_session_ids.contains(&session_id);
         let automation_running = self.is_automation_running(session_id);
         let automation_info = session.automation.as_ref().map(|automation| {
             let auto_paused = !automation.enabled
@@ -1721,23 +1763,31 @@ impl Raku {
                     })
                     .child(title)
                     .when(
-                        self.navigation.global == Some(SidebarProjectFilter::All) && !renaming,
+                        self.navigation
+                            .global
+                            .is_some_and(SidebarProjectFilter::is_cross_project_history)
+                            && !renaming
+                            && !session.is_automation(),
                         |row| {
-                        let name = self
-                            .navigation
-                            .names
-                            .borrow()
-                            .get(&session.project_id)
-                            .cloned()
-                            .unwrap_or_else(|| tr!("project.no_project_name").into());
-                        row.child(
-                            div()
-                                .max_w(px(72.))
-                                .truncate()
-                                .text_size(sp(11.5))
-                                .text_color(theme.text_secondary)
-                                .child(name),
-                        )
+                            let name = self
+                                .navigation
+                                .names
+                                .borrow()
+                                .get(&session.project_id)
+                                .cloned()
+                                .unwrap_or_else(|| tr!("project.no_project_name").into());
+                            row.child(
+                                div()
+                                    .max_w(px(72.))
+                                    .truncate()
+                                    .text_size(sp(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(name),
+                            )
+                        },
+                    )
+                    .when(favorite, |element| {
+                        element.child(icon("icons/star-filled.svg", 12.0, theme.favorite))
                     })
                     .when(pinned, |element| {
                         element.child(icon("icons/pin.svg", 12.0, theme.text_tertiary))
@@ -1892,6 +1942,7 @@ impl Raku {
                     sidebar_session_menu_items(
                         session_id,
                         pinned,
+                        favorite,
                         automation_menu_state,
                         raku.clone(),
                     )
@@ -2488,6 +2539,7 @@ pub(super) fn sidebar_session_indicates_finished(
 fn sidebar_session_menu_items(
     session_id: Uuid,
     pinned: bool,
+    favorite: bool,
     automation_state: Option<(bool, bool)>,
     raku: WeakEntity<Raku>,
 ) -> Vec<MenuItem> {
@@ -2524,6 +2576,7 @@ fn sidebar_session_menu_items(
         items.push(MenuItem::Separator);
     }
     let pin_raku = raku.clone();
+    let favorite_raku = raku.clone();
     let rename_raku = raku.clone();
     let title_raku = raku.clone();
     let copy_raku = raku.clone();
@@ -2549,6 +2602,17 @@ fn sidebar_session_menu_items(
             },
             move |_, cx| {
                 let _ = pin_raku.update(cx, |raku, cx| raku.toggle_session_pin(session_id, cx));
+            },
+        ),
+        MenuItem::new(
+            if favorite {
+                tr!("session.remove_favorite")
+            } else {
+                tr!("session.add_favorite")
+            },
+            move |_, cx| {
+                let _ = favorite_raku
+                    .update(cx, |raku, cx| raku.toggle_session_favorite(session_id, cx));
             },
         ),
         MenuItem::Separator,
@@ -3378,8 +3442,9 @@ mod tests {
     #[gpui::test]
     fn sidebar_session_menu_items_has_copy_and_export_submenus(cx: &mut gpui::TestAppContext) {
         let session_id = Uuid::new_v4();
-        let items = sidebar_session_menu_items(session_id, false, None, WeakEntity::new_invalid());
-        assert_eq!(items.len(), 9);
+        let items =
+            sidebar_session_menu_items(session_id, false, false, None, WeakEntity::new_invalid());
+        assert_eq!(items.len(), 10);
 
         match &items[0] {
             MenuItem::Entry { label, .. } => assert_eq!(label, tr!("common.rename").as_str()),
@@ -3396,10 +3461,16 @@ mod tests {
             MenuItem::Entry { label, .. } => assert_eq!(label, tr!("session.pin").as_str()),
             _ => panic!("expected pin entry"),
         }
-        assert!(matches!(&items[4], MenuItem::Separator));
+        match &items[4] {
+            MenuItem::Entry { label, .. } => {
+                assert_eq!(label, tr!("session.add_favorite").as_str())
+            }
+            _ => panic!("expected add to favorites entry"),
+        }
+        assert!(matches!(&items[5], MenuItem::Separator));
 
         // Copy submenu
-        match &items[5] {
+        match &items[6] {
             MenuItem::Submenu { label, items, .. } => {
                 assert_eq!(label, tr!("common.copy").as_str());
                 let sub_items = cx.update(|cx| items(cx));
@@ -3427,7 +3498,7 @@ mod tests {
         }
 
         // Export submenu
-        match &items[6] {
+        match &items[7] {
             MenuItem::Submenu { label, items, .. } => {
                 assert_eq!(label, tr!("common.export").as_str());
                 let sub_items = cx.update(|cx| items(cx));
@@ -3448,17 +3519,23 @@ mod tests {
             _ => panic!("expected export submenu"),
         }
 
-        assert!(matches!(&items[7], MenuItem::Separator));
-        match &items[8] {
+        assert!(matches!(&items[8], MenuItem::Separator));
+        match &items[9] {
             MenuItem::Entry { label, .. } => assert_eq!(label, tr!("common.remove").as_str()),
             _ => panic!("expected remove entry"),
         }
 
         let pinned_items =
-            sidebar_session_menu_items(session_id, true, None, WeakEntity::new_invalid());
+            sidebar_session_menu_items(session_id, true, true, None, WeakEntity::new_invalid());
         match &pinned_items[3] {
             MenuItem::Entry { label, .. } => assert_eq!(label, tr!("session.unpin").as_str()),
             _ => panic!("expected unpin entry"),
+        }
+        match &pinned_items[4] {
+            MenuItem::Entry { label, .. } => {
+                assert_eq!(label, tr!("session.remove_favorite").as_str())
+            }
+            _ => panic!("expected remove from favorites entry"),
         }
     }
 

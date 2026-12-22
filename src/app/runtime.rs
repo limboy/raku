@@ -907,6 +907,7 @@ impl Raku {
         }
         for session_id in &removed {
             self.state.pinned_session_ids.remove(session_id);
+            self.state.favorite_session_ids.remove(session_id);
             self.runtime_attach_pending.remove(session_id);
             self.runtime_attach_misses.remove(session_id);
             if let Some(runtime) = self.runtimes.remove(session_id)

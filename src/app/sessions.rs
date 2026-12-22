@@ -235,12 +235,17 @@ impl Raku {
         {
             self.state.selected_project = Some(project_id);
             self.finished_project_ids.remove(&project_id);
-            if is_automation {
-                self.navigation.global = Some(SidebarProjectFilter::Automations);
-            } else {
-                if self.navigation.global == Some(SidebarProjectFilter::Automations) {
-                    self.navigation.global = None;
+            self.navigation.global = match self.navigation.global {
+                Some(SidebarProjectFilter::Favorites)
+                    if self.state.favorite_session_ids.contains(&session_id) =>
+                {
+                    Some(SidebarProjectFilter::Favorites)
                 }
+                _ if is_automation => Some(SidebarProjectFilter::Automations),
+                Some(SidebarProjectFilter::All) => Some(SidebarProjectFilter::All),
+                _ => None,
+            };
+            if !is_automation {
                 self.state.last_runtime_mode = runtime_mode;
             }
         }
@@ -400,6 +405,7 @@ impl Raku {
         self.navigation.positions.remove(&session_id);
         self.state.sessions.remove(index);
         self.state.pinned_session_ids.remove(&session_id);
+        self.state.favorite_session_ids.remove(&session_id);
         self.state
             .message_bookmarks
             .retain(|_, owner| *owner != session_id);

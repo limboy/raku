@@ -467,6 +467,8 @@ pub(crate) struct AppState {
     selected_session: Option<Uuid>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pinned_session_ids: HashSet<Uuid>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    favorite_session_ids: HashSet<Uuid>,
     /// Message ID to owning task. Never duplicate conversation text in state.json.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     message_bookmarks: HashMap<Uuid, Uuid>,
@@ -528,6 +530,8 @@ pub struct PersistedState {
     /// pinning a session never needs to hydrate or rewrite its history.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub pinned_session_ids: HashSet<Uuid>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub favorite_session_ids: HashSet<Uuid>,
     /// Message ID to owning task. Never duplicate conversation text in state.json.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub message_bookmarks: HashMap<Uuid, Uuid>,
@@ -653,6 +657,7 @@ impl PersistedState {
             removed_project_ids: HashSet::new(),
             selected_session: None,
             pinned_session_ids: HashSet::new(),
+            favorite_session_ids: HashSet::new(),
             message_bookmarks: HashMap::new(),
             last_provider: ProviderKind::Codex,
             last_runtime_mode: RuntimeMode::default(),
@@ -969,6 +974,7 @@ impl PersistedState {
             removed_project_ids: self.removed_project_ids.clone(),
             selected_session: self.persistable_selected_session(),
             pinned_session_ids: self.pinned_session_ids.clone(),
+            favorite_session_ids: self.favorite_session_ids.clone(),
             message_bookmarks: self.message_bookmarks.clone(),
             last_provider: self.last_provider,
             last_runtime_mode: self.last_runtime_mode,
@@ -1031,6 +1037,7 @@ impl PersistedState {
         self.removed_project_ids = app_state.removed_project_ids;
         self.selected_session = app_state.selected_session;
         self.pinned_session_ids = app_state.pinned_session_ids;
+        self.favorite_session_ids = app_state.favorite_session_ids;
         self.message_bookmarks = app_state.message_bookmarks;
         self.last_provider = app_state.last_provider;
         self.last_runtime_mode = app_state.last_runtime_mode;
@@ -1088,6 +1095,8 @@ impl PersistedState {
             .map(|session| session.id)
             .collect::<HashSet<_>>();
         self.pinned_session_ids
+            .retain(|id| session_ids.contains(id));
+        self.favorite_session_ids
             .retain(|id| session_ids.contains(id));
         self.message_bookmarks
             .retain(|_, id| session_ids.contains(id));
@@ -2698,6 +2707,7 @@ mod tests {
         assert_eq!(state.last_runtime_mode, RuntimeMode::FullAccess);
         assert!(state.removed_project_ids.is_empty());
         assert!(state.pinned_session_ids.is_empty());
+        assert!(state.favorite_session_ids.is_empty());
     }
 
     #[test]
@@ -2740,12 +2750,13 @@ mod tests {
     }
 
     #[test]
-    fn pins_and_bookmarks_survive_reload_without_hydrating_sessions_and_drop_deleted_ids() {
+    fn sidebar_preferences_and_bookmarks_survive_reload_and_drop_deleted_ids() {
         let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
         state.sessions[0].push_message(raku_protocol::model::MessageRole::User, "Started task");
         let session_id = state.sessions[0].id;
         let deleted_id = Uuid::new_v4();
         state.pinned_session_ids = HashSet::from([session_id, deleted_id]);
+        state.favorite_session_ids = HashSet::from([session_id, deleted_id]);
         let message_id = state.sessions[0].messages[0].id;
         state.message_bookmarks =
             HashMap::from([(message_id, session_id), (Uuid::new_v4(), deleted_id)]);
@@ -2760,6 +2771,7 @@ mod tests {
         restored.apply_app_state(serde_json::from_slice(&encoded).unwrap());
         restored.migrate_loaded();
         assert_eq!(restored.pinned_session_ids, HashSet::from([session_id]));
+        assert_eq!(restored.favorite_session_ids, HashSet::from([session_id]));
         assert_eq!(
             restored.message_bookmarks,
             HashMap::from([(message_id, session_id)])
@@ -2767,10 +2779,13 @@ mod tests {
         assert!(!restored.sessions[0].detail_loaded);
         assert!(restored.sessions[0].messages.is_empty());
 
+        restored.favorite_session_ids.remove(&session_id);
+        assert!(restored.pinned_session_ids.contains(&session_id));
         restored.pinned_session_ids.remove(&session_id);
         let encoded = serde_json::to_vec(&restored.app_state()).unwrap();
         state.apply_app_state(serde_json::from_slice(&encoded).unwrap());
         assert!(state.pinned_session_ids.is_empty());
+        assert!(state.favorite_session_ids.is_empty());
     }
 
     #[test]

@@ -17,6 +17,8 @@ session.open: "打开会话：%{name}"
 session.open_snapshot: 打开对话快照
 errors.attach_session: "无法附加会话：%{error}"
 session.pin: 置顶
+session.add_favorite: 添加到收藏
+session.remove_favorite: 从收藏中移除
 session.unpin: 取消置顶
 session.generate_title: 生成标题
 session.generating_title: 正在生成标题…
@@ -224,6 +226,8 @@ sidebar.sort_name: 名称
 sidebar.sort_descending: 降序
 sidebar.sort_ascending: 升序
 sidebar.all_sessions: 所有会话
+sidebar.favorites: 收藏
+sidebar.empty_favorites: 右键点击会话或按 Shift+F10，选择“添加到收藏”。
 sidebar.needs_input: 等待输入
 sidebar.running: 运行中
 sidebar.background: 等待后台任务

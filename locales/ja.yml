@@ -17,6 +17,8 @@ session.open: "セッションを開く: %{name}"
 session.open_snapshot: 会話のスナップショットを開く
 errors.attach_session: "セッションを添付できませんでした: %{error}"
 session.pin: ピン留め
+session.add_favorite: お気に入りに追加
+session.remove_favorite: お気に入りから削除
 session.unpin: ピン留めを解除
 session.generate_title: タイトルを生成
 session.generating_title: タイトルを生成中…
@@ -235,6 +237,8 @@ sidebar.sort_name: 名前
 sidebar.sort_descending: 降順
 sidebar.sort_ascending: 昇順
 sidebar.all_sessions: すべてのセッション
+sidebar.favorites: お気に入り
+sidebar.empty_favorites: セッションを右クリックするか Shift+F10 を押し、「お気に入りに追加」を選択します。
 sidebar.needs_input: 入力待ち
 sidebar.running: 実行中
 sidebar.background: バックグラウンド処理を待機中

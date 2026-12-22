@@ -34,6 +34,10 @@ errors.attach_session:
   en: "Could not attach session: %{error}"
 session.pin:
   en: Pin
+session.add_favorite:
+  en: Add to Favorites
+session.remove_favorite:
+  en: Remove from Favorites
 session.unpin:
   en: Unpin
 session.generate_title:
@@ -460,6 +464,10 @@ sidebar.sort_ascending:
   en: Ascending
 sidebar.all_sessions:
   en: All Sessions
+sidebar.favorites:
+  en: Favorites
+sidebar.empty_favorites:
+  en: Right-click a session or press Shift+F10 and choose “Add to Favorites”.
 sidebar.needs_input:
   en: Needs Input
 sidebar.running:
