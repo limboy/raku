@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [3.11.1] - 2026-12-22
+
+- Add session favorites: star sessions from their context menu and browse them across projects with the new Favorites filter in the sidebar
+
 ## [3.11.0] - 2026-12-22
 
 - Add session favorites: star sessions from their context menu and browse them across projects with the new Favorites filter in the sidebar
