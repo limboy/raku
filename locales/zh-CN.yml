@@ -273,8 +273,8 @@ sidebar.ordering: 排序
 sidebar.ordering_newest: 最新优先
 sidebar.ordering_oldest: 最旧优先
 sidebar.show_more: 显示更多
-sidebar.this_week: 本周
-sidebar.last_week: 上周
+sidebar.today: 今天
+sidebar.yesterday: 昨天
 sidebar.more: 更早
 sidebar.working: 工作中 · %{elapsed}
 sidebar.just_now: 刚刚

@@ -559,10 +559,10 @@ sidebar.ordering_oldest:
   en: Oldest first
 sidebar.show_more:
   en: Show more
-sidebar.this_week:
-  en: This Week
-sidebar.last_week:
-  en: Last Week
+sidebar.today:
+  en: Today
+sidebar.yesterday:
+  en: Yesterday
 sidebar.more:
   en: Earlier
 sidebar.working:

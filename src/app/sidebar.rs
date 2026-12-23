@@ -103,52 +103,95 @@ fn session_title_inset(navigation_width: f32, projects_width: f32) -> f32 {
     (navigation_width + TITLEBAR_NAVIGATION_GAP - projects_width).max(10.0)
 }
 
-/// How many calendar weeks of history get their own heading. Older sessions
-/// share one "Earlier" group; ten years keeps that a practical non-case.
+/// Recent sessions are grouped by day: today and the six days before it, so
+/// no weekday name repeats.
+const SIDEBAR_HISTORY_DAYS: u64 = 7;
+/// How many calendar weeks before those days get their own heading. Older
+/// sessions share one "Earlier" group; ten years keeps that a practical
+/// non-case.
 const SIDEBAR_HISTORY_WEEKS: u64 = 522;
 
-/// Calendar weeks start on Monday, matching the message timestamps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SidebarDateGroup {
-    ThisWeek,
-    LastWeek,
-    /// An older week, by its Monday.
-    Week(NaiveDate),
+    Today,
+    Yesterday,
+    /// One of the five days before yesterday.
+    Weekday(chrono::Weekday),
+    /// The days of an older calendar week, which starts on Monday. The newest
+    /// one ends where the daily groups begin.
+    Week {
+        first: NaiveDate,
+        last: NaiveDate,
+        /// The week ended in an earlier year than today's.
+        past_year: bool,
+    },
     Earlier,
 }
 
 impl SidebarDateGroup {
     fn label(self) -> String {
         match self {
-            Self::ThisWeek => tr!("sidebar.this_week"),
-            Self::LastWeek => tr!("sidebar.last_week"),
-            Self::Week(start) => {
-                format_sidebar_week(start, crate::i18n::uses_east_asian_date_format())
+            Self::Today => tr!("sidebar.today"),
+            Self::Yesterday => tr!("sidebar.yesterday"),
+            Self::Weekday(day) => {
+                automations::automation_weekday_label(day.num_days_from_monday() as u8)
             }
+            Self::Week {
+                first,
+                last,
+                past_year,
+            } => format_sidebar_week(
+                first,
+                last,
+                past_year,
+                crate::i18n::uses_east_asian_date_format(),
+            ),
             Self::Earlier => tr!("sidebar.more"),
         }
     }
 }
 
-/// ISO week plus its days: "2026-W47 (Nov 16 – Nov 22)". The ISO year can
-/// differ from a day's calendar year, so "2026-W01 (Dec 29 – Jan 4)" is right.
-fn format_sidebar_week(start: NaiveDate, east_asian: bool) -> String {
-    let end = start + chrono::Days::new(6);
-    let week = start.iso_week();
-    let day = |date: NaiveDate| {
-        if east_asian {
-            format!("{}月{}日", date.month(), date.day())
+/// "Nov 16 – 22", naming the second month or the year only when needed.
+fn format_sidebar_week(
+    first: NaiveDate,
+    last: NaiveDate,
+    with_year: bool,
+    east_asian: bool,
+) -> String {
+    let same_month = (first.year(), first.month()) == (last.year(), last.month());
+    // A week across New Year needs both years once it needs any.
+    let both_years = with_year && first.year() != last.year();
+    if east_asian {
+        let day = |date: NaiveDate, year: bool| {
+            let year = if year {
+                format!("{}年", date.year())
+            } else {
+                String::new()
+            };
+            format!("{year}{}月{}日", date.month(), date.day())
+        };
+        return if first == last {
+            day(first, with_year)
+        } else if same_month {
+            format!("{} – {}日", day(first, with_year), last.day())
         } else {
-            format!("{} {}", date.format("%b"), date.day())
-        }
+            format!("{} – {}", day(first, with_year), day(last, both_years))
+        };
+    }
+    let start = first.format(if both_years { "%b %-d, %Y" } else { "%b %-d" });
+    let end = if first == last {
+        String::new()
+    } else if same_month {
+        format!(" – {}", last.day())
+    } else {
+        format!(" – {}", last.format("%b %-d"))
     };
-    format!(
-        "{}-W{:02} ({} – {})",
-        week.year(),
-        week.week(),
-        day(start),
-        day(end)
-    )
+    let year = if with_year {
+        format!(", {}", last.year())
+    } else {
+        String::new()
+    };
+    format!("{start}{end}{year}")
 }
 
 /// First instant of a local date, in Unix seconds.
@@ -170,11 +213,10 @@ pub(super) fn local_day_start<Tz: TimeZone>(timezone: &Tz, date: NaiveDate) -> i
 /// filesystem. Frames and row builders only compare these cached Unix seconds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct SidebarDateBoundaries {
-    /// Local midnight of each week's Monday, this week first. Resolved one by
-    /// one so a daylight-saving change between weeks stays exact.
-    week_starts: std::sync::Arc<[i64]>,
-    this_week: NaiveDate,
-    next_week: i64,
+    /// Each group with the local midnight it starts at, newest first. Resolved
+    /// one by one so a daylight-saving change between them stays exact.
+    groups: std::sync::Arc<[(i64, SidebarDateGroup)]>,
+    tomorrow: i64,
 }
 
 impl SidebarDateBoundaries {
@@ -182,29 +224,46 @@ impl SidebarDateBoundaries {
         let today = now.date_naive();
         let timezone = now.timezone();
         let start = |date: NaiveDate| local_day_start(&timezone, date);
-        let this_week = today - chrono::Days::new(today.weekday().num_days_from_monday().into());
+        let days = (0..SIDEBAR_HISTORY_DAYS).map(|ago| {
+            let date = today - chrono::Days::new(ago);
+            let group = match ago {
+                0 => SidebarDateGroup::Today,
+                1 => SidebarDateGroup::Yesterday,
+                _ => SidebarDateGroup::Weekday(date.weekday()),
+            };
+            (date, group)
+        });
+        let newest = today - chrono::Days::new(SIDEBAR_HISTORY_DAYS);
+        let monday = newest - chrono::Days::new(newest.weekday().num_days_from_monday().into());
+        let weeks = (0..SIDEBAR_HISTORY_WEEKS).map(|week| {
+            let first = monday - chrono::Days::new(week * 7);
+            let last = newest.min(first + chrono::Days::new(6));
+            let past_year = last.year() != today.year();
+            (
+                first,
+                SidebarDateGroup::Week {
+                    first,
+                    last,
+                    past_year,
+                },
+            )
+        });
         Self {
-            week_starts: (0..SIDEBAR_HISTORY_WEEKS)
-                .map_while(|week| this_week.checked_sub_days(chrono::Days::new(week * 7)))
-                .map(start)
+            groups: days
+                .chain(weeks)
+                .map(|(date, group)| (start(date), group))
                 .collect(),
-            this_week,
-            next_week: start(this_week + chrono::Days::new(7)),
+            tomorrow: start(today + chrono::Days::new(1)),
         }
     }
 
     fn group(&self, timestamp: u64) -> SidebarDateGroup {
         let timestamp = i64::try_from(timestamp).unwrap_or(i64::MAX);
-        // Starts descend, so this is the first week the timestamp falls in.
-        let week = self.week_starts.partition_point(|start| timestamp < *start);
-        match week {
-            0 => SidebarDateGroup::ThisWeek,
-            1 => SidebarDateGroup::LastWeek,
-            week if week < self.week_starts.len() => {
-                SidebarDateGroup::Week(self.this_week - chrono::Days::new(week as u64 * 7))
-            }
-            _ => SidebarDateGroup::Earlier,
-        }
+        // Starts descend, so this is the first group the timestamp falls in.
+        let index = self.groups.partition_point(|(start, _)| timestamp < *start);
+        self.groups
+            .get(index)
+            .map_or(SidebarDateGroup::Earlier, |(_, group)| *group)
     }
 }
 
@@ -704,7 +763,7 @@ impl Raku {
                     .background_executor()
                     .spawn(async { SidebarDateBoundaries::at(Local::now()) })
                     .await;
-                let next_week = dates.next_week;
+                let tomorrow = dates.tomorrow;
                 if this
                     .update(cx, |this, cx| {
                         if this.sidebar_date_boundaries.as_ref() != Some(&dates) {
@@ -721,11 +780,11 @@ impl Raku {
                 {
                     break;
                 }
-                // Wake at the next week; check at least once a minute for
+                // Wake at the next day; check at least once a minute for
                 // timezone changes, wall-clock adjustments, and system wake.
                 // An unchanged calendar never requests a frame.
                 let now = i64::try_from(unix_time()).unwrap_or(i64::MAX);
-                let delay = next_week.saturating_sub(now).clamp(1, 60) as u64;
+                let delay = tomorrow.saturating_sub(now).clamp(1, 60) as u64;
                 cx.background_executor()
                     .timer(Duration::from_secs(delay))
                     .await;
@@ -1334,9 +1393,13 @@ impl Raku {
         let dates = self.sidebar_date_boundaries.as_ref();
         fingerprint = mix(fingerprint, u64::from(dates.is_some()));
         if let Some(dates) = dates {
-            // Every week start derives from this week's and the timezone.
-            fingerprint = mix(fingerprint, dates.week_starts[0] as u64);
-            fingerprint = mix(fingerprint, *dates.week_starts.last().unwrap() as u64);
+            // Every group derives from today and the timezone.
+            for (start, _) in [dates.groups.first(), dates.groups.last()]
+                .into_iter()
+                .flatten()
+            {
+                fingerprint = mix(fingerprint, *start as u64);
+            }
         }
         for session in &self.state.sessions {
             if !session.is_listed_task() {
@@ -2908,86 +2971,137 @@ mod tests {
             .unwrap()
     }
 
-    fn week(year: i32, month: u32, day: u32) -> SidebarDateGroup {
-        SidebarDateGroup::Week(NaiveDate::from_ymd_opt(year, month, day).unwrap())
+    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
+    fn week(first: NaiveDate, last: NaiveDate) -> SidebarDateGroup {
+        SidebarDateGroup::Week {
+            first,
+            last,
+            past_year: false,
+        }
     }
 
     #[test]
-    fn sidebar_date_groups_use_local_calendar_weeks() {
+    fn sidebar_groups_recent_days_then_calendar_weeks() {
         use SidebarDateGroup::*;
+        use chrono::Weekday::*;
 
-        // Friday; the week began on Monday, October 26.
+        // A Friday.
         let dates = SidebarDateBoundaries::at(calendar_time(2026, 10, 30, 12));
         for (timestamp, expected) in [
-            (calendar_time(2026, 11, 5, 0), ThisWeek),
-            (calendar_time(2026, 10, 30, 0), ThisWeek),
-            (calendar_time(2026, 10, 26, 0), ThisWeek),
-            (calendar_time(2026, 10, 25, 23), LastWeek),
-            (calendar_time(2026, 10, 19, 0), LastWeek),
-            (calendar_time(2026, 10, 18, 23), week(2026, 10, 12)),
-            (calendar_time(2026, 1, 5, 0), week(2026, 1, 5)),
-            (calendar_time(2026, 1, 4, 23), week(2025, 12, 29)),
-            (calendar_time(2025, 1, 1, 12), week(2024, 12, 30)),
+            // A clock ahead of ours.
+            (calendar_time(2026, 11, 5, 0), Today),
+            (calendar_time(2026, 10, 30, 0), Today),
+            (calendar_time(2026, 10, 29, 23), Yesterday),
+            (calendar_time(2026, 10, 28, 23), Weekday(Wed)),
+            (calendar_time(2026, 10, 24, 0), Weekday(Sat)),
+            // The rest of that week, up to the daily groups.
+            (
+                calendar_time(2026, 10, 23, 23),
+                week(date(2026, 10, 19), date(2026, 10, 23)),
+            ),
+            (
+                calendar_time(2026, 10, 18, 23),
+                week(date(2026, 10, 12), date(2026, 10, 18)),
+            ),
+            (
+                calendar_time(2026, 1, 4, 23),
+                week(date(2025, 12, 29), date(2026, 1, 4)),
+            ),
+            (
+                calendar_time(2025, 12, 28, 23),
+                Week {
+                    first: date(2025, 12, 22),
+                    last: date(2025, 12, 28),
+                    past_year: true,
+                },
+            ),
             (calendar_time(2010, 1, 1, 12), Earlier),
         ] {
             assert_eq!(dates.group(timestamp.timestamp() as u64), expected);
         }
 
-        // Monday's local midnight is still Sunday in UTC.
-        let midnight = Utc.with_ymd_and_hms(2026, 10, 25, 16, 0, 0).unwrap();
-        assert_eq!(dates.group(midnight.timestamp() as u64), ThisWeek);
-        assert_eq!(dates.group(midnight.timestamp() as u64 - 1), LastWeek);
+        // Local midnight is still the previous day in UTC.
+        let midnight = Utc.with_ymd_and_hms(2026, 10, 29, 16, 0, 0).unwrap();
+        assert_eq!(dates.group(midnight.timestamp() as u64), Today);
+        assert_eq!(dates.group(midnight.timestamp() as u64 - 1), Yesterday);
     }
 
     #[test]
-    fn sidebar_weeks_span_months_and_years() {
-        use SidebarDateGroup::*;
-
-        let new_year = SidebarDateBoundaries::at(calendar_time(2026, 1, 1, 12));
-        for (timestamp, expected) in [
-            (calendar_time(2025, 12, 29, 0), ThisWeek),
-            (calendar_time(2025, 12, 28, 23), LastWeek),
-            (calendar_time(2025, 12, 21, 12), week(2025, 12, 15)),
-        ] {
-            assert_eq!(new_year.group(timestamp.timestamp() as u64), expected);
-        }
-
-        let monday = SidebarDateBoundaries::at(calendar_time(2026, 3, 2, 12));
-        for (timestamp, expected) in [
-            (calendar_time(2026, 3, 1, 12), LastWeek),
-            (calendar_time(2026, 2, 22, 12), week(2026, 2, 16)),
-        ] {
-            assert_eq!(monday.group(timestamp.timestamp() as u64), expected);
+    fn sidebar_daily_groups_leave_no_gap_on_any_weekday() {
+        for day in 2..=8 {
+            let dates = SidebarDateBoundaries::at(calendar_time(2026, 11, day, 12));
+            let today = date(2026, 11, day);
+            let SidebarDateGroup::Week { first, last, .. } = dates.groups[7].1 else {
+                panic!("a week follows the daily groups");
+            };
+            assert_eq!(last, today - chrono::Days::new(7));
+            assert_eq!(first.weekday(), chrono::Weekday::Mon);
+            assert!((0..7).contains(&(last - first).num_days()));
+            assert!(dates.groups.is_sorted_by(|a, b| a.0 > b.0));
         }
     }
 
     #[test]
-    fn sidebar_week_labels_use_iso_weeks() {
-        let date = |year, month, day| NaiveDate::from_ymd_opt(year, month, day).unwrap();
-        for (start, english, east_asian) in [
+    fn sidebar_week_labels_name_only_what_differs() {
+        for (first, last, with_year, english, east_asian) in [
             (
                 date(2026, 11, 16),
-                "2026-W47 (Nov 16 – Nov 22)",
-                "2026-W47 (11月16日 – 11月22日)",
+                date(2026, 11, 22),
+                false,
+                "Nov 16 – 22",
+                "11月16日 – 22日",
             ),
             (
                 date(2026, 11, 30),
-                "2026-W49 (Nov 30 – Dec 6)",
-                "2026-W49 (11月30日 – 12月6日)",
+                date(2026, 12, 6),
+                false,
+                "Nov 30 – Dec 6",
+                "11月30日 – 12月6日",
+            ),
+            (
+                date(2026, 12, 14),
+                date(2026, 12, 14),
+                false,
+                "Dec 14",
+                "12月14日",
             ),
             (
                 date(2025, 12, 29),
-                "2026-W01 (Dec 29 – Jan 4)",
-                "2026-W01 (12月29日 – 1月4日)",
+                date(2026, 1, 4),
+                false,
+                "Dec 29 – Jan 4",
+                "12月29日 – 1月4日",
             ),
             (
-                date(2026, 12, 28),
-                "2026-W53 (Dec 28 – Jan 3)",
-                "2026-W53 (12月28日 – 1月3日)",
+                date(2025, 11, 17),
+                date(2025, 11, 23),
+                true,
+                "Nov 17 – 23, 2025",
+                "2025年11月17日 – 23日",
+            ),
+            (
+                date(2025, 9, 29),
+                date(2025, 10, 5),
+                true,
+                "Sep 29 – Oct 5, 2025",
+                "2025年9月29日 – 10月5日",
+            ),
+            (
+                date(2024, 12, 30),
+                date(2025, 1, 5),
+                true,
+                "Dec 30, 2024 – Jan 5, 2025",
+                "2024年12月30日 – 2025年1月5日",
             ),
         ] {
-            assert_eq!(format_sidebar_week(start, false), english);
-            assert_eq!(format_sidebar_week(start, true), east_asian);
+            assert_eq!(format_sidebar_week(first, last, with_year, false), english);
+            assert_eq!(
+                format_sidebar_week(first, last, with_year, true),
+                east_asian
+            );
         }
     }
 
@@ -3012,10 +3126,10 @@ mod tests {
         let unpinned = HashSet::new();
         sort_sidebar_sessions(&mut sorted, SidebarOrdering::Newest);
         let newest = vec![
-            SidebarRow::DateHeader(ThisWeek),
+            SidebarRow::DateHeader(Today),
             SidebarRow::Session(sessions[0].id),
             SidebarRow::Session(sessions[1].id),
-            SidebarRow::DateHeader(LastWeek),
+            SidebarRow::DateHeader(week(date(2026, 10, 19), date(2026, 10, 23))),
             SidebarRow::Session(sessions[2].id),
             SidebarRow::DateHeader(Earlier),
             SidebarRow::Session(sessions[3].id),
@@ -3031,9 +3145,9 @@ mod tests {
             vec![
                 SidebarRow::DateHeader(Earlier),
                 SidebarRow::Session(sessions[3].id),
-                SidebarRow::DateHeader(LastWeek),
+                SidebarRow::DateHeader(week(date(2026, 10, 19), date(2026, 10, 23))),
                 SidebarRow::Session(sessions[2].id),
-                SidebarRow::DateHeader(ThisWeek),
+                SidebarRow::DateHeader(Today),
                 SidebarRow::Session(sessions[1].id),
                 SidebarRow::Session(sessions[0].id),
             ]
@@ -3055,9 +3169,9 @@ mod tests {
             SidebarRow::PinnedHeader,
             SidebarRow::Session(ids[0]),
             SidebarRow::Session(ids[1]),
-            SidebarRow::DateHeader(SidebarDateGroup::ThisWeek),
+            SidebarRow::DateHeader(SidebarDateGroup::Today),
             SidebarRow::Session(ids[2]),
-            SidebarRow::DateHeader(SidebarDateGroup::LastWeek),
+            SidebarRow::DateHeader(SidebarDateGroup::Yesterday),
             SidebarRow::Session(ids[3]),
         ];
 
@@ -3137,7 +3251,7 @@ mod tests {
                     SidebarRow::PinnedHeader,
                     SidebarRow::Session(sessions[pinned_order[0]].id),
                     SidebarRow::Session(sessions[pinned_order[1]].id),
-                    SidebarRow::DateHeader(SidebarDateGroup::LastWeek),
+                    SidebarRow::DateHeader(week(date(2026, 10, 19), date(2026, 10, 23))),
                     SidebarRow::Session(sessions[1].id),
                 ]
             );
@@ -3172,32 +3286,32 @@ mod tests {
         assert_eq!(
             grouped_sidebar_rows(&history, Some(&dates), &pins),
             vec![
-                SidebarRow::DateHeader(SidebarDateGroup::ThisWeek),
+                SidebarRow::DateHeader(SidebarDateGroup::Today),
                 SidebarRow::Session(sessions[0].id),
-                SidebarRow::DateHeader(SidebarDateGroup::LastWeek),
+                SidebarRow::DateHeader(week(date(2026, 10, 19), date(2026, 10, 23))),
                 SidebarRow::Session(sessions[1].id),
-                SidebarRow::DateHeader(week(2026, 10, 12)),
+                SidebarRow::DateHeader(week(date(2026, 10, 12), date(2026, 10, 18))),
                 SidebarRow::Session(sessions[2].id),
             ]
         );
     }
 
     #[test]
-    fn sidebar_groups_change_on_monday_without_session_edits() {
+    fn sidebar_groups_change_at_midnight_without_session_edits() {
         let before = SidebarDateBoundaries::at(calendar_time(2026, 11, 1, 23));
         let after = SidebarDateBoundaries::at(calendar_time(2026, 11, 2, 0));
-        let timestamp = calendar_time(2026, 10, 30, 12).timestamp() as u64;
+        let timestamp = calendar_time(2026, 11, 1, 12).timestamp() as u64;
 
         assert_ne!(before, after);
-        assert_eq!(before.next_week, after.week_starts[0]);
-        assert_eq!(before.group(timestamp), SidebarDateGroup::ThisWeek);
-        assert_eq!(after.group(timestamp), SidebarDateGroup::LastWeek);
+        assert_eq!(before.tomorrow, after.groups[0].0);
+        assert_eq!(before.group(timestamp), SidebarDateGroup::Today);
+        assert_eq!(after.group(timestamp), SidebarDateGroup::Yesterday);
     }
 
     #[test]
     fn sidebar_date_changes_keep_the_viewport_on_the_same_session() {
         let session = SidebarRow::Session(Uuid::from_u128(1));
-        let grouped = [SidebarRow::DateHeader(SidebarDateGroup::ThisWeek), session];
+        let grouped = [SidebarRow::DateHeader(SidebarDateGroup::Today), session];
         assert!(
             sidebar_remapped_scroll_offset(&[session], &grouped, ListOffset::default()).is_none()
         );
@@ -3213,7 +3327,7 @@ mod tests {
         assert_eq!(offset.item_ix, 1);
         assert_eq!(offset.offset_in_item, px(7.0));
 
-        let tomorrow = [SidebarRow::DateHeader(SidebarDateGroup::LastWeek), session];
+        let tomorrow = [SidebarRow::DateHeader(SidebarDateGroup::Yesterday), session];
         let offset = sidebar_remapped_scroll_offset(
             &grouped,
             &tomorrow,
@@ -3494,9 +3608,9 @@ mod tests {
     #[test]
     fn selected_session_reveal_accounts_for_date_headers() {
         let target = Uuid::from_u128(15);
-        let mut rows = vec![SidebarRow::DateHeader(SidebarDateGroup::ThisWeek)];
+        let mut rows = vec![SidebarRow::DateHeader(SidebarDateGroup::Today)];
         rows.extend((1..=10).map(|id| SidebarRow::Session(Uuid::from_u128(id))));
-        rows.push(SidebarRow::DateHeader(SidebarDateGroup::LastWeek));
+        rows.push(SidebarRow::DateHeader(SidebarDateGroup::Yesterday));
         rows.extend((11..=20).map(|id| SidebarRow::Session(Uuid::from_u128(id))));
 
         let index = sidebar_session_row_index(&rows, target).unwrap();
@@ -3743,10 +3857,10 @@ mod tests {
         let rows = [
             SidebarRow::PinnedHeader,
             SidebarRow::Session(Uuid::from_u128(1)),
-            SidebarRow::DateHeader(ThisWeek),
+            SidebarRow::DateHeader(Today),
             SidebarRow::Session(Uuid::from_u128(2)),
             SidebarRow::Session(Uuid::from_u128(3)),
-            SidebarRow::DateHeader(LastWeek),
+            SidebarRow::DateHeader(Yesterday),
             SidebarRow::Session(Uuid::from_u128(4)),
         ];
 
@@ -3860,7 +3974,7 @@ mod tests {
                 },
             ),
             Some(SidebarStickyHeader {
-                row: SidebarRow::DateHeader(ThisWeek),
+                row: SidebarRow::DateHeader(Today),
                 top_offset: px(0.0),
             })
         );
@@ -3873,7 +3987,7 @@ mod tests {
                 },
             ),
             Some(SidebarStickyHeader {
-                row: SidebarRow::DateHeader(ThisWeek),
+                row: SidebarRow::DateHeader(Today),
                 top_offset: px(0.0),
             })
         );
@@ -3886,7 +4000,7 @@ mod tests {
                 },
             ),
             Some(SidebarStickyHeader {
-                row: SidebarRow::DateHeader(ThisWeek),
+                row: SidebarRow::DateHeader(Today),
                 top_offset: px(-7.0),
             })
         );
@@ -3899,7 +4013,7 @@ mod tests {
                 },
             ),
             Some(SidebarStickyHeader {
-                row: SidebarRow::DateHeader(ThisWeek),
+                row: SidebarRow::DateHeader(Today),
                 top_offset: px(-25.0),
             })
         );
@@ -3922,7 +4036,7 @@ mod tests {
                 },
             ),
             Some(SidebarStickyHeader {
-                row: SidebarRow::DateHeader(LastWeek),
+                row: SidebarRow::DateHeader(Yesterday),
                 top_offset: px(0.0),
             })
         );
@@ -3941,10 +4055,10 @@ mod tests {
     #[test]
     fn sidebar_reveal_offset_clears_sticky_header() {
         let rows = [
-            SidebarRow::DateHeader(SidebarDateGroup::ThisWeek),
+            SidebarRow::DateHeader(SidebarDateGroup::Today),
             SidebarRow::Session(Uuid::from_u128(1)),
             SidebarRow::Session(Uuid::from_u128(2)),
-            SidebarRow::DateHeader(SidebarDateGroup::LastWeek),
+            SidebarRow::DateHeader(SidebarDateGroup::Yesterday),
             SidebarRow::Session(Uuid::from_u128(3)),
             SidebarRow::Session(Uuid::from_u128(4)),
         ];
@@ -4061,9 +4175,9 @@ mod tests {
             }
         }
 
-        let mut initial_rows = vec![SidebarRow::DateHeader(SidebarDateGroup::ThisWeek)];
+        let mut initial_rows = vec![SidebarRow::DateHeader(SidebarDateGroup::Today)];
         initial_rows.extend((1..=10).map(|id| SidebarRow::Session(Uuid::from_u128(id))));
-        initial_rows.push(SidebarRow::DateHeader(SidebarDateGroup::LastWeek));
+        initial_rows.push(SidebarRow::DateHeader(SidebarDateGroup::Yesterday));
         initial_rows.extend((11..=20).map(|id| SidebarRow::Session(Uuid::from_u128(id))));
 
         let list_state = ListState::new(0, ListAlignment::Top, px(256.0));
