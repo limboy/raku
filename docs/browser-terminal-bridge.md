@@ -18,7 +18,7 @@ This document specifies two-way communication between Raku's right-panel browser
 - **No Chrome DevTools Protocol.** Raku hosts `WKWebView` through `wry`, and `WKWebView` has no CDP. The bridge uses WebKit's native APIs.
 - **No external CLI or localhost HTTP API exposed to workspace shells.** Agent-to-surface calls never go through a bash-invoked CLI or a `RAKU_API_TOKEN` in the shell environment. That approach fails in sandboxed and read-only runtimes, lets untrusted workspace scripts hijack the user's browser or terminal, breaks per-session scoping, and cannot return screenshots inline.
 - **No replacement for provider shells.** Claude Code, Codex, Pi, and Antigravity already run commands, including long-running background processes, inside their own sandboxes. Agent-driven right-panel terminals would duplicate that while running *outside* the provider sandbox. They are therefore the last and most restricted capability ([§7.4](#74-agent-owned-terminals-phase-4)), not the first.
-- **No daemon-owned PTY migration.** `TerminalView` owns the PTY inside GPUI, and `raku-daemon` exits with Desktop. PTYs stay in Desktop. The wire protocol stays free of GPUI types, so `TerminalSession` can move into `raku-core` once [docs/cli-implementation-plan.md](cli-implementation-plan.md) Phase 3+ decouples the daemon's lifetime.
+- **No daemon-owned PTY migration.** `TerminalView` owns the PTY inside GPUI, and `raku-daemon` exits with Desktop. PTYs stay in Desktop. The wire protocol stays free of GPUI types, so `TerminalSession` could move into `raku-core` if the daemon ever outlives Desktop. No current plan does that.
 - **No unsolicited agent turns.** Console errors, failed requests, and background terminal output never start an agent turn on their own. Automatic continuation stays limited to explicit user actions (such as `sh run` in [src/app/shell_runs.rs](../src/app/shell_runs.rs)) and bounded blocking tool calls (`wait`).
 
 ---
@@ -120,8 +120,8 @@ raku-daemon Hub → DriverControl::respond_host_tool → provider tool result
 
 Today `raku-daemon` dies with Desktop (`--parent-pid`), and Desktop owns `RightPanel` ([src/app/right_panel/mod.rs](../src/app/right_panel/mod.rs)), `BrowserView`, and `TerminalView`. Because `HostToolRequest` and `HostToolResponse` are defined in `raku-protocol` without GPUI types, there is a clean seam:
 
-1. **Desktop-hosted surfaces (this spec):** `raku-daemon` routes owner requests to the Desktop. `raku-cli` and secondary viewers register with `owner = false` and never receive them.
-2. **Daemon-hosted terminals (optional, after [cli-implementation-plan.md](cli-implementation-plan.md) Phase 3):** Once `TerminalSession` (PTY plus headless `alacritty_terminal::Term`) moves into `raku-core`, `raku-daemon` can serve `terminal_read` / `terminal_write` itself when no Desktop is attached. `BrowserView` always stays Desktop-owned because `WKWebView` needs a native window.
+1. **Desktop-hosted surfaces (this spec):** `raku-daemon` routes owner requests to the Desktop. Secondary viewers register with `owner = false` and never receive them. The planned CLI ([cli-implementation-plan.md](cli-implementation-plan.md)) talks to Desktop and never connects to the daemon.
+2. **Daemon-hosted terminals (optional, only if the daemon can outlive Desktop):** Once `TerminalSession` (PTY plus headless `alacritty_terminal::Term`) moves into `raku-core`, `raku-daemon` can serve `terminal_read` / `terminal_write` itself when no Desktop is attached. `BrowserView` always stays Desktop-owned because `WKWebView` needs a native window.
 
 ---
 
