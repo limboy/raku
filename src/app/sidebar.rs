@@ -92,7 +92,7 @@ const SIDEBAR_SESSION_REMOVE_SIZE: f32 = 24.0;
 const SIDEBAR_SESSION_ROW_GAP: f32 = 1.0;
 const SIDEBAR_SESSION_ROW_HEIGHT: f32 = SIDEBAR_SESSION_CARD_HEIGHT + SIDEBAR_SESSION_ROW_GAP;
 const TITLEBAR_HEIGHT: f32 = 48.0;
-const TITLEBAR_BUTTON_SIZE: f32 = 26.0;
+pub(super) const TITLEBAR_BUTTON_SIZE: f32 = 26.0;
 // The wider panel glyphs at 21 px cover about the same area as the 20 px list icon.
 const PANEL_TOGGLE_ICON_SIZE: f32 = 21.0;
 const WINDOW_NAVIGATION_WIDTH: f32 = TRAFFIC_LIGHT_CLEARANCE + TITLEBAR_BUTTON_SIZE;
@@ -151,6 +151,21 @@ fn format_sidebar_week(start: NaiveDate, east_asian: bool) -> String {
     )
 }
 
+/// First instant of a local date, in Unix seconds.
+pub(super) fn local_day_start<Tz: TimeZone>(timezone: &Tz, date: NaiveDate) -> i64 {
+    let midnight = date.and_hms_opt(0, 0, 0).unwrap();
+    // Some timezones skip or repeat midnight. Use the first valid instant of
+    // the date, including a skipped day at a dateline move.
+    (0..=24 * 60)
+        .find_map(|minute| {
+            timezone
+                .from_local_datetime(&(midnight + chrono::Duration::minutes(minute)))
+                .earliest()
+        })
+        .expect("local date has a valid boundary")
+        .timestamp()
+}
+
 /// Resolve calendar boundaries off-thread: local timezone lookup can read the
 /// filesystem. Frames and row builders only compare these cached Unix seconds.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -166,19 +181,7 @@ impl SidebarDateBoundaries {
     fn at<Tz: TimeZone>(now: DateTime<Tz>) -> Self {
         let today = now.date_naive();
         let timezone = now.timezone();
-        let start = |date: NaiveDate| {
-            let midnight = date.and_hms_opt(0, 0, 0).unwrap();
-            // Some timezones skip or repeat midnight. Use the first valid
-            // instant of the date, including a skipped day at a dateline move.
-            (0..=24 * 60)
-                .find_map(|minute| {
-                    timezone
-                        .from_local_datetime(&(midnight + chrono::Duration::minutes(minute)))
-                        .earliest()
-                })
-                .expect("local date has a valid boundary")
-                .timestamp()
-        };
+        let start = |date: NaiveDate| local_day_start(&timezone, date);
         let this_week = today - chrono::Days::new(today.weekday().num_days_from_monday().into());
         Self {
             week_starts: (0..SIDEBAR_HISTORY_WEEKS)
@@ -245,6 +248,12 @@ pub(super) enum SidebarProjectFilter {
 impl SidebarProjectFilter {
     pub(super) fn is_cross_project_history(self) -> bool {
         matches!(self, Self::All | Self::Favorites)
+    }
+
+    /// Favorites and Scheduled are short curated lists: they have no activity
+    /// calendar, and dates selected in another list do not narrow them.
+    pub(super) fn has_activity_calendar(self) -> bool {
+        !matches!(self, Self::Favorites | Self::Automations)
     }
 }
 
@@ -685,6 +694,11 @@ impl Raku {
                             this.sidebar_date_boundaries = Some(dates);
                             cx.notify();
                         }
+                        // A session leaves a day's list once its recency moves
+                        // on, unless the counts already know it was there.
+                        if this.activity_calendar.is_filtering() {
+                            this.refresh_activity(cx);
+                        }
                     })
                     .is_err()
                 {
@@ -1010,7 +1024,7 @@ impl Raku {
                 })
     }
 
-    fn session_list_title(&self) -> String {
+    pub(super) fn session_list_title(&self) -> String {
         match self.sidebar_project_filter() {
             SidebarProjectFilter::All => tr!("sidebar.all_sessions"),
             SidebarProjectFilter::Favorites => tr!("sidebar.favorites"),
@@ -1104,6 +1118,7 @@ impl Raku {
         let projects = self.navigation.slide.width;
         let title_inset = session_title_inset(WINDOW_NAVIGATION_WIDTH, projects);
         let empty = rows.is_empty();
+        let has_calendar = self.sidebar_project_filter().has_activity_calendar();
         self.sync_sidebar_rows(&rows);
         // Restored selection exists before ListState knows the viewport size.
         // Retry after the first layout so nearest-edge alignment has a height.
@@ -1166,12 +1181,23 @@ impl Raku {
                         .tab_stop(false)
                         .child(self.render_session_list_title(cx))
                         .children(self.render_sidebar_update(cx))
+                        // Without the Projects column the window controls
+                        // take this space, so the button joins Search below.
+                        .when(has_calendar && projects > 0., |header| {
+                            header.child(self.render_activity_calendar(MenuAlign::BelowLeft, cx))
+                        })
                         .child(self.render_sidebar_new_task(cx)),
                     cx,
                 ),
             )
+            .when(has_calendar, |sidebar| {
+                sidebar.children(self.render_activity_filter(cx))
+            })
             .when(empty, |sidebar| {
                 let empty_label = match self.sidebar_project_filter() {
+                    _ if has_calendar && self.activity_calendar.is_filtering() => {
+                        tr!("activity_calendar.no_sessions")
+                    }
                     SidebarProjectFilter::Automations => tr!("automation.sidebar_empty"),
                     SidebarProjectFilter::Favorites => tr!("sidebar.no_favorites"),
                     _ => tr!("sidebar.empty_sessions"),
@@ -1226,8 +1252,14 @@ impl Raku {
                         .flex_none()
                         .p(px(8.))
                         .flex()
-                        .flex_col()
-                        .child(self.sidebar_footer_button(project_list::SidebarAction::Search, cx)),
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().flex_1().min_w_0().child(
+                            self.sidebar_footer_button(project_list::SidebarAction::Search, cx),
+                        ))
+                        .when(has_calendar, |footer| {
+                            footer.child(self.render_activity_calendar(MenuAlign::AboveLeft, cx))
+                        }),
                 )
             })
     }
@@ -1335,6 +1367,7 @@ impl Raku {
                 );
             }
         }
+        fingerprint = mix(fingerprint, self.activity_calendar.fingerprint());
         fingerprint = mix(fingerprint, self.state.language as u64);
         fingerprint = mix(fingerprint, self.finished_session_ids.len() as u64);
         for id in &self.finished_session_ids {
@@ -1386,6 +1419,9 @@ impl Raku {
     fn sidebar_rows(&self) -> Vec<SidebarRow> {
         let filter = self.sidebar_project_filter();
         let mut sessions = self.refresh_project_rows(filter);
+        if filter.has_activity_calendar() {
+            self.activity_calendar.apply(&mut sessions);
+        }
         sort_sidebar_sessions(&mut sessions, self.state.sidebar_ordering);
         grouped_sidebar_rows(
             &sessions,

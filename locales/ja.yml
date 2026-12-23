@@ -234,6 +234,26 @@ common.rename: 名前を変更
 
 session.new_task: 新規タスク
 
+activity_calendar.title: アクティビティカレンダー
+activity_calendar.today: 今日
+activity_calendar.last_7_days: 過去 7 日間
+activity_calendar.last_30_days: 過去 30 日間
+activity_calendar.clear: 日付をクリア
+activity_calendar.earlier: 前へ
+activity_calendar.later: 次へ
+activity_calendar.monday: 月
+activity_calendar.wednesday: 水
+activity_calendar.friday: 金
+activity_calendar.less: 少
+activity_calendar.more: 多
+activity_calendar.hint: 日付をドラッグしてセッションを絞り込み
+activity_calendar.loading: アクティビティを読み込み中…
+activity_calendar.failed: アクティビティを読み込めませんでした
+activity_calendar.no_sessions: この期間のセッションはありません
+activity_calendar.prompts: "メッセージ %{count} 件"
+activity_calendar.prompts_one: メッセージ 1 件
+activity_calendar.sessions: "セッション %{count} 件"
+activity_calendar.sessions_one: セッション 1 件
 sidebar.projects: プロジェクト
 sidebar.sort_projects: プロジェクトを並び替え
 sidebar.sort_last_updated: 更新日

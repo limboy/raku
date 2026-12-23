@@ -28,7 +28,7 @@ use raku_protocol::theme::ThemePreference;
 
 pub use raku_protocol::persistence::{
     ComposerDraft, ComposerDraftAttachment, ComposerDraftChange, ComposerDraftKey,
-    ComposerDraftTarget, ComposerDrafts, MessageSearchFilters, SessionMessageMatch,
+    ComposerDraftTarget, ComposerDrafts, MessageSearchFilters, PromptActivity, SessionMessageMatch,
 };
 
 const STATE_VERSION: u32 = 5;
@@ -1776,6 +1776,24 @@ impl StateStore {
             ResponsePayload::SessionMessageMatches { matches } => Ok(matches),
             _ => Err(io::Error::other(
                 "Raku daemon returned an invalid message-search response",
+            )),
+        }
+    }
+
+    /// Builds a job for the background executor that counts every session's
+    /// prompts by time.
+    pub fn prompt_activity(
+        &self,
+    ) -> impl FnOnce() -> io::Result<Vec<PromptActivity>> + Send + 'static {
+        let daemon = self.daemon.clone();
+        move || match daemon
+            .client()
+            .request(Uuid::nil(), Uuid::nil(), Command::LoadPromptActivity)
+            .map_err(to_io_error)?
+        {
+            ResponsePayload::PromptActivity { activity } => Ok(activity),
+            _ => Err(io::Error::other(
+                "Raku daemon returned an invalid prompt-activity response",
             )),
         }
     }

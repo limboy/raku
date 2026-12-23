@@ -13,16 +13,18 @@ use crate::model::{
     OwnerRequest, PlanDecision, Project, ProviderKind, ProviderProbe, ProviderResumeCursor,
     ProviderSessionHistory, ProviderSessionSummary, TranscriptBlock, UserInputAnswer,
 };
-use crate::persistence::{ComposerDraftChange, ComposerDrafts, SessionMessageMatch};
+use crate::persistence::{
+    ComposerDraftChange, ComposerDrafts, PromptActivity, SessionMessageMatch,
+};
 use crate::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
 use crate::settings::DaemonSettings;
 use crate::skills::SkillsCatalog;
 use crate::usage::PlanUsage;
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-// v29 adds composer prediction capabilities, ephemeral promptSuggestionUpdated,
-// TurnFinished completion_token, and demand-driven sample/cancel commands.
-pub const PROTOCOL_VERSION: u32 = 29;
+// v30 adds loadPromptActivity, the per-session prompt counts behind the
+// activity calendar.
+pub const PROTOCOL_VERSION: u32 = 30;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 /// Limit on messages before the daemon has authenticated the client,
 /// including the hello and its replay cursors.
@@ -259,6 +261,8 @@ pub enum Command {
         query: String,
         limit: usize,
     },
+    /// Count the prompts sent in every session, by time.
+    LoadPromptActivity,
     /// List one provider's resumable CLI conversations on the daemon host.
     ListProviderSessions {
         provider: ProviderKind,
@@ -513,6 +517,9 @@ pub enum ResponsePayload {
     },
     SessionMessageMatches {
         matches: Vec<SessionMessageMatch>,
+    },
+    PromptActivity {
+        activity: Vec<PromptActivity>,
     },
     ProviderSessions {
         sessions: Vec<ProviderSessionSummary>,

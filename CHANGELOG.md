@@ -18,6 +18,7 @@ the original feature bullet instead of adding separate entries for them.
 
 - Add a command line tool: run `raku .` to open the current directory as a project, or `raku send "<prompt>"` to start a task in the background. Install it with **Install Command Line Tool…** in the app menu
 - Move a session to another project from its context menu. The conversation continues in the new project
+- See your activity as a heatmap from the calendar button above the session list, and select a day or drag across a range to show only the sessions you worked in then
 
 ## [3.11.1] - 2026-12-22
 

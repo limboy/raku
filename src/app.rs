@@ -1518,6 +1518,7 @@ pub struct Raku {
     /// Filter whose rows and scroll position are currently displayed.
     sidebar_row_project: Cell<Option<SidebarProjectFilter>>,
     navigation: project_list::Navigation,
+    activity_calendar: activity_calendar::ActivityCalendar,
     /// Fingerprint + snapshot pair backing `sidebar_rows_cached`.
     sidebar_rows_fingerprint: Cell<Option<u64>>,
     sidebar_rows_snapshot: RefCell<Rc<Vec<SidebarRow>>>,
@@ -1681,6 +1682,7 @@ pub struct Raku {
     fps_value: u32,
 }
 
+mod activity_calendar;
 mod activity_diff;
 mod activity_input;
 mod activity_read;
@@ -2984,6 +2986,7 @@ impl Raku {
                 sidebar_row_cache: RefCell::new(Vec::new()),
                 sidebar_row_project: Cell::new(None),
                 navigation: project_list::Navigation::new(cx),
+                activity_calendar: Default::default(),
                 sidebar_rows_fingerprint: Cell::new(None),
                 sidebar_rows_snapshot: RefCell::new(Rc::new(Vec::new())),
                 sidebar_session_remove_visible: window.is_window_active()

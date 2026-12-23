@@ -714,6 +714,9 @@ impl Backend for RakuBackend {
                     .session_message_search(filters, query, limit)()?;
                 Ok(ResponsePayload::SessionMessageMatches { matches })
             }
+            Command::LoadPromptActivity => Ok(ResponsePayload::PromptActivity {
+                activity: self.task_store.prompt_activity()?,
+            }),
             Command::ListProviderSessions { provider, limit } => {
                 const MAX_PROVIDER_SESSIONS: usize = 500;
                 let limit = limit.min(MAX_PROVIDER_SESSIONS);
@@ -2027,6 +2030,7 @@ fn handle_driver_command(
         | Command::HydrateSession { .. }
         | Command::PreviewSessionMessages { .. }
         | Command::SearchSessionMessages { .. }
+        | Command::LoadPromptActivity
         | Command::ListProviderSessions { .. }
         | Command::LoadProviderSession { .. }
         | Command::LoadComposerDrafts

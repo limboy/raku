@@ -35,7 +35,7 @@ use crate::theme::ThemePreference;
 use raku_protocol::persistence::from_persisted_json;
 pub use raku_protocol::persistence::{
     ComposerDraft, ComposerDraftAttachment, ComposerDraftChange, ComposerDraftKey,
-    ComposerDraftTarget, ComposerDrafts, MessageSearchFilters, SessionMessageMatch,
+    ComposerDraftTarget, ComposerDrafts, MessageSearchFilters, PromptActivity, SessionMessageMatch,
 };
 
 const STATE_VERSION: u32 = 5;
@@ -1440,6 +1440,43 @@ impl StateStore {
     ) -> impl FnOnce() -> io::Result<Vec<SessionMessageMatch>> + Send + 'static {
         let path = self.path.clone();
         move || search_session_messages(&path, filters, &query, limit)
+    }
+
+    /// Count each session's prompts by time, for the activity calendar.
+    ///
+    /// A fork copies its source's messages, so prompts older than the session
+    /// itself are left to the session they were sent in. Like message search,
+    /// this reads through its own connection and never delays a save.
+    pub fn prompt_activity(&self) -> io::Result<Vec<PromptActivity>> {
+        let connection = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(to_io_error)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT messages.session_id, messages.created_at / ?1 * ?1 AS slice, COUNT(*)
+                   FROM messages
+                   INNER JOIN sessions ON sessions.id = messages.session_id
+                  WHERE messages.role = 'user'
+                    AND messages.created_at >= sessions.created_at
+                  GROUP BY messages.session_id, slice",
+            )
+            .map_err(to_io_error)?;
+        let rows = statement
+            .query_map([PromptActivity::SLICE_SECONDS], |row| {
+                Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(to_io_error)?;
+        rows.map(|row| {
+            let (session_id, at, prompts) = row.map_err(to_io_error)?;
+            Ok(PromptActivity {
+                session_id: Uuid::parse_str(&session_id).map_err(to_io_error)?,
+                at,
+                prompts,
+            })
+        })
+        .collect()
     }
 
     pub fn blobs(&self) -> Arc<BlobStore> {
@@ -5061,6 +5098,60 @@ mod tests {
             );
         }
 
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn prompt_activity_counts_each_prompt_once_in_the_session_it_was_sent_in() {
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let project_id = state.sessions[0].project_id;
+        let slice = PromptActivity::SLICE_SECONDS as u64;
+
+        let source = &mut state.sessions[0];
+        let source_id = source.id;
+        source.created_at = slice * 10;
+        for (prompt, at) in [
+            ("one", slice * 10),
+            ("two", slice * 11 - 1),
+            ("three", slice * 11),
+        ] {
+            source.begin_turn(prompt);
+            source.messages.last_mut().unwrap().created_at = at;
+            source.push_message(MessageRole::Assistant, "Reply");
+            source.messages.last_mut().unwrap().created_at = at;
+            source.finish_active_turn(crate::model::TurnStatus::Completed);
+        }
+
+        // A fork carries prompts from before it existed.
+        let mut fork = AgentSession::new(project_id, ProviderKind::Codex);
+        let fork_id = fork.id;
+        fork.created_at = slice * 20;
+        for (prompt, at) in [("one", slice * 10), ("continue", slice * 20)] {
+            fork.begin_turn(prompt);
+            fork.messages.last_mut().unwrap().created_at = at;
+            fork.finish_active_turn(crate::model::TurnStatus::Completed);
+        }
+        state.sessions.push(fork);
+        store.save(&mut state).unwrap();
+
+        let mut activity = store.prompt_activity().unwrap();
+        activity.sort_by_key(|slice| slice.at);
+        let slice = slice as i64;
+        assert_eq!(
+            activity,
+            [
+                (source_id, slice * 10, 2),
+                (source_id, slice * 11, 1),
+                (fork_id, slice * 20, 1),
+            ]
+            .map(|(session_id, at, prompts)| PromptActivity {
+                session_id,
+                at,
+                prompts,
+            })
+        );
         fs::remove_dir_all(directory).ok();
     }
 

@@ -223,6 +223,26 @@ common.export: 导出
 common.remove: 移除
 common.rename: 重命名
 session.new_task: 新任务
+activity_calendar.title: 活动日历
+activity_calendar.today: 今天
+activity_calendar.last_7_days: 最近 7 天
+activity_calendar.last_30_days: 最近 30 天
+activity_calendar.clear: 清除日期
+activity_calendar.earlier: 更早
+activity_calendar.later: 更晚
+activity_calendar.monday: 周一
+activity_calendar.wednesday: 周三
+activity_calendar.friday: 周五
+activity_calendar.less: 少
+activity_calendar.more: 多
+activity_calendar.hint: 拖动选择日期以筛选会话
+activity_calendar.loading: 正在加载活动…
+activity_calendar.failed: 无法加载活动
+activity_calendar.no_sessions: 所选日期内没有会话
+activity_calendar.prompts: "%{count} 条消息"
+activity_calendar.prompts_one: 1 条消息
+activity_calendar.sessions: "%{count} 个会话"
+activity_calendar.sessions_one: 1 个会话
 sidebar.projects: 项目
 sidebar.sort_projects: 排序项目
 sidebar.sort_last_updated: 最近更新

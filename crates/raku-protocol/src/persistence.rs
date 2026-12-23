@@ -290,6 +290,23 @@ pub struct SessionMessageMatch {
     pub snippet: String,
 }
 
+/// Prompts sent in one session during one slice of time.
+///
+/// Slices are a quarter hour because every timezone offset is a multiple of
+/// one, so the client can assign each slice to its own local day without the
+/// daemon knowing the client's timezone.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PromptActivity {
+    pub session_id: Uuid,
+    /// Start of the slice, in Unix seconds.
+    pub at: i64,
+    pub prompts: u32,
+}
+
+impl PromptActivity {
+    pub const SLICE_SECONDS: i64 = 15 * 60;
+}
+
 /// The size chrome is authored against. Fixed: the window's rem size, which
 /// every `sp` dimension resolves through.
 pub const DEFAULT_UI_FONT_SIZE: f32 = 14.0;

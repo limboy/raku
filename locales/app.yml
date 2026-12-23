@@ -458,6 +458,47 @@ common.rename:
 session.new_task:
   en: New task
 
+activity_calendar.title:
+  en: Activity calendar
+activity_calendar.today:
+  en: Today
+activity_calendar.last_7_days:
+  en: Last 7 days
+activity_calendar.last_30_days:
+  en: Last 30 days
+activity_calendar.clear:
+  en: Clear dates
+activity_calendar.earlier:
+  en: Earlier
+activity_calendar.later:
+  en: Later
+activity_calendar.monday:
+  en: Mon
+activity_calendar.wednesday:
+  en: Wed
+activity_calendar.friday:
+  en: Fri
+activity_calendar.less:
+  en: Less
+activity_calendar.more:
+  en: More
+activity_calendar.hint:
+  en: Drag across days to filter sessions
+activity_calendar.loading:
+  en: Loading activity…
+activity_calendar.failed:
+  en: Couldn’t load activity
+activity_calendar.no_sessions:
+  en: No sessions on these dates
+activity_calendar.prompts:
+  en: "%{count} prompts"
+activity_calendar.prompts_one:
+  en: 1 prompt
+activity_calendar.sessions:
+  en: "%{count} sessions"
+activity_calendar.sessions_one:
+  en: 1 session
+
 sidebar.projects:
   en: Projects
 sidebar.sort_projects:
