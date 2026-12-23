@@ -250,9 +250,10 @@ impl SidebarProjectFilter {
         matches!(self, Self::All | Self::Favorites)
     }
 
-    /// Favorites and Scheduled are short curated lists: they have no activity
-    /// calendar, and dates selected in another list do not narrow them.
-    pub(super) fn has_activity_calendar(self) -> bool {
+    /// Whether the list is browsed by date, with week headings and the
+    /// activity calendar. Favorites and Scheduled are short curated lists:
+    /// their rows are plain, and dates selected elsewhere do not narrow them.
+    pub(super) fn is_timeline(self) -> bool {
         !matches!(self, Self::Favorites | Self::Automations)
     }
 }
@@ -376,6 +377,22 @@ fn grouped_sidebar_rows(
         rows.push(SidebarRow::Session(session.id));
     }
     rows
+}
+
+/// Rows without headings. Pinned sessions still come first.
+fn plain_sidebar_rows(
+    sessions: &[&AgentSession],
+    pinned_session_ids: &HashSet<Uuid>,
+) -> Vec<SidebarRow> {
+    let (pinned, others): (Vec<_>, Vec<_>) = sessions
+        .iter()
+        .map(|session| session.id)
+        .partition(|id| pinned_session_ids.contains(id));
+    pinned
+        .into_iter()
+        .chain(others)
+        .map(SidebarRow::Session)
+        .collect()
 }
 
 fn sidebar_session_row_index(rows: &[SidebarRow], session_id: Uuid) -> Option<usize> {
@@ -1118,7 +1135,7 @@ impl Raku {
         let projects = self.navigation.slide.width;
         let title_inset = session_title_inset(WINDOW_NAVIGATION_WIDTH, projects);
         let empty = rows.is_empty();
-        let has_calendar = self.sidebar_project_filter().has_activity_calendar();
+        let has_calendar = self.sidebar_project_filter().is_timeline();
         self.sync_sidebar_rows(&rows);
         // Restored selection exists before ListState knows the viewport size.
         // Retry after the first layout so nearest-edge alignment has a height.
@@ -1419,10 +1436,11 @@ impl Raku {
     fn sidebar_rows(&self) -> Vec<SidebarRow> {
         let filter = self.sidebar_project_filter();
         let mut sessions = self.refresh_project_rows(filter);
-        if filter.has_activity_calendar() {
-            self.activity_calendar.apply(&mut sessions);
-        }
         sort_sidebar_sessions(&mut sessions, self.state.sidebar_ordering);
+        if !filter.is_timeline() {
+            return plain_sidebar_rows(&sessions, &self.state.pinned_session_ids);
+        }
+        self.activity_calendar.apply(&mut sessions);
         grouped_sidebar_rows(
             &sessions,
             self.sidebar_date_boundaries.as_ref(),
@@ -3142,6 +3160,11 @@ mod tests {
                 SidebarRow::Session(sessions[2].id),
                 SidebarRow::Session(sessions[1].id),
             ]
+        );
+        // Lists without headings keep the pins first.
+        assert_eq!(
+            plain_sidebar_rows(&history, &HashSet::from([sessions[2].id])),
+            [2, 0, 1].map(|index| SidebarRow::Session(sessions[index].id))
         );
         pins.remove(&sessions[0].id);
         pins.remove(&sessions[2].id);
