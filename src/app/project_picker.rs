@@ -555,6 +555,26 @@ impl Raku {
         }
     }
 
+    /// Projects a session's context menu offers to move it to, in the
+    /// picker's order. Built only for the row whose menu is open.
+    pub(super) fn session_move_targets(
+        &self,
+        session: &AgentSession,
+    ) -> Rc<[(Uuid, SharedString)]> {
+        visible_project_entries(
+            &self.state.projects,
+            &self.state.sessions,
+            &self.state.removed_project_ids,
+            &self.finished_project_ids,
+            "",
+            &mut self.project_picker_matcher.borrow_mut(),
+        )
+        .into_iter()
+        .filter(|entry| entry.id != session.project_id)
+        .map(|entry| (entry.id, entry.name))
+        .collect()
+    }
+
     pub(super) fn remove_project(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
         if !self
             .state

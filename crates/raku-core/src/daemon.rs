@@ -63,6 +63,9 @@ impl Drop for CheckpointCaptureLockGuard<'_> {
 
 pub struct RakuBackend {
     sessions: Arc<Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>>,
+    /// The runtime each session last started and the directory it runs in.
+    /// Lock ordering: `task_state`, then `sessions`, then this.
+    runtime_directories: Mutex<HashMap<Uuid, (Uuid, PathBuf)>>,
     settings: Arc<DaemonSettingsStore>,
     backup_lock: Mutex<()>,
     task_store: StateStore,
@@ -140,6 +143,7 @@ impl RakuBackend {
         }));
         Ok(Self {
             sessions,
+            runtime_directories: Mutex::new(HashMap::new()),
             settings,
             backup_lock: Mutex::new(()),
             task_store,
@@ -469,6 +473,18 @@ impl Backend for RakuBackend {
                     }
                 }
 
+                let incoming_ids = sessions
+                    .iter()
+                    .map(|session| session.id)
+                    .chain(session_deltas.iter().map(|delta| delta.metadata.id))
+                    .collect::<HashSet<_>>();
+                let previous_projects = state
+                    .sessions
+                    .iter()
+                    .filter(|session| incoming_ids.contains(&session.id))
+                    .map(|session| (session.id, session.project_id))
+                    .collect::<HashMap<_, _>>();
+
                 let mut saved_ids = Vec::new();
                 let mut rejected_session_ids = Vec::new();
                 let mut stale_session_ids = Vec::new();
@@ -487,6 +503,18 @@ impl Backend for RakuBackend {
                         .find(|existing| existing.id == id)
                     {
                         if !session.detail_loaded {
+                            // Moving to another project also resets the
+                            // workspace, which lives in the stored detail
+                            // rather than in the list columns.
+                            if skeleton_moves_project(existing, &session) {
+                                if self.task_store.hydrate(existing).is_err() {
+                                    rejected_session_ids.push(id);
+                                    continue;
+                                }
+                                // Another client's delta was built on the old
+                                // workspace and must not bring it back.
+                                pending_revisions.insert(id, Uuid::new_v4());
+                            }
                             merge_skeleton_list_columns(existing, session);
                         } else if session_projection_precedes(
                             existing,
@@ -596,6 +624,12 @@ impl Backend for RakuBackend {
                 // the echoed catalog summaries above carry only the metadata
                 // needed by `Hub::task_state_saved`.
                 trim_resident_transcripts(&mut state, &active_runtimes.keys().copied().collect());
+                let displaced = self.take_displaced_runtimes(&state, &previous_projects);
+                drop(state);
+                for (session_id, runtime_id, driver) in displaced {
+                    drop(driver);
+                    self.hub.end_runtime(session_id, Some(runtime_id));
+                }
                 Ok(ResponsePayload::TaskStateSaved {
                     sessions,
                     rejected_session_ids,
@@ -630,6 +664,7 @@ impl Backend for RakuBackend {
                     self.task_store.save(&mut state)?;
                 }
                 let removed = self.sessions.lock().remove(&session_id);
+                self.runtime_directories.lock().remove(&session_id);
                 drop(removed);
                 Ok(ResponsePayload::Ack)
             }
@@ -930,14 +965,19 @@ impl Backend for RakuBackend {
                     custom_instructions,
                     composer_predictions_enabled,
                 };
+                let directory = options.cwd.clone();
                 let (wake, _wake_events) = smol::channel::bounded(1);
                 let (event_sender, event_receiver) = driver::event_channel(wake);
                 let handle = driver::start_local(provider, options, event_sender)?;
                 let capabilities = handle.capabilities();
                 let blobs = self.task_store.blobs();
-                self.sessions
-                    .lock()
-                    .insert(session_id, (runtime_id, handle));
+                {
+                    let mut sessions = self.sessions.lock();
+                    self.runtime_directories
+                        .lock()
+                        .insert(session_id, (runtime_id, directory));
+                    sessions.insert(session_id, (runtime_id, handle));
+                }
                 let sessions = Arc::clone(&self.sessions);
                 let hub_for_events = Arc::clone(&self.hub);
                 let spawned = std::thread::Builder::new()
@@ -1157,6 +1197,11 @@ fn session_projection_precedes(
     }
 }
 
+/// Whether folding `incoming` into `existing` moves the task elsewhere.
+fn skeleton_moves_project(existing: &AgentSession, incoming: &AgentSession) -> bool {
+    incoming.updated_at >= existing.updated_at && incoming.project_id != existing.project_id
+}
+
 /// Folds a client skeleton's edits into the daemon's copy of a session.
 ///
 /// A skeleton carries only the session-list columns, and its empty transcript
@@ -1165,8 +1210,14 @@ fn session_projection_precedes(
 /// taken; everything else on a skeleton is a default, not a value.
 fn merge_skeleton_list_columns(existing: &mut AgentSession, incoming: AgentSession) {
     if incoming.updated_at >= existing.updated_at {
+        if skeleton_moves_project(existing, &incoming) {
+            existing.project_id = incoming.project_id;
+            // Both belong to the old project, and a skeleton cannot say so
+            // itself: it never knew the workspace or the reported commands.
+            existing.workspace = SessionWorkspace::Local;
+            existing.available_commands.clear();
+        }
         existing.title = incoming.title;
-        existing.project_id = incoming.project_id;
         if existing.automation.is_some() || incoming.automation.is_some() {
             existing.provider = incoming.provider;
             existing.model = incoming.model;
@@ -1179,7 +1230,10 @@ fn merge_skeleton_list_columns(existing: &mut AgentSession, incoming: AgentSessi
 fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSession) {
     if incoming.updated_at >= existing.updated_at {
         existing.title = incoming.title;
-        existing.project_id = incoming.project_id;
+        if existing.project_id != incoming.project_id {
+            existing.project_id = incoming.project_id;
+            existing.available_commands.clear();
+        }
         existing.workspace = incoming.workspace;
         existing.provider = incoming.provider;
         existing.model = incoming.model;
@@ -1227,6 +1281,52 @@ fn preserve_daemon_checkpoints(existing: &AgentSession, incoming: &mut AgentSess
 }
 
 impl RakuBackend {
+    /// Takes out the runtimes a save left behind by moving their session to
+    /// another project. A provider process keeps the directory it started in,
+    /// so its next prompt would still work on the old project.
+    ///
+    /// A runtime already started in the new directory stays: the prompt that
+    /// started it can overtake the save that records the move. The caller holds
+    /// `task_state`, so a client that reads the new project can no longer
+    /// attach to the old runtime.
+    fn take_displaced_runtimes(
+        &self,
+        state: &PersistedState,
+        previous_projects: &HashMap<Uuid, Uuid>,
+    ) -> Vec<(Uuid, Uuid, DriverHandle)> {
+        let mut displaced = Vec::new();
+        for session in &state.sessions {
+            if previous_projects
+                .get(&session.id)
+                .is_none_or(|previous| *previous == session.project_id)
+            {
+                continue;
+            }
+            let directory = session.workspace.path().or_else(|| {
+                state
+                    .projects
+                    .iter()
+                    .find(|project| project.id == session.project_id)
+                    .map(|project| project.path.as_path())
+            });
+            let mut sessions = self.sessions.lock();
+            let Some((runtime_id, _)) = sessions.get(&session.id) else {
+                continue;
+            };
+            let in_place = self
+                .runtime_directories
+                .lock()
+                .get(&session.id)
+                .is_some_and(|(started, started_in)| {
+                    started == runtime_id && Some(started_in.as_path()) == directory
+                });
+            if !in_place && let Some((runtime_id, driver)) = sessions.remove(&session.id) {
+                displaced.push((session.id, runtime_id, driver));
+            }
+        }
+        displaced
+    }
+
     /// Fork a response using only daemon-host state.
     ///
     /// A browser must never reconstruct or persist this operation itself:
@@ -2100,6 +2200,81 @@ mod capability_tests {
         }
     }
 
+    /// A provider process keeps the directory it started in, so moving its
+    /// session must end it, unless a prompt already started one in the new
+    /// project before the save recorded the move.
+    #[test]
+    fn moving_a_session_ends_only_the_runtime_left_in_the_old_project() {
+        let directory = std::env::temp_dir().join(format!("raku-move-runtime-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let backend = RakuBackend::new(
+            DaemonSettingsStore::open(directory.join("settings.json")).unwrap(),
+            StateStore::daemon(directory.join("app.db")),
+        )
+        .unwrap();
+        let source = Project::from_path(directory.join("source"));
+        let target = Project::from_path(directory.join("target"));
+        let save = |session: &AgentSession| {
+            backend
+                .handle(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id: Uuid::nil(),
+                        runtime_id: Uuid::nil(),
+                        command: Command::SaveTaskState {
+                            projects: vec![source.clone(), target.clone()],
+                            live_session_ids: vec![session.id],
+                            sessions: vec![session.clone()],
+                            session_deltas: Vec::new(),
+                            full_session_revisions: HashMap::new(),
+                        },
+                    },
+                    backend.hub.event_sink(Uuid::nil(), Uuid::nil()),
+                )
+                .unwrap()
+        };
+        for (started_in, survives) in [(&source, false), (&target, true)] {
+            let mut session = AgentSession::new(source.id, ProviderKind::Codex);
+            session.begin_turn("persist me");
+            session.updated_at = 100;
+            save(&session);
+            let runtime_id = Uuid::new_v4();
+            let driver = DriverHandle::from_control(Arc::new(RecordingDriver {
+                provider: ProviderKind::Codex,
+                capabilities: RuntimeCapabilities { steer: false },
+                calls: Arc::default(),
+            }));
+            backend
+                .sessions
+                .lock()
+                .insert(session.id, (runtime_id, driver));
+            backend
+                .runtime_directories
+                .lock()
+                .insert(session.id, (runtime_id, started_in.path.clone()));
+
+            session.title = "Renamed".into();
+            session.updated_at = 101;
+            save(&session);
+            assert!(
+                backend.sessions.lock().contains_key(&session.id),
+                "only a move ends a runtime"
+            );
+
+            session.project_id = target.id;
+            session.updated_at = 102;
+            save(&session);
+            assert_eq!(
+                backend.sessions.lock().contains_key(&session.id),
+                survives,
+                "runtime started in {}",
+                started_in.path.display()
+            );
+        }
+        drop(backend);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     #[test]
     fn antigravity_capabilities_support_side_chat_and_subagent_child() {
         let caps = ProviderKind::Antigravity.capabilities();
@@ -2295,6 +2470,100 @@ mod tests {
         assert_eq!(stored.title, "Renamed");
         assert_eq!(stored.messages.len(), session.messages.len());
         assert_eq!(stored.turns.len(), session.turns.len());
+        drop(backend);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// An unopened task moved from the sidebar is saved as a skeleton that
+    /// does not know the task ran in a worktree of the old project.
+    #[test]
+    fn moving_a_skeleton_to_another_project_leaves_the_old_worktree() {
+        let directory = std::env::temp_dir().join(format!("raku-skeleton-move-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let open = || {
+            RakuBackend::new(
+                DaemonSettingsStore::open(directory.join("settings.json")).unwrap(),
+                StateStore::daemon(directory.join("app.db")),
+            )
+            .unwrap()
+        };
+        let call = |backend: &RakuBackend, command: Command| {
+            backend
+                .handle(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id: Uuid::nil(),
+                        runtime_id: Uuid::nil(),
+                        command,
+                    },
+                    backend.hub.event_sink(Uuid::nil(), Uuid::nil()),
+                )
+                .unwrap()
+        };
+        let source = Project::from_path(directory.join("source"));
+        let target = Project::from_path(directory.join("target"));
+        let mut session = AgentSession::new(source.id, ProviderKind::Codex);
+        session.begin_turn("persist me");
+        session.workspace = SessionWorkspace::Worktree {
+            path: directory.join("worktree"),
+            branch: "raku/task".into(),
+        };
+        session.available_commands = vec![crate::model::ReportedCommand {
+            name: "old-project".into(),
+            ..Default::default()
+        }];
+        let session_id = session.id;
+        let save = |backend: &RakuBackend, session: &AgentSession| {
+            call(
+                backend,
+                Command::SaveTaskState {
+                    projects: vec![source.clone(), target.clone()],
+                    live_session_ids: vec![session_id],
+                    sessions: vec![session.clone()],
+                    session_deltas: Vec::new(),
+                    full_session_revisions: HashMap::new(),
+                },
+            )
+        };
+
+        save(&open(), &session);
+        let backend = open();
+        let ResponsePayload::TaskState { sessions, .. } = call(&backend, Command::LoadTaskState)
+        else {
+            panic!("expected task state");
+        };
+        let mut skeleton = sessions
+            .into_iter()
+            .find(|candidate| candidate.id == session_id)
+            .unwrap();
+        assert!(!skeleton.detail_loaded);
+        let ResponsePayload::Session { sync_revision, .. } =
+            call(&backend, Command::HydrateSession { session_id })
+        else {
+            panic!("expected the stored task");
+        };
+        skeleton.project_id = target.id;
+        skeleton.updated_at += 100;
+        save(&backend, &skeleton);
+        assert_ne!(
+            backend.session_revisions.lock().get(&session_id).copied(),
+            sync_revision,
+            "a delta built on the old workspace no longer applies"
+        );
+        drop(backend);
+
+        let backend = open();
+        let ResponsePayload::Session {
+            session: Some(stored),
+            ..
+        } = call(&backend, Command::HydrateSession { session_id })
+        else {
+            panic!("the moved task must still exist");
+        };
+        assert_eq!(stored.project_id, target.id);
+        assert!(stored.workspace.is_local());
+        assert!(stored.available_commands.is_empty());
+        assert_eq!(stored.messages.len(), session.messages.len());
         drop(backend);
         let _ = std::fs::remove_dir_all(directory);
     }

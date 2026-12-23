@@ -40,6 +40,16 @@ session.remove_favorite:
   en: Remove from Favorites
 session.unpin:
   en: Unpin
+session.move_to_project:
+  en: Move to Project
+session.moved_to_project:
+  en: "Moved to %{project}"
+session.moved_from_worktree:
+  en: "Moved to %{project}. Its worktree is still at %{path}"
+session.move_busy:
+  en: Wait for this session and its background work to finish before moving it.
+session.move_unsaved_files:
+  en: Save or close this session’s edited files before moving it.
 session.generate_title:
   en: Generate title
 session.generating_title:

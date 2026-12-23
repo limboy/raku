@@ -20,6 +20,11 @@ session.pin: ピン留め
 session.add_favorite: お気に入りに追加
 session.remove_favorite: お気に入りから削除
 session.unpin: ピン留めを解除
+session.move_to_project: プロジェクトに移動
+session.moved_to_project: "%{project} に移動しました"
+session.moved_from_worktree: "%{project} に移動しました。ワークツリーは %{path} に残っています"
+session.move_busy: このセッションとバックグラウンド作業が終わってから移動してください。
+session.move_unsaved_files: 移動する前に、このセッションで編集中のファイルを保存するか閉じてください。
 session.generate_title: タイトルを生成
 session.generating_title: タイトルを生成中…
 session.title_generated: タイトルを生成しました

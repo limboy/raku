@@ -455,6 +455,55 @@ fn session_records_tools(session_file: &Path) -> bool {
         })
 }
 
+/// Points a Pi session file at the directory it is about to run in.
+///
+/// Pi runs a resumed session in the directory its header records, not in the
+/// process's own. A task moved to another project would silently keep working
+/// in the old one. Only the header line changes; the conversation is copied
+/// through untouched, and a session already in `cwd` is left alone.
+fn rebind_session_directory(session_file: &Path, cwd: &Path) -> anyhow::Result<()> {
+    use std::io::BufRead;
+    let file = match std::fs::File::open(session_file) {
+        Ok(file) => file,
+        // Pi reports a missing session itself when it is asked to open it.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let permissions = file.metadata()?.permissions();
+    let mut reader = std::io::BufReader::new(file);
+    let mut header = String::new();
+    reader.read_line(&mut header)?;
+    let Ok(mut header) = serde_json::from_str::<Value>(&header) else {
+        return Ok(());
+    };
+    let Some(recorded) = header.get("cwd").and_then(Value::as_str).map(PathBuf::from) else {
+        return Ok(());
+    };
+    let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if header["type"] != "session" || resolved(&recorded) == resolved(cwd) {
+        return Ok(());
+    }
+    header["cwd"] = json!(cwd);
+
+    let temporary = session_file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> anyhow::Result<()> {
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        output.set_permissions(permissions)?;
+        writeln!(output, "{header}")?;
+        std::io::copy(&mut reader, &mut output)?;
+        output.sync_all()?;
+        std::fs::rename(&temporary, session_file)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 /// The extension that gives Pi the `subagent` tool. Its calls reach Raku as
 /// `input` requests titled [`PI_SUBAGENT_REQUEST_TITLE`].
 pub(crate) fn pi_subagent_extension_path() -> anyhow::Result<PathBuf> {
@@ -906,6 +955,15 @@ impl PiDriver {
             }
             None => None,
         };
+        if let Some(session_file) = resume_session_file.as_deref() {
+            rebind_session_directory(session_file, &cwd).with_context(|| {
+                format!(
+                    "could not move the {} session to {}",
+                    flavor.display_name(),
+                    cwd.display()
+                )
+            })?;
+        }
         if let Some(model) = model.as_deref() {
             parse_model_slug(model)?;
         }
@@ -3153,6 +3211,40 @@ mod tests {
         ));
         assert!(arguments.contains(&"--no-mcp".to_owned()));
         assert!(arguments.contains(&"--no-skills".to_owned()));
+    }
+
+    #[test]
+    fn a_moved_session_file_is_rebound_to_its_new_directory() {
+        let root = std::env::temp_dir().join(format!("raku-pi-rebind-{}", uuid::Uuid::new_v4()));
+        let (source, target) = (root.join("source"), root.join("target"));
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let file = root.join("session.jsonl");
+        let entry = r#"{"type":"message","id":"a","message":{"content":"in /source"}}"#;
+        let original = format!(
+            "{}\n{entry}\n",
+            json!({"type": "session", "id": "s", "cwd": source})
+        );
+        std::fs::write(&file, &original).unwrap();
+
+        rebind_session_directory(&file, &source).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        rebind_session_directory(&file, &target).unwrap();
+        let moved = std::fs::read_to_string(&file).unwrap();
+        let (header, rest) = moved.split_once('\n').unwrap();
+        let header: Value = serde_json::from_str(header).unwrap();
+        assert_eq!(header["cwd"], json!(target));
+        assert_eq!(header["id"], "s");
+        assert_eq!(rest, format!("{entry}\n"));
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            3,
+            "no temporary file is left behind"
+        );
+
+        rebind_session_directory(&root.join("missing.jsonl"), &target).unwrap();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

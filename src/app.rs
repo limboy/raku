@@ -1160,6 +1160,9 @@ pub struct Raku {
     /// Selection is committed only after this target's transcript arrives, so
     /// the currently visible task stays intact during daemon latency.
     pending_session_activation: Option<PendingSessionActivation>,
+    /// A move waiting for its unopened session to load: the session and the
+    /// project it goes to.
+    pending_session_move: Option<(Uuid, Uuid)>,
     state: PersistedState,
     fonts: crate::theme::Fonts,
     /// Bumped whenever resolved UI/code fonts change (`set_font`, `set_language`)
@@ -1719,6 +1722,7 @@ mod runtime;
 mod save_status;
 mod session_export;
 mod session_links;
+mod session_move;
 mod sessions;
 mod settings;
 mod shell_runs;
@@ -2781,6 +2785,7 @@ impl Raku {
                 daemon,
                 session_hydrations: HashSet::new(),
                 pending_session_activation: None,
+                pending_session_move: None,
                 state,
                 fonts,
                 fonts_generation: 0,

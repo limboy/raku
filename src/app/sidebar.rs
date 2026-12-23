@@ -1710,6 +1710,11 @@ impl Raku {
         let row_focus = menu.trigger_focus_handle().clone();
         let keyboard_menu = menu.clone();
         let menu_open = menu.is_open();
+        let move_targets = if menu_open && !session.is_automation() {
+            self.session_move_targets(session)
+        } else {
+            Rc::default()
+        };
         // Focus changes refresh every cached pane, so reading focus here keeps
         // the hover-revealed controls in step with keyboard focus too.
         let row_focused = row_focus.is_focused(window);
@@ -1944,6 +1949,7 @@ impl Raku {
                         pinned,
                         favorite,
                         automation_menu_state,
+                        &move_targets,
                         raku.clone(),
                     )
                 },
@@ -2541,6 +2547,7 @@ fn sidebar_session_menu_items(
     pinned: bool,
     favorite: bool,
     automation_state: Option<(bool, bool)>,
+    move_targets: &Rc<[(Uuid, SharedString)]>,
     raku: WeakEntity<Raku>,
 ) -> Vec<MenuItem> {
     let mut items = Vec::new();
@@ -2579,9 +2586,32 @@ fn sidebar_session_menu_items(
     let favorite_raku = raku.clone();
     let rename_raku = raku.clone();
     let title_raku = raku.clone();
+    let move_raku = raku.clone();
     let copy_raku = raku.clone();
     let export_raku = raku.clone();
     let remove_raku = raku;
+    // An automation keeps the private workspace it was created with.
+    let move_item = automation_state.is_none().then(|| {
+        let label = tr!("session.move_to_project");
+        if move_targets.is_empty() {
+            return MenuItem::new(label, |_, _| {}).disabled(true);
+        }
+        let targets = move_targets.clone();
+        MenuItem::submenu(label, move |_| {
+            targets
+                .iter()
+                .map(|(project_id, name)| {
+                    let project_id = *project_id;
+                    let raku = move_raku.clone();
+                    MenuItem::new(name.clone(), move |_, cx| {
+                        let _ = raku.update(cx, |raku, cx| {
+                            raku.move_session_to_project(session_id, project_id, cx);
+                        });
+                    })
+                })
+                .collect()
+        })
+    });
     items.extend([
         MenuItem::new(tr!("common.rename"), move |window, cx| {
             let _ = rename_raku.update(cx, |raku, cx| {
@@ -2616,6 +2646,9 @@ fn sidebar_session_menu_items(
             },
         ),
         MenuItem::Separator,
+    ]);
+    items.extend(move_item);
+    items.extend([
         MenuItem::submenu(tr!("common.copy"), {
             let copy_raku = copy_raku.clone();
             move |_| {
@@ -3442,9 +3475,16 @@ mod tests {
     #[gpui::test]
     fn sidebar_session_menu_items_has_copy_and_export_submenus(cx: &mut gpui::TestAppContext) {
         let session_id = Uuid::new_v4();
-        let items =
-            sidebar_session_menu_items(session_id, false, false, None, WeakEntity::new_invalid());
-        assert_eq!(items.len(), 10);
+        let targets: Rc<[(Uuid, SharedString)]> = Rc::from([(Uuid::new_v4(), "Other".into())]);
+        let items = sidebar_session_menu_items(
+            session_id,
+            false,
+            false,
+            None,
+            &targets,
+            WeakEntity::new_invalid(),
+        );
+        assert_eq!(items.len(), 11);
 
         match &items[0] {
             MenuItem::Entry { label, .. } => assert_eq!(label, tr!("common.rename").as_str()),
@@ -3469,8 +3509,19 @@ mod tests {
         }
         assert!(matches!(&items[5], MenuItem::Separator));
 
-        // Copy submenu
+        // Move submenu
         match &items[6] {
+            MenuItem::Submenu { label, items, .. } => {
+                assert_eq!(label, tr!("session.move_to_project").as_str());
+                let sub_items = cx.update(|cx| items(cx));
+                assert_eq!(sub_items.len(), 1);
+                assert!(matches!(&sub_items[0], MenuItem::Entry { label, .. } if label == "Other"));
+            }
+            _ => panic!("expected move submenu"),
+        }
+
+        // Copy submenu
+        match &items[7] {
             MenuItem::Submenu { label, items, .. } => {
                 assert_eq!(label, tr!("common.copy").as_str());
                 let sub_items = cx.update(|cx| items(cx));
@@ -3498,7 +3549,7 @@ mod tests {
         }
 
         // Export submenu
-        match &items[7] {
+        match &items[8] {
             MenuItem::Submenu { label, items, .. } => {
                 assert_eq!(label, tr!("common.export").as_str());
                 let sub_items = cx.update(|cx| items(cx));
@@ -3519,14 +3570,36 @@ mod tests {
             _ => panic!("expected export submenu"),
         }
 
-        assert!(matches!(&items[8], MenuItem::Separator));
-        match &items[9] {
+        assert!(matches!(&items[9], MenuItem::Separator));
+        match &items[10] {
             MenuItem::Entry { label, .. } => assert_eq!(label, tr!("common.remove").as_str()),
             _ => panic!("expected remove entry"),
         }
 
-        let pinned_items =
-            sidebar_session_menu_items(session_id, true, true, None, WeakEntity::new_invalid());
+        let pinned_items = sidebar_session_menu_items(
+            session_id,
+            true,
+            true,
+            None,
+            &Rc::default(),
+            WeakEntity::new_invalid(),
+        );
+        assert!(
+            matches!(&pinned_items[6], MenuItem::Entry { disabled: true, .. }),
+            "with nowhere to go the entry stays, greyed"
+        );
+        let automation_items = sidebar_session_menu_items(
+            session_id,
+            false,
+            false,
+            Some((true, false)),
+            &targets,
+            WeakEntity::new_invalid(),
+        );
+        assert!(automation_items.iter().all(|item| !matches!(
+            item,
+            MenuItem::Submenu { label, .. } if label == tr!("session.move_to_project").as_str()
+        )));
         match &pinned_items[3] {
             MenuItem::Entry { label, .. } => assert_eq!(label, tr!("session.unpin").as_str()),
             _ => panic!("expected unpin entry"),

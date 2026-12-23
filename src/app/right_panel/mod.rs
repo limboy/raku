@@ -2434,6 +2434,18 @@ impl RightPanel {
         }
     }
 
+    /// Whether a session's file tabs hold edits that are not on disk yet.
+    pub(in crate::app) fn has_unsaved_files(&self, session_id: Uuid, selected: bool) -> bool {
+        let editors = if selected {
+            Some(&self.file_editors)
+        } else {
+            self.session_states
+                .get(&session_id)
+                .map(|state| &state.file_editors)
+        };
+        editors.is_some_and(|editors| editors.values().any(|editor| editor.dirty))
+    }
+
     pub(super) fn ensure_terminals(
         &mut self,
         working_directory: Option<&Path>,

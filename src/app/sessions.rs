@@ -166,7 +166,7 @@ impl Raku {
             let _ = raku.update(cx, |raku, cx| {
                 raku.session_hydrations.remove(&session_id);
                 match result {
-                    Ok((session, baseline)) => {
+                    Ok((mut session, baseline)) => {
                         let replaced = if let Some(existing) = raku
                             .state
                             .sessions
@@ -177,6 +177,7 @@ impl Raku {
                             // fetch was in flight; its copy predates that
                             // update and would drop it.
                             if !existing.detail_loaded {
+                                session_move::keep_newer_move(existing, &mut session);
                                 *existing = session;
                                 if let Some(baseline) = baseline {
                                     raku.store.record_session_baseline(baseline);
@@ -186,6 +187,14 @@ impl Raku {
                         } else {
                             false
                         };
+                        // Before any activation, which then opens the session
+                        // where it now lives.
+                        let move_notice = raku
+                            .pending_session_move
+                            .take_if(|(pending, _)| *pending == session_id)
+                            .and_then(|(_, project_id)| {
+                                raku.relocate_session(session_id, project_id, cx)
+                            });
                         let pending = raku
                             .pending_session_activation
                             .take_if(|pending| pending.session_id == session_id);
@@ -196,6 +205,10 @@ impl Raku {
                             raku.reset_transcript_rows(raku.transcript_row_count());
                             raku.refresh_composer_sources(cx);
                         }
+                        // Both branches above hide the current toast.
+                        if let Some(notice) = move_notice {
+                            raku.show_move_notice(notice, cx);
+                        }
                         // A group round may be waiting on this member.
                         if raku.group_chat.has_work() {
                             raku.reconcile_group_rounds(cx);
@@ -203,6 +216,8 @@ impl Raku {
                     }
                     Err(error) => {
                         raku.group_member_load_failed(session_id, cx);
+                        raku.pending_session_move
+                            .take_if(|(pending, _)| *pending == session_id);
                         if raku
                             .pending_session_activation
                             .as_ref()
@@ -421,23 +436,7 @@ impl Raku {
         }
         self.session_navigation.remove(session_id);
         self.task_switcher.remove(session_id);
-        let project_still_used = self
-            .state
-            .sessions
-            .iter()
-            .any(|session| session.project_id == project_id);
-        if projectless && !project_still_used {
-            self.remove_composer_draft(
-                crate::persistence::ComposerDraftKey::NewSession(project_id),
-                cx,
-            );
-            self.state
-                .projects
-                .retain(|project| project.id != project_id);
-            if self.state.selected_project == Some(project_id) {
-                self.state.selected_project = None;
-            }
-        }
+        self.drop_unused_projectless_project(project_id, cx);
         if let Some(project_path) = project_path {
             let workspace = raku_client::WorkspaceClient::new(self.daemon.client());
             cx.background_executor()
@@ -502,6 +501,38 @@ impl Raku {
         cx.background_executor()
             .spawn(async move { sweep() })
             .detach();
+    }
+
+    /// Forgets a projectless workspace once its last session is gone. Nothing
+    /// lists it as a project, so it would otherwise linger unseen.
+    pub(super) fn drop_unused_projectless_project(
+        &mut self,
+        project_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let projectless = self
+            .state
+            .projects
+            .iter()
+            .any(|project| project.id == project_id && project.is_projectless());
+        let still_used = self
+            .state
+            .sessions
+            .iter()
+            .any(|session| session.project_id == project_id);
+        if !projectless || still_used {
+            return;
+        }
+        self.remove_composer_draft(
+            crate::persistence::ComposerDraftKey::NewSession(project_id),
+            cx,
+        );
+        self.state
+            .projects
+            .retain(|project| project.id != project_id);
+        if self.state.selected_project == Some(project_id) {
+            self.state.selected_project = None;
+        }
     }
 
     pub(super) fn new_session_action(

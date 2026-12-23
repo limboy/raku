@@ -126,9 +126,12 @@ pub(super) fn merge_remote_session_catalog(
 
     for remote in remote {
         if let Some(local) = local.iter_mut().find(|session| session.id == remote.id) {
+            let predates_move = session_move::is_newer_move(local, &remote);
             local.title = remote.title;
             local.auto_title = remote.auto_title;
-            local.project_id = remote.project_id;
+            if local.project_id != remote.project_id && !predates_move {
+                session_move::enter_project(local, remote.project_id);
+            }
             local.provider = remote.provider;
             local.model = remote.model;
             local.created_at = remote.created_at;
@@ -136,10 +139,12 @@ pub(super) fn merge_remote_session_catalog(
             if remote.updated_at >= local.updated_at {
                 local.automation = remote.automation;
             }
-            if !has_local_runtime(local.id) {
+            if !has_local_runtime(local.id) && !predates_move {
                 local.status = remote.status;
                 local.active_compaction = remote.active_compaction;
-                local.updated_at = remote.updated_at;
+                // Never backwards: the timestamp is what tells a later stale
+                // projection, or an attach reply, that it predates a move.
+                local.updated_at = local.updated_at.max(remote.updated_at);
             }
         } else {
             local.push(remote);
@@ -1021,6 +1026,19 @@ impl Raku {
         if !self.runtime_attach_pending.remove(&session_id) {
             return;
         }
+        // The daemon answered before it recorded a move made here, so this is
+        // the old project's copy and possibly its provider. Ask again.
+        if let Ok(Some((stored, _))) = &result
+            && self
+                .state
+                .sessions
+                .iter()
+                .find(|session| session.id == session_id)
+                .is_some_and(|local| session_move::is_newer_move(local, stored))
+        {
+            self.retry_runtime_attachment(session_id, cx);
+            return;
+        }
         match result {
             Ok(Some((session, Some(prepared)))) => {
                 self.runtime_attach_misses.remove(&session_id);
@@ -1071,20 +1089,7 @@ impl Raku {
                     self.runtime_attach_misses.remove(&session_id);
                     return;
                 }
-                let misses = self.runtime_attach_misses.entry(session_id).or_default();
-                *misses = misses.saturating_add(1);
-                if *misses < 4 {
-                    cx.spawn(async move |raku, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(250))
-                            .await;
-                        let _ = raku.update(cx, |raku, cx| {
-                            raku.start_runtime_attachment(session_id, cx);
-                        });
-                    })
-                    .detach();
-                } else {
-                    self.runtime_attach_misses.remove(&session_id);
+                if !self.retry_runtime_attachment(session_id, cx) {
                     self.interrupt_orphaned_runtime(session_id, cx);
                 }
             }
@@ -1092,6 +1097,26 @@ impl Raku {
                 eprintln!("could not attach desktop to daemon session {session_id}: {error:#}");
             }
         }
+    }
+
+    /// Attaches again shortly, a few times at most. Returns whether it will.
+    fn retry_runtime_attachment(&mut self, session_id: Uuid, cx: &mut Context<Self>) -> bool {
+        let misses = self.runtime_attach_misses.entry(session_id).or_default();
+        *misses = misses.saturating_add(1);
+        if *misses >= 4 {
+            self.runtime_attach_misses.remove(&session_id);
+            return false;
+        }
+        cx.spawn(async move |raku, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = raku.update(cx, |raku, cx| {
+                raku.start_runtime_attachment(session_id, cx);
+            });
+        })
+        .detach();
+        true
     }
 
     fn interrupt_orphaned_runtime(&mut self, session_id: Uuid, cx: &mut Context<Self>) {

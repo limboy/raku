@@ -20,6 +20,11 @@ session.pin: 置顶
 session.add_favorite: 添加到收藏
 session.remove_favorite: 从收藏中移除
 session.unpin: 取消置顶
+session.move_to_project: 移动到项目
+session.moved_to_project: "已移动到 %{project}"
+session.moved_from_worktree: "已移动到 %{project}。原工作树仍保留在 %{path}"
+session.move_busy: 请等待此会话及其后台任务结束后再移动。
+session.move_unsaved_files: 移动前请先保存或关闭此会话中已编辑的文件。
 session.generate_title: 生成标题
 session.generating_title: 正在生成标题…
 session.title_generated: 已生成标题

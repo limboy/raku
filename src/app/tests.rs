@@ -344,6 +344,51 @@ fn remote_task_catalog_keeps_newer_local_automation_and_preparing_status() {
 }
 
 #[test]
+fn remote_task_catalog_adopts_a_move_without_the_old_worktree() {
+    let (source, target) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut local = AgentSession::new(source, ProviderKind::Pi);
+    local.updated_at = 100;
+    local.workspace = crate::model::SessionWorkspace::Worktree {
+        path: "/tmp/worktree".into(),
+        branch: "raku/task".into(),
+    };
+    let mut moved = local.list_projection();
+    moved.project_id = target;
+    moved.updated_at = 101;
+
+    let mut catalog = vec![local];
+    merge_remote_session_catalog(&mut catalog, vec![moved], |_| false);
+    assert_eq!(catalog[0].project_id, target);
+    assert_eq!(catalog[0].updated_at, 101);
+    assert!(catalog[0].workspace.is_local());
+}
+
+#[test]
+fn stale_task_catalogs_never_undo_a_move_made_here() {
+    let (source, target) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut local = AgentSession::new(source, ProviderKind::Pi);
+    local.updated_at = 100;
+    let mut stale = local.list_projection();
+    stale.status = SessionStatus::Working;
+    local.project_id = target;
+    local.updated_at = 101;
+
+    let mut catalog = vec![local];
+    for _ in 0..3 {
+        merge_remote_session_catalog(&mut catalog, vec![stale.clone()], |_| false);
+        assert_eq!(catalog[0].project_id, target);
+        assert_eq!(catalog[0].updated_at, 101);
+        assert_eq!(catalog[0].status, SessionStatus::Idle);
+    }
+
+    // Same project, older projection: its status counts, its age does not.
+    stale.project_id = target;
+    merge_remote_session_catalog(&mut catalog, vec![stale], |_| false);
+    assert_eq!(catalog[0].status, SessionStatus::Working);
+    assert_eq!(catalog[0].updated_at, 101);
+}
+
+#[test]
 fn composer_only_offers_stop_after_submission_preparation() {
     assert_eq!(
         composer_submit_action(SessionStatus::Idle.is_busy(), false),

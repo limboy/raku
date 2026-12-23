@@ -30,7 +30,7 @@ use gpui::{
     AnyElement, App, Bounds, Display, Element, ElementId, FocusHandle, FontWeight, GlobalElementId,
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, ListAlignment,
     ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Position, RenderOnce,
-    SharedString, Size, StatefulInteractiveElement, Style, Styled, Window, actions, canvas,
+    ScrollHandle, SharedString, Size, StatefulInteractiveElement, Style, Styled, Window, actions, canvas,
     deferred, div, list, prelude::FluentBuilder, px,
 };
 
@@ -242,6 +242,8 @@ struct MenuState {
     submenu_highlighted: Option<usize>,
     /// Whether arrow-key navigation currently belongs to the flyout.
     submenu_focused: bool,
+    /// Scrolls a flyout taller than the window, such as a project list.
+    submenu_scroll: ScrollHandle,
     /// A dropdown/popover trigger toggles its own surface on left click. The
     /// outside-click capture must leave that click alone so the later trigger
     /// handler can close it; a context-menu row has no such handler.
@@ -1662,6 +1664,11 @@ impl RenderOnce for MenuCard {
                 .shadow_lg()
                 .flex()
                 .flex_col()
+                .max_h(px(
+                    (f32::from(window.viewport_size().height) - 16.0).max(0.0)
+                ))
+                .overflow_y_scroll()
+                .track_scroll(&self.handle.state.borrow().submenu_scroll)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .debug_selector(|| "MENU_SUBMENU".into());
             for (index, item) in submenu_items.into_iter().enumerate() {
@@ -1833,6 +1840,7 @@ fn open_submenu(handle: &ContextMenuHandle, index: usize, keyboard: bool) {
     let mut state = handle.state.borrow_mut();
     if state.active_submenu != Some(index) {
         state.submenu_highlighted = None;
+        state.submenu_scroll = ScrollHandle::new();
     }
     state.highlighted = Some(index);
     state.active_submenu = Some(index);
@@ -1996,7 +2004,10 @@ fn on_menu_key(
 
         let submenu_focusable = focusable_indexes(&submenu_items);
         if let Some(next) = next_highlight(&submenu_focusable, submenu_current, key) {
-            handle.state.borrow_mut().submenu_highlighted = Some(next);
+            let mut state = handle.state.borrow_mut();
+            state.submenu_highlighted = Some(next);
+            state.submenu_scroll.scroll_to_item(next);
+            drop(state);
             window.refresh();
             cx.stop_propagation();
             return;
@@ -2063,6 +2074,9 @@ fn on_menu_key(
                 let submenu_items = items(cx);
                 let first = focusable_indexes(&submenu_items).first().copied();
                 let mut state = handle.state.borrow_mut();
+                if state.active_submenu != Some(highlighted) {
+                    state.submenu_scroll = ScrollHandle::new();
+                }
                 state.active_submenu = Some(highlighted);
                 state.submenu_highlighted = first;
                 state.submenu_focused = true;
