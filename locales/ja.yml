@@ -243,7 +243,8 @@ sidebar.sort_descending: 降順
 sidebar.sort_ascending: 昇順
 sidebar.all_sessions: すべてのセッション
 sidebar.favorites: お気に入り
-sidebar.empty_favorites: セッションを右クリックするか Shift+F10 を押し、「お気に入りに追加」を選択します。
+sidebar.no_favorites: お気に入りなし
+sidebar.empty_favorites: セッションを右クリックし、「お気に入りに追加」を選択します。
 sidebar.needs_input: 入力待ち
 sidebar.running: 実行中
 sidebar.background: バックグラウンド処理を待機中

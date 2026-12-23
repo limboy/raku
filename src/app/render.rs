@@ -247,8 +247,9 @@ impl Render for Raku {
             menu.close(window, cx);
         }
         let panels = self.settle_panel_slides(window, cx);
-        let viewing_empty_automations = self.viewing_empty_automations();
-        let empty = viewing_empty_automations || should_render_empty_state(self.selected_session());
+        let viewing_empty_global =
+            self.viewing_empty_automations() || self.viewing_empty_favorites();
+        let empty = viewing_empty_global || should_render_empty_state(self.selected_session());
         if panels.sliding {
             // The manual drive for the width tweens — the same scheduling
             // `with_animation` would do, minus its element-id keying.
@@ -402,7 +403,7 @@ impl Render for Raku {
                     })
                     .children(permission)
                     .when(
-                        self.selected_project().is_some() && !viewing_empty_automations,
+                        self.selected_project().is_some() && !viewing_empty_global,
                         |element| {
                             element
                                 .children(self.render_queued_messages(cx))

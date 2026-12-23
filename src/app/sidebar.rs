@@ -997,6 +997,19 @@ impl Raku {
                 .is_none_or(|session| !session.is_automation())
     }
 
+    pub(super) fn viewing_empty_favorites(&self) -> bool {
+        self.sidebar_project_filter() == SidebarProjectFilter::Favorites
+            && self
+                .selected_session()
+                .is_none_or(|session| !self.state.favorite_session_ids.contains(&session.id))
+            && self
+                .pending_session_activation
+                .as_ref()
+                .is_none_or(|pending| {
+                    !self.state.favorite_session_ids.contains(&pending.session_id)
+                })
+    }
+
     fn session_list_title(&self) -> String {
         match self.sidebar_project_filter() {
             SidebarProjectFilter::All => tr!("sidebar.all_sessions"),
@@ -1160,7 +1173,7 @@ impl Raku {
             .when(empty, |sidebar| {
                 let empty_label = match self.sidebar_project_filter() {
                     SidebarProjectFilter::Automations => tr!("automation.sidebar_empty"),
-                    SidebarProjectFilter::Favorites => tr!("sidebar.empty_favorites"),
+                    SidebarProjectFilter::Favorites => tr!("sidebar.no_favorites"),
                     _ => tr!("sidebar.empty_sessions"),
                 };
                 sidebar.child(
@@ -2068,11 +2081,15 @@ impl Raku {
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
         let viewing_empty_automations = self.viewing_empty_automations();
-        let session = (!viewing_empty_automations)
+        let viewing_empty_favorites = self.viewing_empty_favorites();
+        let viewing_empty_global = viewing_empty_automations || viewing_empty_favorites;
+        let session = (!viewing_empty_global)
             .then(|| self.selected_session())
             .flatten();
         let title = if viewing_empty_automations {
             tr!("automation.title")
+        } else if viewing_empty_favorites {
+            tr!("sidebar.favorites")
         } else {
             session
                 .map(localized_session_title)
@@ -2116,7 +2133,9 @@ impl Raku {
                                 .text_color(theme.text)
                                 .child(SharedString::from(title)),
                         )
-                        .children(self.render_group_edit_button(cx)),
+                        .when(!viewing_empty_global, |el| {
+                            el.children(self.render_group_edit_button(cx))
+                        }),
                     cx,
                 ),
             )
@@ -2126,10 +2145,11 @@ impl Raku {
                     cx,
                 ),
             )
-            .children(self.render_group_members_trigger(cx))
-            .children(self.render_automation_header_controls(cx))
-            .when(!viewing_empty_automations, |header| {
-                header.child(self.render_background_work_summary(cx))
+            .when(!viewing_empty_global, |header| {
+                header
+                    .children(self.render_group_members_trigger(cx))
+                    .children(self.render_automation_header_controls(cx))
+                    .child(self.render_background_work_summary(cx))
             })
             .when(
                 !self.right_panel_visible && self.fps_counter_visible,
@@ -2141,6 +2161,34 @@ impl Raku {
 
     pub(super) fn render_empty_state(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
+        if self.viewing_empty_favorites() {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .px_8()
+                .pb(px(46.0))
+                .child(icon("icons/star.svg", 24.0, theme.accent))
+                .child(
+                    div()
+                        .mt(px(16.0))
+                        .text_size(sp(20.0))
+                        .text_color(theme.text)
+                        .child(tr_cow!("sidebar.favorites")),
+                )
+                .child(
+                    div()
+                        .mt(px(8.0))
+                        .max_w(px(380.0))
+                        .text_center()
+                        .text_size(sp(SMALL_UI_FONT_SIZE))
+                        .line_height(sp(19.0))
+                        .text_color(theme.text_tertiary)
+                        .child(tr_cow!("sidebar.empty_favorites")),
+                );
+        }
         if self.viewing_empty_automations() {
             return div()
                 .flex_1()

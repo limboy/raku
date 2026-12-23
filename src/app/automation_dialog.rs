@@ -364,7 +364,10 @@ impl Raku {
         if self.automation_dialog.take().is_none() {
             return;
         }
-        if self.selected_session().is_some() && !self.viewing_empty_automations() {
+        if self.selected_session().is_some()
+            && !self.viewing_empty_automations()
+            && !self.viewing_empty_favorites()
+        {
             let focus = self.composer_focus(cx);
             window.focus(&focus, cx);
         } else {

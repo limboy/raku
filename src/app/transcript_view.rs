@@ -597,6 +597,7 @@ impl Raku {
         }
         if self.selected_project().is_some()
             && !self.viewing_empty_automations()
+            && !self.viewing_empty_favorites()
             && let Some((request, _)) = self.composer.read(cx).look_up_request_at(position, cx)
         {
             return Some(request);

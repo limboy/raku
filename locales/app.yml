@@ -476,8 +476,10 @@ sidebar.all_sessions:
   en: All Sessions
 sidebar.favorites:
   en: Favorites
+sidebar.no_favorites:
+  en: No favorites
 sidebar.empty_favorites:
-  en: Right-click a session or press Shift+F10 and choose “Add to Favorites”.
+  en: Right-click a session and choose “Add to Favorites”.
 sidebar.needs_input:
   en: Needs Input
 sidebar.running:

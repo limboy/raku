@@ -232,7 +232,8 @@ sidebar.sort_descending: 降序
 sidebar.sort_ascending: 升序
 sidebar.all_sessions: 所有会话
 sidebar.favorites: 收藏
-sidebar.empty_favorites: 右键点击会话或按 Shift+F10，选择“添加到收藏”。
+sidebar.no_favorites: 暂无收藏
+sidebar.empty_favorites: 右键点击会话，选择“添加到收藏”。
 sidebar.needs_input: 等待输入
 sidebar.running: 运行中
 sidebar.background: 等待后台任务

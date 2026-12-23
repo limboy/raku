@@ -710,10 +710,7 @@ impl Raku {
             return;
         }
         match filter {
-            // Leave the open conversation and any unsent draft intact while
-            // the empty list explains how to add a favorite.
-            Filter::Favorites => {}
-            Filter::All | Filter::Automations => {
+            Filter::All | Filter::Favorites | Filter::Automations => {
                 self.remember_transcript_position();
                 self.capture_and_save_current_composer_draft(cx);
                 self.store_selected_right_panel_state(cx);
