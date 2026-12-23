@@ -3057,3 +3057,27 @@ right_panel.share_allow_control:
   en: "Allow agent control"
 right_panel.share_control_origin:
   en: "Agent control active on %{origin}"
+menu.install_cli:
+  en: "Install Command Line Tool…"
+common.ok:
+  en: "OK"
+cli.installed_title:
+  en: "Command line tool installed"
+cli.installed_detail:
+  en: "%{path} is ready. Try `%{name} .` in a project folder."
+cli.installed_off_path_detail:
+  en: "Installed at %{path}, but %{directory} is not on your shell's PATH. Add it to your shell profile to run the command by name."
+cli.installed_unknown_path_detail:
+  en: "Installed at %{path}. Could not read your shell's PATH, so if the command is not found, add %{directory} to it."
+cli.install_failed_title:
+  en: "Could not install the command line tool"
+cli.conflict_title:
+  en: "`%{name}` is already another program"
+cli.conflict_detail:
+  en: "%{path} does not belong to this app and will be left unchanged. The tool can be installed as `%{name}` instead."
+cli.install_as:
+  en: "Install as %{name}"
+cli.names_taken:
+  en: "%{path} is another program too. Remove or rename it, then try again."
+cli.move_to_applications:
+  en: "Move Raku to the Applications folder and open it from there, then try again."

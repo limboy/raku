@@ -27,7 +27,6 @@ use uuid::Uuid;
 
 use crate::blob_store::BlobStore;
 use crate::i18n::AppLanguage;
-use crate::identity::DATA_DIRECTORY_NAME;
 use crate::model::{
     AgentSession, FavoriteModel, Message, MessageAttachment, MessageRole, Project, ProviderKind,
     RuntimeMode, SessionWorkspace, message_fingerprint, transcript_block_fingerprint,
@@ -1311,25 +1310,8 @@ pub struct StateStore {
 
 impl StateStore {
     /// Where the database lives.
-    ///
-    /// Debug builds keep it in the checkout's gitignored `temp/`, so
-    /// development never touches the installed app's data and a bad state is
-    /// thrown away by deleting one directory. Release builds use the usual
-    /// per-user application support directory.
     pub fn default_path() -> PathBuf {
-        if cfg!(debug_assertions) {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(Path::parent)
-                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
-                .join("temp")
-                .join("app.db")
-        } else {
-            dirs::data_local_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join(DATA_DIRECTORY_NAME)
-                .join("app.db")
-        }
+        raku_protocol::identity::data_directory().join("app.db")
     }
 
     pub fn new(path: PathBuf) -> Self {

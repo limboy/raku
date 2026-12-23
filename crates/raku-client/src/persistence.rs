@@ -18,7 +18,6 @@ use crate::{
     ResponsePayload, SessionSaveDelta,
 };
 use raku_protocol::i18n::AppLanguage;
-use raku_protocol::identity::DATA_DIRECTORY_NAME;
 use raku_protocol::model::{
     AgentSession, FavoriteModel, Project, ProviderKind, ProviderResumeCursor,
     ProviderSessionHistory, ProviderSessionSummary, RuntimeMode, SubagentDefinition,
@@ -1707,19 +1706,7 @@ impl StateStore {
     }
 
     pub fn default_path() -> PathBuf {
-        if cfg!(debug_assertions) {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(Path::parent)
-                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
-                .join("temp")
-                .join("app.db")
-        } else {
-            dirs::data_local_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join(DATA_DIRECTORY_NAME)
-                .join("app.db")
-        }
+        raku_protocol::identity::data_directory().join("app.db")
     }
 
     pub fn remote(daemon: DaemonSupervisor) -> Self {

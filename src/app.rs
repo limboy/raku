@@ -1687,6 +1687,8 @@ mod autocomplete;
 mod background_work;
 mod backup_settings;
 mod branches;
+mod cli;
+mod cli_install;
 mod code_review;
 mod automation_dialog;
 mod automations;
@@ -1737,6 +1739,7 @@ pub use autocomplete::init as init_composer_autocomplete;
 use background_work::{
     BackgroundWorkRegistry, work_kind_icon, work_status_color, work_status_label,
 };
+pub(crate) use cli::serve as serve_cli;
 pub use command_palette::init as init_command_palette;
 pub use commit_dialog::init as init_commit_dialog_keys;
 use components::*;

@@ -65,7 +65,8 @@ fi
 debug_adhoc_requirement="=designated => identifier \"$bundle_identifier\""
 if [ "${RAKU_SKIP_CARGO_BUILD:-0}" != "1" ]; then
   if [ "$profile" = "release" ]; then
-    cargo build --release --package raku --bin raku --package raku-daemon --bin raku-daemon
+    cargo build --release --package raku --bin raku --package raku-daemon --bin raku-daemon \
+      --package raku-cli --bin raku-cli
   else
     cargo build --bin raku
   fi
@@ -74,6 +75,7 @@ fi
 bundle="$cargo_target_dir/$profile/$app_name.app"
 contents="$bundle/Contents"
 daemon_executable="$contents/MacOS/raku-daemon"
+cli_executable="$contents/MacOS/raku-cli"
 
 # Sparkle powers in-app updates. The framework is embedded in the bundle and
 # the same distribution's bin/ tools (generate_appcast, sign_update) sign
@@ -122,7 +124,8 @@ rm -f "$contents/MacOS/$app_name"
 cp "$cargo_target_dir/$profile/raku" "$contents/MacOS/$app_name"
 if [ "$profile" = "release" ]; then
   cp "$cargo_target_dir/$profile/raku-daemon" "$daemon_executable"
-  chmod 755 "$daemon_executable"
+  cp "$cargo_target_dir/$profile/raku-cli" "$cli_executable"
+  chmod 755 "$daemon_executable" "$cli_executable"
 fi
 cp resources/Info.plist "$contents/Info.plist"
 cp "resources/$icon_file" "$contents/Resources/AppIcon.icns"
@@ -175,6 +178,7 @@ if [ "$codesign_identity" = "-" ]; then
   fi
   if [ "$profile" = "release" ]; then
     codesign --force --identifier "$bundle_identifier.daemon" --sign - "$daemon_executable"
+    codesign --force --identifier "$bundle_identifier.cli" --sign - "$cli_executable"
   fi
   if [ "$profile" = "debug" ]; then
     # An ordinary ad-hoc signature's designated requirement contains its
@@ -191,6 +195,7 @@ elif [ "$profile" = "release" ]; then
   codesign --force --options runtime --timestamp --sign "$codesign_identity" "$sparkle_framework/Versions/B/Updater.app"
   codesign --force --options runtime --timestamp --sign "$codesign_identity" "$sparkle_framework"
   codesign --force --options runtime --timestamp --identifier "$bundle_identifier.daemon" --sign "$codesign_identity" "$daemon_executable"
+  codesign --force --options runtime --timestamp --identifier "$bundle_identifier.cli" --sign "$codesign_identity" "$cli_executable"
   codesign --force --options runtime --timestamp --sign "$codesign_identity" "$bundle"
 else
   if [ "$reuse_sparkle" = "0" ]; then
@@ -203,6 +208,7 @@ else
 fi
 if [ "$profile" = "release" ]; then
   codesign --verify --strict --verbose=2 "$daemon_executable"
+  codesign --verify --strict --verbose=2 "$cli_executable"
   codesign --verify --deep --strict --verbose=2 "$bundle"
 fi
 

@@ -46,6 +46,7 @@ pub mod backup;
 pub mod blob;
 pub mod capabilities;
 pub mod checkpoint;
+pub mod cli;
 pub mod compaction;
 pub mod composer;
 pub mod context_inspection;

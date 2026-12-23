@@ -120,9 +120,10 @@ jobs:
       - name: Build and verify Apple-silicon binaries
         run: |
           cargo build --locked --release --target aarch64-apple-darwin \
-            --package raku --bin raku --package raku-daemon --bin raku-daemon
+            --package raku --bin raku --package raku-daemon --bin raku-daemon \
+            --package raku-cli --bin raku-cli
           mkdir -p target/release
-          for executable in raku raku-daemon; do
+          for executable in raku raku-daemon raku-cli; do
             lipo "target/aarch64-apple-darwin/release/$executable" -verify_arch arm64
             ln -sf "../aarch64-apple-darwin/release/$executable" "target/release/$executable"
           done

@@ -1,0 +1,22 @@
+[package]
+name = "raku-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Command line launcher for Raku Desktop"
+license = "GPL-3.0-only"
+
+# Installed as `raku`. The bundle's own executable is already `Raku`, and the
+# macOS filesystem ignores case.
+[[bin]]
+name = "raku-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+clap_complete = { workspace = true }
+dirs = { workspace = true }
+libc = { workspace = true }
+raku-protocol = { path = "../raku-protocol" }
+serde_json = { workspace = true }
+uuid = { workspace = true }

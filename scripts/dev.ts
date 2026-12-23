@@ -43,11 +43,11 @@ async function build(target: BuildTarget): Promise<boolean> {
   }
 
   console.log("[raku-dev] Building app bundle...");
-  // Build both binaries in one workspace-unified Cargo invocation so shared
+  // Build every binary in one workspace-unified Cargo invocation so shared
   // crates (raku-protocol, objc2-foundation, serde, zerocopy, etc.) resolve one
   // feature set instead of compiling and caching twice.
   const cargoResult =
-    await $`cargo build --bin raku --bin raku-debug-daemon --features raku-daemon/dev-binary`.nothrow();
+    await $`cargo build --bin raku --bin raku-cli --bin raku-debug-daemon --features raku-daemon/dev-binary`.nothrow();
   if (cargoResult.exitCode !== 0) {
     console.error("[raku-dev] Build failed; keeping the current app open.");
     return false;

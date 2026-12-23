@@ -1,6 +1,6 @@
 # Raku CLI Implementation Plan
 
-**Status: proposed, not implemented.**
+**Status: implemented.**
 
 A small `raku` command that opens a project in Raku Desktop and starts tasks
 from the terminal. Raku Desktop does the work; the CLI hands it a request.
@@ -55,7 +55,7 @@ as choosing it under **New Project…** does.
 | Option | Default |
 |---|---|
 | `-p, --project <NAME\|PATH>` | the project containing the current directory |
-| `--provider claude\|codex\|pi\|agy` | the project's remembered provider |
+| `--provider claude\|codex\|pi\|agy` | the project's remembered provider, or an installed one |
 | `--model <ID>` | the project's remembered model for that provider |
 | `--mode ask\|accept-edits\|auto\|full` | `full` |
 | `--open` | off: Raku stays in the background |
@@ -72,6 +72,10 @@ as choosing it under **New Project…** does.
 - **Returns on acceptance.** The prompt is in the transcript and the turn has
   begun. It does not mean the provider started: a start failure appears in the
   task, as it does for a task sent from the composer.
+- **A missing default provider is replaced.** If the remembered provider is not
+  installed or is turned off, and neither `--provider` nor `--model` is given,
+  the first installed one that supports the mode is used. An explicit choice is
+  never replaced.
 - **Overrides are for one task.** They do not change the project's remembered
   provider and model or the app's last-used access mode.
 - **Runs in the project's checkout.** Worktrees are out of scope for now.
@@ -105,7 +109,9 @@ raku://session/6f0c…
 ```
 
 `--json` prints the response from [§3](#messages) instead. Results go to
-stdout; warnings and progress go to stderr.
+stdout; warnings and progress go to stderr. Every failure prints an error
+object too, including those that never reach Raku: `invalidArguments`,
+`unavailable`, and `connectionLost`.
 
 | Code | Meaning |
 |---|---|
@@ -135,9 +141,11 @@ provider. Its wire protocol does not change.
 | Debug | `<repo>/temp/cli.sock` |
 
 - It sits beside `app.db`, so Debug and Release never reach each other.
-- **Binding.** If the path exists, Desktop first tries to connect. A successful
-  connection means another instance owns it, and Desktop leaves it alone. A
-  refused connection means it is stale, and Desktop unlinks and rebinds it.
+- **Binding.** The instance holding an exclusive lock on `cli.lock`, beside the
+  socket, owns it. The system releases the lock however the process ends, so
+  the owner can always replace a socket file left by a crash. Another instance
+  leaves the socket alone and retries every 5 seconds, taking over once the
+  owner quits.
 - **Never unlinked on exit**, so an instance that is quitting cannot delete the
   socket of the one replacing it.
 - **Failure is not fatal.** If binding fails, Desktop logs the reason and runs
@@ -206,6 +214,9 @@ types live in `crates/raku-protocol/src/cli.rs`.
   [src/main.rs](../src/main.rs) activates the app unconditionally at launch,
   which would defeat `open -g`. `raku open` and `raku send --open` omit both.
 - An already running app ignores the launch arguments.
+- macOS ignores a background app that activates itself. For `raku open` and
+  `raku send --open`, the CLI therefore runs `open` on the bundle of the
+  process at the other end of the socket once the request is accepted.
 
 ### Handling a request in Desktop
 
@@ -274,9 +285,12 @@ Two phases. Each can ship by itself.
     name. Add `raku-cli` to the build, architecture, and DMG checks.
   - [scripts/dev.ts](../scripts/dev.ts): build `raku-cli` with the app.
 - **Install Command Line Tool…** in the app menu
+  - Debug installs `raku-debug`, so it never takes over the Release command.
   - Link `/usr/local/bin/raku` to the bundled `raku-cli`, or
     `~/.local/bin/raku` when the first is not writable. Say so if the chosen
-    directory is not on the login shell's `PATH`.
+    directory is not on the login shell's `PATH`. If the shell does not answer
+    within 5 seconds, check the usual directories for conflicts instead and say
+    that `PATH` could not be read.
   - The Raku programming language also installs a `raku` command. If `raku`
     exists and does not point into a Raku app bundle, leave it alone and offer
     `raku-app` instead.

@@ -59,6 +59,7 @@ actions!(
         CopyAll,
         OpenSettings,
         CheckForUpdates,
+        InstallCommandLineTool,
         ToggleProjects,
         ToggleRightPanel,
         ToggleSideChat,
@@ -195,6 +196,8 @@ impl RakuApplicationExt for Application {
 }
 
 fn run() {
+    let launched_in_background =
+        std::env::args().any(|argument| argument == raku_protocol::cli::BACKGROUND_ARGUMENT);
     let restore_error = match raku_client::restore::apply_staged()
         .unwrap_or_else(|error| panic!("failed to recover Raku restore: {error:#}"))
     {
@@ -394,6 +397,17 @@ fn run() {
                 });
             });
 
+            // An app action, so it also works while the window is hidden.
+            cx.on_action(move |_: &InstallCommandLineTool, cx| {
+                cx.defer(move |cx| {
+                    window
+                        .update(cx, |raku, window, cx| {
+                            raku.install_command_line_tool(window, cx);
+                        })
+                        .ok();
+                });
+            });
+
             cx.on_system_notification_response({
                 let window = window;
                 move |response, cx| {
@@ -412,7 +426,12 @@ fn run() {
                 }
             });
 
-            window.update(cx, |_, _, cx| cx.activate(true)).ok();
+            crate::app::serve_cli(window, cx);
+
+            // The command line tool starts Raku to run a task, not to show it.
+            if !launched_in_background {
+                window.update(cx, |_, _, cx| cx.activate(true)).ok();
+            }
 
             set_app_menus(cx, updater_available);
         });
@@ -437,6 +456,7 @@ pub(crate) fn set_app_menus(cx: &mut App, updater_available: bool) {
                 items.push(MenuItem::separator());
                 items.extend([
                     MenuItem::action(tr!("menu.settings"), OpenSettings),
+                    MenuItem::action(tr!("menu.install_cli"), InstallCommandLineTool),
                     MenuItem::separator(),
                     MenuItem::action(tr!("menu.quit", app = APP_NAME), Quit),
                 ]);

@@ -49,7 +49,7 @@ Run the focused checks relevant to your change, then run the full baseline
 before opening a pull request:
 
 ```sh
-cargo fmt --package raku --package raku-protocol --package raku-client --package raku-core --package raku-daemon -- --check
+cargo fmt --package raku --package raku-protocol --package raku-client --package raku-core --package raku-daemon --package raku-cli -- --check
 cargo check
 cargo test
 ```

@@ -1857,25 +1857,31 @@ impl Raku {
                 && let Some(path) = paths.into_iter().next()
             {
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(project_id) = this
-                        .state
-                        .projects
-                        .iter()
-                        .find(|p| p.path == path)
-                        .map(|project| project.id)
-                    {
-                        this.state.removed_project_ids.remove(&project_id);
-                        this.browse_project(SidebarProjectFilter::Project(project_id), cx);
-                        return;
-                    }
-                    let project = Project::from_path(path);
-                    let project_id = project.id;
-                    this.state.projects.push(project);
-                    this.browse_project(SidebarProjectFilter::Project(project_id), cx);
+                    this.open_project(path, cx);
                 });
             }
         })
         .detach();
+    }
+
+    /// Browse the project at `path`, adding it first when there is none.
+    /// Returns its name.
+    pub(super) fn open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) -> String {
+        let existing = self
+            .state
+            .projects
+            .iter()
+            .find(|project| project.path == path)
+            .map(|project| (project.id, project.name.clone()));
+        let (project_id, name) = existing.unwrap_or_else(|| {
+            let project = Project::from_path(path);
+            let added = (project.id, project.name.clone());
+            self.state.projects.push(project);
+            added
+        });
+        self.state.removed_project_ids.remove(&project_id);
+        self.browse_project(SidebarProjectFilter::Project(project_id), cx);
+        name
     }
 
     pub(super) fn create_projectless_session(&mut self, cx: &mut Context<Self>) {

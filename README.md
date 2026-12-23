@@ -64,6 +64,23 @@ Use the bookmark and link buttons beside Copy under a prompt or completed reply 
 - Trigger native context compaction across providers.
 - Run commands the agent hands you in an inline terminal, and resume the agent with the exit code and output.
 
+### Command line
+
+Choose **Install Command Line Tool…** in the app menu to add the `raku` command.
+It opens Raku if it is not running.
+
+```sh
+raku .                                 # open the current directory as a project
+raku send "fix the failing test"       # start a task in this project
+raku send -p my-app "update the deps"  # choose the project by name or path
+git diff | raku send "review this"     # append piped text to the prompt
+```
+
+`raku send` leaves Raku in the background and prints a link to the new task. Add
+`--open` to show it, or `--json` for scripts. Tasks run with Full Access unless
+you pass `--mode ask`, `accept-edits`, or `auto`. See `raku send --help` for
+choosing a provider and model.
+
 ### Side chats and review
 
 - Ask read-only side questions about a task, or about quoted transcript text (right-click → Side chat), without adding turns to the conversation.
@@ -106,7 +123,11 @@ Configuration ownership is separate too: the Release desktop writes
 `~/.raku/app.json`, while Debug stays isolated at `temp/app.json`. Daemon
 provider settings live in `~/.raku/settings.json`.
 
-Release apps bundle and sign `raku-daemon`. Development keeps the daemon at
+The command line tool in [`raku-cli`](crates/raku-cli) never talks to the
+daemon. It hands its request to the desktop over a Unix socket beside the
+desktop's data, readable only by the current user.
+
+Release apps bundle and sign `raku-daemon` and `raku-cli`. Development keeps the daemon at
 `target/debug/raku-debug-daemon`, allowing provider-only edits to rebuild and
 replace the daemon without relaunching Raku Debug.
 

@@ -17,6 +17,7 @@ import { extractReleaseNotes } from "./changelog";
 const appName = "Raku";
 const executableName = "Raku";
 const daemonExecutableName = "raku-daemon";
+const cliExecutableName = "raku-cli";
 const packageName = "raku";
 const defaultNotaryProfile = "NOTARY";
 const projectRoot = resolve(import.meta.dir, "..");
@@ -44,7 +45,7 @@ Options:
                                 default derives a monotonic number from the
                                 Cargo version)
   --volume-name <name>          Mounted DMG name (default: Raku)
-  --skip-build                  Reuse target/release/raku and raku-daemon
+  --skip-build                  Reuse target/release/raku, raku-daemon, and raku-cli
   --skip-notarize               Unnotarized signed DMG (implies --local)
   --adhoc                       Ad-hoc sign, no notarization (implies --local)
   --help                        Show this help
@@ -287,12 +288,18 @@ const releaseDirectory = resolve(
 );
 const releaseExecutable = join(releaseDirectory, packageName);
 const releaseDaemonExecutable = join(releaseDirectory, daemonExecutableName);
+const releaseCliExecutable = join(releaseDirectory, cliExecutableName);
 const appBundle = join(releaseDirectory, `${appName}.app`);
 const contentsDirectory = join(appBundle, "Contents");
 const bundledDaemonExecutable = join(
   contentsDirectory,
   "MacOS",
   daemonExecutableName,
+);
+const bundledCliExecutable = join(
+  contentsDirectory,
+  "MacOS",
+  cliExecutableName,
 );
 const bundledSparkleFramework = join(
   contentsDirectory,
@@ -320,7 +327,11 @@ const identity = adhoc ? "-" : configuredSigningIdentity!;
 
 try {
   if (values["skip-build"]) {
-    for (const executable of [releaseExecutable, releaseDaemonExecutable]) {
+    for (const executable of [
+      releaseExecutable,
+      releaseDaemonExecutable,
+      releaseCliExecutable,
+    ]) {
       try {
         await access(executable);
       } catch {
@@ -341,6 +352,7 @@ try {
   for (const artifact of [
     join(contentsDirectory, "MacOS", executableName),
     bundledDaemonExecutable,
+    bundledCliExecutable,
     join(bundledSparkleFramework, "Sparkle"),
   ]) {
     await access(artifact);
@@ -350,6 +362,7 @@ try {
   await $`xattr -cr ${appBundle}`;
 
   await $`codesign --verify --strict --verbose=2 ${bundledDaemonExecutable}`;
+  await $`codesign --verify --strict --verbose=2 ${bundledCliExecutable}`;
   logStep(
     adhoc
       ? "Ad-hoc signing the final app bundle"
@@ -398,6 +411,7 @@ try {
     "MacOS",
     daemonExecutableName,
   );
+  const mountedCli = join(mountedContents, "MacOS", cliExecutableName);
   const mountedSparkleFramework = join(
     mountedContents,
     "Frameworks",
@@ -406,6 +420,7 @@ try {
   for (const artifact of [
     join(mountedContents, "MacOS", executableName),
     mountedDaemon,
+    mountedCli,
     join(mountedContents, "Resources", "pi", "session-title.ts"),
     join(mountedContents, "Resources", "pi", "command-descriptions.ts"),
     join(mountedContents, "Resources", "pi", "subagent.ts"),
@@ -428,6 +443,7 @@ try {
     );
   }
   await $`codesign --verify --strict --verbose=2 ${mountedDaemon}`;
+  await $`codesign --verify --strict --verbose=2 ${mountedCli}`;
   await $`codesign --verify --strict --verbose=2 ${mountedSparkleFramework}`;
   await $`codesign --verify --deep --strict --verbose=2 ${mountedApp}`;
   await $`diskutil eject ${mountDirectory}`;
