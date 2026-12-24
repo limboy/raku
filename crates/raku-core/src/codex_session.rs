@@ -465,6 +465,7 @@ fn parse_session_history_turns(
             provider_resume_at: None,
             model: None,
             reasoning_effort: None,
+            group_route: None,
             started_at,
             completed_at,
             checkpoint: None,

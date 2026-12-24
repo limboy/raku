@@ -492,6 +492,7 @@ fn history_from_session(session: &ParsedSession) -> ProviderSessionHistory {
                 provider_resume_at: None,
                 model: None,
                 reasoning_effort: None,
+                group_route: None,
                 started_at: entry.timestamp,
                 completed_at: None,
                 checkpoint: None,

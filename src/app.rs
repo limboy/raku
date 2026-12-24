@@ -784,6 +784,10 @@ struct UserMessageAction {
 enum MessageEditWorkspace {
     RestoreCheckpoint,
     KeepFiles,
+    /// A group's rounds, which snapshot the workspace only when a member may
+    /// edit it: go back to the first snapshot at or after the edited round,
+    /// or keep the files when nothing was captured since.
+    RestoreGroupRounds,
 }
 
 impl MessageEditWorkspace {
@@ -800,6 +804,32 @@ impl MessageEditWorkspace {
             None
         }
     }
+
+    /// How editing the round after `retained_turn_count` treats a group's
+    /// files. Rounds of readers carry no checkpoint, which is no obstacle; a
+    /// round that was captured must still have the snapshot it started from.
+    /// `has_ref` says whether a turn count's checkpoint ref exists.
+    fn for_group(
+        turns: &[crate::model::AgentTurn],
+        retained_turn_count: usize,
+        has_ref: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        let captured = turns
+            .iter()
+            .skip(retained_turn_count)
+            .find(|turn| turn_was_captured(turn));
+        captured
+            .is_none_or(|turn| has_ref(turn.turn_count.saturating_sub(1)))
+            .then_some(Self::RestoreGroupRounds)
+    }
+}
+
+/// Whether the turn's ending was captured inside a Git repository, so its
+/// files may have changed and a starting snapshot should exist.
+fn turn_was_captured(turn: &crate::model::AgentTurn) -> bool {
+    turn.checkpoint
+        .as_ref()
+        .is_some_and(|checkpoint| checkpoint.status != CheckpointStatus::Unavailable)
 }
 
 #[derive(Clone, Copy, Debug)]

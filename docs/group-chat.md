@@ -31,7 +31,7 @@ who speaks, and its members exist to see and answer each other.
 - **Any provider that can run as a child.** Members may run on different
   providers. The group itself has no runtime.
 - **Not in v1:** members prompting each other, new worktrees, a worktree per
-  member, Edit & resend inside a group. See [Later](#later).
+  member. See [Later](#later).
 
 ## Model
 
@@ -42,7 +42,7 @@ side chats and subagents:
 ```rust
 // AgentSession.group_chat: Option<GroupSpec> — set on the group task
 pub struct GroupSpec {
-    members: Vec<GroupMember>,   // roster order = in-turn reply order
+    members: Vec<GroupMember>,   // roster order = in-turn order of members not mentioned
     reply_order: ReplyOrder,     // InTurn | Parallel
     default_reply: DefaultReply, // Member(Uuid) | All
 }
@@ -169,7 +169,7 @@ sent.
   the member index: one lookup per visible row, nothing copied per commit.
 - **When a member's turn settles,** its final assistant text is appended to the
   group as a `speaker` message. Replies are added in the order members finish,
-  like any chat. In-turn order makes that the roster order anyway.
+  like any chat. In turn, that is the order they were asked in.
 - **After a quit mid-round,** nothing needs repairing. The round was never
   saved, the replies that settled are already messages, and the members' cut-off
   turns are marked interrupted like any orphaned runtime. The group shows those
@@ -197,8 +197,9 @@ since its last turn**, never a rewritten history:
 - **The delta** is every group message after the member's `seen_through`,
   **minus the member's own replies**. Skipping by cursor alone would send a
   member its own earlier reply back, and in a parallel round another member's
-  reply can land before its own. `seen_through` advances to the newest message
-  in the delta when the prompt is submitted. A failed submit leaves it
+  reply can land before its own. `seen_through` advances to the delta's newest
+  message that belongs to a round when the prompt is submitted; a membership
+  notice after it may repeat once. A failed submit leaves it
   unchanged, so the next turn resends the same delta.
 - **Escaping.** Raku escapes `<group` and `</group` wherever they appear inside
   any message, user or member, before wrapping it. Without that, a reply
@@ -266,7 +267,7 @@ How they answer depends on `reply_order`:
 
 | Order | Behaviour | Good for |
 | --- | --- | --- |
-| **In turn** | Members answer one after another in roster order, and each one's delta includes the replies already given this round | Review, debate, building on each other |
+| **In turn** | Members answer one after another: those mentioned first, in the order of their first mention, then any others in roster order. Each one's delta includes the replies already given this round | Review, debate, building on each other |
 | **Parallel** (default for new groups) | All addressed members start together, and none sees the others' replies until the next round | Independent second opinions, speed |
 
 A parallel member may still start late: past the four-member limit, or as a
@@ -355,6 +356,23 @@ message when it begins (`ActiveRound.boundary`). A late member's delta and
   - Round settle or Stop calls `capture_latest_turn_checkpoint_for(group_id)`,
     after the baseline has landed. A queued message waits for that ending
     snapshot before it starts the next round.
+- **Edit & resend.** Editing one of the user's messages rewinds the group to
+  just before its round, then starts a new round with the new text. The
+  message keeps the reply it answers and its own recipients and order, stored
+  on the round's `AgentTurn::group_route`.
+  - Files go back to the start of the first discarded round that has a
+    pre-turn baseline (`group_restore_ref` in
+    [runtime.rs](../src/app/runtime.rs)). Files stay as they are when only
+    readers answered. A round that was captured but has no baseline cannot be
+    rewound.
+  - Members are not rolled back natively, since not every provider can. A
+    member that saw a discarded round starts a fresh provider thread and
+    catches up from the transcript that is left, as after a provider switch.
+    It loses its earlier private tool context. Members that did not see one
+    keep their thread.
+  - A member saw a discarded round when its `seen_through` message is gone, so
+    `seen_through` always names a message that belongs to a round, never a
+    notice. Members not loaded at the time are caught before their next turn.
 - **Approvals.** A member's permission request stays on its own runtime, whose
   driver is waiting for the answer, and is answered from the group
   ([approvals.rs](../src/app/approvals.rs)). Subagents work the same way with
@@ -443,15 +461,16 @@ members, or hide the control.
 | Routines ([routine_dialog.rs](../src/app/routine_dialog.rs)) | Allow; picks a subagent runner, updates reach members in `group_delta` as `<group-notice>`, and optional auto-reply starts a read-only round |
 | Steer, follow-up queue | Queue only; drained at round settle |
 | Manual compaction, goals | Disable; members compact themselves |
-| Fork, rewind, Edit & resend, retry | Disable in v1 |
+| Edit & resend | Rewind the group and reset the members that saw what was removed ([Edit & resend](#access)) |
+| Fork, retry of a whole round | Disable in v1; each failed reply has its own Retry |
 | Side chats | Allow |
 
 ## Limits
 
 - At most **6 members** per group and **4 running at once**, like
   `MAX_LIVE_SUBAGENTS`. A larger parallel round runs in batches of four.
-- Edit & resend and retry are disabled for group messages in v1: rewinding
-  would mean rewinding every member's native session consistently.
+- Edit & resend costs the members it resets their earlier tool context and
+  warm caches; they start again from at most `GROUP_DELTA_LIMIT` of transcript.
 
 ## Phases
 
@@ -487,5 +506,6 @@ members, or hide the control.
   Stop halts everyone. Cost and loop risk are why this waits.
 - **A worktree per writer,** with the group showing their diffs side by side.
 - **New worktrees for groups,** created by the round-start path.
-- **Edit & resend** with consistent rollback of every member.
+- **Native rollback on Edit & resend,** so members keep the tool context of the
+  rounds before it.
 - **Saved rosters** to start a new group from a template.

@@ -72,7 +72,8 @@ impl GroupMember {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GroupReplyOrder {
-    /// One after another in roster order; each sees the replies already given
+    /// One after another, those mentioned first in the order mentioned and
+    /// the rest in roster order; each sees the replies already given
     /// this round.
     #[default]
     InTurn,
@@ -134,9 +135,9 @@ impl GroupSpec {
         self.active_members().find(|member| member.writer)
     }
 
-    /// The members that answer `prompt`, in roster order: those it mentions,
-    /// or the default reply when it mentions none. A mention is an accepted
-    /// agent token or an exact `@name` typed outside code.
+    /// The members that answer `prompt`, in the order they answer: those it
+    /// mentions, or the default reply when it mentions none. A mention is an
+    /// accepted agent token or an exact `@name` typed outside code.
     pub fn addressed_members(&self, prompt: &str, tokens: &[PromptToken]) -> Vec<Uuid> {
         self.routed_members(prompt, tokens, None, None)
     }
@@ -146,6 +147,9 @@ impl GroupSpec {
     /// the one replied to, else the default reply. A route's choice answers
     /// instead, alongside those mentioned. A choice or reply naming a member
     /// that has since left is ignored.
+    ///
+    /// Members come in the order they answer in turn: those mentioned first,
+    /// in the order of their first mention, then the rest in roster order.
     pub fn routed_members(
         &self,
         prompt: &str,
@@ -154,36 +158,49 @@ impl GroupSpec {
         route: Option<&GroupRoute>,
     ) -> Vec<Uuid> {
         let all = || self.active_members().map(|member| member.session_id);
-        let chosen = match route.and_then(|route| route.answer) {
-            Some(GroupDefaultReply::All) => return all().collect(),
-            Some(GroupDefaultReply::Member(id)) => Some(id),
-            _ => None,
-        };
+        let answer = route.and_then(|route| route.answer);
         let typed = if prompt.contains('@') {
             typed_prompt_ranges(prompt)
         } else {
             Vec::new()
         };
-        let mentioned = |member: &GroupMember| {
-            tokens
+        // Where the prompt first mentions the member.
+        let mention = |member: &GroupMember| {
+            let accepted = tokens
                 .iter()
-                .any(|token| token.kind == PromptTokenKind::Agent && token.name == member.name())
-                || typed.iter().cloned().any(|range| {
+                .filter(|token| token.kind == PromptTokenKind::Agent && token.name == member.name())
+                .map(|token| token.start);
+            let typed = typed
+                .iter()
+                .filter(|range| {
                     // Punctuation after a typed name ("@reviewer,") is prose.
-                    prompt[range].strip_prefix('@').is_some_and(|word| {
-                        word.trim_end_matches(|c: char| {
-                            !(c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                        }) == member.name()
-                    })
+                    prompt[(*range).clone()]
+                        .strip_prefix('@')
+                        .is_some_and(|word| {
+                            word.trim_end_matches(|c: char| {
+                                !(c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                            }) == member.name()
+                        })
                 })
+                .map(|range| range.start);
+            accepted.chain(typed).min()
         };
-        let answering: Vec<Uuid> = self
+        let mut answering: Vec<(Option<usize>, Uuid)> = self
             .active_members()
-            .filter(|member| Some(member.session_id) == chosen || mentioned(member))
-            .map(|member| member.session_id)
+            .map(|member| (mention(member), member.session_id))
+            .filter(|(mention, id)| {
+                mention.is_some()
+                    || match answer {
+                        Some(GroupDefaultReply::All) => true,
+                        Some(GroupDefaultReply::Member(chosen)) => chosen == *id,
+                        _ => false,
+                    }
+            })
             .collect();
         if !answering.is_empty() {
-            return answering;
+            // Stable, so members not mentioned keep their roster order.
+            answering.sort_by_key(|(mention, _)| mention.unwrap_or(usize::MAX));
+            return answering.into_iter().map(|(_, id)| id).collect();
         }
         // Mentioning someone else in a reply asks them about it, so its
         // author answers only when no one is mentioned.
@@ -587,8 +604,22 @@ mod tests {
         assert_eq!(group.addressed_members("What now?", &[]), vec![architect]);
         assert_eq!(
             group.addressed_members("@pi and @reviewer, thoughts?", &[]),
-            vec![reviewer, pi],
-            "typed mentions answer in roster order"
+            vec![pi, reviewer],
+            "members answer in the order they are mentioned"
+        );
+        let accepted = |start: usize, name: &str| PromptToken {
+            start,
+            end: start + name.len() + 1,
+            kind: PromptTokenKind::Agent,
+            name: name.into(),
+        };
+        assert_eq!(
+            group.addressed_members(
+                "@pi then @architect then @pi",
+                &[accepted(9, "architect"), accepted(24, "pi")]
+            ),
+            vec![pi, architect],
+            "the first mention counts, typed or picked from the menu"
         );
         assert_eq!(
             group.addressed_members("see `@reviewer` in code", &[]),
@@ -670,9 +701,9 @@ mod tests {
             "a chosen member answers instead of the one replied to"
         );
         assert_eq!(
-            group.routed_members("@architect @pi agree?", &[], answer.as_ref(), None),
-            [architect, pi],
-            "everyone mentioned in a reply answers, in roster order"
+            group.routed_members("@pi @architect agree?", &[], answer.as_ref(), None),
+            [pi, architect],
+            "everyone mentioned in a reply answers, in the order mentioned"
         );
         assert_eq!(
             group.routed_members("@reviewer @pi agree?", &[], answer.as_ref(), None),
@@ -682,11 +713,12 @@ mod tests {
         assert_eq!(
             group.routed_members("@architect too", &[], None, Some(&only(pi))),
             [architect, pi],
-            "a mention always reaches its member"
+            "a mention always reaches its member, ahead of the one chosen"
         );
         assert_eq!(
             group.routed_members("@pi", &[], answer.as_ref(), Some(&everyone)),
-            [architect, reviewer, pi]
+            [pi, architect, reviewer],
+            "everyone else follows those mentioned"
         );
         // An order alone leaves who answers to the group.
         let in_turn = GroupRoute {

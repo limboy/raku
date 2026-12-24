@@ -541,6 +541,7 @@ fn provider_session_history_in(
                 provider_resume_at: native_id.map(str::to_owned),
                 model: None,
                 reasoning_effort: None,
+                group_route: None,
                 started_at: timestamp,
                 completed_at: Some(timestamp),
                 checkpoint: None,

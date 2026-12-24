@@ -21,6 +21,8 @@ the original feature bullet instead of adding separate entries for them.
 - Start new group chats with every member answering at once; pick one member or "In turn" when you create or edit the group
 - Mention another member when you reply in a group chat to ask them about it: only the members you mention answer, not the one you replied to
 - See who will answer each group chat message before you send it, and change that or the reply order for that message only
+- Members you mention in a group chat now answer in the order you mention them when replies are set to "In turn"
+- Edit and resend a message in a group chat. Everything after it is removed, files members changed since then are restored, and the members it goes to answer again
 
 ## [4.1.0] - 2026-12-24
 

@@ -308,6 +308,26 @@ fn newest_settled_message(messages: &[Message]) -> Option<Uuid> {
         .map(|message| message.id)
 }
 
+/// How far a member handed `messages` has been brought up to date: the newest
+/// settled message that belongs to a round. Rewinding removes whole rounds, so
+/// a member that saw a removed one is left pointing at a missing message. A
+/// notice belongs to no round and would hide that, so it may repeat instead.
+fn caught_up_through(messages: &[Message]) -> Option<Uuid> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| !message.streaming && message.turn_id.is_some())
+        .map(|message| message.id)
+}
+
+/// Whether a member's thread holds part of the conversation that `messages`,
+/// the group's, no longer does.
+fn saw_removed_message(messages: &[Message], origin: &GroupMemberOrigin) -> bool {
+    origin
+        .seen_through
+        .is_some_and(|id| !messages.iter().any(|message| message.id == id))
+}
+
 /// The roster after an edit: kept and added members in the order chosen, then
 /// everyone else marked removed, so their replies keep their speaker.
 fn edited_roster(mut members: Vec<GroupMember>, keep: &[Uuid]) -> Vec<GroupMember> {
@@ -942,6 +962,11 @@ impl Raku {
         // Any group-access or Settings change deferred while this member was
         // busy or unloaded lands now, before its next turn begins.
         self.sync_group_member_runtime_settings(group_id, member_id, cx);
+        // One that was not loaded when the group was rewound still knows what
+        // was removed.
+        if self.member_saw_removed_message(group_id, member_id) {
+            self.reset_member_thread(member_id);
+        }
         if let Some(resend) = self
             .group_chat
             .rounds
@@ -992,7 +1017,7 @@ impl Raku {
             }
         }
         prompt.push_str(&format_group_delta(&delta));
-        let newest = newest_settled_message(messages);
+        let newest = caught_up_through(messages);
         let display = group
             .messages
             .iter()
@@ -1092,6 +1117,73 @@ impl Raku {
                 .iter()
                 .find(|session| session.id == member_id)
                 .is_some_and(AgentSession::is_busy)
+    }
+
+    /// Whether any member is still working, even with no round open.
+    pub(super) fn group_is_busy(&self, group_id: Uuid) -> bool {
+        self.group_chat.rounds.contains_key(&group_id)
+            || self
+                .group_member_ids_for(group_id)
+                .into_iter()
+                .any(|member| self.member_is_busy(member))
+    }
+
+    fn member_saw_removed_message(&self, group_id: Uuid, member_id: Uuid) -> bool {
+        let session = |id: Uuid| self.state.sessions.iter().find(|session| session.id == id);
+        let (Some(group), Some(origin)) = (
+            session(group_id),
+            session(member_id).and_then(|member| member.group_member.as_ref()),
+        ) else {
+            return false;
+        };
+        saw_removed_message(&group.messages, origin)
+    }
+
+    /// Start `member_id` on a fresh provider thread with its next turn, which
+    /// introduces the group again and catches it up from the transcript.
+    fn reset_member_thread(&mut self, member_id: Uuid) {
+        self.reset_session_runtime(member_id);
+        if let Some(member) = self.state.session_mut(member_id) {
+            member.provider_cursor = None;
+            if let Some(origin) = member.group_member.as_mut() {
+                origin.seen_through = None;
+                origin.needs_preamble = true;
+            }
+        }
+    }
+
+    /// The group was rewound: members that saw a removed round forget it, and
+    /// anything they left running stops now. Only a loaded member's changes
+    /// are saved, so one that is not loaded resets before its next turn.
+    pub(super) fn reset_rewound_members(&mut self, group_id: Uuid) {
+        for member in self.group_member_ids_for(group_id) {
+            if !self.member_needs_load(member)
+                && !self.member_is_busy(member)
+                && self.member_saw_removed_message(group_id, member)
+            {
+                self.reset_member_thread(member);
+            }
+        }
+        // A reply staged in the composer may have gone with its round.
+        let answers_removed = self
+            .group_chat
+            .reply_targets
+            .get(&group_id)
+            .is_some_and(|reply| {
+                self.state
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == group_id)
+                    .is_some_and(|group| {
+                        !group
+                            .messages
+                            .iter()
+                            .any(|message| message.id == reply.message_id)
+                    })
+            });
+        if answers_removed {
+            self.group_chat.reply_targets.remove(&group_id);
+        }
     }
 
     fn member_is_removed(&self, group_id: Uuid, member_id: Uuid) -> bool {
@@ -1475,7 +1567,11 @@ impl Raku {
     /// A group restored busy has no round to settle it: the round was lost
     /// with the app, and its members were interrupted as orphaned runtimes.
     pub(super) fn interrupt_stale_group(&mut self, group_id: Uuid) {
-        if self.group_chat.rounds.contains_key(&group_id) {
+        // A group rewinding an edited message is busy without a round, and has
+        // no safe interrupt.
+        if self.group_chat.rounds.contains_key(&group_id)
+            || self.submission_preparations.contains(&group_id)
+        {
             return;
         }
         let Some(group) = self.state.session_mut(group_id) else {
@@ -1675,19 +1771,16 @@ impl Raku {
             return;
         }
         if provider_changed {
-            // A provider cursor cannot cross providers; tear down the old
-            // runtime and catch up on the new provider from the group delta.
-            self.reset_session_runtime(member_id);
+            // A provider cursor cannot cross providers; catch up on the new
+            // provider from the group delta.
+            self.reset_member_thread(member_id);
             if let Some(member) = self.state.session_mut(member_id) {
                 member.provider = provider;
                 member.model = definition.agent.model;
                 member.reasoning_effort = definition.agent.reasoning_effort;
                 member.runtime_mode = mode;
-                member.provider_cursor = None;
                 if let Some(origin) = member.group_member.as_mut() {
                     origin.read_only = read_only;
-                    origin.seen_through = None;
-                    origin.needs_preamble = true;
                 }
             }
             return;
@@ -1894,9 +1987,7 @@ impl Raku {
             && spec
                 .member(member_id)
                 .is_some_and(|member| member.writer);
-        let previous_id = index
-            .checked_sub(1)
-            .map(|previous| group.messages[previous].id);
+        let previous_id = caught_up_through(&group.messages[..index]);
         let question =
             group.messages.iter().rev().find(|message| {
                 message.role == MessageRole::User && message.turn_id == Some(turn_id)
@@ -2631,6 +2722,48 @@ mod tests {
             .filter(|row| matches!(row, TranscriptRowKind::Message(_)))
             .count();
         assert_eq!(shown, 4, "the prompt and all three replies stay visible");
+    }
+
+    #[test]
+    fn rewinding_a_round_resets_only_the_members_that_saw_it() {
+        let member = GroupMember {
+            session_id: Uuid::new_v4(),
+            agent: SubagentDefinition::builtins().remove(0),
+            writer: false,
+            removed: false,
+            instructions_updated: false,
+        };
+        let mut group = AgentSession::new(Uuid::new_v4(), ProviderKind::Pi);
+        group.begin_turn("first");
+        group.push_message(MessageRole::Assistant, "one");
+        let after_first = caught_up_through(&group.messages);
+        group.finish_active_turn(TurnStatus::Completed);
+        group.begin_turn("second");
+        // A notice landing mid-round stays when the round is rewound, so a
+        // member that read it must not be marked as caught up through it.
+        group
+            .messages
+            .push(membership_notice(&member, GroupMembershipEvent::Left));
+        let after_second = caught_up_through(&group.messages);
+        group.finish_active_turn(TurnStatus::Completed);
+        group.truncate_after_turn(1);
+
+        assert_eq!(group.messages.len(), 3, "the notice outlives its round");
+        let saw_removed = |seen_through| {
+            saw_removed_message(
+                &group.messages,
+                &GroupMemberOrigin {
+                    group_session_id: group.id,
+                    name: "explore".into(),
+                    read_only: true,
+                    seen_through,
+                    needs_preamble: false,
+                },
+            )
+        };
+        assert!(saw_removed(after_second));
+        assert!(!saw_removed(after_first));
+        assert!(!saw_removed(None), "a member never asked has seen nothing");
     }
 
     fn round(order: GroupReplyOrder, waiting: &[Uuid]) -> ActiveRound {

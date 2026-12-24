@@ -641,6 +641,11 @@ pub struct AgentTurn {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// In a group, who the message that opened this round was sent to when
+    /// that differed from the group's settings. Edit & resend sends it to
+    /// them again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_route: Option<GroupRoute>,
     pub started_at: u64,
     pub completed_at: Option<u64>,
     #[serde(default)]
@@ -2696,6 +2701,7 @@ impl AgentSession {
                 provider_resume_at: None,
                 model: None,
                 reasoning_effort: None,
+                group_route: None,
                 started_at,
                 completed_at: Some(completed_at),
                 checkpoint: None,
@@ -2736,6 +2742,7 @@ impl AgentSession {
             provider_resume_at: None,
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
+            group_route: None,
             started_at: now,
             completed_at: None,
             checkpoint: None,
@@ -2768,6 +2775,7 @@ impl AgentSession {
             provider_resume_at: None,
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
+            group_route: None,
             started_at: now,
             completed_at: None,
             checkpoint: None,
@@ -7620,6 +7628,7 @@ mod tests {
             provider_resume_at: None,
             model: Some("gpt-5.4".into()),
             reasoning_effort: None,
+            group_route: None,
             started_at: 10,
             completed_at: Some(20),
             checkpoint: None,

@@ -1755,6 +1755,7 @@ mod tests {
             provider_resume_at: None,
             model: None,
             reasoning_effort: None,
+            group_route: None,
             started_at: 100,
             completed_at: Some(120),
             checkpoint: None,

@@ -253,6 +253,9 @@ struct MessageRewindRequest {
     session_title: String,
     project_path: PathBuf,
     workspace: MessageEditWorkspace,
+    /// The discarded turns whose ending was captured; see
+    /// [`turn_was_captured`]. Only a group rewind reads it.
+    captured_turns: Vec<usize>,
     retained_turn_count: usize,
     previous_turn_count: usize,
     rollback_turns: usize,
@@ -273,24 +276,39 @@ struct PreparedMessageRewind {
 fn perform_message_rewind(
     mut request: MessageRewindRequest,
 ) -> Result<PreparedMessageRewind, String> {
-    if request.workspace == MessageEditWorkspace::KeepFiles {
+    let session_id = request.session_id;
+    let restore_ref = match request.workspace {
+        MessageEditWorkspace::KeepFiles => None,
+        MessageEditWorkspace::RestoreGroupRounds => group_restore_ref(
+            session_id,
+            request.retained_turn_count + 1..=request.previous_turn_count,
+            &request.captured_turns,
+            |git_ref| {
+                workspace_has_ref(&request.workspace_client, &request.project_path, git_ref)
+                    .map_err(|error| error.to_string())
+            },
+        )?,
+        MessageEditWorkspace::RestoreCheckpoint => {
+            let turn_start_ref = checkpoint::turn_start_ref(
+                session_id,
+                request.retained_turn_count.saturating_add(1),
+            );
+            let has_start = workspace_has_ref(
+                &request.workspace_client,
+                &request.project_path,
+                &turn_start_ref,
+            )
+            .map_err(|error| error.to_string())?;
+            Some(if has_start {
+                turn_start_ref
+            } else {
+                checkpoint::checkpoint_ref(session_id, request.retained_turn_count)
+            })
+        }
+    };
+    let Some(restore_ref) = restore_ref else {
         let rewind = perform_provider_rewind(&mut request).map_err(|error| error.to_string())?;
         return Ok(prepared_message_rewind(&request, rewind, None));
-    }
-    let session_id = request.session_id;
-    let turn_start_ref =
-        checkpoint::turn_start_ref(session_id, request.retained_turn_count.saturating_add(1));
-    let retained_ref = checkpoint::checkpoint_ref(session_id, request.retained_turn_count);
-    let restore_ref = if workspace_has_ref(
-        &request.workspace_client,
-        &request.project_path,
-        &turn_start_ref,
-    )
-    .map_err(|error| error.to_string())?
-    {
-        turn_start_ref
-    } else {
-        retained_ref
     };
     if !workspace_has_ref(
         &request.workspace_client,
@@ -403,6 +421,29 @@ fn perform_message_rewind(
         (provider_rewind_cursor, claude_fork, prepared_driver),
         cleanup_error,
     ))
+}
+
+/// The snapshot a group goes back to when `discarded` rounds are rewound: the
+/// state the first of them that members could edit in started from. `None`
+/// when none could, so the files hold no round's work. A round that was
+/// captured but lost its starting snapshot refuses, rather than silently
+/// keeping its edits.
+pub(super) fn group_restore_ref(
+    group_id: Uuid,
+    discarded: std::ops::RangeInclusive<usize>,
+    captured_turns: &[usize],
+    has_ref: impl Fn(&str) -> Result<bool, String>,
+) -> Result<Option<String>, String> {
+    for turn_count in discarded {
+        let start = checkpoint::turn_start_ref(group_id, turn_count);
+        if has_ref(&start)? {
+            return Ok(Some(start));
+        }
+        if captured_turns.contains(&turn_count) {
+            return Err(tr!("session.pre_turn_checkpoint_missing"));
+        }
+    }
+    Ok(None)
 }
 
 fn prepared_message_rewind(
@@ -2009,7 +2050,7 @@ impl Raku {
             .iter()
             .find(|session| {
                 session.id == session_id
-                    && session.provider.capabilities().conversation.rollback
+                    && (session.is_group() || session.provider.capabilities().conversation.rollback)
                     && matches!(session.status, SessionStatus::Idle | SessionStatus::Failed)
             })
             .and_then(|session| {
@@ -2165,6 +2206,29 @@ impl Raku {
             workspace: edit.workspace,
         };
         let attachments = edit.attachments.clone();
+        // In a group the message still answers the same reply and goes to
+        // whoever it was sent to, alongside anyone the new text mentions.
+        let session = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == edit.session_id);
+        let reply_to = session
+            .and_then(|session| {
+                session
+                    .messages
+                    .iter()
+                    .find(|message| message.id == edit.message_id)
+            })
+            .and_then(|message| message.reply_to.clone());
+        let route = session
+            .and_then(|session| {
+                session
+                    .turns
+                    .iter()
+                    .find(|turn| turn.turn_count == edit.turn_count)
+            })
+            .and_then(|turn| turn.group_route);
         // Keyboard Send consumed the field before the owner received it.
         // Keep the hidden editor intact if rewinding fails and restores it.
         let visible_prompt = display_content
@@ -2182,8 +2246,8 @@ impl Raku {
                 display_content,
                 attachments,
                 tokens,
-                reply_to: None,
-                route: None,
+                reply_to,
+                route,
             },
             cx,
         );
@@ -2265,7 +2329,15 @@ impl Raku {
             cx.notify();
             return;
         }
-        if let Err(error) = source.provider.validate_access_mode(source.runtime_mode) {
+        // A group has no provider thread of its own: its members catch up
+        // again from what is left of the conversation.
+        let group = source.is_group();
+        if group && (self.ending_checkpoint_pending(session_id) || self.group_is_busy(session_id)) {
+            self.show_toast(tr!("session.stop_before_rewind"));
+            cx.notify();
+            return;
+        }
+        if !group && let Err(error) = source.provider.validate_access_mode(source.runtime_mode) {
             // Keyboard submit clears this field before delivering the event.
             // Keep the edit available for retry once its mode is corrected.
             if let Some(editor) = &editor
@@ -2284,9 +2356,14 @@ impl Raku {
             cx.notify();
             return;
         }
-        let rollback_turns = source.provider_turns_after(retained_turn_count);
-        if !source.provider.capabilities().conversation.rollback
-            || (rollback_turns > 0 && source.provider_cursor.is_none())
+        let rollback_turns = if group {
+            0
+        } else {
+            source.provider_turns_after(retained_turn_count)
+        };
+        if !group
+            && (!source.provider.capabilities().conversation.rollback
+                || (rollback_turns > 0 && source.provider_cursor.is_none()))
         {
             self.show_toast(tr!(
                 "session.provider_cannot_rewind",
@@ -2349,6 +2426,13 @@ impl Raku {
             cx.notify();
             return;
         };
+        let captured_turns = source
+            .turns
+            .iter()
+            .skip(retained_turn_count)
+            .filter(|turn| turn_was_captured(turn))
+            .map(|turn| turn.turn_count)
+            .collect();
         let request = MessageRewindRequest {
             workspace_client: raku_client::WorkspaceClient::new(self.daemon.client()),
             session_id,
@@ -2358,6 +2442,7 @@ impl Raku {
             previous_turn_count,
             project_path,
             workspace: target.workspace,
+            captured_turns,
             retained_turn_count,
             rollback_turns,
             provider_turn_count,
@@ -2560,6 +2645,9 @@ impl Raku {
             runtime.stream_phase = None;
             runtime.pending_approvals.clear();
             runtime.pending_user_input = None;
+        }
+        if self.is_group_session(session_id) {
+            self.reset_rewound_members(session_id);
         }
         self.clear_blocking_plan(session_id);
         self.invalidate_checkpoint_refs();
@@ -3534,6 +3622,7 @@ impl Raku {
             if let Some(turn) = session.turns.last_mut() {
                 turn.model = turn_model;
                 turn.reasoning_effort = turn_effort;
+                turn.group_route = submission.route;
             }
             session.status = SessionStatus::Connecting;
             session.updated_at = unix_time();

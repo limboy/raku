@@ -1540,16 +1540,15 @@ impl Raku {
     ) -> Option<UserMessageAction> {
         let session = self.selected_session()?;
         let message = session.messages.get(message_index)?;
-        // Rewinding a group would mean rewinding every member's own thread.
         if message.role != MessageRole::User
-            || session.is_group()
             || !matches!(session.status, SessionStatus::Idle | SessionStatus::Failed)
         {
             return None;
         }
         let turn_id = message.turn_id?;
         let turn = session.turns.iter().find(|turn| turn.id == turn_id)?;
-        if !session.provider.capabilities().conversation.rollback {
+        let group = session.is_group();
+        if !group && !session.provider.capabilities().conversation.rollback {
             return None;
         }
         // A steer joins the running turn as another user message. Provider
@@ -1561,15 +1560,26 @@ impl Raku {
         // Cache only — the ref lives in git, and this runs for every visible
         // user message on every frame. `prefetch_checkpoint_refs` fills the
         // cache off-thread and notifies.
-        let has_ref = self
-            .checkpoint_ref_cache
-            .borrow()
-            .get(&(session.id, retained_turn_count))
-            .copied()
-            .unwrap_or(false);
-        let workspace = MessageEditWorkspace::for_checkpoint(turn.checkpoint.as_ref(), has_ref)?;
-        let rollback_turns = session.provider_turns_after(retained_turn_count);
-        if rollback_turns > 0 && session.provider_cursor.is_none() {
+        let refs = self.checkpoint_ref_cache.borrow();
+        let has_ref = |turn_count| {
+            refs.get(&(session.id, turn_count))
+                .copied()
+                .unwrap_or(false)
+        };
+        let workspace = if group {
+            MessageEditWorkspace::for_group(&session.turns, retained_turn_count, has_ref)?
+        } else {
+            MessageEditWorkspace::for_checkpoint(
+                turn.checkpoint.as_ref(),
+                has_ref(retained_turn_count),
+            )?
+        };
+        // A group has no provider thread to rewind; its members catch up
+        // again from what is left of the conversation.
+        if !group
+            && session.provider_turns_after(retained_turn_count) > 0
+            && session.provider_cursor.is_none()
+        {
             return None;
         }
         Some(UserMessageAction {
@@ -1651,7 +1661,11 @@ impl Raku {
         &self,
         message_index: usize,
     ) -> Option<UserMessageAction> {
-        let opening_index = failed_latest_turn_opening(self.selected_session()?, message_index)?;
+        // A group's failed replies each have their own Retry.
+        let session = self
+            .selected_session()
+            .filter(|session| !session.is_group())?;
+        let opening_index = failed_latest_turn_opening(session, message_index)?;
         self.user_message_action_for_message(opening_index)
     }
 

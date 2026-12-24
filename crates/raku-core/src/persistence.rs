@@ -2929,6 +2929,12 @@ mod tests {
         group.begin_turn("and you?");
         let answer = group.messages.last().unwrap().id;
         group.messages.last_mut().unwrap().reply_to = answered.clone();
+        // So does a round's choice of who answers it.
+        let route = Some(crate::model::GroupRoute {
+            answer: Some(crate::model::GroupDefaultReply::Member(member_id)),
+            order: None,
+        });
+        group.turns.last_mut().unwrap().group_route = route;
         group.finish_active_turn(crate::model::TurnStatus::Completed);
         reopened.save(&mut state).unwrap();
         let mut loaded = store_in(&directory).load().unwrap();
@@ -2942,6 +2948,7 @@ mod tests {
         assert_eq!(message.speaker.as_ref(), Some(&speaker));
         let message = group.messages.iter().find(|m| m.id == answer).unwrap();
         assert_eq!(message.reply_to, answered);
+        assert_eq!(group.turns.last().unwrap().group_route, route);
         fs::remove_dir_all(directory).unwrap();
     }
 

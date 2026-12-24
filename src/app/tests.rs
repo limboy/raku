@@ -1168,6 +1168,63 @@ fn message_edit_is_available_without_a_git_repository() {
 }
 
 #[test]
+fn a_group_message_edit_needs_the_first_captured_rounds_snapshot() {
+    let mut group = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+    for prompt in ["discuss", "edit it", "discuss again"] {
+        group.begin_turn(prompt);
+        group.finish_active_turn(TurnStatus::Completed);
+    }
+    let for_group = |group: &AgentSession, retained, refs: &[usize]| {
+        super::MessageEditWorkspace::for_group(&group.turns, retained, |turn| refs.contains(&turn))
+    };
+    let editable = Some(super::MessageEditWorkspace::RestoreGroupRounds);
+    assert_eq!(
+        for_group(&group, 0, &[]),
+        editable,
+        "readers change no files"
+    );
+
+    let capture = |status| Checkpoint {
+        turn_count: 2,
+        git_ref: String::new(),
+        status,
+        files: Vec::new(),
+        additions: 0,
+        deletions: 0,
+        created_at: 0,
+    };
+    group.turns[1].checkpoint = Some(capture(CheckpointStatus::Ready));
+    assert_eq!(for_group(&group, 0, &[1]), editable);
+    assert_eq!(for_group(&group, 0, &[0]), None);
+    assert_eq!(for_group(&group, 1, &[]), None);
+    assert_eq!(for_group(&group, 2, &[]), editable);
+
+    group.turns[1].checkpoint = Some(capture(CheckpointStatus::Unavailable));
+    assert_eq!(for_group(&group, 0, &[]), editable, "not a Git repository");
+}
+
+#[test]
+fn a_group_rewind_restores_where_its_first_editing_round_started() {
+    let group = Uuid::new_v4();
+    let start = |turn| crate::checkpoint::turn_start_ref(group, turn);
+    let restore = |refs: &[usize], captured: &[usize]| {
+        super::runtime::group_restore_ref(group, 2..=4, captured, |git_ref| {
+            Ok(refs.iter().any(|turn| start(*turn) == git_ref))
+        })
+    };
+    // Round 2 was readers only: what the user edited between it and round 3
+    // is kept, and round 1 is not being rewound.
+    assert_eq!(restore(&[1, 3, 4], &[3, 4]), Ok(Some(start(3))));
+    // A round cut off by quitting has a start but no ending.
+    assert_eq!(restore(&[3], &[]), Ok(Some(start(3))));
+    assert_eq!(restore(&[1], &[]), Ok(None));
+    assert!(
+        restore(&[4], &[3, 4]).is_err(),
+        "round 3's edits would stay"
+    );
+}
+
+#[test]
 fn message_edit_does_not_bypass_a_missing_or_failed_git_checkpoint() {
     assert_eq!(
         super::MessageEditWorkspace::for_checkpoint(None, false),
