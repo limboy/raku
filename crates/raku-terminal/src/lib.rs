@@ -101,8 +101,21 @@ fn terminal_clipboard_modifier_pressed(modifiers: &Modifiers) -> bool {
 const TERMINAL_PADDING_X: f32 = 10.0;
 const TERMINAL_PADDING_Y: f32 = 8.0;
 const TERMINAL_TOOLBAR_HEIGHT: f32 = 34.0;
+const TERMINAL_FAILED_BANNER_HEIGHT: f32 = 32.0;
 const TERMINAL_MIN_COLUMNS: usize = 20;
 const TERMINAL_MIN_ROWS: usize = 8;
+
+fn panel_terminal_rows(viewport_height: f32, has_failed_banner: bool) -> usize {
+    let banner_height = if has_failed_banner {
+        TERMINAL_FAILED_BANNER_HEIGHT
+    } else {
+        0.0
+    };
+    let body_height = (viewport_height - 48.0 - TERMINAL_TOOLBAR_HEIGHT - banner_height).max(120.0);
+    ((body_height - TERMINAL_PADDING_Y * 2.0) / TERMINAL_CELL_HEIGHT)
+        .floor()
+        .max(TERMINAL_MIN_ROWS as f32) as usize
+}
 const TERMINAL_SCROLLBACK_LINES: usize = 10_000;
 const TERMINAL_CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const TERMINAL_CURSOR_BLINK_PAUSE: Duration = Duration::from_millis(300);
@@ -1415,7 +1428,6 @@ impl Render for TerminalView {
         let selection_color = theme.selection;
         let viewport = window.viewport_size();
         let panel_width = self.panel_width;
-        let body_height = (f32::from(viewport.height) - 48.0 - TERMINAL_TOOLBAR_HEIGHT).max(120.0);
         // The rows are laid out by `StyledText` at the font's own advance, so
         // the grid must be sized from that same measured advance or the text
         // wraps short of (or past) the panel edge.
@@ -1440,9 +1452,8 @@ impl Render for TerminalView {
             let columns = ((panel_width - TERMINAL_PADDING_X * 2.0) / cell_width)
                 .floor()
                 .max(TERMINAL_MIN_COLUMNS as f32) as usize;
-            let rows = ((body_height - TERMINAL_PADDING_Y * 2.0) / TERMINAL_CELL_HEIGHT)
-                .floor()
-                .max(TERMINAL_MIN_ROWS as f32) as usize;
+            let rows =
+                panel_terminal_rows(f32::from(viewport.height), self.failed_command.is_some());
             (columns, rows)
         };
 
@@ -1746,9 +1757,9 @@ impl Render for TerminalView {
                     }
                 }));
             div()
+                .h(px(TERMINAL_FAILED_BANNER_HEIGHT))
                 .flex_none()
                 .px(px(10.0))
-                .py(px(5.0))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
@@ -2947,5 +2958,126 @@ mod tests {
             &mut optout_env,
         );
         assert_eq!(optout_args, vec!["-l".to_string()]);
+    }
+
+    #[test]
+    fn failed_command_banner_clears_on_new_command_preserves_full_output_and_handles_ctrl_c() {
+        let handle = reader_harness(80, 12);
+        let mut parser = alacritty_terminal::vte::Parser::new();
+
+        // Command 1 emits >4 KiB of output, then is terminated by Ctrl+C (exit 1)
+        // with zsh's PROMPT_SP carriage-return padding before OSC 133;D.
+        handle.shared.feed_bytes(&mut parser, b"$ \x1b]133;B\x07");
+        handle
+            .shared
+            .feed_bytes(&mut parser, b"npx electron .\r\n\x1b]133;C\x07");
+        let mut big_output = String::new();
+        for i in 0..120 {
+            big_output.push_str(&format!(
+                "[line-{i:03}] ERROR: skia_output_device_buffer_queue.cc:258 Invalid mailbox.\r\n"
+            ));
+        }
+        assert!(big_output.len() > 8 * 1024);
+        handle.shared.feed_bytes(&mut parser, big_output.as_bytes());
+        handle.shared.feed_bytes(
+            &mut parser,
+            format!(
+                "^CElectron exited with signal SIGINT\r\n%{}\r \r\x1b]133;D;1\x07\x1b]133;A\x071 % \x1b]133;B\x07",
+                " ".repeat(78)
+            )
+            .as_bytes(),
+        );
+
+        let first_failed = handle
+            .shared
+            .take_failed_command_update()
+            .expect("first failure should mark banner dirty")
+            .expect("first failure snapshot should exist");
+        assert_eq!(first_failed.exit_code, 1);
+        assert!(
+            first_failed.output.contains("[line-000]"),
+            "output >4 KiB must not lose early lines"
+        );
+        assert!(first_failed.output.contains("[line-119]"));
+        assert!(first_failed.output.contains("SIGINT"));
+
+        // Starting a new command immediately clears the stale failure banner so
+        // clicking "Send output" cannot send the previous CLI's output while
+        // the new CLI is running.
+        handle
+            .shared
+            .feed_bytes(&mut parser, b"npx electron . /tmp/repro\r\n\x1b]133;C\x07");
+        assert_eq!(handle.shared.take_failed_command_update(), Some(None));
+
+        // New CLI prints output, then is also terminated by Ctrl+C with PROMPT_SP.
+        handle.shared.feed_bytes(
+            &mut parser,
+            format!(
+                "[window] render-process-gone exitCode: 5\r\n^CElectron exited with signal SIGINT\r\n%{}\r \r\x1b]133;D;1\x07\x1b]133;A\x071 % \x1b]133;B\x07",
+                " ".repeat(78)
+            )
+            .as_bytes(),
+        );
+
+        let second_failed = handle
+            .shared
+            .take_failed_command_update()
+            .expect("second failure should mark banner dirty")
+            .expect("second failure snapshot should exist");
+        assert_eq!(second_failed.exit_code, 1);
+        assert!(
+            second_failed
+                .output
+                .contains("[window] render-process-gone exitCode: 5")
+        );
+        assert!(
+            !second_failed.output.contains("[line-119]"),
+            "second command snapshot must not drift back into the previous command"
+        );
+        assert!(
+            !second_failed.output.contains("npx electron . /tmp/repro"),
+            "PROMPT_SP erase must not shift start offset back into the command prompt"
+        );
+
+        // Partial-line output without a trailing newline followed by zsh PROMPT_SP
+        // wraps past 80 cols, so `\r \r` must not wipe out the partial line.
+        handle.shared.feed_bytes(
+            &mut parser,
+            b"printf 'fatal error'; false\r\n\x1b]133;C\x07",
+        );
+        let _ = handle.shared.take_failed_command_update();
+        handle.shared.feed_bytes(
+            &mut parser,
+            format!("fatal error%{}\r \r\x1b]133;D;1\x07", " ".repeat(78)).as_bytes(),
+        );
+        let partial_failed = handle
+            .shared
+            .take_failed_command_update()
+            .expect("partial-line failure should mark banner dirty")
+            .expect("partial-line snapshot should exist");
+        assert!(
+            partial_failed.output.contains("fatal error"),
+            "zsh PROMPT_SP must not erase partial-line command output: {:?}",
+            partial_failed.output
+        );
+    }
+
+    #[test]
+    fn panel_terminal_rows_shrinks_when_failed_banner_is_visible() {
+        for viewport_height in [400.0_f32, 600.0, 768.0, 900.0] {
+            let without_banner = panel_terminal_rows(viewport_height, false);
+            let with_banner = panel_terminal_rows(viewport_height, true);
+            assert!(
+                with_banner < without_banner,
+                "failed banner must reduce rows at viewport_height={viewport_height}"
+            );
+            let available_with_banner =
+                viewport_height - 48.0 - TERMINAL_TOOLBAR_HEIGHT - TERMINAL_FAILED_BANNER_HEIGHT;
+            assert!(
+                with_banner as f32 * TERMINAL_CELL_HEIGHT + TERMINAL_PADDING_Y * 2.0
+                    <= available_with_banner,
+                "terminal rows must fit inside the grid without cropping the bottom row"
+            );
+        }
     }
 }

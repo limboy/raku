@@ -36,16 +36,22 @@ unset __raku_self_zdotdir __raku_user_zdotdir
       REPLY="$out"
     }
 
-    __raku_precmd() {
+    __raku_precmd_end() {
       local __raku_exit=$?
       if (( __raku_cmd_active )); then
         builtin printf '\e]133;D;%s\a' "$__raku_exit"
         __raku_cmd_active=0
       fi
+      return "$__raku_exit"
+    }
+
+    __raku_precmd_prompt() {
+      local __raku_exit=$?
       local REPLY=""
       __raku_urlencode_path "$PWD"
       builtin printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$REPLY"
       builtin printf '\e]133;A\a\e]133;B\a'
+      return "$__raku_exit"
     }
 
     __raku_preexec() {
@@ -54,7 +60,8 @@ unset __raku_self_zdotdir __raku_user_zdotdir
     }
 
     builtin autoload -Uz add-zsh-hook
-    add-zsh-hook precmd __raku_precmd
+    precmd_functions=(__raku_precmd_end ${precmd_functions:#__raku_precmd_end})
+    add-zsh-hook precmd __raku_precmd_prompt
     add-zsh-hook preexec __raku_preexec
   fi
 } 2>/dev/null || true

@@ -28,6 +28,7 @@ const TERMINAL_DELTA_RING_HIGH_WATER: usize = TERMINAL_DELTA_RING_BYTES + 16 * 1
 const TERMINAL_DELTA_NEWLINE_SCAN_LIMIT: usize = 4096;
 pub const TERMINAL_READ_DEFAULT_MAX_CHARS: usize = 16 * 1024;
 pub const TERMINAL_READ_MAX_CHARS: usize = 32 * 1024;
+pub const TERMINAL_FAILED_COMMAND_MAX_CHARS: usize = TERMINAL_READ_MAX_CHARS;
 pub const TERMINAL_SCROLLBACK_DEFAULT_LINES: usize = 200;
 pub const TERMINAL_SCROLLBACK_MAX_LINES: usize = 2000;
 pub const TERMINAL_WAIT_DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -182,8 +183,8 @@ pub(crate) struct DeltaRingState {
     last_exit_code: Option<i32>,
     command_seq: u64,
     finished_command_seq: u64,
-    prompt_line_cursor: u64,
-    command_output_start_seq: u64,
+    prompt_line_start: usize,
+    command_output_start: usize,
     last_failed_command: Option<FailedCommandSnapshot>,
     failed_command_dirty: bool,
     waiters: Vec<smol::channel::Sender<()>>,
@@ -202,8 +203,8 @@ impl DeltaRingState {
             last_exit_code: None,
             command_seq: 0,
             finished_command_seq: 0,
-            prompt_line_cursor: 0,
-            command_output_start_seq: 0,
+            prompt_line_start: 0,
+            command_output_start: 0,
             last_failed_command: None,
             failed_command_dirty: false,
             waiters: Vec::new(),
@@ -228,18 +229,22 @@ impl DeltaRingState {
             .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
     }
 
+    fn slice_from_buf_index(&self, start: usize, max_chars: usize) -> String {
+        let text = self.copy_range_to_string(start);
+        format_bounded_tail_with_flag(&text, max_chars).0
+    }
+
     fn slice_from_seq(&self, seq: u64, max_chars: usize) -> String {
         let start = if seq <= self.base_seq {
             0
         } else {
             (seq - self.base_seq) as usize
         };
-        let text = self.copy_range_to_string(start);
-        format_bounded_tail_with_flag(&text, max_chars).0
+        self.slice_from_buf_index(start, max_chars)
     }
 
-    fn extract_command_line_since(&self, start_seq: u64) -> Option<String> {
-        let raw = self.slice_from_seq(start_seq, 512);
+    fn extract_command_line_since(&self, start_idx: usize) -> Option<String> {
+        let raw = self.slice_from_buf_index(start_idx, 512);
         let line = raw.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
         Some(line.to_owned())
     }
@@ -248,11 +253,33 @@ impl DeltaRingState {
         self.base_seq + self.buf.len() as u64
     }
 
-    fn erase_active_line(&mut self) {
-        if self.active_line_start < self.buf.len() {
-            let erased = self.buf.len() - self.active_line_start;
-            self.buf.truncate(self.active_line_start);
-            self.base_seq = self.base_seq.saturating_add(erased as u64);
+    /// Byte index in `self.buf` where the current visual row of the active line
+    /// begins. Respecting terminal column wrapping ensures `\r` / `CSI 2K`
+    /// (such as zsh `PROMPT_SP` after partial-line output) only clears the
+    /// wrapped continuation row rather than erasing earlier wrapped text.
+    fn active_row_start(&self, cols: usize) -> usize {
+        if cols == 0 || self.active_line_start >= self.buf.len() {
+            return self.active_line_start;
+        }
+        let line = self.copy_range_to_string(self.active_line_start);
+        let total_chars = line.chars().count();
+        if total_chars <= cols {
+            return self.active_line_start;
+        }
+        let row_start_char = ((total_chars - 1) / cols) * cols;
+        let byte_offset = line
+            .char_indices()
+            .nth(row_start_char)
+            .map_or(line.len(), |(idx, _)| idx);
+        (self.active_line_start + byte_offset).min(self.buf.len())
+    }
+
+    fn erase_active_line(&mut self, cols: usize) {
+        let start = self.active_row_start(cols);
+        if start < self.buf.len() {
+            self.buf.truncate(start);
+            self.prompt_line_start = self.prompt_line_start.min(self.buf.len());
+            self.command_output_start = self.command_output_start.min(self.buf.len());
         }
     }
 
@@ -272,11 +299,13 @@ impl DeltaRingState {
         self.buf.drain(..drop_bytes);
         self.base_seq = self.base_seq.saturating_add(drop_bytes as u64);
         self.active_line_start = self.active_line_start.saturating_sub(drop_bytes);
+        self.prompt_line_start = self.prompt_line_start.saturating_sub(drop_bytes);
+        self.command_output_start = self.command_output_start.saturating_sub(drop_bytes);
     }
 
-    fn push_char(&mut self, ch: char) {
+    fn push_char(&mut self, ch: char, cols: usize) {
         if self.pending_cr {
-            self.erase_active_line();
+            self.erase_active_line(cols);
             self.pending_cr = false;
         }
         let mut encoded = [0u8; 4];
@@ -296,31 +325,30 @@ impl DeltaRingState {
         self.active_line_start = self.buf.len();
     }
 
-    fn backspace(&mut self) {
+    fn backspace(&mut self, cols: usize) {
         if self.pending_cr {
-            self.erase_active_line();
+            self.erase_active_line(cols);
             self.pending_cr = false;
             return;
         }
         if self.buf.len() <= self.active_line_start {
             return;
         }
-        let mut popped = 0u64;
         while self.buf.len() > self.active_line_start {
             let Some(byte) = self.buf.pop_back() else {
                 break;
             };
-            popped += 1;
             if is_utf8_char_boundary_byte(byte) {
                 break;
             }
         }
-        self.base_seq = self.base_seq.saturating_add(popped);
+        self.prompt_line_start = self.prompt_line_start.min(self.buf.len());
+        self.command_output_start = self.command_output_start.min(self.buf.len());
     }
 
-    fn clear_in_line(&mut self, mode: u16) {
+    fn clear_in_line(&mut self, mode: u16, cols: usize) {
         if mode == 2 || self.pending_cr {
-            self.erase_active_line();
+            self.erase_active_line(cols);
             self.pending_cr = false;
         }
     }
@@ -476,8 +504,10 @@ impl TeeShared {
         if bytes.is_empty() {
             return;
         }
+        let cols = self.grid_size.lock().0;
         let mut performer = TeePerformer {
             shared: self,
+            cols,
             delta: None,
             did_activity: false,
             notify_view: false,
@@ -564,6 +594,7 @@ pub fn classify_secret_prompt(
 
 struct TeePerformer<'a> {
     shared: &'a TeeShared,
+    cols: usize,
     delta: Option<parking_lot::MutexGuard<'a, DeltaRingState>>,
     did_activity: bool,
     notify_view: bool,
@@ -580,7 +611,8 @@ impl Perform for TeePerformer<'_> {
     fn print(&mut self, c: char) {
         self.did_activity = true;
         if !self.shared.alt_screen.load(Ordering::Acquire) {
-            self.delta().push_char(c);
+            let cols = self.cols;
+            self.delta().push_char(c, cols);
         }
     }
 
@@ -600,13 +632,23 @@ impl Perform for TeePerformer<'_> {
                 self.delta().pending_cr = true;
             }
             b'\x08' => {
-                self.delta().backspace();
+                let cols = self.cols;
+                self.delta().backspace(cols);
             }
             b'\t' => {
                 self.did_activity = true;
-                self.delta().push_char('\t');
+                let cols = self.cols;
+                self.delta().push_char('\t', cols);
             }
             _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        // RIS (`ESC c`) resets terminal state including alt-screen and bracketed paste.
+        if intermediates.is_empty() && byte == b'c' {
+            self.shared.alt_screen.store(false, Ordering::Release);
+            self.shared.bracketed_paste.store(false, Ordering::Release);
         }
     }
 
@@ -635,7 +677,8 @@ impl Perform for TeePerformer<'_> {
                 .next()
                 .and_then(|sub| sub.first().copied())
                 .unwrap_or(0);
-            self.delta().clear_in_line(mode);
+            let cols = self.cols;
+            self.delta().clear_in_line(mode, cols);
         }
     }
 
@@ -660,7 +703,7 @@ impl Perform for TeePerformer<'_> {
                     let delta = self.delta();
                     delta.has_shell_integration = true;
                     delta.command_state = CommandState::Prompt;
-                    delta.prompt_line_cursor = delta.output_seq();
+                    delta.prompt_line_start = delta.buf.len();
                     self.did_activity = true;
                 }
                 b"C" => {
@@ -674,15 +717,19 @@ impl Perform for TeePerformer<'_> {
                     delta.has_shell_integration = true;
                     delta.command_seq = delta.command_seq.saturating_add(1);
                     let seq = delta.command_seq;
-                    let start_seq = delta.output_seq();
-                    delta.command_output_start_seq = start_seq;
+                    let start_idx = delta.buf.len();
+                    delta.command_output_start = start_idx;
                     let command_line = explicit_cmd
-                        .or_else(|| delta.extract_command_line_since(delta.prompt_line_cursor));
+                        .or_else(|| delta.extract_command_line_since(delta.prompt_line_start));
                     delta.command_state = CommandState::Running {
                         seq,
                         started_at: Instant::now(),
                         command_line,
                     };
+                    if delta.last_failed_command.take().is_some() {
+                        delta.failed_command_dirty = true;
+                        self.notify_view = true;
+                    }
                     self.did_activity = true;
                 }
                 b"D" => {
@@ -700,12 +747,13 @@ impl Perform for TeePerformer<'_> {
                         CommandState::Running { command_line, .. } => command_line.clone(),
                         _ => None,
                     };
-                    let start_seq = delta.command_output_start_seq;
+                    let start_idx = delta.command_output_start;
                     delta.command_state = CommandState::Prompt;
                     if let Some(code) = exit_code
                         && code != 0
                     {
-                        let output = delta.slice_from_seq(start_seq, TERMINAL_WAIT_TAIL_CHARS);
+                        let output = delta
+                            .slice_from_buf_index(start_idx, TERMINAL_FAILED_COMMAND_MAX_CHARS);
                         delta.last_failed_command = Some(FailedCommandSnapshot {
                             cwd,
                             exit_code: code,
@@ -1526,28 +1574,28 @@ mod tests {
     fn delta_ring_utf8_boundaries_backspace_erase_and_bounded_newline_scan() {
         let mut ring = DeltaRingState::new();
         for ch in "hello 🦀中".chars() {
-            ring.push_char(ch);
+            ring.push_char(ch, 0);
         }
         assert_eq!(ring.copy_range_to_string(0), "hello 🦀中");
 
         // Backspace removes complete multi-byte scalar cleanly.
-        ring.backspace();
+        ring.backspace(0);
         assert_eq!(ring.copy_range_to_string(0), "hello 🦀");
-        ring.backspace();
+        ring.backspace(0);
         assert_eq!(ring.copy_range_to_string(0), "hello ");
 
         // slice_from_seq landing in the middle of a multi-byte char aligns to next scalar.
-        ring.push_char('🦀');
+        ring.push_char('🦀', 0);
         let start_of_crab = ring.output_seq() - 4;
-        ring.push_char('Z');
+        ring.push_char('Z', 0);
         assert_eq!(ring.slice_from_seq(start_of_crab + 1, 1024), "Z");
 
         // erase_active_line erases only the current line after last newline.
         ring.push_newline();
         for ch in "temp".chars() {
-            ring.push_char(ch);
+            ring.push_char(ch, 0);
         }
-        ring.erase_active_line();
+        ring.erase_active_line(0);
         assert_eq!(ring.copy_range_to_string(0), "hello 🦀Z\n");
     }
 
@@ -1562,7 +1610,7 @@ mod tests {
                 if ch == '\n' {
                     ring.push_newline();
                 } else {
-                    ring.push_char(ch);
+                    ring.push_char(ch, 0);
                 }
             }
             fed += line.len();
@@ -1576,7 +1624,7 @@ mod tests {
         // Long stream without any '\n' must trim within O(1) bounded scan window.
         let mut single_line = DeltaRingState::new();
         for _ in 0..(TERMINAL_DELTA_RING_BYTES + TERMINAL_DELTA_NEWLINE_SCAN_LIMIT * 4) {
-            single_line.push_char('x');
+            single_line.push_char('x', 0);
         }
         single_line.trim_to_cap();
         assert_eq!(single_line.buf.len(), TERMINAL_DELTA_RING_BYTES);
