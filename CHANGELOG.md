@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [4.2.1] - 2026-12-25
+
 - Fix a crash when a notification or shortcut switched tasks while a menu such as the model picker was open
 - Record what went wrong in `~/Library/Application Support/Raku/panic.log` when Raku crashes from an internal error, so you can attach it to a bug report
 - Approve terminal commands once for the whole session with "Allow all terminals for session". Raku asks again after you take back control of a terminal or switch to a stricter access mode
