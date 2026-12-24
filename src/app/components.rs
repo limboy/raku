@@ -2264,13 +2264,17 @@ fn tool_name_leaf(name: &str) -> &str {
 }
 
 fn is_ask_user_question(activity: &ActivityItem) -> bool {
-    activity.kind == crate::model::ActivityKind::Tool
-        && tool_name_leaf(&activity.title)
-            .chars()
-            .filter(|character| !matches!(*character, '_' | '-' | ' '))
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-            == "askuserquestion"
+    if activity.kind != crate::model::ActivityKind::Tool {
+        return false;
+    }
+    let name = tool_name_leaf(&activity.title)
+        .chars()
+        .filter(|character| !matches!(*character, '_' | '-' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect::<String>();
+    // Claude's `AskUserQuestion`, Pi's `ask_user_question`, and Antigravity's
+    // `ask_question`.
+    matches!(name.as_str(), "askuserquestion" | "askquestion")
 }
 
 fn humanize_tool_name(name: &str) -> String {
@@ -3543,6 +3547,15 @@ mod message_time_tests {
         assert_eq!(activity_action_label(&activity), "Ask questions");
         assert_eq!(activity_row_detail(&activity, false), "");
         assert_eq!(activity_display_title(&activity), "Ask questions");
+
+        let antigravity = ActivityItem::new(
+            Some("tool-2".into()),
+            crate::model::ActivityKind::Tool,
+            "ask_question",
+            None,
+            true,
+        );
+        assert_eq!(activity_action_label(&antigravity), "Ask questions");
     }
 
     #[test]

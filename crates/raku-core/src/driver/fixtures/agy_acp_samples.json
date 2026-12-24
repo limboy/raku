@@ -267,6 +267,66 @@
     },
     "id": "1"
   },
+  "elicitation_create": {
+    "jsonrpc": "2.0",
+    "method": "elicitation/create",
+    "params": {
+      "sessionId": "c3b131f7-1375-4889-b34e-e02f888926cb",
+      "toolCallId": "call_10062966247364458581",
+      "mode": "form",
+      "message": "The agent has 2 questions.",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "q1": {
+            "type": "string",
+            "title": "What is your favourite color?",
+            "oneOf": [
+              {
+                "const": "1",
+                "title": "Red"
+              },
+              {
+                "const": "2",
+                "title": "Blue"
+              }
+            ]
+          },
+          "q1_other": {
+            "type": "string",
+            "title": "Other",
+            "description": "Optional free-form answer to: What is your favourite color?"
+          },
+          "q2": {
+            "type": "array",
+            "title": "Which fruits do you like?",
+            "items": {
+              "anyOf": [
+                {
+                  "const": "1",
+                  "title": "Apple"
+                },
+                {
+                  "const": "2",
+                  "title": "Pear"
+                },
+                {
+                  "const": "3",
+                  "title": "Fig"
+                }
+              ]
+            }
+          },
+          "q2_other": {
+            "type": "string",
+            "title": "Other",
+            "description": "Optional free-form answer to: Which fruits do you like?"
+          }
+        }
+      }
+    },
+    "id": "1"
+  },
   "prompt_end_turn": {
     "jsonrpc": "2.0",
     "result": {

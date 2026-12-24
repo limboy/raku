@@ -455,6 +455,80 @@ struct ShareContextSnapshot {
     caller_names: HashMap<Uuid, String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SurfaceBadge {
+    icon: &'static str,
+    label: Option<String>,
+    tooltip: Option<String>,
+    is_warning: bool,
+}
+
+fn surface_badge_for_meta(
+    meta: &host_tools::SurfaceMetadata,
+    share_ctx: &ShareContextSnapshot,
+    now: std::time::Instant,
+) -> Option<SurfaceBadge> {
+    match &meta.owner {
+        host_tools::SurfaceOwner::Agent { caller_session_id } => {
+            let (label, tooltip) = match share_ctx.caller_names.get(caller_session_id) {
+                Some(name) => (
+                    Some(name.clone()),
+                    Some(tr!("right_panel.badge_agent_named", name = name)),
+                ),
+                None => (None, Some(tr!("right_panel.badge_agent"))),
+            };
+            Some(SurfaceBadge {
+                icon: "icons/bot.svg",
+                label,
+                tooltip,
+                is_warning: false,
+            })
+        }
+        host_tools::SurfaceOwner::User { grants, .. } => {
+            let mut active_count = 0usize;
+            let mut has_control = false;
+            for record in grants.values() {
+                if record.expires_at.is_some_and(|exp| now >= exp)
+                    || record.grant == host_tools::AttachGrant::None
+                {
+                    continue;
+                }
+                active_count += 1;
+                if record.grant == host_tools::AttachGrant::Control {
+                    has_control = true;
+                }
+            }
+            if active_count > 0 {
+                let (icon_path, label) = if has_control {
+                    ("icons/lock-open.svg", tr!("right_panel.badge_control"))
+                } else if share_ctx.is_group {
+                    (
+                        "icons/eye.svg",
+                        tr!("right_panel.badge_shared_count", count = active_count),
+                    )
+                } else {
+                    ("icons/eye.svg", tr!("right_panel.badge_shared"))
+                };
+                Some(SurfaceBadge {
+                    icon: icon_path,
+                    label: Some(label),
+                    tooltip: None,
+                    is_warning: false,
+                })
+            } else if meta.suspended_origin_note.is_some() {
+                Some(SurfaceBadge {
+                    icon: "icons/alert.svg",
+                    label: Some(tr!("right_panel.badge_suspended")),
+                    tooltip: None,
+                    is_warning: true,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Cheaply comparable projection of root state that can invalidate a cached
 /// self-contained [`RightPanel`] surface. Unrelated root updates (such as main
 /// transcript streaming commits) leave this identical and skip rebuilding the
@@ -3014,50 +3088,9 @@ impl RightPanel {
         &self,
         surface_id: Uuid,
         share_ctx: &ShareContextSnapshot,
-    ) -> Option<(&'static str, String, bool /* is_warning */)> {
+    ) -> Option<SurfaceBadge> {
         let meta = self.surface_meta.get(&surface_id)?;
-        let now = std::time::Instant::now();
-        match &meta.owner {
-            host_tools::SurfaceOwner::Agent { caller_session_id } => {
-                let text = match share_ctx.caller_names.get(caller_session_id) {
-                    Some(name) => tr!("right_panel.badge_agent_named", name = name),
-                    None => tr!("right_panel.badge_agent"),
-                };
-                Some(("icons/bot.svg", text, false))
-            }
-            host_tools::SurfaceOwner::User { grants, .. } => {
-                let mut active_count = 0usize;
-                let mut has_control = false;
-                for record in grants.values() {
-                    if record.expires_at.is_some_and(|exp| now >= exp)
-                        || record.grant == host_tools::AttachGrant::None
-                    {
-                        continue;
-                    }
-                    active_count += 1;
-                    if record.grant == host_tools::AttachGrant::Control {
-                        has_control = true;
-                    }
-                }
-                if active_count > 0 {
-                    let (icon_path, label) = if has_control {
-                        ("icons/lock-open.svg", tr!("right_panel.badge_control"))
-                    } else if share_ctx.is_group {
-                        (
-                            "icons/eye.svg",
-                            tr!("right_panel.badge_shared_count", count = active_count),
-                        )
-                    } else {
-                        ("icons/eye.svg", tr!("right_panel.badge_shared"))
-                    };
-                    Some((icon_path, label, false))
-                } else if meta.suspended_origin_note.is_some() {
-                    Some(("icons/alert.svg", tr!("right_panel.badge_suspended"), true))
-                } else {
-                    None
-                }
-            }
-        }
+        surface_badge_for_meta(meta, share_ctx, std::time::Instant::now())
     }
 
     fn can_open_surface_share_menu(
@@ -3793,7 +3826,11 @@ impl RightPanel {
             let close_weak = cx.entity().downgrade();
             let tab_surface_info = surface.shareable();
             let badge = tab_surface_info.and_then(|(id, _)| self.surface_badge(id, share_ctx));
-            let has_badge = badge.is_some();
+            let tab_max_w = match &badge {
+                Some(badge) if badge.label.is_some() => 228.0,
+                Some(_) => 196.0,
+                None => 176.0,
+            };
             let tab_menu = tab_surface_info.and_then(|(id, _)| {
                 Self::can_open_surface_share_menu(self.surface_meta.get(&id), share_ctx)
                     .then(|| self.menu_handle(format!("right-panel-tab-share-{id}"), cx))
@@ -3810,7 +3847,7 @@ impl RightPanel {
                 .tab_stop(true)
                 .h(px(28.0))
                 .min_w(px(100.0))
-                .max_w(px(if has_badge { 228.0 } else { 176.0 }))
+                .max_w(px(tab_max_w))
                 // 7px + the 1px focus-ring border keeps the old 8px inset.
                 .px(px(7.0))
                 .rounded(px(6.0))
@@ -3882,26 +3919,37 @@ impl RightPanel {
                         })
                         .child(label),
                 )
-                .when_some(badge, |element, (badge_icon, badge_text, is_warning)| {
-                    let (bg, fg) = if is_warning {
+                .when_some(badge, |element, badge| {
+                    let (bg, fg) = if badge.is_warning {
                         (theme.warning.opacity(0.14), theme.warning)
                     } else {
                         (theme.accent.opacity(0.14), theme.accent)
                     };
-                    element.child(
-                        div()
-                            .flex_none()
+                    let pill = div()
+                        .id(SharedString::from(format!("right-panel-tab-badge-{index}")))
+                        .flex_none()
+                        .rounded(px(4.0))
+                        .bg(bg)
+                        .flex()
+                        .items_center();
+                    let pill = match badge.label {
+                        Some(badge_text) => pill
                             .px(px(5.0))
                             .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(bg)
-                            .flex()
-                            .items_center()
                             .gap(px(3.0))
                             .text_size(sp(10.5))
                             .text_color(fg)
-                            .child(icon(badge_icon, 10.0, fg))
+                            .child(icon(badge.icon, 10.0, fg))
                             .child(SharedString::from(badge_text)),
+                        None => pill
+                            .size(px(16.0))
+                            .justify_center()
+                            .child(icon(badge.icon, 10.0, fg)),
+                    };
+                    element.child(
+                        pill.when_some(badge.tooltip, |pill, tooltip| {
+                            pill.tooltip(Tooltip::text(tooltip))
+                        }),
                     )
                 })
                 .when(dirty, |element| {

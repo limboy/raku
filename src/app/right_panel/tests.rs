@@ -2728,6 +2728,53 @@ fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
 }
 
 #[test]
+fn surface_badge_omits_agent_prefix_on_tabs() {
+    let caller_id = Uuid::new_v4();
+    let now = std::time::Instant::now();
+    let agent_meta = host_tools::SurfaceMetadata::agent(caller_id);
+
+    let unnamed_ctx = ShareContextSnapshot::default();
+    assert_eq!(
+        surface_badge_for_meta(&agent_meta, &unnamed_ctx, now),
+        Some(SurfaceBadge {
+            icon: "icons/bot.svg",
+            label: None,
+            tooltip: Some(tr!("right_panel.badge_agent")),
+            is_warning: false,
+        })
+    );
+
+    let mut caller_names = HashMap::new();
+    caller_names.insert(caller_id, "Reviewer".into());
+    let named_ctx = ShareContextSnapshot {
+        is_group: true,
+        caller_names,
+        ..ShareContextSnapshot::default()
+    };
+    assert_eq!(
+        surface_badge_for_meta(&agent_meta, &named_ctx, now),
+        Some(SurfaceBadge {
+            icon: "icons/bot.svg",
+            label: Some("Reviewer".into()),
+            tooltip: Some(tr!("right_panel.badge_agent_named", name = "Reviewer")),
+            is_warning: false,
+        })
+    );
+
+    let mut user_meta = host_tools::SurfaceMetadata::user();
+    user_meta.grant_for_caller(caller_id, host_tools::AttachGrant::Control, None, None);
+    assert_eq!(
+        surface_badge_for_meta(&user_meta, &unnamed_ctx, now),
+        Some(SurfaceBadge {
+            icon: "icons/lock-open.svg",
+            label: Some(tr!("right_panel.badge_control")),
+            tooltip: None,
+            is_warning: false,
+        })
+    );
+}
+
+#[test]
 fn estimate_diff_line_height_handles_all_row_kinds_and_wrapping() {
     use crate::review_diff::{Line, LineKind, Source, parse_collected};
 

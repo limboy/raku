@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Show Antigravity's questions as a form you can answer, instead of a list in its reply
+
 ## [4.0.0] - 2026-12-23
 
 - Add a command line tool: run `raku .` to open the current directory as a project, or `raku send "<prompt>"` to start a task in the background. Install it with **Install Command Line Tool…** in the app menu

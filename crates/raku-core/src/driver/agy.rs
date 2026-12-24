@@ -17,19 +17,24 @@ use raku_protocol::capabilities::RuntimeCapabilities;
 use raku_protocol::context_inspection::ContextDetail;
 use serde_json::{Value, json};
 
+mod questions;
+
 use super::agy_mcp::RakuMcpBridge;
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
 use crate::model::{
     ActivityItem, ActivityKind, DriverEvent, HostToolKind, HostToolResponse, PermissionOption,
-    PlanStep, PlanStepStatus, ProviderKind, ProviderResumeCursor, RAKU_MCP_SERVER,
-    ReportedCommand, RuntimeMode, SUBAGENT_MCP_SERVER, SUBAGENT_TOOL, SubagentToolAgent,
-    unix_time_millis,
+    PlanStep, PlanStepStatus, ProviderKind, ProviderResumeCursor, RAKU_MCP_SERVER, ReportedCommand,
+    RuntimeMode, SUBAGENT_MCP_SERVER, SUBAGENT_TOOL, SubagentToolAgent, UserInputAnswer,
+    UserInputDelivery, unix_time_millis,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
+/// agy's question tool. Its title ("Run ask_question") hides the name the
+/// transcript labels question calls by.
+const ASK_QUESTION_TOOL: &str = "ask_question";
 const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 enum CommandMessage {
@@ -39,7 +44,12 @@ enum CommandMessage {
         request_id: String,
         option_id: String,
     },
-    RespondPermissionRaw {
+    /// Answer a question form (`elicitation/create`); no answers dismiss it.
+    RespondUserInput {
+        request_id: String,
+        answers: Vec<UserInputAnswer>,
+    },
+    RespondResultRaw {
         raw_id: Value,
         result: Value,
     },
@@ -146,6 +156,8 @@ struct AgyRuntimeState {
     active_prompt_id: Option<u64>,
     pending_rpc: HashMap<u64, Sender<Value>>,
     pending_permissions: HashMap<String, (Value, Vec<AcpPermissionOption>)>,
+    /// Question forms waiting on the user: the raw JSON-RPC id and the form.
+    pending_questions: HashMap<String, (Value, Value)>,
     last_usage: Option<(u64, u64)>,
     last_turn_usage: Option<Value>,
 }
@@ -654,13 +666,14 @@ impl AgyDriver {
                             if let Some(bridge) = &writer_bridge {
                                 bridge.cancel_pending();
                             }
-                            let (session_id, cancelled_perms) = {
+                            let (session_id, cancelled_perms, cancelled_questions) = {
                                 let mut guard = writer_state.lock();
-                                let drained = guard.pending_permissions.drain().collect::<Vec<_>>();
-                                (guard.session_id.clone(), drained)
+                                let perms = guard.pending_permissions.drain().collect::<Vec<_>>();
+                                let questions = guard.pending_questions.drain().collect::<Vec<_>>();
+                                (guard.session_id.clone(), perms, questions)
                             };
                             // ACP order: `session/cancel` first, then answer every
-                            // open permission request with `cancelled`. Answering
+                            // open permission or question with `cancelled`. Answering
                             // first reads as a refused tool, and the agent may carry
                             // on with the turn before the cancel arrives.
                             if let Some(session_id) = session_id {
@@ -684,6 +697,34 @@ impl AgyDriver {
                                     "result": { "outcome": { "outcome": "cancelled" } }
                                 });
                                 let _ = write_json_line(&mut stdin, &reply);
+                            }
+                            for (_, (raw_id, _)) in cancelled_questions {
+                                let reply = CommandMessage::RespondResultRaw {
+                                    raw_id,
+                                    result: questions::cancelled(),
+                                };
+                                let _ = write_raw_reply(&mut stdin, reply);
+                            }
+                        }
+                        CommandMessage::RespondUserInput {
+                            request_id,
+                            answers,
+                        } => {
+                            let entry = writer_state.lock().pending_questions.remove(&request_id);
+                            let Some((raw_id, form)) = entry else {
+                                continue;
+                            };
+                            let reply = CommandMessage::RespondResultRaw {
+                                raw_id,
+                                result: questions::response(&form, &answers),
+                            };
+                            if let Err(error) = write_raw_reply(&mut stdin, reply) {
+                                let _ = writer_events.send(DriverEvent::Error(tr!(
+                                    "errors.answer_provider_question",
+                                    provider = ProviderKind::Antigravity.display_name(),
+                                    error = error
+                                )));
+                                break;
                             }
                         }
                         CommandMessage::Respond {
@@ -713,7 +754,7 @@ impl AgyDriver {
                                 break;
                             }
                         }
-                        command @ CommandMessage::RespondPermissionRaw { .. } => {
+                        command @ CommandMessage::RespondResultRaw { .. } => {
                             if let Err(error) = write_raw_reply(&mut stdin, command) {
                                 let _ = writer_events.send(DriverEvent::Error(tr!(
                                     "errors.answer_provider_permission",
@@ -886,6 +927,13 @@ impl DriverControl for AgyDriver {
         });
     }
 
+    fn respond_user_input(&self, request_id: String, answers: Vec<UserInputAnswer>) {
+        let _ = self.commands.send(CommandMessage::RespondUserInput {
+            request_id,
+            answers,
+        });
+    }
+
     fn respond_subagent(&self, request_id: String, result: String) {
         if let Some(bridge) = &self.raku_mcp_bridge {
             bridge.respond(&request_id, result);
@@ -954,7 +1002,7 @@ struct WriterSignals {
 /// commands are ignored; only the reader sends these two variants.
 fn write_raw_reply(stdin: &mut impl Write, command: CommandMessage) -> std::io::Result<()> {
     let reply = match command {
-        CommandMessage::RespondPermissionRaw { raw_id, result } => json!({
+        CommandMessage::RespondResultRaw { raw_id, result } => json!({
             "jsonrpc": "2.0",
             "id": raw_id,
             "result": result,
@@ -1004,6 +1052,9 @@ fn run_handshake(
         "clientCapabilities": {
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
+            // Without this agy prints `ask_question` as reply text and ends
+            // the turn instead of asking.
+            "elicitation": { "form": {} },
         },
         "clientInfo": {
             "name": "raku",
@@ -1514,7 +1565,7 @@ fn handle_acp_message(
                 handle_prompt_response(&value, state, commands, events, stream);
             }
         }
-        // Server -> client JSON-RPC request (`session/request_permission`).
+        // Server -> client JSON-RPC request.
         (Some(raw_id), Some(method)) => {
             if method == "session/request_permission" {
                 handle_permission_request(
@@ -1526,6 +1577,16 @@ fn handle_acp_message(
                     stream,
                     mode,
                     read_only,
+                );
+            } else if method == "elicitation/create" {
+                handle_question_request(
+                    raw_id.clone(),
+                    value.get("params").unwrap_or(&Value::Null),
+                    state,
+                    commands,
+                    events,
+                    stream,
+                    read_only || subagent_child,
                 );
             } else {
                 // Every JSON-RPC request carrying an `id` requires a reply so
@@ -1565,7 +1626,9 @@ fn handle_prompt_response(
 ) {
     stream.close_reasoning(events);
     let (plan_mode, read_only) = {
-        let guard = state.lock();
+        let mut guard = state.lock();
+        // agy closes its open forms with the prompt that raised them.
+        guard.pending_questions.clear();
         (guard.plan_mode, guard.read_only)
     };
     let saw_plan = stream.saw_plan_artifact;
@@ -1672,6 +1735,57 @@ fn handle_prompt_response(
     }
 }
 
+/// A server request's JSON-RPC id as Raku's request id. The raw id is kept for
+/// the reply, which must preserve its type.
+fn request_key(raw_id: &Value) -> String {
+    match raw_id {
+        Value::String(id) => id.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Raises Raku's question form for an `elicitation/create` request. Access mode
+/// plays no part: a question is for the user even under full access.
+fn handle_question_request(
+    raw_id: Value,
+    params: &Value,
+    state: &Mutex<AgyRuntimeState>,
+    commands: &Sender<CommandMessage>,
+    events: &impl DriverEventSink,
+    stream: &mut AgyStreamState,
+    unattended: bool,
+) {
+    if unattended {
+        // Nobody can answer a side chat, subagent, or scheduled run: skip the
+        // question so the agent carries on with its own assumptions.
+        let _ = commands.send(CommandMessage::RespondResultRaw {
+            raw_id,
+            result: questions::cancelled(),
+        });
+        return;
+    }
+    let Some((questions, form)) = questions::build_pending(params) else {
+        // An error, unlike a cancel, makes agy ask in its reply instead.
+        let _ = commands.send(CommandMessage::RespondErrorRaw {
+            raw_id,
+            code: -32602,
+            message: "Unsupported elicitation form".to_owned(),
+        });
+        return;
+    };
+    stream.close_reasoning(events);
+    let request_id = request_key(&raw_id);
+    state
+        .lock()
+        .pending_questions
+        .insert(request_id.clone(), (raw_id, form));
+    let _ = events.send(DriverEvent::UserInputRequested {
+        request_id,
+        questions,
+        delivery: UserInputDelivery::CancellableRequest,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_permission_request(
     raw_id: Value,
@@ -1736,7 +1850,7 @@ fn handle_permission_request(
             }
             None => json!({ "outcome": { "outcome": "cancelled" } }),
         };
-        let _ = commands.send(CommandMessage::RespondPermissionRaw { raw_id, result });
+        let _ = commands.send(CommandMessage::RespondResultRaw { raw_id, result });
         return;
     }
 
@@ -1752,7 +1866,7 @@ fn handle_permission_request(
             }
             None => json!({ "outcome": { "outcome": "cancelled" } }),
         };
-        let _ = commands.send(CommandMessage::RespondPermissionRaw { raw_id, result });
+        let _ = commands.send(CommandMessage::RespondResultRaw { raw_id, result });
         return;
     }
 
@@ -1776,14 +1890,11 @@ fn handle_permission_request(
             }
             None => json!({ "outcome": { "outcome": "cancelled" } }),
         };
-        let _ = commands.send(CommandMessage::RespondPermissionRaw { raw_id, result });
+        let _ = commands.send(CommandMessage::RespondResultRaw { raw_id, result });
         return;
     }
 
-    let request_key = match &raw_id {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
+    let request_key = request_key(&raw_id);
     let title = permission_title(params);
     let detail = permission_detail(params);
 
@@ -2032,7 +2143,11 @@ fn handle_session_update(
                         .unwrap_or_default()
                         .trim()
                         .to_owned();
-                    Some(ReportedCommand { name, description, ..Default::default() })
+                    Some(ReportedCommand {
+                        name,
+                        description,
+                        ..Default::default()
+                    })
                 })
                 .collect();
             let _ = events.send(DriverEvent::AvailableCommands(commands));
@@ -2067,8 +2182,7 @@ fn handle_session_update(
             apply_extracted_config(&mut guard, extracted);
         }
         "current_mode_update" => {
-            if !read_only
-                && let Some(mode_id) = update.get("currentModeId").and_then(Value::as_str)
+            if !read_only && let Some(mode_id) = update.get("currentModeId").and_then(Value::as_str)
             {
                 state.lock().plan_mode = mode_id == "plan";
             }
@@ -2165,11 +2279,8 @@ fn handle_session_update(
                 entry.content = Some(content.clone());
             }
             if let Some(bridge) = &stream.raku_mcp_bridge
-                && let Some((raku_tool, inner_args)) = raku_mcp_call(
-                    &entry.name,
-                    entry.raw_input.as_ref(),
-                    entry.args.as_ref(),
-                )
+                && let Some((raku_tool, inner_args)) =
+                    raku_mcp_call(&entry.name, entry.raw_input.as_ref(), entry.args.as_ref())
                 && bridge.hosts_tool(raku_tool)
             {
                 let terminal = matches!(
@@ -2245,7 +2356,9 @@ fn normalize_tool_call(state: &AcpToolCallState) -> ActivityItem {
             }
         };
         let raw_args = state.raw_input.as_ref().or(state.args.as_ref());
-        let title = super::activity::input_title(raw_args)
+        let title = (state.name == ASK_QUESTION_TOOL)
+            .then(|| ASK_QUESTION_TOOL.to_owned())
+            .or_else(|| super::activity::input_title(raw_args))
             .or_else(|| (!state.title.is_empty()).then(|| state.title.clone()))
             .or_else(|| (!state.name.is_empty()).then(|| state.name.clone()))
             .unwrap_or_else(|| "Tool".to_owned());
@@ -3004,6 +3117,62 @@ mod tests {
     }
 
     #[test]
+    fn question_form_reaches_the_user_unless_nobody_can_answer() {
+        let request = samples()["elicitation_create"].clone();
+        let run = |request: &Value, read_only, child| {
+            let state = Mutex::new(AgyRuntimeState::default());
+            let (commands, cmd_rx) = unbounded();
+            let (events, rx) = test_event_channel();
+            handle_acp_message(
+                request.clone(),
+                &state,
+                &AtomicBool::new(false),
+                &commands,
+                &events,
+                &mut AgyStreamState::default(),
+                RuntimeMode::FullAccess,
+                read_only,
+                child,
+            );
+            (state, cmd_rx.try_recv().ok(), rx.try_recv().ok())
+        };
+
+        // Full access still asks: only permissions are auto-approved.
+        let (state, command, event) = run(&request, false, false);
+        assert!(command.is_none());
+        assert!(matches!(
+            event,
+            Some(DriverEvent::UserInputRequested {
+                ref request_id,
+                ref questions,
+                delivery: UserInputDelivery::CancellableRequest,
+            }) if request_id == "1" && questions.len() == 2
+        ));
+        assert_eq!(state.lock().pending_questions["1"].0, json!("1"));
+
+        for (read_only, child) in [(true, false), (false, true)] {
+            let (state, command, event) = run(&request, read_only, child);
+            assert!(event.is_none());
+            assert!(state.lock().pending_questions.is_empty());
+            assert!(matches!(
+                command,
+                Some(CommandMessage::RespondResultRaw { raw_id, result })
+                    if raw_id == json!("1") && result == json!({"action": "cancel"})
+            ));
+        }
+
+        // A form Raku cannot show is refused, so agy asks in its reply.
+        let mut unsupported = request;
+        unsupported["params"]["mode"] = json!("unknown");
+        let (_, command, event) = run(&unsupported, false, false);
+        assert!(event.is_none());
+        assert!(matches!(
+            command,
+            Some(CommandMessage::RespondErrorRaw { code: -32602, .. })
+        ));
+    }
+
+    #[test]
     fn permission_request_preserves_string_id_and_respects_mode_policies() {
         let fixtures = samples();
         let req = fixtures["request_permission"].clone();
@@ -3053,7 +3222,7 @@ mod tests {
         let cmd = cmd_rx.try_recv().expect("auto-approve reply");
         assert!(matches!(
             cmd,
-            CommandMessage::RespondPermissionRaw { raw_id, result }
+            CommandMessage::RespondResultRaw { raw_id, result }
                 if raw_id == json!("1") && result["outcome"]["optionId"] == "allow"
         ));
 
@@ -3098,7 +3267,7 @@ mod tests {
         let cmd = cmd_rx.try_recv().expect("child full-access auto-approve");
         assert!(matches!(
             cmd,
-            CommandMessage::RespondPermissionRaw { raw_id, result }
+            CommandMessage::RespondResultRaw { raw_id, result }
                 if raw_id == json!("1") && result["outcome"]["optionId"] == "allow"
         ));
 
@@ -3122,7 +3291,7 @@ mod tests {
         let cmd = cmd_rx.try_recv().expect("auto-decline reply");
         assert!(matches!(
             cmd,
-            CommandMessage::RespondPermissionRaw { raw_id, result }
+            CommandMessage::RespondResultRaw { raw_id, result }
                 if raw_id == json!("1") && result["outcome"]["optionId"] == "deny"
         ));
 
@@ -3713,6 +3882,115 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Runs one prompt against a fake agy that asks a question only when the
+    /// client declared form support, and returns the reply it received.
+    fn question_round_trip(name: &str, act: impl Fn(&AgyDriver, String)) -> Value {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("raku-agy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("form.json"),
+            samples()["elicitation_create"].to_string(),
+        )
+        .unwrap();
+        let script = dir.join("fake-agy");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      case "$line" in *'"elicitation":{"form":{}}'*) ;; *) exit 3 ;; esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ask-1"}}\n' "$id" ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      cat form.json; echo
+      while IFS= read -r reply; do
+        case "$reply" in *'"id":"1"'*) break ;; esac
+      done
+      printf '%s' "$reply" > reply.json
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let (events, rx) = test_event_channel();
+        let driver = AgyDriver::start(
+            DriverStartOptions {
+                binary: script,
+                cwd: dir.clone(),
+                mode: RuntimeMode::FullAccess,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: false,
+                subagent: Default::default(),
+                host_tools: Default::default(),
+                custom_instructions: None,
+                composer_predictions_enabled: false,
+            },
+            events,
+        )
+        .unwrap();
+        driver.prompt("ask me".into());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "turn did not finish");
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(DriverEvent::UserInputRequested { request_id, .. }) => act(&driver, request_id),
+                Ok(DriverEvent::TurnFinished { .. }) => break,
+                _ => {}
+            }
+        }
+        let reply = std::fs::read_to_string(dir.join("reply.json")).unwrap();
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&dir);
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    #[test]
+    fn question_answers_and_cancellation_reach_agy() {
+        let answered = question_round_trip("answer", |driver, request_id| {
+            driver.respond_user_input(
+                request_id,
+                vec![
+                    UserInputAnswer {
+                        question_id: "q1".into(),
+                        answers: vec!["Blue".into()],
+                    },
+                    UserInputAnswer {
+                        question_id: "q2".into(),
+                        answers: vec!["mango".into()],
+                    },
+                ],
+            );
+        });
+        assert_eq!(answered["id"], json!("1"));
+        assert_eq!(
+            answered["result"],
+            json!({"action": "accept", "content": {"q1": "2", "q2_other": "mango"}})
+        );
+
+        let stopped = question_round_trip("stop", |driver, _| driver.cancel());
+        assert_eq!(stopped["result"], json!({"action": "cancel"}));
+    }
+
     #[test]
     fn early_exit_during_handshake_unblocks_immediately_without_waiting_for_timeout() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3870,7 +4148,10 @@ done
         drop(driver);
 
         let log = std::fs::read_to_string(&log_file).unwrap();
-        assert!(log.contains("ARGS:acp --sandbox"), "expected --sandbox: {log}");
+        assert!(
+            log.contains("ARGS:acp --sandbox"),
+            "expected --sandbox: {log}"
+        );
         assert!(
             log.contains("\"configId\":\"mode\"") && log.contains("\"value\":\"default\""),
             "expected mode forced to default: {log}"
@@ -3880,6 +4161,82 @@ done
             "expected permission auto-declined: {log}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires an installed, authenticated agy"]
+    fn live_agy_question_form() {
+        let binary = which_agy().unwrap_or_else(|| "agy".into());
+        let cwd = std::env::temp_dir().join(format!("raku-agy-live-ask-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (events, rx) = test_event_channel();
+        let driver = AgyDriver::start(
+            DriverStartOptions {
+                binary,
+                cwd: cwd.clone(),
+                mode: RuntimeMode::FullAccess,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: false,
+                subagent: Default::default(),
+                host_tools: Default::default(),
+                custom_instructions: None,
+                composer_predictions_enabled: false,
+            },
+            events,
+        )
+        .unwrap();
+        driver.prompt(
+            "Call the ask_question tool once with two single-select questions: a colour \
+             (red or blue) and a fruit (apple or pear). Then repeat the tool result verbatim."
+                .into(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut asked = false;
+        let mut reply = String::new();
+        loop {
+            assert!(Instant::now() < deadline, "turn did not finish");
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(DriverEvent::UserInputRequested {
+                    request_id,
+                    questions,
+                    ..
+                }) => {
+                    asked = true;
+                    assert_eq!(questions.len(), 2);
+                    let picked = questions[0].options[1].label.clone();
+                    assert_eq!(picked.to_lowercase(), "blue");
+                    let answers = [picked, "mango".to_owned()];
+                    driver.respond_user_input(
+                        request_id,
+                        questions
+                            .iter()
+                            .zip(answers)
+                            .map(|(question, answer)| UserInputAnswer {
+                                question_id: question.id.clone(),
+                                answers: vec![answer],
+                            })
+                            .collect(),
+                    );
+                }
+                Ok(DriverEvent::TextDelta(text)) => reply.push_str(&text),
+                Ok(DriverEvent::TurnFinished { success, .. }) => {
+                    assert!(success);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&cwd);
+        assert!(asked, "agy did not raise a question form: {reply}");
+        let reply = reply.to_lowercase();
+        assert!(reply.contains("blue") && reply.contains("mango"), "{reply}");
     }
 
     #[test]
@@ -3934,7 +4291,9 @@ done
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(250)) {
                 match ev {
                     DriverEvent::TextDelta(delta) => text.push_str(&delta),
-                    DriverEvent::TurnFinished { success, summary, .. } => {
+                    DriverEvent::TurnFinished {
+                        success, summary, ..
+                    } => {
                         assert!(success, "turn failed: {summary:?}");
                         finished = true;
                         break;
@@ -4049,8 +4408,11 @@ done
             false,
             false,
         );
-        assert!(rx.try_recv().is_err(), "must not prompt user for raku/subagent");
-        let Ok(CommandMessage::RespondPermissionRaw { result, .. }) = cmd_rx.try_recv() else {
+        assert!(
+            rx.try_recv().is_err(),
+            "must not prompt user for raku/subagent"
+        );
+        let Ok(CommandMessage::RespondResultRaw { result, .. }) = cmd_rx.try_recv() else {
             panic!("expected auto-allow permission reply");
         };
         assert_eq!(result["outcome"]["optionId"], "allow");
@@ -4305,7 +4667,9 @@ for line in sys.stdin:
                         );
                     }
                     DriverEvent::TextDelta(delta) => reply_text.push_str(&delta),
-                    DriverEvent::TurnFinished { success, summary, .. } => {
+                    DriverEvent::TurnFinished {
+                        success, summary, ..
+                    } => {
                         assert!(success, "turn failed: {summary:?}");
                         finished = true;
                     }
@@ -4405,7 +4769,9 @@ for line in sys.stdin:
                         );
                     }
                     DriverEvent::TextDelta(delta) => text.push_str(&delta),
-                    DriverEvent::TurnFinished { success, summary, .. } => {
+                    DriverEvent::TurnFinished {
+                        success, summary, ..
+                    } => {
                         assert!(success, "turn failed: {summary:?}");
                         finished = true;
                         break;
@@ -4414,7 +4780,10 @@ for line in sys.stdin:
                 }
             }
         }
-        assert!(saw_request, "expected model to call raku/subagent for @alpha");
+        assert!(
+            saw_request,
+            "expected model to call raku/subagent for @alpha"
+        );
         assert!(saw_subagent_activity, "expected subagent RichActivity");
         assert!(finished, "timed out waiting for TurnFinished");
         assert!(
@@ -4560,7 +4929,7 @@ for line in sys.stdin:
                 rx.try_recv().is_err(),
                 "must not prompt user for {tool_name}"
             );
-            let Ok(CommandMessage::RespondPermissionRaw { result, .. }) = cmd_rx.try_recv() else {
+            let Ok(CommandMessage::RespondResultRaw { result, .. }) = cmd_rx.try_recv() else {
                 panic!("expected auto-allow reply for {tool_name}");
             };
             assert_eq!(result["outcome"]["optionId"], "allow");
@@ -4616,7 +4985,10 @@ for line in sys.stdin:
         );
         assert!(detail.contains("--- src/lib.rs"), "{detail}");
         assert!(detail.contains("-    1\n+    2"), "{detail}");
-        assert!(detail.contains("@@\n-const X: i32 = 3;\n+const X: i32 = 4;"), "{detail}");
+        assert!(
+            detail.contains("@@\n-const X: i32 = 3;\n+const X: i32 = 4;"),
+            "{detail}"
+        );
     }
 
     #[test]
@@ -5068,9 +5440,7 @@ for line in sys.stdin:
         let local_bin = dirs::home_dir()
             .map(|h| h.join(".local/bin/agy"))
             .filter(|p| p.exists());
-        let binary = local_bin
-            .or_else(which_agy)
-            .unwrap_or_else(|| "agy".into());
+        let binary = local_bin.or_else(which_agy).unwrap_or_else(|| "agy".into());
         let cwd = std::env::temp_dir().join(format!("raku-agy-host-probe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cwd);
         std::fs::create_dir_all(&cwd).unwrap();
@@ -5133,7 +5503,9 @@ for line in sys.stdin:
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
                 match ev {
                     DriverEvent::Permission { title, .. } => {
-                        panic!("host tool must auto-allow in sandbox read_only mode, got permission: {title}");
+                        panic!(
+                            "host tool must auto-allow in sandbox read_only mode, got permission: {title}"
+                        );
                     }
                     DriverEvent::HostToolRequested(req) => {
                         assert_eq!(req.tool, HostToolKind::BrowserInspect);
@@ -5157,7 +5529,9 @@ for line in sys.stdin:
                         );
                     }
                     DriverEvent::TextDelta(delta) => reply.push_str(&delta),
-                    DriverEvent::TurnFinished { success, summary, .. } => {
+                    DriverEvent::TurnFinished {
+                        success, summary, ..
+                    } => {
                         assert!(success, "agy probe failed: {summary:?}");
                         finished = true;
                     }
@@ -5166,7 +5540,10 @@ for line in sys.stdin:
                 }
             }
         }
-        assert!(saw_request, "agy did not call browser_inspect in --sandbox mode");
+        assert!(
+            saw_request,
+            "agy did not call browser_inspect in --sandbox mode"
+        );
         assert!(finished);
         assert!(
             reply.contains("AGY-HOST-OK") && reply.to_ascii_lowercase().contains("red"),
