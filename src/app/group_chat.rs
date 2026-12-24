@@ -1646,9 +1646,11 @@ impl Raku {
             return;
         }
         spec.read_only = read_only;
-        group.runtime_mode = mode;
+        let previous_mode = std::mem::replace(&mut group.runtime_mode, mode);
         for member in self.group_member_ids_for(group_id) {
+            self.withdraw_terminal_write_trust_if_tightened(member, previous_mode, mode);
             if read_only {
+                self.host_tools.withdraw_terminal_write_trust(member);
                 self.cancel_host_tool_writes_for_caller(
                     member,
                     host_tools::CancelDisposition::ReplyError {

@@ -176,7 +176,7 @@ impl Raku {
                                 tr!("permission.allow_device_for_task")
                             }
                             crate::model::HostToolKind::TerminalWrite => {
-                                tr!("permission.allow_for_session")
+                                tr!("permission.allow_terminals_for_session")
                             }
                             _ => tr!("permission.allow_origin_for_task"),
                         },

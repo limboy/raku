@@ -2786,7 +2786,7 @@ fn surface_badge_omits_agent_prefix_on_tabs() {
     assert_eq!(
         surface_badge_for_meta(&user_meta, &unnamed_ctx, now),
         Some(SurfaceBadge {
-            icon: "icons/bot.svg",
+            icon: "icons/lock-open.svg",
             label: None,
             tooltip: Some(tr!("right_panel.badge_control")),
             tone: SurfaceBadgeTone::Control,

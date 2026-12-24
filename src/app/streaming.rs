@@ -317,6 +317,9 @@ impl Raku {
                     None
                 };
                 if let Some((prev_mode, prev_plan, next_mode, next_plan)) = transition {
+                    self.withdraw_terminal_write_trust_if_tightened(
+                        session_id, prev_mode, next_mode,
+                    );
                     if !prev_plan && next_plan {
                         self.cancel_host_tool_writes_for_runtime(
                             session_id,

@@ -1230,18 +1230,20 @@ impl Raku {
             self.set_group_access_mode(group_id, Some(mode), cx);
             return;
         }
-        let Some((session_id, session_changed)) = self
+        let Some((session_id, previous_mode)) = self
             .selected_session()
             .filter(|session| session.provider.capabilities().supports_access_mode(mode))
-            .map(|session| (session.id, session.runtime_mode != mode))
+            .map(|session| (session.id, session.runtime_mode))
         else {
             return;
         };
+        let session_changed = previous_mode != mode;
         let remembered_changed = self.state.last_runtime_mode != mode;
         if session_changed {
             self.selected_session_mut()
                 .expect("selected session still exists")
                 .runtime_mode = mode;
+            self.withdraw_terminal_write_trust_if_tightened(session_id, previous_mode, mode);
             self.cancel_host_tool_writes_for_caller(
                 session_id,
                 host_tools::CancelDisposition::ReplyError {

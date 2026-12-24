@@ -3128,6 +3128,8 @@ activity.status_timed_out:
   en: "Timed out"
 permission.allow_origin_for_task:
   en: "Allow this origin for this task"
+permission.allow_terminals_for_session:
+  en: "Allow all terminals for session"
 permission.allow_device_for_task:
   en: "Allow on this device for this task"
 permission.deny:

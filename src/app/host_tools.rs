@@ -270,6 +270,16 @@ fn canonicalize_file_target(path: &std::path::Path) -> std::io::Result<std::path
 /// (`simulator:<udid>`) trust key.
 pub(super) const TERMINAL_WRITE_TRUST_KEY: &str = "terminal:write";
 
+fn access_mode_tightens(previous: RuntimeMode, next: RuntimeMode) -> bool {
+    let rank = |mode| match mode {
+        RuntimeMode::Ask => 0,
+        RuntimeMode::AutoAcceptEdits => 1,
+        RuntimeMode::Auto => 2,
+        RuntimeMode::FullAccess => 3,
+    };
+    rank(next) < rank(previous)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WritePolicyOutcome {
     Allow,
@@ -516,6 +526,18 @@ impl SurfaceMetadata {
             self.suspended_origin_note = None;
         }
         Some(next_gen)
+    }
+
+    /// Callers the user has given Control of this surface.
+    pub(super) fn control_callers(&self) -> Vec<Uuid> {
+        let SurfaceOwner::User { grants, .. } = &self.owner else {
+            return Vec::new();
+        };
+        grants
+            .iter()
+            .filter(|(_, record)| record.grant == AttachGrant::Control)
+            .map(|(caller, _)| *caller)
+            .collect()
     }
 
     pub(super) fn revoke_caller(&mut self, caller_session_id: Uuid) -> bool {
@@ -1200,6 +1222,11 @@ pub(super) struct HostToolsState {
 }
 
 impl HostToolsState {
+    pub(super) fn withdraw_terminal_write_trust(&mut self, caller_session_id: Uuid) {
+        self.allowed_origins
+            .remove(&(caller_session_id, TERMINAL_WRITE_TRUST_KEY.to_owned()));
+    }
+
     pub(super) fn has_work(&self) -> bool {
         !self.requests.is_empty()
             || self
@@ -1995,6 +2022,20 @@ impl super::Raku {
         }
         for session_id in affected_sessions {
             self.restore_session_status_after_approval(session_id);
+        }
+    }
+
+    /// Forget session-wide terminal approval when the caller's access mode
+    /// tightens: "ask me" has to mean asking again.
+    pub(super) fn withdraw_terminal_write_trust_if_tightened(
+        &mut self,
+        caller_session_id: Uuid,
+        previous: RuntimeMode,
+        next: RuntimeMode,
+    ) {
+        if access_mode_tightens(previous, next) {
+            self.host_tools
+                .withdraw_terminal_write_trust(caller_session_id);
         }
     }
 
@@ -8598,6 +8639,42 @@ mod tests {
         assert_eq!(approval.origin.as_deref(), Some(TERMINAL_WRITE_TRUST_KEY));
         assert_eq!(approval.detail, "ls -la (bracketed paste)");
         assert_eq!(approval.title, "worker: terminal_write (send_keys)");
+    }
+
+    #[test]
+    fn terminal_session_trust_ends_with_control_or_a_stricter_mode() {
+        let caller = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut state = HostToolsState::default();
+        for trust in [
+            (caller, TERMINAL_WRITE_TRUST_KEY.to_owned()),
+            (other, TERMINAL_WRITE_TRUST_KEY.to_owned()),
+            (caller, "https://a.example:443".to_owned()),
+        ] {
+            state.allowed_origins.insert(trust);
+        }
+        state.withdraw_terminal_write_trust(caller);
+        assert_eq!(
+            state.allowed_origins,
+            HashSet::from([
+                (other, TERMINAL_WRITE_TRUST_KEY.to_owned()),
+                (caller, "https://a.example:443".to_owned()),
+            ])
+        );
+
+        let mut meta = SurfaceMetadata::user();
+        meta.grant_for_caller(caller, AttachGrant::Control, None, None);
+        meta.grant_for_caller(other, AttachGrant::Read, None, None);
+        assert_eq!(meta.control_callers(), [caller]);
+        assert!(SurfaceMetadata::agent(caller).control_callers().is_empty());
+
+        for (index, &looser) in RuntimeMode::ACCESS_OPTIONS.iter().enumerate() {
+            assert!(!access_mode_tightens(looser, looser));
+            for &stricter in &RuntimeMode::ACCESS_OPTIONS[..index] {
+                assert!(access_mode_tightens(looser, stricter));
+                assert!(!access_mode_tightens(stricter, looser));
+            }
+        }
     }
 
     #[test]

@@ -18,6 +18,9 @@ the original feature bullet instead of adding separate entries for them.
 
 - Fix a crash when a notification or shortcut switched tasks while a menu such as the model picker was open
 - Record what went wrong in `~/Library/Application Support/Raku/panic.log` when Raku crashes from an internal error, so you can attach it to a bug report
+- Approve terminal commands once for the whole session with "Allow all terminals for session". Raku asks again after you take back control of a terminal or switch to a stricter access mode
+- Show a terminal, browser, or simulator tab an agent can control with a compact open-lock badge
+- Fix "Send output" for a failed terminal command attaching an earlier command's output, or cutting off the start of long output
 
 ## [4.2.0] - 2026-12-24
 

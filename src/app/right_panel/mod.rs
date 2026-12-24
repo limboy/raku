@@ -440,6 +440,11 @@ pub(super) enum RightPanelEvent {
         surface_id: Uuid,
         caller_session_id: Option<Uuid>,
     },
+    /// The user took back Control of a terminal, by revoking it or lowering it
+    /// to read access.
+    TerminalControlWithdrawn {
+        callers: Vec<Uuid>,
+    },
 }
 
 /// Sharing covers the device the menu was opened for, not one that has
@@ -509,8 +514,10 @@ fn surface_badge_for_meta(
             }
             if active_count > 0 {
                 if has_control {
+                    // Not the agent-owned bot: without a label, the icon is all
+                    // that tells the two apart besides color.
                     Some(SurfaceBadge {
-                        icon: "icons/bot.svg",
+                        icon: "icons/lock-open.svg",
                         label: None,
                         tooltip: Some(tr!("right_panel.badge_control")),
                         tone: SurfaceBadgeTone::Control,
@@ -2985,8 +2992,18 @@ impl RightPanel {
         if meta.is_agent_owned() {
             return;
         }
+        let mut withdrawn = Vec::new();
+        if kind == host_tools::PanelSurfaceKind::Terminal
+            && grant != host_tools::AttachGrant::Control
+        {
+            withdrawn = meta.control_callers();
+            withdrawn.retain(|caller| callers.contains(caller));
+        }
         for &caller in callers {
             meta.grant_for_caller(caller, grant, bound_origin.clone(), None);
+        }
+        if !withdrawn.is_empty() {
+            cx.emit(RightPanelEvent::TerminalControlWithdrawn { callers: withdrawn });
         }
         if kind == host_tools::PanelSurfaceKind::Browser {
             self.sync_browser_download_policy(surface_id);
@@ -3002,12 +3019,24 @@ impl RightPanel {
         cx.notify();
     }
 
+    fn terminal_control_callers(&self, surface_id: Uuid) -> Vec<Uuid> {
+        if !self.terminals.contains_key(&surface_id) {
+            return Vec::new();
+        }
+        self.surface_meta
+            .get(&surface_id)
+            .map(host_tools::SurfaceMetadata::control_callers)
+            .unwrap_or_default()
+    }
+
     pub(super) fn revoke_surface_caller_grant(
         &mut self,
         surface_id: Uuid,
         caller_session_id: Uuid,
         cx: &mut Context<Self>,
     ) {
+        let mut withdrawn = self.terminal_control_callers(surface_id);
+        withdrawn.retain(|caller| *caller == caller_session_id);
         if let Some(meta) = self.surface_meta.get_mut(&surface_id)
             && meta.revoke_caller(caller_session_id)
         {
@@ -3016,6 +3045,9 @@ impl RightPanel {
                 surface_id,
                 caller_session_id: Some(caller_session_id),
             });
+            if !withdrawn.is_empty() {
+                cx.emit(RightPanelEvent::TerminalControlWithdrawn { callers: withdrawn });
+            }
             cx.emit(RightPanelEvent::ApplyEffects(RightPanelEffects {
                 toast: Some(tr!("right_panel.share_revoked_toast")),
                 surfaces_changed: true,
@@ -3031,6 +3063,7 @@ impl RightPanel {
         notify_toast: bool,
         cx: &mut Context<Self>,
     ) {
+        let withdrawn = self.terminal_control_callers(surface_id);
         if let Some(meta) = self.surface_meta.get_mut(&surface_id)
             && !meta.revoke_all().is_empty()
         {
@@ -3039,6 +3072,9 @@ impl RightPanel {
                 surface_id,
                 caller_session_id: None,
             });
+            if !withdrawn.is_empty() {
+                cx.emit(RightPanelEvent::TerminalControlWithdrawn { callers: withdrawn });
+            }
             if notify_toast {
                 cx.emit(RightPanelEvent::ApplyEffects(RightPanelEffects {
                     toast: Some(tr!("right_panel.share_revoked_toast")),
@@ -4621,6 +4657,11 @@ impl Raku {
                 png,
             } => {
                 self.stage_simulator_screenshot(*simulator_id, filename, png.clone(), cx);
+            }
+            RightPanelEvent::TerminalControlWithdrawn { callers } => {
+                for caller in callers {
+                    self.host_tools.withdraw_terminal_write_trust(*caller);
+                }
             }
             RightPanelEvent::SurfaceGrantRevoked {
                 surface_id,

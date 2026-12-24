@@ -172,11 +172,31 @@ pub enum TerminalSignal {
     Eof,
 }
 
+/// Ties a cursor to a buffer position from the point where a rewrite made the
+/// two diverge. Later cursors advance linearly from here.
+#[derive(Clone, Copy)]
+struct SeqAnchor {
+    seq: u64,
+    pos: u64,
+}
+
 pub(crate) struct DeltaRingState {
-    base_seq: u64,
+    /// Bytes ever appended. Cursors are values of this counter, so rewriting a
+    /// line must never lower it: a reader holding a higher cursor would miss
+    /// whatever replaced the erased text.
+    written_seq: u64,
+    /// Bytes trimmed from the front of `buf`: the position of `buf[0]`.
+    base_pos: u64,
+    /// Ascending in both fields; see [`Self::buf_index_for_seq`].
+    seq_anchors: VecDeque<SeqAnchor>,
     buf: VecDeque<u8>,
     pending_cr: bool,
-    active_line_start: usize,
+    /// Byte index in `buf` where the current visual row begins, and how many
+    /// characters it holds. Rows follow terminal column wrapping, so `\r` /
+    /// `CSI 2K` (such as zsh `PROMPT_SP` after partial-line output) only clears
+    /// the wrapped continuation row rather than earlier wrapped text.
+    active_row_start: usize,
+    active_row_chars: usize,
     last_output_at: Instant,
     has_shell_integration: bool,
     command_state: CommandState,
@@ -193,10 +213,13 @@ pub(crate) struct DeltaRingState {
 impl DeltaRingState {
     fn new() -> Self {
         Self {
-            base_seq: 0,
+            written_seq: 0,
+            base_pos: 0,
+            seq_anchors: VecDeque::from([SeqAnchor { seq: 0, pos: 0 }]),
             buf: VecDeque::new(),
             pending_cr: false,
-            active_line_start: 0,
+            active_row_start: 0,
+            active_row_chars: 0,
             last_output_at: Instant::now(),
             has_shell_integration: false,
             command_state: CommandState::Unknown,
@@ -235,12 +258,7 @@ impl DeltaRingState {
     }
 
     fn slice_from_seq(&self, seq: u64, max_chars: usize) -> String {
-        let start = if seq <= self.base_seq {
-            0
-        } else {
-            (seq - self.base_seq) as usize
-        };
-        self.slice_from_buf_index(start, max_chars)
+        self.slice_from_buf_index(self.buf_index_for_seq(seq).unwrap_or(0), max_chars)
     }
 
     fn extract_command_line_since(&self, start_idx: usize) -> Option<String> {
@@ -250,37 +268,46 @@ impl DeltaRingState {
     }
 
     fn output_seq(&self) -> u64 {
-        self.base_seq + self.buf.len() as u64
+        self.written_seq
     }
 
-    /// Byte index in `self.buf` where the current visual row of the active line
-    /// begins. Respecting terminal column wrapping ensures `\r` / `CSI 2K`
-    /// (such as zsh `PROMPT_SP` after partial-line output) only clears the
-    /// wrapped continuation row rather than erasing earlier wrapped text.
-    fn active_row_start(&self, cols: usize) -> usize {
-        if cols == 0 || self.active_line_start >= self.buf.len() {
-            return self.active_line_start;
-        }
-        let line = self.copy_range_to_string(self.active_line_start);
-        let total_chars = line.chars().count();
-        if total_chars <= cols {
-            return self.active_line_start;
-        }
-        let row_start_char = ((total_chars - 1) / cols) * cols;
-        let byte_offset = line
-            .char_indices()
-            .nth(row_start_char)
-            .map_or(line.len(), |(idx, _)| idx);
-        (self.active_line_start + byte_offset).min(self.buf.len())
+    /// Index in `buf` of the first byte a reader at `seq` has not seen, or
+    /// `None` when that byte was trimmed. Text rewritten since the cursor was
+    /// issued counts as unseen, so the cursor resolves to where it was erased.
+    fn buf_index_for_seq(&self, seq: u64) -> Option<usize> {
+        let next = self.seq_anchors.partition_point(|anchor| anchor.seq <= seq);
+        // A cursor older than every anchor had its own replaced by a rewrite,
+        // so it resolves to that rewrite.
+        let linear = next.checked_sub(1).map(|index| {
+            let anchor = self.seq_anchors[index];
+            anchor.pos + (seq - anchor.seq)
+        });
+        let rewritten = self.seq_anchors.get(next).map(|anchor| anchor.pos);
+        let pos = linear.into_iter().chain(rewritten).min()?;
+        let index = pos.checked_sub(self.base_pos)? as usize;
+        Some(index.min(self.buf.len()))
     }
 
-    fn erase_active_line(&mut self, cols: usize) {
-        let start = self.active_row_start(cols);
-        if start < self.buf.len() {
-            self.buf.truncate(start);
-            self.prompt_line_start = self.prompt_line_start.min(self.buf.len());
-            self.command_output_start = self.command_output_start.min(self.buf.len());
+    fn erase_from(&mut self, start: usize) {
+        if start >= self.buf.len() {
+            return;
         }
+        self.buf.truncate(start);
+        self.prompt_line_start = self.prompt_line_start.min(start);
+        self.command_output_start = self.command_output_start.min(start);
+        let pos = self.base_pos + start as u64;
+        while self.seq_anchors.back().is_some_and(|last| last.pos >= pos) {
+            self.seq_anchors.pop_back();
+        }
+        self.seq_anchors.push_back(SeqAnchor {
+            seq: self.written_seq,
+            pos,
+        });
+    }
+
+    fn erase_active_row(&mut self) {
+        self.erase_from(self.active_row_start);
+        self.active_row_chars = 0;
     }
 
     fn trim_to_cap(&mut self) {
@@ -297,20 +324,33 @@ impl DeltaRingState {
             }
         }
         self.buf.drain(..drop_bytes);
-        self.base_seq = self.base_seq.saturating_add(drop_bytes as u64);
-        self.active_line_start = self.active_line_start.saturating_sub(drop_bytes);
+        self.base_pos += drop_bytes as u64;
+        while self
+            .seq_anchors
+            .get(1)
+            .is_some_and(|next| next.pos < self.base_pos)
+        {
+            self.seq_anchors.pop_front();
+        }
+        self.active_row_start = self.active_row_start.saturating_sub(drop_bytes);
         self.prompt_line_start = self.prompt_line_start.saturating_sub(drop_bytes);
         self.command_output_start = self.command_output_start.saturating_sub(drop_bytes);
     }
 
     fn push_char(&mut self, ch: char, cols: usize) {
         if self.pending_cr {
-            self.erase_active_line(cols);
+            self.erase_active_row();
             self.pending_cr = false;
         }
+        if cols > 0 && self.active_row_chars >= cols {
+            self.active_row_start = self.buf.len();
+            self.active_row_chars = 0;
+        }
+        self.active_row_chars += 1;
         let mut encoded = [0u8; 4];
         let bytes = ch.encode_utf8(&mut encoded).as_bytes();
         self.buf.extend(bytes);
+        self.written_seq += bytes.len() as u64;
         if self.buf.len() > TERMINAL_DELTA_RING_HIGH_WATER {
             self.trim_to_cap();
         }
@@ -319,36 +359,34 @@ impl DeltaRingState {
     fn push_newline(&mut self) {
         self.pending_cr = false;
         self.buf.push_back(b'\n');
+        self.written_seq += 1;
         if self.buf.len() > TERMINAL_DELTA_RING_HIGH_WATER {
             self.trim_to_cap();
         }
-        self.active_line_start = self.buf.len();
+        self.active_row_start = self.buf.len();
+        self.active_row_chars = 0;
     }
 
-    fn backspace(&mut self, cols: usize) {
+    fn backspace(&mut self) {
         if self.pending_cr {
-            self.erase_active_line(cols);
+            self.erase_active_row();
             self.pending_cr = false;
             return;
         }
-        if self.buf.len() <= self.active_line_start {
-            return;
-        }
-        while self.buf.len() > self.active_line_start {
-            let Some(byte) = self.buf.pop_back() else {
-                break;
-            };
-            if is_utf8_char_boundary_byte(byte) {
+        let mut start = self.buf.len();
+        while start > self.active_row_start {
+            start -= 1;
+            if is_utf8_char_boundary_byte(self.buf[start]) {
                 break;
             }
         }
-        self.prompt_line_start = self.prompt_line_start.min(self.buf.len());
-        self.command_output_start = self.command_output_start.min(self.buf.len());
+        self.erase_from(start);
+        self.active_row_chars = self.active_row_chars.saturating_sub(1);
     }
 
-    fn clear_in_line(&mut self, mode: u16, cols: usize) {
+    fn clear_in_line(&mut self, mode: u16) {
         if mode == 2 || self.pending_cr {
-            self.erase_active_line(cols);
+            self.erase_active_row();
             self.pending_cr = false;
         }
     }
@@ -632,8 +670,7 @@ impl Perform for TeePerformer<'_> {
                 self.delta().pending_cr = true;
             }
             b'\x08' => {
-                let cols = self.cols;
-                self.delta().backspace(cols);
+                self.delta().backspace();
             }
             b'\t' => {
                 self.did_activity = true;
@@ -677,8 +714,7 @@ impl Perform for TeePerformer<'_> {
                 .next()
                 .and_then(|sub| sub.first().copied())
                 .unwrap_or(0);
-            let cols = self.cols;
-            self.delta().clear_in_line(mode, cols);
+            self.delta().clear_in_line(mode);
         }
     }
 
@@ -1204,15 +1240,14 @@ impl TerminalReaderHandle {
                 let delta = self.shared.delta.lock();
                 let next_seq = delta.output_seq();
                 let mut truncated = false;
-                let slice = match cursor {
-                    Some(req) if req < delta.base_seq => {
+                let start = match cursor {
+                    Some(req) => delta.buf_index_for_seq(req).unwrap_or_else(|| {
                         truncated = true;
-                        delta.copy_range_to_string(0)
-                    }
-                    Some(req) if req >= next_seq => String::new(),
-                    Some(req) => delta.copy_range_to_string((req - delta.base_seq) as usize),
-                    None => delta.copy_range_to_string(0),
+                        0
+                    }),
+                    None => 0,
                 };
+                let slice = delta.copy_range_to_string(start);
                 let (mut text, chars_truncated) = truncate_chars_tail(&slice, max_chars);
                 if secret_active {
                     text = mask_secret_tail(&text);
@@ -1579,9 +1614,9 @@ mod tests {
         assert_eq!(ring.copy_range_to_string(0), "hello 🦀中");
 
         // Backspace removes complete multi-byte scalar cleanly.
-        ring.backspace(0);
+        ring.backspace();
         assert_eq!(ring.copy_range_to_string(0), "hello 🦀");
-        ring.backspace(0);
+        ring.backspace();
         assert_eq!(ring.copy_range_to_string(0), "hello ");
 
         // slice_from_seq landing in the middle of a multi-byte char aligns to next scalar.
@@ -1590,12 +1625,12 @@ mod tests {
         ring.push_char('Z', 0);
         assert_eq!(ring.slice_from_seq(start_of_crab + 1, 1024), "Z");
 
-        // erase_active_line erases only the current line after last newline.
+        // erase_active_row erases only the current line after last newline.
         ring.push_newline();
         for ch in "temp".chars() {
             ring.push_char(ch, 0);
         }
-        ring.erase_active_line(0);
+        ring.erase_active_row();
         assert_eq!(ring.copy_range_to_string(0), "hello 🦀Z\n");
     }
 
@@ -1628,5 +1663,98 @@ mod tests {
         }
         single_line.trim_to_cap();
         assert_eq!(single_line.buf.len(), TERMINAL_DELTA_RING_BYTES);
+    }
+
+    fn feed(ring: &mut DeltaRingState, text: &str, cols: usize) {
+        for ch in text.chars() {
+            match ch {
+                '\n' => ring.push_newline(),
+                '\r' => ring.pending_cr = true,
+                '\x08' => ring.backspace(),
+                _ => ring.push_char(ch, cols),
+            }
+        }
+    }
+
+    fn read_since(ring: &DeltaRingState, cursor: u64) -> Option<String> {
+        ring.buf_index_for_seq(cursor)
+            .map(|start| ring.copy_range_to_string(start))
+    }
+
+    #[test]
+    fn delta_cursors_see_text_that_replaced_a_line() {
+        // Rewriting the very first line is not a trim.
+        let mut ring = DeltaRingState::new();
+        feed(&mut ring, "10%", 80);
+        let cursor = ring.output_seq();
+        feed(&mut ring, "\r20%\r30%", 80);
+        assert_eq!(read_since(&ring, 0).as_deref(), Some("30%"));
+        assert_eq!(read_since(&ring, cursor).as_deref(), Some("30%"));
+
+        // A rewrite of the same width.
+        let mut ring = DeltaRingState::new();
+        feed(&mut ring, "start\nProgress 10%", 80);
+        let cursor = ring.output_seq();
+        assert_eq!(read_since(&ring, cursor).as_deref(), Some(""));
+        feed(&mut ring, "\rProgress 20%", 80);
+        assert!(ring.output_seq() > cursor);
+        assert_eq!(read_since(&ring, cursor).as_deref(), Some("Progress 20%"));
+
+        // A shorter rewrite, then more lines. A cursor taken between them sees
+        // only what follows it, and one from before both sees both.
+        let first = ring.output_seq();
+        feed(&mut ring, "\rDone\n", 80);
+        let second = ring.output_seq();
+        feed(&mut ring, "error: bad hash\nretry 1\rretry 2", 80);
+        assert_eq!(
+            read_since(&ring, first).as_deref(),
+            Some("Done\nerror: bad hash\nretry 2")
+        );
+        assert_eq!(
+            read_since(&ring, second).as_deref(),
+            Some("error: bad hash\nretry 2")
+        );
+        assert_eq!(read_since(&ring, ring.output_seq()).as_deref(), Some(""));
+
+        // Backspacing over text a reader has seen resends the changed part.
+        let cursor = ring.output_seq();
+        feed(&mut ring, "\x083", 80);
+        assert_eq!(read_since(&ring, cursor).as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn delta_cursors_survive_trimming_and_long_rewritten_lines() {
+        let mut ring = DeltaRingState::new();
+        feed(&mut ring, "10%\r20%\n", 80);
+        let trimmed = ring.output_seq();
+        // Wider than the terminal, so every rewrite leaves a wrapped row behind.
+        let status = format!("\r{}", "x".repeat(100));
+        for _ in 0..6000 {
+            feed(&mut ring, &status, 80);
+        }
+        feed(&mut ring, "\n", 80);
+        ring.trim_to_cap();
+        assert_eq!(read_since(&ring, trimmed), None);
+
+        for step in 0..1000 {
+            feed(&mut ring, &format!("{step}%\r"), 80);
+        }
+        // Rewrites of one row replace each other's anchor.
+        assert!(ring.seq_anchors.len() <= 2 + ring.buf.len() / 80);
+        let cursor = ring.output_seq();
+        feed(&mut ring, "done\n", 80);
+        assert_eq!(read_since(&ring, cursor).as_deref(), Some("done\n"));
+    }
+
+    #[test]
+    fn line_rewrites_only_clear_the_wrapped_row() {
+        let mut ring = DeltaRingState::new();
+        feed(&mut ring, "abcdefgh\rXY", 5);
+        assert_eq!(ring.copy_range_to_string(0), "abcdeXY");
+        // Erasing an already empty row leaves the one above it alone.
+        ring.erase_active_row();
+        ring.erase_active_row();
+        ring.backspace();
+        assert_eq!(ring.copy_range_to_string(0), "abcde");
     }
 }
