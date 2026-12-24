@@ -1,8 +1,8 @@
-//! The native view that shows a simulator's screen.
+//! The native view that shows a simulator's screen and optional device bezel.
 //!
 //! Frames go from the XPC queue to a layer without passing through GPUI, so
 //! an animating simulator never redraws the window. The view only displays:
-//! clicks and keys fall through to GPUI, which owns focus.
+//! clicks and keys fall through to GPUI, which owns focus and hit-testing.
 
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
@@ -24,6 +24,8 @@ use objc2_quartz_core::{CALayer, CATransaction};
 use parking_lot::Mutex;
 use raku_simulator_service::Orientation;
 use raku_simulator_service::xpc::Surface;
+
+use crate::chrome::RasterizedChrome;
 
 define_class!(
     #[unsafe(super(NSView))]
@@ -164,11 +166,37 @@ pub struct Rect {
     pub height: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LayoutKey {
+    parent_height: f64,
+    viewport: Rect,
+    outer: Rect,
+    orientation: Orientation,
+    scale: f64,
+    show_bezel: bool,
+    hovered_button: Option<usize>,
+    pressed_button: Option<usize>,
+    chrome_ptr: usize,
+}
+
+struct ButtonLayer {
+    index: usize,
+    layer: Retained<CALayer>,
+}
+
+struct ChromeLayers {
+    raster: Arc<RasterizedChrome>,
+    bezel: Retained<CALayer>,
+    buttons: Vec<ButtonLayer>,
+}
+
 pub struct SimulatorHost {
     view: Retained<SimulatorScreenView>,
     parent: Retained<NSView>,
+    container: Retained<CALayer>,
     frames: Arc<FrameState>,
-    last_layout: Cell<Option<(Rect, Orientation)>>,
+    chrome: RefCell<Option<ChromeLayers>>,
+    last_layout: Cell<Option<LayoutKey>>,
     visible: Cell<bool>,
     occlusion_observer: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
 }
@@ -181,24 +209,37 @@ impl SimulatorHost {
         view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         view.setWantsLayer(true);
         view.setHidden(true);
-        let layer = CALayer::new();
+        let container = CALayer::new();
+        let screen_layer = CALayer::new();
         if let Some(root) = view.layer() {
-            root.addSublayer(&layer);
+            root.setMasksToBounds(true);
+            root.addSublayer(&container);
         }
+        container.addSublayer(&screen_layer);
         parent.addSubview(&view);
         lower_below_scene_overlay(&view);
         Self {
             view,
             parent: parent.retain(),
+            container,
             frames: Arc::new(FrameState {
-                layer: MainLayer(ManuallyDrop::new(layer)),
+                layer: MainLayer(ManuallyDrop::new(screen_layer)),
                 next: Mutex::default(),
                 scheduled: AtomicBool::new(false),
             }),
+            chrome: RefCell::new(None),
             last_layout: Cell::new(None),
             visible: Cell::new(false),
             occlusion_observer: RefCell::new(None),
         }
+    }
+
+    /// Display backing scale factor (e.g. 2.0 on Retina).
+    pub fn backing_scale_factor(&self) -> f64 {
+        self.parent
+            .window()
+            .map_or(2.0, |window| window.backingScaleFactor())
+            .max(1.0)
     }
 
     /// Where a new connection delivers its picture. Earlier sinks stop working.
@@ -212,32 +253,178 @@ impl SimulatorHost {
         }
     }
 
-    /// Places the picture. Does nothing when neither value changed, so it is
-    /// free to call every frame.
-    pub fn set_layout(&self, rect: Rect, orientation: Orientation) {
-        if self.last_layout.get() == Some((rect, orientation)) {
+    /// Installs or clears pre-rasterized bezel and hardware button layers.
+    pub fn set_chrome(&self, raster: Option<Arc<RasterizedChrome>>) {
+        let current_ptr = self
+            .chrome
+            .borrow()
+            .as_ref()
+            .map_or(0, |c| Arc::as_ptr(&c.raster) as usize);
+        let next_ptr = raster.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize);
+        if current_ptr == next_ptr {
             return;
         }
-        self.last_layout.set(Some((rect, orientation)));
-        let y = if self.parent.isFlipped() {
-            rect.y
-        } else {
-            self.parent.frame().size.height - rect.y - rect.height
+        let scale = self.backing_scale_factor();
+        without_animation(|| {
+            if let Some(old) = self.chrome.borrow_mut().take() {
+                old.bezel.removeFromSuperlayer();
+                for button in old.buttons {
+                    button.layer.removeFromSuperlayer();
+                }
+            }
+            let Some(raster) = raster else {
+                return;
+            };
+            let screen_layer: &CALayer = &self.frames.layer.0;
+            let bezel = CALayer::new();
+            bezel.setContentsScale(scale);
+            unsafe {
+                bezel.setContents(Some(&*raster.bezel.as_ptr().cast::<AnyObject>()));
+            }
+            // Bezel sits directly behind the live IOSurface screen.
+            self.container
+                .insertSublayer_below(&bezel, Some(screen_layer));
+
+            let mut buttons = Vec::with_capacity(raster.chrome.buttons.len());
+            for (index, button) in raster.chrome.buttons.iter().enumerate() {
+                let layer = CALayer::new();
+                layer.setContentsScale(scale);
+                if let Some((normal, _)) = raster.buttons.get(index) {
+                    unsafe {
+                        layer.setContents(Some(&*normal.as_ptr().cast::<AnyObject>()));
+                    }
+                }
+                if button.on_top {
+                    self.container
+                        .insertSublayer_above(&layer, Some(screen_layer));
+                } else {
+                    self.container.insertSublayer_below(&layer, Some(&bezel));
+                }
+                buttons.push(ButtonLayer { index, layer });
+            }
+            *self.chrome.borrow_mut() = Some(ChromeLayers {
+                raster,
+                bezel,
+                buttons,
+            });
+        });
+        self.last_layout.set(None);
+    }
+
+    /// Places the viewport, bezel, screen, and hardware buttons. Does nothing
+    /// when nothing changed, so it is free to call every frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_layout(
+        &self,
+        viewport: Rect,
+        outer: Rect,
+        orientation: Orientation,
+        scale: f64,
+        show_bezel: bool,
+        hovered_button: Option<usize>,
+        pressed_button: Option<usize>,
+    ) {
+        let parent_height = self.parent.frame().size.height;
+        let chrome_ptr = self
+            .chrome
+            .borrow()
+            .as_ref()
+            .map_or(0, |c| Arc::as_ptr(&c.raster) as usize);
+        let key = LayoutKey {
+            parent_height,
+            viewport,
+            outer,
+            orientation,
+            scale,
+            show_bezel,
+            hovered_button,
+            pressed_button,
+            chrome_ptr,
         };
-        let layer = &self.frames.layer.0;
+        if self.last_layout.get() == Some(key) {
+            return;
+        }
+        self.last_layout.set(Some(key));
+
+        let view_y = if self.parent.isFlipped() {
+            viewport.y
+        } else {
+            parent_height - viewport.y - viewport.height
+        };
+        let screen_layer: &CALayer = &self.frames.layer.0;
+        let chrome_ref = self.chrome.borrow();
+        let active_chrome = chrome_ref.as_ref().filter(|_| show_bezel);
+
         without_animation(|| {
             self.view.setFrame(CGRect::new(
-                CGPoint::new(rect.x, y),
-                CGSize::new(rect.width, rect.height),
+                CGPoint::new(viewport.x, view_y),
+                CGSize::new(viewport.width.max(0.0), viewport.height.max(0.0)),
             ));
-            let size = if orientation.is_landscape() {
-                CGSize::new(rect.height, rect.width)
+
+            // Portrait dimensions of the rotated container.
+            let (cw, ch) = if orientation.is_landscape() {
+                (outer.height, outer.width)
             } else {
-                CGSize::new(rect.width, rect.height)
+                (outer.width, outer.height)
             };
-            layer.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), size));
-            layer.setPosition(CGPoint::new(rect.width / 2.0, rect.height / 2.0));
-            layer.setAffineTransform(rotation(orientation));
+            let cx = (outer.x - viewport.x) + outer.width / 2.0;
+            let cy = viewport.height - ((outer.y - viewport.y) + outer.height / 2.0);
+            self.container.setBounds(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(cw.max(0.0), ch.max(0.0)),
+            ));
+            self.container.setPosition(CGPoint::new(cx, cy));
+            self.container.setAffineTransform(rotation(orientation));
+
+            if let Some(chrome_layers) = active_chrome {
+                let geom = chrome_layers.raster.chrome.geometry(
+                    chrome_layers.raster.screen_points.0,
+                    chrome_layers.raster.screen_points.1,
+                );
+                let place = |r: Rect| -> CGRect {
+                    CGRect::new(
+                        CGPoint::new(r.x * scale, ch - (r.y + r.height) * scale),
+                        CGSize::new(r.width * scale, r.height * scale),
+                    )
+                };
+                chrome_layers.bezel.setHidden(false);
+                chrome_layers.bezel.setFrame(place(geom.bezel_rect));
+                screen_layer.setFrame(place(geom.screen_rect));
+
+                for btn in &chrome_layers.buttons {
+                    btn.layer.setHidden(false);
+                    let is_pressed = pressed_button == Some(btn.index);
+                    let is_hovered = hovered_button == Some(btn.index);
+                    let rect = if is_hovered || is_pressed {
+                        geom.button_rects_rollover[btn.index]
+                    } else {
+                        geom.button_rects_normal[btn.index]
+                    };
+                    btn.layer.setFrame(place(rect));
+                    if let Some((normal, down)) = chrome_layers.raster.buttons.get(btn.index) {
+                        let image = if is_pressed {
+                            down.as_ref().unwrap_or(normal)
+                        } else {
+                            normal
+                        };
+                        unsafe {
+                            btn.layer
+                                .setContents(Some(&*image.as_ptr().cast::<AnyObject>()));
+                        }
+                    }
+                }
+            } else {
+                if let Some(chrome_layers) = chrome_ref.as_ref() {
+                    chrome_layers.bezel.setHidden(true);
+                    for btn in &chrome_layers.buttons {
+                        btn.layer.setHidden(true);
+                    }
+                }
+                screen_layer.setFrame(CGRect::new(
+                    CGPoint::new(0.0, 0.0),
+                    CGSize::new(cw.max(0.0), ch.max(0.0)),
+                ));
+            }
         });
     }
 

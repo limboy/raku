@@ -87,6 +87,7 @@ impl Live {
             phase,
             x,
             y,
+            second: None,
         });
     }
 
@@ -181,15 +182,13 @@ fn main() {
         _ => None,
     });
     println!("surface {width}x{height} at {scale}x");
-    host.set_layout(
-        Rect {
-            x: 10.0,
-            y: 10.0,
-            width: 310.0,
-            height: 310.0 * height as f64 / width as f64,
-        },
-        Orientation::Portrait,
-    );
+    let rect = Rect {
+        x: 10.0,
+        y: 10.0,
+        width: 310.0,
+        height: 310.0 * height as f64 / width as f64,
+    };
+    host.set_layout(rect, rect, Orientation::Portrait, 1.0, false, None, None);
     let hit = content.hitTest(CGPoint::new(150.0, 300.0)).unwrap();
     assert!(
         std::ptr::eq(&*hit, &*content),

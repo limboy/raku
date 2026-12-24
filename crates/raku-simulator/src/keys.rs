@@ -8,6 +8,8 @@ const LEFT_OPTION: u32 = 0xe2;
 pub const LEFT_COMMAND: u32 = 0xe3;
 pub const TAB: u32 = 0x2b;
 pub const ESCAPE: u32 = 0x29;
+pub const C: u32 = 0x06;
+pub const K: u32 = 0x0e;
 pub const V: u32 = 0x19;
 
 /// One key with the modifiers held around it.

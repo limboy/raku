@@ -1578,3 +1578,52 @@ simulator.unsupported_xcode: 不支持此 Xcode 版本
 simulator.unsupported_xcode_description: "Raku 无法使用 Xcode %{version} 中的模拟器：%{detail}"
 simulator.reconnect: 重新连接
 simulator.failed: 模拟器不可用
+simulator.menu_device: 设备
+simulator.menu_view: 视图
+simulator.appearance: 外观
+simulator.appearance_light: 浅色
+simulator.appearance_dark: 深色
+simulator.keyboard: 键盘
+simulator.hardware_keyboard: 连接硬件键盘
+simulator.software_keyboard: 切换软件键盘
+simulator.copy_from_device: 从设备复制
+simulator.paste_to_device: 粘贴到设备
+simulator.copied_from_device: 已从模拟器复制
+simulator.add_items: 添加照片、文件或应用…
+simulator.add_items_prompt: 添加到模拟器
+simulator.installed_apps: "已安装 %{count} 个应用"
+simulator.added_media: "已添加 %{count} 个媒体文件"
+simulator.copied_files: "已复制 %{count} 个文件"
+simulator.mute_sound: 静音
+simulator.slow_animations: 慢速动画
+simulator.lock: 锁定
+simulator.shake: 摇一摇
+simulator.show_bezel: 显示设备边框
+simulator.zoom_fit: 适合窗口
+simulator.zoom_actual: 实际大小
+simulator.zoom_in: 放大
+simulator.zoom_out: 缩小
+simulator.rotate: 旋转
+simulator.rotate_left: 向左旋转
+simulator.rotate_right: 向右旋转
+simulator.screenshot: 截屏
+simulator.screenshot_attached: 截图已添加到输入框
+simulator.record_video: 录屏
+simulator.stop_recording: 停止录屏
+simulator.recording_saved: "已保存 %{file}"
+simulator.location: 模拟定位
+simulator.location_none: 无
+simulator.location_apple_park: Apple Park
+simulator.location_san_francisco: 旧金山
+simulator.location_new_york: 纽约
+simulator.location_tokyo: 东京
+simulator.location_london: 伦敦
+simulator.location_sydney: 悉尼
+simulator.location_set: "已定位到 %{place}"
+simulator.location_cleared: 已清除模拟定位
+simulator.annotate: 标注屏幕
+simulator.annotate_hint: 标注模式 · 在屏幕上绘制
+simulator.annotate_undo: 撤销笔画
+simulator.annotate_clear: 清空标注
+simulator.annotate_cancel: 取消标注
+simulator.annotate_send: 发送标注截图

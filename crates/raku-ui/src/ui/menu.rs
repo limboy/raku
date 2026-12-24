@@ -105,6 +105,9 @@ pub enum MenuItem {
     /// Opens a one-level flyout beside the parent card.
     Submenu {
         label: SharedString,
+        /// Optional muted trailing value shown before the chevron (e.g. "Light").
+        detail: Option<SharedString>,
+        disabled: bool,
         #[allow(clippy::type_complexity)]
         items: Rc<dyn Fn(&mut App) -> Vec<MenuItem>>,
     },
@@ -162,8 +165,17 @@ impl MenuItem {
     ) -> Self {
         Self::Submenu {
             label: label.into(),
+            detail: None,
+            disabled: false,
             items: Rc::new(items),
         }
+    }
+
+    pub fn detail(mut self, value: impl Into<SharedString>) -> Self {
+        if let Self::Submenu { detail, .. } = &mut self {
+            *detail = Some(value.into());
+        }
+        self
     }
 
     pub fn on_click(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
@@ -181,8 +193,11 @@ impl MenuItem {
     }
 
     pub fn disabled(mut self, value: bool) -> Self {
-        if let Self::Entry { disabled, .. } = &mut self {
-            *disabled = value;
+        match &mut self {
+            Self::Entry { disabled, .. } | Self::Submenu { disabled, .. } => {
+                *disabled = value;
+            }
+            _ => {}
         }
         self
     }
@@ -203,8 +218,7 @@ impl MenuItem {
 
     fn is_focusable(&self) -> bool {
         match self {
-            Self::Entry { disabled, .. } => !disabled,
-            Self::Submenu { .. } => true,
+            Self::Entry { disabled, .. } | Self::Submenu { disabled, .. } => !disabled,
             Self::Custom { on_click, .. } => on_click.is_some(),
             Self::Header(_) | Self::Separator => false,
         }
@@ -1530,7 +1544,12 @@ impl RenderOnce for MenuCard {
             )
         };
         let submenu = active_submenu.and_then(|index| {
-            let MenuItem::Submenu { items, .. } = items.get(index)? else {
+            let MenuItem::Submenu {
+                disabled: false,
+                items,
+                ..
+            } = items.get(index)?
+            else {
                 return None;
             };
             Some((index, items(cx)))
@@ -1776,14 +1795,27 @@ fn render_menu_item(
             });
             track_pointer_highlight(entry, index, in_submenu, disabled, handle).into_any_element()
         }
-        MenuItem::Submenu { label, items: _ } => {
+        MenuItem::Submenu {
+            label,
+            detail,
+            disabled,
+            items: _,
+        } => {
             // Raku currently exposes one flyout level. Keeping a nested
             // submenu row inert prevents a child builder from accidentally
             // stealing the parent flyout's keyboard state.
-            if in_submenu {
+            if in_submenu || disabled {
                 return row(index, highlighted, theme, handle, None)
                     .text_color(theme.text_ghost)
                     .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when_some(detail, |element, value| {
+                        element.child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.text_ghost)
+                                .child(value),
+                        )
+                    })
                     .child(icon("icons/chevron-right.svg", 10.0, theme.text_ghost))
                     .into_any_element();
             }
@@ -1806,6 +1838,14 @@ fn render_menu_item(
                     cx.stop_propagation();
                 })
                 .child(div().flex_1().min_w_0().truncate().child(label))
+                .when_some(detail, |element, value| {
+                    element.child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.text_tertiary)
+                            .child(value),
+                    )
+                })
                 .child(icon("icons/chevron-right.svg", 10.0, theme.text_tertiary))
                 .into_any_element()
         }
@@ -2070,7 +2110,11 @@ fn on_menu_key(
             return;
         };
         match item {
-            MenuItem::Submenu { items, .. } => {
+            MenuItem::Submenu {
+                disabled: false,
+                items,
+                ..
+            } => {
                 let submenu_items = items(cx);
                 let first = focusable_indexes(&submenu_items).first().copied();
                 let mut state = handle.state.borrow_mut();

@@ -22,7 +22,10 @@ type MouseMessage = unsafe extern "C" fn(
 ) -> IndigoMessage;
 type ButtonMessage =
     unsafe extern "C" fn(source: u32, direction: u32, target: u32) -> IndigoMessage;
+type HidArbitraryMessage =
+    unsafe extern "C" fn(target: u32, usage_page: u32, usage: u32, direction: u32) -> IndigoMessage;
 type KeyMessage = unsafe extern "C" fn(usage: u32, direction: u32) -> IndigoMessage;
+type KeyboardTypeFn = unsafe extern "C" fn() -> u32;
 
 #[derive(Debug)]
 pub struct ServiceError {
@@ -92,7 +95,9 @@ pub fn responds(object: &AnyObject, selector: &'static std::ffi::CStr) -> bool {
 pub struct Frameworks {
     pub mouse_message: MouseMessage,
     pub button_message: ButtonMessage,
+    pub hid_arbitrary_message: Option<HidArbitraryMessage>,
     pub key_message: KeyMessage,
+    pub keyboard_type: Option<KeyboardTypeFn>,
     pub hid_client: &'static AnyClass,
     service_context: &'static AnyClass,
 }
@@ -140,10 +145,16 @@ impl Frameworks {
                     kit,
                     "IndigoHIDMessageForButton",
                 )?),
+                hid_arbitrary_message: symbol(kit, "IndigoHIDMessageForHIDArbitrary")
+                    .ok()
+                    .map(|ptr| std::mem::transmute::<*mut c_void, HidArbitraryMessage>(ptr)),
                 key_message: std::mem::transmute::<*mut c_void, KeyMessage>(symbol(
                     kit,
                     "IndigoHIDMessageForKeyboardArbitrary",
                 )?),
+                keyboard_type: symbol(kit, "IndigoHIDGetKeyboardType")
+                    .ok()
+                    .map(|ptr| std::mem::transmute::<*mut c_void, KeyboardTypeFn>(ptr)),
                 hid_client: class(c"SimulatorKit.SimDeviceLegacyHIDClient")?,
                 service_context: class(c"SimServiceContext")?,
             };

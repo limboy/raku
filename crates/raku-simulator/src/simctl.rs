@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,21 @@ use serde::Deserialize;
 use crate::xcode::Xcode;
 
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    fn as_arg(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceState {
@@ -226,6 +241,211 @@ pub fn set_clipboard(xcode: &Xcode, udid: &str, text: &str) -> anyhow::Result<()
         bail!("could not copy text to the simulator");
     }
     Ok(())
+}
+
+pub fn get_clipboard(xcode: &Xcode, udid: &str) -> anyhow::Result<String> {
+    let output = run(simctl(xcode).env("LANG", "en_US.UTF-8").args(["pbpaste", udid]))?;
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
+pub fn get_appearance(xcode: &Xcode, udid: &str) -> anyhow::Result<Appearance> {
+    let output = run(simctl(xcode).args(["ui", udid, "appearance"]))?;
+    let value = String::from_utf8_lossy(&output).trim().to_ascii_lowercase();
+    match value.as_str() {
+        "dark" => Ok(Appearance::Dark),
+        _ => Ok(Appearance::Light),
+    }
+}
+
+pub fn set_appearance(xcode: &Xcode, udid: &str, appearance: Appearance) -> anyhow::Result<()> {
+    run(simctl(xcode).args(["ui", udid, "appearance", appearance.as_arg()])).map(drop)
+}
+
+pub fn set_location(xcode: &Xcode, udid: &str, lat: f64, lon: f64) -> anyhow::Result<()> {
+    let coords = format!("{lat:.6},{lon:.6}");
+    run(simctl(xcode).args(["location", udid, "set", &coords])).map(drop)
+}
+
+pub fn clear_location(xcode: &Xcode, udid: &str) -> anyhow::Result<()> {
+    run(simctl(xcode).args(["location", udid, "clear"])).map(drop)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddedSummary {
+    pub apps_installed: usize,
+    pub media_added: usize,
+    pub files_copied: usize,
+}
+
+/// Installs `.app` bundles, adds photos/videos to the Photos library, and
+/// copies other files into the simulator's Files app storage.
+pub fn add_items(xcode: &Xcode, udid: &str, paths: &[PathBuf]) -> anyhow::Result<AddedSummary> {
+    let mut summary = AddedSummary::default();
+    let mut media = Vec::new();
+    let mut files = Vec::new();
+    for path in paths {
+        if is_app_bundle(path) {
+            let bundle_id = install(xcode, udid, path)?;
+            let _ = launch(xcode, udid, &bundle_id);
+            summary.apps_installed += 1;
+        } else if is_media_file(path) {
+            media.push(path);
+        } else if path.is_file() {
+            files.push(path);
+        }
+    }
+    if !media.is_empty() {
+        let mut command = simctl(xcode);
+        command.args(["addmedia", udid]);
+        for path in &media {
+            command.arg(path);
+        }
+        run(&mut command)?;
+        summary.media_added = media.len();
+    }
+    if !files.is_empty() {
+        let target_dir = simulator_files_dir(udid)?;
+        std::fs::create_dir_all(&target_dir)
+            .with_context(|| format!("could not access {}", target_dir.display()))?;
+        for path in &files {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let destination = unique_destination(&target_dir, name);
+            std::fs::copy(path, &destination)
+                .with_context(|| format!("could not copy {}", path.display()))?;
+            summary.files_copied += 1;
+        }
+    }
+    Ok(summary)
+}
+
+fn is_app_bundle(path: &Path) -> bool {
+    path.is_dir()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+fn is_media_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "heic" | "heif" | "gif" | "webp" | "tif" | "tiff" | "bmp" | "mov" | "mp4" | "m4v"
+    )
+}
+
+fn simulator_files_dir(udid: &str) -> anyhow::Result<PathBuf> {
+    let home = dirs::home_dir().context("could not locate home directory")?;
+    let data = home
+        .join("Library/Developer/CoreSimulator/Devices")
+        .join(udid)
+        .join("data");
+    let app_groups = data.join("Containers/Shared/AppGroup");
+    if let Ok(entries) = std::fs::read_dir(&app_groups) {
+        for entry in entries.flatten() {
+            let storage = entry.path().join("File Provider Storage");
+            if storage.is_dir() {
+                return Ok(storage);
+            }
+        }
+    }
+    Ok(data.join("Documents"))
+}
+
+fn unique_destination(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = path.extension().and_then(|s| s.to_str());
+    for index in 2..10_000 {
+        let next = match ext {
+            Some(ext) => dir.join(format!("{stem} {index}.{ext}")),
+            None => dir.join(format!("{stem} {index}")),
+        };
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+/// Active screen recording backed by `simctl io <udid> recordVideo`.
+pub struct Recording {
+    child: Child,
+    path: PathBuf,
+    stopped: bool,
+}
+
+impl Recording {
+    pub fn start(xcode: &Xcode, udid: &str, path: PathBuf) -> anyhow::Result<Self> {
+        let child = simctl(xcode)
+            .args(["io", udid, "recordVideo", "--codec=h264", "--force"])
+            .arg(&path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("could not start simulator screen recording")?;
+        Ok(Self {
+            child,
+            path,
+            stopped: false,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Sends SIGINT so `simctl` flushes and finalizes the MP4 container.
+    pub fn stop(mut self) -> anyhow::Result<PathBuf> {
+        self.stopped = true;
+        let pid = self.child.id() as libc::pid_t;
+        unsafe {
+            libc::kill(pid, libc::SIGINT);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.child.try_wait()? {
+                Some(_) => break,
+                None if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break;
+                }
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        if !self.path.exists() {
+            bail!("recording stopped before any video was written");
+        }
+        Ok(self.path.clone())
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        let pid = self.child.id() as libc::pid_t;
+        unsafe {
+            libc::kill(pid, libc::SIGINT);
+        }
+        let _ = self.child.try_wait();
+    }
 }
 
 /// A PNG the right way up for the frontmost app.

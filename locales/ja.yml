@@ -1626,3 +1626,52 @@ simulator.unsupported_xcode: この Xcode のバージョンには対応して�
 simulator.unsupported_xcode_description: "Xcode %{version} のシミュレータを使用できませんでした: %{detail}"
 simulator.reconnect: 再接続
 simulator.failed: シミュレータを利用できません
+simulator.menu_device: デバイス
+simulator.menu_view: 表示
+simulator.appearance: 外観モード
+simulator.appearance_light: ライト
+simulator.appearance_dark: ダーク
+simulator.keyboard: キーボード
+simulator.hardware_keyboard: ハードウェアキーボードを接続
+simulator.software_keyboard: ソフトウェアキーボードを切り替え
+simulator.copy_from_device: デバイスからコピー
+simulator.paste_to_device: デバイスにペースト
+simulator.copied_from_device: シミュレータからコピーしました
+simulator.add_items: 写真、ファイル、または App を追加…
+simulator.add_items_prompt: シミュレータに追加
+simulator.installed_apps: "%{count} 件の App をインストールしました"
+simulator.added_media: "%{count} 件のメディアを追加しました"
+simulator.copied_files: "%{count} 件のファイルをコピーしました"
+simulator.mute_sound: 消音
+simulator.slow_animations: スローアニメーション
+simulator.lock: ロック
+simulator.shake: シェイク
+simulator.show_bezel: デバイスベゼルを表示
+simulator.zoom_fit: ウインドウに合わせる
+simulator.zoom_actual: 実際のサイズ
+simulator.zoom_in: 拡大
+simulator.zoom_out: 縮小
+simulator.rotate: 回転
+simulator.rotate_left: 左に回転
+simulator.rotate_right: 右に回転
+simulator.screenshot: スクリーンショットを撮る
+simulator.screenshot_attached: スクリーンショットを入力欄に添付しました
+simulator.record_video: 画面を収録
+simulator.stop_recording: 収録を停止
+simulator.recording_saved: "%{file} を保存しました"
+simulator.location: 位置情報をシミュレート
+simulator.location_none: なし
+simulator.location_apple_park: Apple Park
+simulator.location_san_francisco: サンフランシスコ
+simulator.location_new_york: ニューヨーク
+simulator.location_tokyo: 東京
+simulator.location_london: ロンドン
+simulator.location_sydney: シドニー
+simulator.location_set: "位置情報を %{place} に設定しました"
+simulator.location_cleared: 位置情報のシミュレーションを解除しました
+simulator.annotate: 画面に注釈を付ける
+simulator.annotate_hint: 注釈モード · 画面に描画
+simulator.annotate_undo: 取り消す
+simulator.annotate_clear: 注釈を消去
+simulator.annotate_cancel: 注釈をキャンセル
+simulator.annotate_send: 注釈付きスクリーンショットを送信

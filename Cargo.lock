@@ -4925,8 +4925,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
+ "chrono",
+ "dirs",
  "gpui",
  "gpui_platform",
+ "image",
+ "libc",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",

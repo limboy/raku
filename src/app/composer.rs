@@ -1625,6 +1625,24 @@ impl Raku {
         }
     }
 
+    pub(super) fn stage_simulator_screenshot(
+        &mut self,
+        simulator_id: Uuid,
+        filename: &str,
+        png: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner_session) = self
+            .right_panel
+            .read(cx)
+            .session_owning_simulator(simulator_id, self.state.selected_session)
+        else {
+            return;
+        };
+        let draft_owner = self.composer_draft_key_for_session(owner_session);
+        self.stage_png_image_attachment_for_draft(draft_owner, filename.to_owned(), png, cx);
+    }
+
     pub(super) fn stage_browser_console_errors(
         &mut self,
         browser_id: Uuid,

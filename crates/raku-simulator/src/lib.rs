@@ -7,6 +7,7 @@
 #[macro_use]
 extern crate raku_protocol;
 
+pub mod chrome;
 pub mod client;
 pub mod host;
 pub mod keys;

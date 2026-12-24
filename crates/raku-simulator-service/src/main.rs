@@ -1,5 +1,6 @@
 //! XPC service that owns Apple's private simulator frameworks.
 
+mod dtuhid;
 mod frameworks;
 mod session;
 mod snapshot;

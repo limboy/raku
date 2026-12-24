@@ -2961,3 +2961,201 @@ fn split_breadcrumb_path_formats_parent_directories_and_filename() {
         (None, "Cargo.toml".into())
     );
 }
+
+#[gpui::test]
+fn cached_panel_delivers_clicks_to_nested_simulator_screen(cx: &mut gpui::TestAppContext) {
+    use gpui::{
+        Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+        Point, StyleRefinement, canvas, point, px,
+    };
+
+    struct FakeSim {
+        focus: FocusHandle,
+        picture: Rc<Cell<Bounds<Pixels>>>,
+        downs: Rc<Cell<usize>>,
+        moves: Rc<Cell<usize>>,
+        ups: Rc<Cell<usize>>,
+        last_uv: Rc<Cell<Option<(f64, f64)>>>,
+    }
+
+    impl Render for FakeSim {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let picture = self.picture.clone();
+            let view = cx.entity().downgrade();
+            div()
+                .id("fake-sim-surface")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(div().h(px(40.0)).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id("fake-sim-screen")
+                                .track_focus(&self.focus)
+                                .tab_index(0)
+                                .flex_1()
+                                .min_h_0()
+                                .relative()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        window.focus(&this.focus, cx);
+                                        this.downs.set(this.downs.get() + 1);
+                                        let pic = this.picture.get();
+                                        let u = f64::from(
+                                            (event.position.x - pic.origin.x) / pic.size.width,
+                                        );
+                                        let v = f64::from(
+                                            (event.position.y - pic.origin.y) / pic.size.height,
+                                        );
+                                        this.last_uv.set(Some((u, v)));
+                                    }),
+                                )
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            picture.set(bounds);
+                                        },
+                                        move |_, _, window, _| {
+                                            let moving = view.clone();
+                                            window.on_mouse_event(
+                                                move |_: &MouseMoveEvent, phase, _, cx| {
+                                                    if phase.bubble() {
+                                                        let _ = moving.update(cx, |this, _| {
+                                                            this.moves.set(this.moves.get() + 1);
+                                                        });
+                                                    }
+                                                },
+                                            );
+                                            window.on_mouse_event(
+                                                move |event: &MouseUpEvent, phase, _, cx| {
+                                                    if phase.bubble()
+                                                        && event.button == MouseButton::Left
+                                                    {
+                                                        let _ = view.update(cx, |this, _| {
+                                                            this.ups.set(this.ups.get() + 1);
+                                                        });
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                        )
+                        .child(div().h(px(48.0)).flex_none()),
+                )
+        }
+    }
+
+    struct FakeRightPanel {
+        sim: Entity<FakeSim>,
+    }
+
+    impl Render for FakeRightPanel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("fake-right-panel")
+                .w(px(400.0))
+                .h_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .relative()
+                .child(div().h(px(38.0)).flex_none())
+                .child(self.sim.clone())
+        }
+    }
+
+    struct FakeRoot {
+        panel: Entity<FakeRightPanel>,
+        tick: usize,
+    }
+
+    impl Render for FakeRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let _ = self.tick;
+            div()
+                .size_full()
+                .flex()
+                .child(div().flex_1().h_full())
+                .child(
+                    div().h_full().flex_none().w(px(400.0)).flex().relative().child(
+                        self.panel.clone().cached(
+                            StyleRefinement::default()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .w(px(400.0))
+                                .h_full(),
+                        ),
+                    ),
+                )
+        }
+    }
+
+    let downs = Rc::new(Cell::new(0usize));
+    let moves = Rc::new(Cell::new(0usize));
+    let ups = Rc::new(Cell::new(0usize));
+    let last_uv = Rc::new(Cell::new(None));
+    let picture = Rc::new(Cell::new(Bounds::default()));
+    let (d, m, u, uv, pic) = (
+        downs.clone(),
+        moves.clone(),
+        ups.clone(),
+        last_uv.clone(),
+        picture.clone(),
+    );
+
+    let (root, cx) = cx.add_window_view(|_, cx| {
+        let sim = cx.new(|cx| FakeSim {
+            focus: cx.focus_handle(),
+            picture: pic,
+            downs: d,
+            moves: m,
+            ups: u,
+            last_uv: uv,
+        });
+        let panel = cx.new(|_| FakeRightPanel { sim });
+        FakeRoot { panel, tick: 0 }
+    });
+    cx.run_until_parked();
+
+    let bounds = picture.get();
+    assert!(
+        bounds.size.width > px(100.0) && bounds.size.height > px(100.0),
+        "unexpected screen bounds: {bounds:?}"
+    );
+    let center: Point<Pixels> = point(
+        bounds.origin.x + bounds.size.width * 0.5,
+        bounds.origin.y + bounds.size.height * 0.5,
+    );
+
+    // Trigger a root redraw without notifying the cached panel (cache hit).
+    root.update(cx, |root, cx| {
+        root.tick += 1;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    cx.simulate_mouse_move(center, None, Modifiers::default());
+    cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+
+    assert_eq!(downs.get(), 1, "mouse_down should fire after cached replay");
+    assert_eq!(ups.get(), 1, "mouse_up should fire after cached replay");
+    assert!(moves.get() >= 1, "mouse_moved should fire after cached replay");
+    let (cu, cv) = last_uv.get().expect("uv recorded");
+    assert!((cu - 0.5).abs() < 0.01 && (cv - 0.5).abs() < 0.01);
+}

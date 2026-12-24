@@ -429,6 +429,11 @@ pub(super) enum RightPanelEvent {
         simulator_id: Uuid,
         udid: Option<String>,
     },
+    StageSimulatorScreenshot {
+        simulator_id: Uuid,
+        filename: String,
+        png: Vec<u8>,
+    },
     SurfaceGrantRevoked {
         surface_id: Uuid,
         caller_session_id: Option<Uuid>,
@@ -2153,6 +2158,13 @@ impl RightPanel {
                 this.suspend_grants_on_target_change(simulator_id, udid.as_deref(), cx);
                 cx.emit(RightPanelEvent::SimulatorDeviceChanged { simulator_id, udid });
             }
+            crate::simulator::SimulatorEvent::SendScreenshot { filename, png } => {
+                cx.emit(RightPanelEvent::StageSimulatorScreenshot {
+                    simulator_id,
+                    filename: filename.clone(),
+                    png: png.clone(),
+                });
+            }
         })
         .detach();
     }
@@ -2743,6 +2755,27 @@ impl RightPanel {
 
     pub(super) fn has_live_surface(&self, surface: &RightPanelSurface) -> bool {
         self.surfaces.iter().any(|candidate| candidate == surface)
+    }
+
+    pub(super) fn session_owning_simulator(
+        &self,
+        simulator_id: Uuid,
+        selected_session: Option<Uuid>,
+    ) -> Option<Uuid> {
+        if self
+            .surfaces
+            .iter()
+            .any(|surface| surface.simulator_id() == Some(simulator_id))
+        {
+            return selected_session;
+        }
+        self.session_states.iter().find_map(|(&session_id, state)| {
+            state
+                .surfaces
+                .iter()
+                .any(|surface| surface.simulator_id() == Some(simulator_id))
+                .then_some(session_id)
+        })
     }
 
     pub(super) fn session_owning_browser(
@@ -4514,6 +4547,13 @@ impl Raku {
                         message: "The simulator tab now shows another device",
                     },
                 );
+            }
+            RightPanelEvent::StageSimulatorScreenshot {
+                simulator_id,
+                filename,
+                png,
+            } => {
+                self.stage_simulator_screenshot(*simulator_id, filename, png.clone(), cx);
             }
             RightPanelEvent::SurfaceGrantRevoked {
                 surface_id,

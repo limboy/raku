@@ -70,6 +70,15 @@ Xcode 27 has been tried.
 - `IndigoHIDMessageForButton(0, 1 | 2, 0x33)` presses and releases Home.
 - `IndigoHIDMessageForKeyboardArbitrary(usage, 1 | 2)` presses and releases a
   key.
+- The `Indigo` calls above are only a fallback. Xcode 27 puts a `dtuhidd` daemon
+  in each simulator, and its first client (DeviceHub, idb, other agents) makes
+  iOS disconnect the services those calls reach. If that client leaves, touches
+  are accepted and dropped with no error until the device restarts. Raku is
+  therefore a client of the daemon too: XPC dictionaries sent to
+  `com.apple.coredevice.feature.remote.hid.digitizer`, in the format documented
+  by `FBSimulatorControl` in facebook/idb. See `dtuhid.rs`.
+- To see whether a touch arrived, look for `touchstats` from `backboardd` in the
+  simulator's log. It appears about 10 seconds later.
 - For Phase 3: a Mach message to the device's `PurpleWorkspacePort` rotates it.
   `msgh_bits` 0x13, size 108, ID 0x7b, then u32 values at 0x18
   (`50 | 0x20000`), 0x48 (4), and 0x4c (the `UIDeviceOrientation`).

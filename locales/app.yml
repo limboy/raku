@@ -3204,3 +3204,101 @@ simulator.reconnect:
   en: Reconnect
 simulator.failed:
   en: The simulator is unavailable
+simulator.menu_device:
+  en: Device
+simulator.menu_view:
+  en: View
+simulator.appearance:
+  en: Appearance
+simulator.appearance_light:
+  en: Light
+simulator.appearance_dark:
+  en: Dark
+simulator.keyboard:
+  en: Keyboard
+simulator.hardware_keyboard:
+  en: Connect hardware keyboard
+simulator.software_keyboard:
+  en: Toggle software keyboard
+simulator.copy_from_device:
+  en: Copy from device
+simulator.paste_to_device:
+  en: Paste to device
+simulator.copied_from_device:
+  en: Copied from simulator
+simulator.add_items:
+  en: Add photos, files, or apps…
+simulator.add_items_prompt:
+  en: Add to Simulator
+simulator.installed_apps:
+  en: "Installed %{count} app(s)"
+simulator.added_media:
+  en: "Added %{count} media item(s)"
+simulator.copied_files:
+  en: "Copied %{count} file(s)"
+simulator.mute_sound:
+  en: Mute sound
+simulator.slow_animations:
+  en: Slow animations
+simulator.lock:
+  en: Lock
+simulator.shake:
+  en: Shake
+simulator.show_bezel:
+  en: Show device bezels
+simulator.zoom_fit:
+  en: Zoom to fit
+simulator.zoom_actual:
+  en: Actual size
+simulator.zoom_in:
+  en: Zoom in
+simulator.zoom_out:
+  en: Zoom out
+simulator.rotate:
+  en: Rotate
+simulator.rotate_left:
+  en: Rotate left
+simulator.rotate_right:
+  en: Rotate right
+simulator.screenshot:
+  en: Take screenshot
+simulator.screenshot_attached:
+  en: Screenshot attached to composer
+simulator.record_video:
+  en: Record screen
+simulator.stop_recording:
+  en: Stop recording
+simulator.recording_saved:
+  en: "Saved %{file}"
+simulator.location:
+  en: Simulate location
+simulator.location_none:
+  en: None
+simulator.location_apple_park:
+  en: Apple Park
+simulator.location_san_francisco:
+  en: San Francisco
+simulator.location_new_york:
+  en: New York
+simulator.location_tokyo:
+  en: Tokyo
+simulator.location_london:
+  en: London
+simulator.location_sydney:
+  en: Sydney
+simulator.location_set:
+  en: "Location set to %{place}"
+simulator.location_cleared:
+  en: Simulated location cleared
+simulator.annotate:
+  en: Annotate screen
+simulator.annotate_hint:
+  en: Annotate mode · Draw on screen
+simulator.annotate_undo:
+  en: Undo stroke
+simulator.annotate_clear:
+  en: Clear annotations
+simulator.annotate_cancel:
+  en: Cancel annotation
+simulator.annotate_send:
+  en: Send annotated screenshot
