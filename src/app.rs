@@ -1702,8 +1702,8 @@ pub struct Raku {
     /// first use and live as long as the window. Shared with [`RightPanel`] so
     /// right-panel popovers do not need a root borrow when creating handles.
     menus: Rc<RefCell<HashMap<SharedString, ContextMenuHandle>>>,
-    /// Menus dropped from `menus` while still open, closed on the next frame
-    /// so their toggle observers (the composer's caret hold) still run.
+    /// Menus dropped from `menus` while still open, closed right after the next
+    /// draw so their toggle observers (the composer's caret hold) still run.
     orphaned_menus: RefCell<Vec<ContextMenuHandle>>,
     navigation_rail: Entity<ConversationNavigationRail>,
     navigation_rail_reset_generation: Cell<u64>,

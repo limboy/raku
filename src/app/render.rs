@@ -237,15 +237,32 @@ impl Raku {
     }
 }
 
+/// Close menus a session switch left open, once this draw has finished. Their
+/// toggle observers update the root entity, which stays leased for as long as
+/// it renders, so closing them inline would panic — and abort the app, since
+/// AppKit callbacks cannot unwind.
+fn close_orphaned_menus(
+    orphaned: &RefCell<Vec<ContextMenuHandle>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let menus = std::mem::take(&mut *orphaned.borrow_mut());
+    if menus.is_empty() {
+        return;
+    }
+    window.defer(cx, move |window, cx| {
+        for menu in menus {
+            menu.close(window, cx);
+        }
+    });
+}
+
 impl Render for Raku {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Panel geometry first: the browser sync right below reads whether a
         // panel is mid-slide, and settling here rather than at the point of
         // use keeps the pane islands and the transcript on one set of widths.
-        let orphaned_menus = std::mem::take(&mut *self.orphaned_menus.borrow_mut());
-        for menu in orphaned_menus {
-            menu.close(window, cx);
-        }
+        close_orphaned_menus(&self.orphaned_menus, window, cx);
         let panels = self.settle_panel_slides(window, cx);
         let viewing_empty_global =
             self.viewing_empty_automations() || self.viewing_empty_favorites();
@@ -486,6 +503,50 @@ mod tests {
         slide.settle(180., false);
         assert!(slide.tween.is_none());
         assert_eq!(slide.width, 180.);
+    }
+
+    struct OrphanedMenuHost {
+        orphaned: RefCell<Vec<ContextMenuHandle>>,
+        toggles: Vec<bool>,
+    }
+
+    impl Render for OrphanedMenuHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            close_orphaned_menus(&self.orphaned, window, cx);
+            div()
+        }
+    }
+
+    // Opening a task from a notification switches sessions with a picker still
+    // open. Its observer updates the root, which is leased while it renders.
+    #[gpui::test]
+    fn orphaned_menu_observers_can_update_the_rendering_root(cx: &mut gpui::TestAppContext) {
+        let (host, cx) = cx.add_window_view(|_, _| OrphanedMenuHost {
+            orphaned: RefCell::new(Vec::new()),
+            toggles: Vec::new(),
+        });
+        let menu = cx.update(|window, cx| {
+            let weak = host.downgrade();
+            let menu = ContextMenuHandle::new(cx).on_toggle(move |open, _, cx| {
+                weak.update(cx, |host, cx| {
+                    host.toggles.push(open);
+                    cx.notify();
+                })
+                .ok();
+            });
+            menu.open_context_menu(window, cx);
+            menu
+        });
+        assert!(menu.is_open());
+
+        host.update(cx, |host, cx| {
+            host.orphaned.borrow_mut().push(menu.clone());
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(!menu.is_open());
+        host.read_with(cx, |host, _| assert_eq!(host.toggles, [true, false]));
     }
 
     #[test]

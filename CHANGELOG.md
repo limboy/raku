@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Fix a crash when a notification or shortcut switched tasks while a menu such as the model picker was open
+
 ## [4.2.0] - 2026-12-24
 
 - Fix parallel group chat rounds letting members who start later see replies already given in the same round
