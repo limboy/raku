@@ -265,6 +265,11 @@ fn canonicalize_file_target(path: &std::path::Path) -> std::io::Result<std::path
     Ok(cur)
 }
 
+/// Key for session-wide `terminal_write` approval in `allowed_origins`, which
+/// cannot collide with any web (`http://`, `https://`, `file://`) or simulator
+/// (`simulator:<udid>`) trust key.
+pub(super) const TERMINAL_WRITE_TRUST_KEY: &str = "terminal:write";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WritePolicyOutcome {
     Allow,
@@ -378,12 +383,15 @@ pub(super) fn evaluate_write_policy(
                     message: "Only agent-owned terminals can be closed by the agent".into(),
                 };
             }
-            if agent_owned && ctx.runtime_mode == RuntimeMode::FullAccess {
+            if (agent_owned && ctx.runtime_mode == RuntimeMode::FullAccess)
+                || allowed_origins
+                    .contains(&(ctx.caller_session_id, TERMINAL_WRITE_TRUST_KEY.to_owned()))
+            {
                 WritePolicyOutcome::Allow
             } else {
                 WritePolicyOutcome::Prompt {
-                    offer_allow_origin: false,
-                    policy_origin: None,
+                    offer_allow_origin: true,
+                    policy_origin: Some(TERMINAL_WRITE_TRUST_KEY.to_owned()),
                 }
             }
         }
@@ -1178,7 +1186,8 @@ pub(super) struct HostToolsState {
     pub(super) in_flight: HashMap<HostToolKey, InFlightHostTool>,
     pub(super) call_surfaces: HashMap<String, (HostToolKind, Uuid)>,
     pub(super) call_timed_out: HashSet<String>,
-    /// Origins explicitly allowed for the remainder of a caller's task under Auto mode.
+    /// Trust keys explicitly allowed for the remainder of a caller's session
+    /// (browser origins under Auto mode, simulator devices, and `terminal:write`).
     pub(super) allowed_origins: HashSet<(Uuid, String)>,
     /// Write locks (see [`PinnedTarget::write_lock`]) of surfaces executing or awaiting approval on a mutating host tool.
     pub(super) active_surface_writes: HashMap<Uuid, HostToolKey>,
@@ -7055,9 +7064,10 @@ fn build_host_tool_approval(
         target_summary
     };
     let mut detail_parts = Vec::new();
-    // A simulator's label already names its device better than the UDID does.
+    // Only browser tools carry a real URL origin; simulator and terminal
+    // trust keys are internal allowlist tokens, not displayable origins.
     if let Some(ref origin) = policy_origin
-        && !request.tool.is_simulator()
+        && request.tool == HostToolKind::BrowserAct
     {
         detail_parts.push(origin.clone());
     }
@@ -8319,12 +8329,107 @@ mod tests {
                 assert_eq!(
                     outcome,
                     WritePolicyOutcome::Prompt {
-                        offer_allow_origin: false,
-                        policy_origin: None,
+                        offer_allow_origin: true,
+                        policy_origin: Some(TERMINAL_WRITE_TRUST_KEY.to_owned()),
                     }
                 );
             }
         }
+
+        // Session trust allows terminal writes across modes and user Control terminals,
+        // while keeping caller isolation, user-terminal `close` denial, and Plan/Read-only denial.
+        let mut session_allowed = HashSet::new();
+        session_allowed.insert((caller, TERMINAL_WRITE_TRUST_KEY.to_owned()));
+        for (mode, agent_owned, action) in [
+            (RuntimeMode::Ask, true, "create"),
+            (RuntimeMode::Ask, false, "run_command"),
+            (RuntimeMode::AutoAcceptEdits, false, "send_keys"),
+            (RuntimeMode::Auto, false, "interrupt"),
+            (RuntimeMode::FullAccess, false, "run_command"),
+            (RuntimeMode::Ask, true, "close"),
+        ] {
+            let ctx = CallerContext {
+                caller_session_id: caller,
+                surface_session_id: caller,
+                provider: ProviderKind::Claude,
+                runtime_mode: mode,
+                effective_read_only: false,
+                plan_mode: false,
+                group_member_name: None,
+            };
+            assert_eq!(
+                evaluate_write_policy(
+                    &ctx,
+                    HostToolKind::TerminalWrite,
+                    action,
+                    agent_owned,
+                    None,
+                    None,
+                    &session_allowed,
+                ),
+                WritePolicyOutcome::Allow
+            );
+        }
+        let user_close_ctx = CallerContext {
+            caller_session_id: caller,
+            surface_session_id: caller,
+            provider: ProviderKind::Claude,
+            runtime_mode: RuntimeMode::FullAccess,
+            effective_read_only: false,
+            plan_mode: false,
+            group_member_name: None,
+        };
+        assert!(matches!(
+            evaluate_write_policy(
+                &user_close_ctx,
+                HostToolKind::TerminalWrite,
+                "close",
+                false,
+                None,
+                None,
+                &session_allowed,
+            ),
+            WritePolicyOutcome::Deny {
+                code: "control_not_granted",
+                ..
+            }
+        ));
+        let mut plan_ctx = user_close_ctx.clone();
+        plan_ctx.plan_mode = true;
+        assert!(matches!(
+            evaluate_write_policy(
+                &plan_ctx,
+                HostToolKind::TerminalWrite,
+                "run_command",
+                false,
+                None,
+                None,
+                &session_allowed,
+            ),
+            WritePolicyOutcome::Deny {
+                code: "read_only_mode",
+                ..
+            }
+        ));
+        let other_caller_ctx = CallerContext {
+            caller_session_id: Uuid::new_v4(),
+            ..user_close_ctx
+        };
+        assert_eq!(
+            evaluate_write_policy(
+                &other_caller_ctx,
+                HostToolKind::TerminalWrite,
+                "run_command",
+                false,
+                None,
+                None,
+                &session_allowed,
+            ),
+            WritePolicyOutcome::Prompt {
+                offer_allow_origin: true,
+                policy_origin: Some(TERMINAL_WRITE_TRUST_KEY.to_owned()),
+            }
+        );
 
         // Workspace cwd validation & traversal rejection for `terminal_write(create)`.
         struct TempRoot(PathBuf);
@@ -8483,12 +8588,14 @@ mod tests {
             &agy_ctx,
             None,
             None,
-            None,
-            false,
+            Some(TERMINAL_WRITE_TRUST_KEY.to_owned()),
+            true,
             None,
             None,
         );
         assert!(approval.deadline.is_some());
+        assert!(approval.offer_allow_origin);
+        assert_eq!(approval.origin.as_deref(), Some(TERMINAL_WRITE_TRUST_KEY));
         assert_eq!(approval.detail, "ls -la (bracketed paste)");
         assert_eq!(approval.title, "worker: terminal_write (send_keys)");
     }

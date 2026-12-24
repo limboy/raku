@@ -2760,7 +2760,7 @@ fn surface_badge_omits_agent_prefix_on_tabs() {
             icon: "icons/bot.svg",
             label: None,
             tooltip: Some(tr!("right_panel.badge_agent")),
-            is_warning: false,
+            tone: SurfaceBadgeTone::Accent,
         })
     );
 
@@ -2777,7 +2777,7 @@ fn surface_badge_omits_agent_prefix_on_tabs() {
             icon: "icons/bot.svg",
             label: Some("Reviewer".into()),
             tooltip: Some(tr!("right_panel.badge_agent_named", name = "Reviewer")),
-            is_warning: false,
+            tone: SurfaceBadgeTone::Accent,
         })
     );
 
@@ -2786,10 +2786,34 @@ fn surface_badge_omits_agent_prefix_on_tabs() {
     assert_eq!(
         surface_badge_for_meta(&user_meta, &unnamed_ctx, now),
         Some(SurfaceBadge {
-            icon: "icons/lock-open.svg",
-            label: Some(tr!("right_panel.badge_control")),
+            icon: "icons/bot.svg",
+            label: None,
+            tooltip: Some(tr!("right_panel.badge_control")),
+            tone: SurfaceBadgeTone::Control,
+        })
+    );
+
+    let mut read_meta = host_tools::SurfaceMetadata::user();
+    read_meta.grant_for_caller(caller_id, host_tools::AttachGrant::Read, None, None);
+    assert_eq!(
+        surface_badge_for_meta(&read_meta, &unnamed_ctx, now),
+        Some(SurfaceBadge {
+            icon: "icons/eye.svg",
+            label: Some(tr!("right_panel.badge_shared")),
             tooltip: None,
-            is_warning: false,
+            tone: SurfaceBadgeTone::Accent,
+        })
+    );
+
+    let mut suspended_meta = host_tools::SurfaceMetadata::user();
+    suspended_meta.suspended_origin_note = Some("https://example.com".into());
+    assert_eq!(
+        surface_badge_for_meta(&suspended_meta, &unnamed_ctx, now),
+        Some(SurfaceBadge {
+            icon: "icons/alert.svg",
+            label: Some(tr!("right_panel.badge_suspended")),
+            tooltip: None,
+            tone: SurfaceBadgeTone::Warning,
         })
     );
 }

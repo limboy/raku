@@ -457,12 +457,19 @@ struct ShareContextSnapshot {
     caller_names: HashMap<Uuid, String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceBadgeTone {
+    Accent,
+    Control,
+    Warning,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SurfaceBadge {
     icon: &'static str,
     label: Option<String>,
     tooltip: Option<String>,
-    is_warning: bool,
+    tone: SurfaceBadgeTone,
 }
 
 fn surface_badge_for_meta(
@@ -483,7 +490,7 @@ fn surface_badge_for_meta(
                 icon: "icons/bot.svg",
                 label,
                 tooltip,
-                is_warning: false,
+                tone: SurfaceBadgeTone::Accent,
             })
         }
         host_tools::SurfaceOwner::User { grants, .. } => {
@@ -501,28 +508,32 @@ fn surface_badge_for_meta(
                 }
             }
             if active_count > 0 {
-                let (icon_path, label) = if has_control {
-                    ("icons/lock-open.svg", tr!("right_panel.badge_control"))
-                } else if share_ctx.is_group {
-                    (
-                        "icons/eye.svg",
-                        tr!("right_panel.badge_shared_count", count = active_count),
-                    )
+                if has_control {
+                    Some(SurfaceBadge {
+                        icon: "icons/bot.svg",
+                        label: None,
+                        tooltip: Some(tr!("right_panel.badge_control")),
+                        tone: SurfaceBadgeTone::Control,
+                    })
                 } else {
-                    ("icons/eye.svg", tr!("right_panel.badge_shared"))
-                };
-                Some(SurfaceBadge {
-                    icon: icon_path,
-                    label: Some(label),
-                    tooltip: None,
-                    is_warning: false,
-                })
+                    let label = if share_ctx.is_group {
+                        tr!("right_panel.badge_shared_count", count = active_count)
+                    } else {
+                        tr!("right_panel.badge_shared")
+                    };
+                    Some(SurfaceBadge {
+                        icon: "icons/eye.svg",
+                        label: Some(label),
+                        tooltip: None,
+                        tone: SurfaceBadgeTone::Accent,
+                    })
+                }
             } else if meta.suspended_origin_note.is_some() {
                 Some(SurfaceBadge {
                     icon: "icons/alert.svg",
                     label: Some(tr!("right_panel.badge_suspended")),
                     tooltip: None,
-                    is_warning: true,
+                    tone: SurfaceBadgeTone::Warning,
                 })
             } else {
                 None
@@ -3936,10 +3947,10 @@ impl RightPanel {
                         .child(label),
                 )
                 .when_some(badge, |element, badge| {
-                    let (bg, fg) = if badge.is_warning {
-                        (theme.warning.opacity(0.14), theme.warning)
-                    } else {
-                        (theme.accent.opacity(0.14), theme.accent)
+                    let (bg, fg) = match badge.tone {
+                        SurfaceBadgeTone::Accent => (theme.accent.opacity(0.14), theme.accent),
+                        SurfaceBadgeTone::Control => (theme.success.opacity(0.14), theme.success),
+                        SurfaceBadgeTone::Warning => (theme.warning.opacity(0.14), theme.warning),
                     };
                     let pill = div()
                         .id(SharedString::from(format!("right-panel-tab-badge-{index}")))

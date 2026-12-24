@@ -171,10 +171,14 @@ impl Raku {
                 if host.offer_allow_origin && host.origin.is_some() {
                     choices.push((
                         "allow-origin",
-                        if host.tool.is_simulator() {
-                            tr!("permission.allow_device_for_task")
-                        } else {
-                            tr!("permission.allow_origin_for_task")
+                        match host.tool {
+                            crate::model::HostToolKind::SimulatorAct => {
+                                tr!("permission.allow_device_for_task")
+                            }
+                            crate::model::HostToolKind::TerminalWrite => {
+                                tr!("permission.allow_for_session")
+                            }
+                            _ => tr!("permission.allow_origin_for_task"),
                         },
                         HostToolApprovalDecision::AllowOriginForTask,
                         false,
