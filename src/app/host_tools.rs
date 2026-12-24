@@ -95,7 +95,7 @@ pub(super) struct PendingHostToolApproval {
     pub(super) surface_id: Option<Uuid>,
 }
 
-/// Classification of a browser target URL under §4.2 / §6.3 security policy.
+/// Classification of a browser target URL under the navigation security policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum UrlPolicyClass {
     AboutBlank,
@@ -278,7 +278,7 @@ pub(super) enum WritePolicyOutcome {
     },
 }
 
-/// Applies §4.2 permission policy, evaluating Read-only/Plan mode, blocked URLs,
+/// Applies the write permission policy, evaluating Read-only/Plan mode, blocked URLs,
 /// `eval` precedence, and the stricter of current/destination origins.
 pub(super) fn evaluate_write_policy(
     ctx: &CallerContext,
@@ -322,7 +322,7 @@ pub(super) fn evaluate_write_policy(
                 .or_else(|| current_class.and_then(UrlPolicyClass::origin))
                 .map(str::to_owned);
 
-            // `eval` rule (§4.2) takes precedence over any origin allowlist.
+            // The `eval` rule takes precedence over any origin allowlist.
             if action == "eval" {
                 if ctx.runtime_mode == RuntimeMode::FullAccess && agent_owned {
                     return WritePolicyOutcome::Allow;
@@ -1408,7 +1408,7 @@ pub(super) fn revalidate_pinned_target(
 }
 
 // ---------------------------------------------------------------------------
-// Activity row formatting & open-surface metadata helpers (§8.5)
+// Activity row formatting & open-surface metadata helpers
 // ---------------------------------------------------------------------------
 
 pub(super) fn activity_host_tool_action_label(kind: HostToolKind) -> String {
