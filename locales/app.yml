@@ -168,8 +168,6 @@ session_search.remove:
   en: "Remove from saved messages"
 session_search.saved_hint:
   en: "Message saved."
-session_search.copy_link:
-  en: "Copy message link"
 session_search.message_missing:
   en: "This message is no longer in the conversation."
 session_search.next:

@@ -54,7 +54,7 @@ Use the Project, Date, and Saved controls above the results or type filters dire
 - `before:2026-12-01 scrolling` searches messages sent before local midnight on December 1. Title matches use the task creation date.
 - `is:saved project:raku scrolling` searches individual saved messages. Use `is:saved` alone to browse them, newest messages first.
 
-Use the bookmark and link buttons beside Copy under a prompt or completed reply to save it, remove it from saved messages, or copy its link. Links open the original message in the same local Raku installation. Deleting the task or rewinding past the message removes the target.
+Use the bookmark button beside Copy under a prompt or completed reply to save it or remove it from saved messages.
 
 ### Composer and agent control
 

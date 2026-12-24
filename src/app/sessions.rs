@@ -28,11 +28,11 @@ impl Raku {
         self.request_session_activation(session_id, SessionActivationTransition::Visit, cx);
     }
 
-    pub(crate) fn select_message(
+    pub(super) fn select_message(
         &mut self,
         session_id: Uuid,
         message_id: Uuid,
-        query: Option<String>,
+        query: String,
         cx: &mut Context<Self>,
     ) {
         if !self
@@ -100,7 +100,7 @@ impl Raku {
                 self.session_navigation
                     .visit(self.state.selected_session, session_id);
                 self.activate_session(session_id, cx);
-                self.reveal_history_message(message_id, query, cx);
+                self.reveal_history_message(message_id, Some(query), cx);
                 return;
             }
             SessionActivationTransition::Visit => self
@@ -956,7 +956,7 @@ impl Raku {
         if self.cancel_selected_group_reply(window, cx) {
             return;
         }
-        // Only direct message links leave a visible highlight to dismiss.
+        // Only direct message jumps leave a visible highlight to dismiss.
         if self
             .message_reveal
             .take()

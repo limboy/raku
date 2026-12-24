@@ -1814,7 +1814,7 @@ impl Raku {
                 let query = self.command_palette.history_query.text.clone();
                 self.close_command_palette(window, cx);
                 if let Some(id) = matched {
-                    self.select_message(session_id, id, Some(query), cx);
+                    self.select_message(session_id, id, query, cx);
                 } else {
                     self.select_session(session_id, cx);
                 }

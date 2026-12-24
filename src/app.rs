@@ -1146,7 +1146,7 @@ enum SessionActivationTransition {
     Visit,
     Message {
         message_id: Uuid,
-        query: Option<String>,
+        query: String,
     },
     Back {
         from: Uuid,
@@ -1531,8 +1531,6 @@ pub struct Raku {
     header_drag_armed: bool,
     toast: Option<ToastState>,
     toast_generation: u64,
-    copied_control_feedback: HashMap<String, u64>,
-    copied_control_generation: u64,
     copied_message_feedback: HashMap<Uuid, u64>,
     copied_message_generation: u64,
     copied_activity_feedback: HashMap<(Uuid, ActivityDisclosureSectionKind), u64>,
@@ -2803,13 +2801,6 @@ impl Raku {
                             raku.update(cx, |raku, cx| raku.open_agent_settings(name, window, cx));
                         return;
                     }
-                    if let Some((session, Some(message))) = crate::session_link::destination(target)
-                    {
-                        let _ = raku.update(cx, |raku, cx| {
-                            raku.select_message(session, message, None, cx)
-                        });
-                        return;
-                    }
                     if let Some(side_chat) = side_chat::side_chat_link_target(target) {
                         let _ =
                             raku.update(cx, |raku, cx| raku.open_side_chat(side_chat, window, cx));
@@ -3019,8 +3010,6 @@ impl Raku {
                     hovered: false,
                 }),
                 toast_generation: 0,
-                copied_control_feedback: HashMap::new(),
-                copied_control_generation: 0,
                 copied_message_feedback: HashMap::new(),
                 copied_message_generation: 0,
                 copied_activity_feedback: HashMap::new(),

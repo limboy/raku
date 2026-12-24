@@ -235,33 +235,6 @@ fn format_message_time_at(created_at: u64, now: DateTime<Local>) -> String {
 }
 
 impl Raku {
-    pub(super) fn control_was_copied(&self, control_id: &str) -> bool {
-        self.copied_control_feedback.contains_key(control_id)
-    }
-
-    pub(super) fn show_control_copied(
-        &mut self,
-        control_id: impl Into<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let control_id = control_id.into();
-        self.copied_control_generation = self.copied_control_generation.wrapping_add(1);
-        let generation = self.copied_control_generation;
-        self.copied_control_feedback
-            .insert(control_id.clone(), generation);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.copied_control_feedback.get(&control_id) == Some(&generation) {
-                    this.copied_control_feedback.remove(&control_id);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn show_message_copied(&mut self, message_id: Uuid, cx: &mut Context<Self>) {
         self.copied_message_generation = self.copied_message_generation.wrapping_add(1);
         let generation = self.copied_message_generation;
@@ -281,7 +254,7 @@ impl Raku {
 }
 
 pub(super) struct MessageHistoryActions {
-    buttons: [AnyElement; 2],
+    button: AnyElement,
     focused: bool,
 }
 
@@ -314,76 +287,45 @@ impl Raku {
             footer_icon_color(theme)
         };
         let hover = theme.overlay_strong;
-        let link_id = format!("copy-message-link-{message_id}");
         let save_id = format!("bookmark-message-{message_id}");
-        let link_focus = self.transcript_control_focus(link_id.clone(), cx);
         let save_focus = self.transcript_control_focus(save_id.clone(), cx);
-        let button =
-            |id: &str, focus: &FocusHandle, asset: &'static str, label: String, tint: Hsla| {
-                div()
-                    .id(SharedString::from(id.to_owned()))
-                    .role(gpui::Role::Button)
-                    .aria_label(label.clone())
-                    .track_focus(focus)
-                    .tab_group()
-                    .tab_index(0)
-                    .tab_stop(true)
-                    .flex_none()
-                    .size(px(if compact { 22. } else { 27. }))
-                    .when(compact, |button| button.my(px(-3.)).mx(px(-2.)))
-                    .rounded(px(if compact { 6. } else { 8. }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_default()
-                    .focus_visible(move |s| s.bg(hover))
-                    .hover(move |s| s.bg(hover))
-                    .child(icon(asset, if compact { 12. } else { 14. }, tint))
-                    .tooltip(Tooltip::text(label))
-            };
-        let copied = self.control_was_copied(&link_id);
-        let link = button(
-            &link_id,
-            &link_focus,
-            if copied {
-                "icons/check.svg"
-            } else {
-                "icons/ant/link.svg"
-            },
-            if copied {
-                tr!("common.copied")
-            } else {
-                tr!("session_search.copy_link")
-            },
-            color,
-        )
-        .on_activation(cx, move |this, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(crate::session_link::message_url(
-                session_id, message_id,
-            )));
-            this.show_control_copied(link_id.clone(), cx);
-        });
-        let save = button(
-            &save_id,
-            &save_focus,
-            if saved {
-                "icons/ant/bookmark-filled.svg"
-            } else {
-                "icons/ant/bookmark.svg"
-            },
-            if saved {
-                tr!("session_search.remove")
-            } else {
-                tr!("session_search.save")
-            },
-            if saved { theme.accent } else { color },
-        )
-        .on_activation(cx, move |this, _, cx| {
-            this.toggle_message_bookmark(session_id, message_id, cx);
-        });
+        let label = if saved {
+            tr!("session_search.remove")
+        } else {
+            tr!("session_search.save")
+        };
+        let asset = if saved {
+            "icons/ant/bookmark-filled.svg"
+        } else {
+            "icons/ant/bookmark.svg"
+        };
+        let tint = if saved { theme.accent } else { color };
+        let save = div()
+            .id(SharedString::from(save_id))
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .track_focus(&save_focus)
+            .tab_group()
+            .tab_index(0)
+            .tab_stop(true)
+            .flex_none()
+            .size(px(if compact { 22. } else { 27. }))
+            .when(compact, |button| button.my(px(-3.)).mx(px(-2.)))
+            .rounded(px(if compact { 6. } else { 8. }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .focus_visible(move |s| s.bg(hover))
+            .hover(move |s| s.bg(hover))
+            .child(icon(asset, if compact { 12. } else { 14. }, tint))
+            .tooltip(Tooltip::text(label))
+            .on_activation(cx, move |this, _, cx| {
+                this.toggle_message_bookmark(session_id, message_id, cx);
+            });
         Some(MessageHistoryActions {
-            buttons: [link.into_any_element(), save.into_any_element()],
-            focused: link_focus.is_focused(window) || save_focus.is_focused(window),
+            button: save.into_any_element(),
+            focused: save_focus.is_focused(window),
         })
     }
 }
@@ -514,7 +456,7 @@ pub(super) fn render_message_footer(
     }
     footer = footer.children(copy_button);
     if let Some(actions) = history_actions {
-        footer = footer.children(actions.buttons);
+        footer = footer.child(actions.button);
     }
     if !align_right {
         if let Some(target) = retry_action {
@@ -990,7 +932,7 @@ pub(super) fn speaker_layout(
             });
             byline
                 .child(speaker_copy_button(theme, copy))
-                .when_some(history, |row, actions| row.children(actions.buttons))
+                .when_some(history, |row, actions| row.child(actions.button))
                 .children(retry)
                 .children(reply)
         })

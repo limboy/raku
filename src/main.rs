@@ -216,7 +216,7 @@ fn run() {
     let font_source = crate::theme::FontSource(platform.text_system());
     let application = gpui::Application::with_platform(platform);
     application.on_open_urls(move |urls| {
-        for session_id in urls.iter().filter_map(|url| session_link::destination(url)) {
+        for session_id in urls.iter().filter_map(|url| session_link::session_id(url)) {
             let _ = session_links_tx.try_send(session_id);
         }
     });
@@ -372,13 +372,9 @@ fn run() {
                 .expect("failed to open Raku window");
 
             cx.spawn(async move |cx| {
-                while let Ok((session_id, message_id)) = session_links_rx.recv().await {
+                while let Ok(session_id) = session_links_rx.recv().await {
                     let _ = window.update(cx, |raku, window, cx| {
-                        if let Some(id) = message_id {
-                            raku.select_message(session_id, id, None, cx);
-                        } else {
-                            raku.open_session_link(session_id, cx);
-                        }
+                        raku.open_session_link(session_id, cx);
                         window.activate_window();
                         cx.activate(true);
                     });
