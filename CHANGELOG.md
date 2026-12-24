@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [4.2.0] - 2026-12-24
+
 - Fix parallel group chat rounds letting members who start later see replies already given in the same round
 - Name each member and its model when you export, copy, or link a group chat, instead of labeling every reply "Assistant"
 - Start new group chats with every member answering at once; pick one member or "In turn" when you create or edit the group
@@ -23,6 +25,10 @@ the original feature bullet instead of adding separate entries for them.
 - See who will answer each group chat message before you send it, and change that or the reply order for that message only
 - Members you mention in a group chat now answer in the order you mention them when replies are set to "In turn"
 - Edit and resend a message in a group chat. Everything after it is removed, files members changed since then are restored, and the members it goes to answer again
+- Add an iOS Simulator tab to the right panel, so you can boot, view, and control iPhone and iPad simulators without leaving Raku (requires Xcode 27 or later)
+- Let agents inspect and control the simulator to check their own work
+- Add simulator controls for rotation, device bezels, zoom, appearance, keyboard, location, screenshots, screen recording, and annotations
+- Show Antigravity's questions as a form you can answer, instead of a list in its reply
 
 ## [4.1.0] - 2026-12-24
 
