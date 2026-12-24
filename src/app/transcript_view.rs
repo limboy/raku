@@ -3492,11 +3492,10 @@ impl Raku {
                     )
                 })
                 .filter(|(kind, surface_id)| {
-                    let target = if kind.is_browser() {
-                        super::right_panel::RightPanelSurface::Browser(*surface_id)
-                    } else {
-                        super::right_panel::RightPanelSurface::Terminal(*surface_id)
-                    };
+                    let target = super::right_panel::RightPanelSurface::of_kind(
+                        super::host_tools::PanelSurfaceKind::of(*kind),
+                        *surface_id,
+                    );
                     self.right_panel.read(cx).has_live_surface(&target)
                 })
                 .map(|(kind, surface_id)| {
@@ -3546,10 +3545,12 @@ impl Raku {
                             .active(|element| element.bg(activity_active_surface))
                     })
                     .when_some(host_tool_kind, |row, kind| {
-                        let surface_icon = if kind.is_browser() {
-                            "icons/globe.svg"
-                        } else {
-                            "icons/terminal.svg"
+                        let surface_icon = match super::host_tools::PanelSurfaceKind::of(kind) {
+                            super::host_tools::PanelSurfaceKind::Browser => "icons/globe.svg",
+                            super::host_tools::PanelSurfaceKind::Terminal => "icons/terminal.svg",
+                            super::host_tools::PanelSurfaceKind::Simulator => {
+                                "icons/ant/mobile-app.svg"
+                            }
                         };
                         row.child(icon(surface_icon, 12.0, theme.text_secondary))
                     })

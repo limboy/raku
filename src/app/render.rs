@@ -270,7 +270,7 @@ impl Render for Raku {
         }
         // Settle native browser visibility before rendering the workspace
         // and its overlays.
-        self.sync_browser_webviews(cx);
+        self.sync_native_views(cx);
         if self.fps_counter_visible {
             self.tick_fps(window);
         }

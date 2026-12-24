@@ -130,6 +130,13 @@ const HOST_TOOLS_INSTRUCTIONS: &str = concat!(
     "A turn may end with a `[[raku-surfaces]]` note listing currently reachable surfaces and live errors."
 );
 
+/// Added only when the simulator tools are, so other tasks never read about them.
+const SIMULATOR_TOOLS_INSTRUCTIONS: &str = concat!(
+    "The `simulator_*` tools show and control iOS simulators in Raku's right panel. ",
+    "Prefer them over `simctl` for looking at or touching a simulator, because the user can watch. ",
+    "`open` a device to get a tab, then take a snapshot or screenshot before you tap."
+);
+
 /// Introduces the user's own text from Settings → Providers, so the model
 /// can tell it apart from Raku's conventions above it.
 const CUSTOM_INSTRUCTIONS_HEADER: &str =
@@ -149,6 +156,14 @@ pub(crate) fn system_instructions(
     if !host_tools.enabled_tools.is_empty() {
         base.push_str("\n\n");
         base.push_str(HOST_TOOLS_INSTRUCTIONS);
+        if host_tools
+            .enabled_tools
+            .iter()
+            .any(|tool| tool.is_simulator())
+        {
+            base.push_str("\n\n");
+            base.push_str(SIMULATOR_TOOLS_INSTRUCTIONS);
+        }
     }
     match custom.map(str::trim).filter(|text| !text.is_empty()) {
         Some(custom) => format!("{base}\n\n{CUSTOM_INSTRUCTIONS_HEADER}\n\n{custom}"),

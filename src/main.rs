@@ -19,6 +19,7 @@ use raku_client::{
 use raku_input as input;
 use raku_md as md;
 use raku_md::review_diff;
+use raku_simulator as simulator;
 use raku_terminal as terminal;
 use raku_ui::{assets, platform, theme};
 
@@ -284,6 +285,8 @@ fn run() {
                 KeyBinding::new("secondary-u", ToggleUsagePanel, None),
                 KeyBinding::new("secondary-s", SaveFile, None),
                 KeyBinding::new("escape", CancelTurn, Some("Raku")),
+                // A focused simulator gets Escape itself.
+                KeyBinding::new("escape", simulator::SendEscape, Some("Simulator")),
                 KeyBinding::new("secondary-c", CopySelection, Some("Raku")),
                 KeyBinding::new("ctrl-secondary-d", LookUp, Some("Raku")),
                 // Find and replace in the right panel's file editor, on the

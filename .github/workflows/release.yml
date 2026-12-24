@@ -121,9 +121,10 @@ jobs:
         run: |
           cargo build --locked --release --target aarch64-apple-darwin \
             --package raku --bin raku --package raku-daemon --bin raku-daemon \
-            --package raku-cli --bin raku-cli
+            --package raku-cli --bin raku-cli \
+            --package raku-simulator-service --bin raku-simulator-service
           mkdir -p target/release
-          for executable in raku raku-daemon raku-cli; do
+          for executable in raku raku-daemon raku-cli raku-simulator-service; do
             lipo "target/aarch64-apple-darwin/release/$executable" -verify_arch arm64
             ln -sf "../aarch64-apple-darwin/release/$executable" "target/release/$executable"
           done

@@ -1,11 +1,11 @@
 # iOS Simulator Plan
 
-**Status: proposed, not implemented.** Phase 0 decides whether the rest goes
-ahead. Anything marked *Unverified* needs a probe before code depends on it.
+**Status: Phases 0 to 2 are implemented. Phase 3 is not started.** Section 9
+lists what has not been tested yet.
 
 An iOS Simulator tab in the right panel, next to Browser and Terminal. The
-user sees and controls a booted simulator without leaving Raku. Later, the
-task's agent can use the same simulator to check its own work.
+user sees and controls a booted simulator without leaving Raku. The task's
+agent can use the same simulator to check its own work.
 
 ---
 
@@ -38,24 +38,55 @@ task's agent can use the same simulator to check its own work.
 
 ## 2. What we know
 
-Probed on 2026-12-24 with Xcode 27.3 (27C47) and two booted iOS 26.3 devices,
-using a throwaway read-only program.
+Probed on 2026-12-24 with Xcode 27.3 (27C47) and iOS 26.3. No other version of
+Xcode 27 has been tried.
 
-| Question | Result |
+| Probe | Result |
 | --- | --- |
-| Can we read the screen? | Yes. `framebufferSurface` on each device's display port returned a 1206×2622 `BGRA` IOSurface. |
-| Do we learn about new frames? | Yes. `registerCallbackWithUUID:damageRectanglesCallback:` fired only when the screen changed: up to 36 times in 3 s on an active device, and once in 62 s on an idle one. |
-| Is each frame a new surface? | Apparently not. The surface's seed rose by one per callback, so frames are drawn in place. |
-| Does the hardened runtime block the frameworks? | No, with an ad-hoc signature and the hardened runtime on. Both are signed by Apple. *Unverified* with the release identity. |
-| Are the input entry points there? | `SimDeviceLegacyHIDClient` and the `IndigoHIDMessageFor…` mouse, button, keyboard, and scroll functions resolve. *Unverified:* no input was sent. |
-| Can GPUI draw the frames itself? | Not directly. `paint_surface` in the pinned revision accepts only `420YpCbCr8BiPlanarFullRange`, not `BGRA`. |
+| 0.1 Input | Pass: tap, long press, swipe, typing with Shift and Delete, and Home. Not tried with Connect Hardware Keyboard switched on and off. |
+| 0.2 Surface over XPC | Pass. |
+| 0.3 Native view | Pass. Frames are drawn in place, so the layer needs `setContentsChanged` rather than a new surface. Clicks fall through to GPUI. |
+| 0.4 Release signing | Pass with Developer ID and the hardened runtime, and no entitlements. Notarized and stapled. |
+| 0.5 Rotation, reboot, shutdown | Known, see below. |
+| 0.6 Accessibility tree | Pass, in 0.06 to 0.2 s per app. |
+| 0.7 Other clients | Several clients can show and control one device. Not tried with DeviceHub, which replaces Simulator.app in Xcode 27. |
 
-Two framework locations matter:
+### Screen
+
+- `maskedFramebufferSurface` is a `BGRA` IOSurface with the rounded corners and
+  Dynamic Island cut out. GPUI's `paint_surface` does not accept `BGRA`.
+- The surface is always portrait. `screenProperties.uiOrientation` says how to
+  turn it: 1 portrait, 2 upside down, 3 landscape left, 4 landscape right.
+  `simctl` screenshots and accessibility frames are already upright.
+- Screen callbacks need blocks with these exact signatures: `v8@?0`,
+  `v24@?0@"IOSurface"8@"IOSurface"16`, and `v16@?0@"<SimScreenProperties>"8`.
+
+### Input
+
+- `IndigoHIDMessageForMouseNSEvent(CGPoint *, CGPoint *, u32 target,
+  NSEventType, CGSize, edge)`, with target `0x32` and event types 1 (down),
+  6 (dragged), and 2 (up). Positions are fractions of the portrait screen.
+  Moves less than 16 ms apart return NULL, which is harmless.
+- `IndigoHIDMessageForButton(0, 1 | 2, 0x33)` presses and releases Home.
+- `IndigoHIDMessageForKeyboardArbitrary(usage, 1 | 2)` presses and releases a
+  key.
+- For Phase 3: a Mach message to the device's `PurpleWorkspacePort` rotates it.
+  `msgh_bits` 0x13, size 108, ID 0x7b, then u32 values at 0x18
+  (`50 | 0x20000`), 0x48 (4), and 0x4c (the `UIDeviceOrientation`).
+
+### `simctl`
+
+- `boot` succeeds on a device that is already booted, so success does not show
+  who booted it.
+- `io screenshot -` writes a file named `-` in the current directory. Use a
+  temporary file.
+
+### Frameworks
 
 - `CoreSimulator.framework` is in `/Library/Developer/PrivateFrameworks`.
 - `SimulatorKit.framework` is in `Xcode.app/Contents/SharedFrameworks` in
-  Xcode 27.3. *Unverified* for 27.0, so check
-  `Contents/Developer/Library/PrivateFrameworks` as well.
+  Xcode 27.3. The service also looks in
+  `Contents/Developer/Library/PrivateFrameworks`.
 
 ---
 
@@ -73,7 +104,7 @@ raku-simulator.xpc  (one process, all devices)
                     ▼
 CoreSimulator + SimulatorKit  ──  booted devices
 
-simctl: list, boot, shut down, install, launch, screenshot, record
+simctl: list, boot, shut down, install, launch, open URL, clipboard, screenshot
 ```
 
 ### Why a separate process
@@ -87,11 +118,7 @@ tabs; in Raku, it costs the user every running task.
 The app needs the simulator's IOSurface itself, not a copy of its pixels. XPC
 can carry one with `IOSurfaceCreateXPCObject` and
 `IOSurfaceLookupFromXPCObject`. macOS also starts a bundled service on demand
-and reports when it dies. *Unverified* for simulator surfaces (probe 0.2).
-
-If that fails, the fallback is to load the frameworks inside Raku. That gives
-up crash isolation, and any signing exemption would then apply to all of Raku,
-so it needs a fresh decision rather than a quiet switch.
+and reports when it dies.
 
 ### Why a native view
 
@@ -131,11 +158,11 @@ Nothing links the private frameworks, so CI needs no particular Xcode.
 | Where | Change |
 | --- | --- |
 | [model.rs](../crates/raku-protocol/src/model.rs) | `SimulatorInspect` and `SimulatorAct` in `HostToolKind`, with their definitions. |
-| [protocol.rs](../crates/raku-protocol/src/protocol.rs) | Raise `PROTOCOL_VERSION` (currently 30). |
+| [protocol.rs](../crates/raku-protocol/src/protocol.rs) | `PROTOCOL_VERSION` is now 31. |
 | [daemon.rs](../src/daemon.rs) | Add both tools to `desktop_owner_capabilities`. Without this the daemon rejects every call. |
 | [driver/mod.rs](../crates/raku-core/src/driver/mod.rs) | `HOST_TOOLS_INSTRUCTIONS` names only browsers and terminals. Mention simulators only when their tools are enabled. |
-| [host_tools.rs](../src/app/host_tools.rs) | A third `PanelSurfaceKind`, the policy in section 6, and the surfaces note. |
-| [composer.rs](../src/app/composer.rs), [transcript_view.rs](../src/app/transcript_view.rs), right_panel/mod.rs | Replace `is_browser` checks with `PanelSurfaceKind`. Today anything that is not a browser is treated as a terminal, so simulators would get the wrong label, icon, and tab. |
+| [host_tools.rs](../src/app/host_tools.rs), [host_tools/simulator.rs](../src/app/host_tools/simulator.rs) | A third `PanelSurfaceKind`, the policy in section 6, and the surfaces note. |
+| [composer.rs](../src/app/composer.rs), [transcript_view.rs](../src/app/transcript_view.rs), right_panel/mod.rs | `PanelSurfaceKind` in place of the old `is_browser` checks, which treated anything else as a terminal. |
 
 The four provider drivers and Pi's extension build their tool lists from
 `HostToolKind`, so they need no simulator code.
@@ -151,19 +178,20 @@ The four provider drivers and Pi's extension build their tool lists from
 - Debug rebuilds reuse the bundle while the old app is still running. Unlink
   the old executable before copying, as the script does for the app, and add
   the service to the `xattr -cr` list. Sign it before the app.
-- If probe 0.4 shows it needs `disable-library-validation`, give that
+- It needs no entitlements. If a later Xcode changes that, give the
   entitlement to the service only, never to Raku.
 
 ### Service messages
 
-- **Requests:** `probe { developer_dir }`, `attach { udid }`, `detach`,
-  `touch`, `scroll`, `key`, `button`.
-- **Events:** `surface` (carries the IOSurface, sent on attach and whenever it
-  is replaced), `damaged`, `device_gone`, `error { code }`.
+The types are in
+[raku-simulator-service](../crates/raku-simulator-service/src/lib.rs). Every
+message carries the attachment ID, and the app drops events for an attachment
+it has already closed.
 
-Every message carries the attachment ID. The app drops events for an
-attachment it has already closed. Attachments to one device are counted, so
-closing one tab does not stop frames for another.
+Each attachment registers its own screen callbacks, so closing one tab does not
+stop frames for another. The callbacks stay registered while the tab is hidden
+and only the frame events stop. Otherwise the tab would miss a rotation, and an
+agent's next tap would land in the wrong place.
 
 ---
 
@@ -214,7 +242,7 @@ three crashes in a minute and leaves **Reconnect** to the user.
   or Metal, with implicit animations off.
 - Merge `damaged` events so there is at most one layer update per display
   refresh. Nothing ticks when no frames arrive.
-- Detach from frames while the tab is hidden, the panel is sliding, or macOS
+- Stop frame events while the tab is hidden, the panel is sliding, or macOS
   reports the window as fully covered. Raku does not track window occlusion
   today, so `SimulatorHost` must observe
   `NSWindowDidChangeOcclusionStateNotification` itself. The `occluded` flag in
@@ -229,10 +257,14 @@ three crashes in a minute and leaves **Reconnect** to the user.
 
 - The native view only displays. Its `hitTest:` returns nil, so clicks and
   keys reach GPUI, which already handles focus. This avoids the first
-  responder workarounds that `WKWebView` needs. *Unverified* (probe 0.3).
+  responder workarounds that `WKWebView` needs.
+- Scrolling with a trackpad or wheel is sent as a one-finger drag.
+- The user's keys reach the device only if a US keyboard has them. When an
+  agent types anything else, the whole text is pasted, which replaces the
+  device's clipboard.
 - The screen is one tab stop. While it is focused, plain keys go to the
   device, except **Tab** and **Shift-Tab**, which always move focus out. The
-  Device menu can send a Tab key. Raku's ⌘ shortcuts keep working.
+  toolbar's menu can send a Tab key. Raku's ⌘ shortcuts keep working.
 - A visible focus ring shows when the device has the keyboard.
 - Every toolbar control is reachable by keyboard and has a text label. A
   device action always has a button, never only a gesture.
@@ -243,7 +275,7 @@ three crashes in a minute and leaves **Reconnect** to the user.
 
 | Tool | Actions |
 | --- | --- |
-| `simulator_inspect` (read-only) | `list`, `screenshot`, `snapshot` *(gated on probe 0.6)* |
+| `simulator_inspect` (read-only) | `list`, `screenshot`, `snapshot` |
 | `simulator_act` | `open`, `tap`, `swipe`, `type`, `press_button`, `install`, `launch`, `open_url`, `shutdown`, `close` |
 
 ### Access
@@ -288,7 +320,9 @@ three crashes in a minute and leaves **Reconnect** to the user.
 
 ### Shutting down
 
-- Raku records which agent booted each device. That agent may use `shutdown`
+- Raku records which agent booted each device, with the process ID of the
+  device's `launchd_sim`. A new ID means someone else has rebooted it, and the
+  record no longer counts. That agent may use `shutdown`
   on it, even after closing its tab.
 - Refuse while someone else's Raku tab shows the device. Raku cannot tell whether
   Xcode or another tool is using it.
@@ -324,7 +358,7 @@ started before the check finishes, will not have them.
 
 ## 7. Phases
 
-### Phase 0: probes (no product code)
+### Phase 0: probes (done)
 
 Use a simulator created for the purpose, never one of the user's devices.
 Run them in this order.
@@ -341,10 +375,7 @@ Run them in this order.
 
 **Go or no-go:** 0.1 to 0.4 must pass. Record the results in section 2.
 
-Both frameworks are signed by Apple, and the ad-hoc test ran with the hardened
-runtime on, so 0.4 is expected to pass without an entitlement.
-
-### Phase 1: a usable tab
+### Phase 1: a usable tab (done, except the Xcode 27.0 check)
 
 Crates, service, bundling, device picker, boot and shut down, live screen
 scaled to fit, tap, long press, drag, scroll, typing, Home, and every state in
@@ -355,7 +386,7 @@ A device that is already rotated must display and take taps correctly.
 killing the service leaves Raku running with a working **Reconnect**; and the
 same checks pass on Xcode 27.0, the oldest supported version.
 
-### Phase 2: agent tools
+### Phase 2: agent tools (done, live-tested with Claude only)
 
 Everything in section 6, for all four providers.
 
@@ -370,8 +401,8 @@ behaving as the table says.
 - Rotate, Lock, screenshot to the composer, and video recording
 - Pinch and two-finger drag with ⌥, as in Simulator.app
 - Copy and paste between the Mac and the device
-- Chinese, Japanese, and other composed text, probably by pasting it, which
-  replaces the device's clipboard
+- Typing Chinese, Japanese, and other composed text with an input method.
+  Agents can already enter it, because `type` pastes it
 
 ---
 
@@ -394,14 +425,25 @@ behaving as the table says.
   rotation, and letterboxing), `simctl` JSON parsing, state changes, the
   approval table, device-bound shares, the DerivedData rule, and who may shut
   down a device. None needs a simulator.
-- **Ignored live tests:** boot a temporary device, attach, send input, and
-  delete the device afterwards.
+- **Live checks:** [check-simulator.sh](../scripts/check-simulator.sh) boots a
+  temporary device, drives the service and the real tab against it, and deletes
+  it afterwards. Run it for each new Xcode.
 - **Performance:** follow [performance.md](performance.md). Compare a
   streaming transcript with the tab hidden, idle, and animating. Hidden and
   idle should match having no tab at all, and animating should add no GPUI
   redraws.
 - **Builds:** use the running dev watcher. Do not run Cargo while it is
   building.
+
+### Not tested yet
+
+- Xcode 27.0, or any version other than 27.3
+- The agent tools with Codex, Pi, and Antigravity
+- Approval cards in Supervised and Auto-accept edits, and a user's tab shared
+  with `Control`, beyond unit tests
+- The performance comparison above
+- A full release build with the service in it
+- Use beside DeviceHub, and Connect Hardware Keyboard switched on and off
 
 ---
 

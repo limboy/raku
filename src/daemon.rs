@@ -13,6 +13,8 @@ pub fn desktop_owner_capabilities() -> raku_client::OwnerCapabilities {
             raku_client::HostToolKind::BrowserAct,
             raku_client::HostToolKind::TerminalRead,
             raku_client::HostToolKind::TerminalWrite,
+            raku_client::HostToolKind::SimulatorInspect,
+            raku_client::HostToolKind::SimulatorAct,
         ],
     }
 }

@@ -121,6 +121,7 @@ command_palette.show_right_panel: 右パネルを表示
 command_palette.hide_right_panel: 右パネルを隠す
 command_palette.new_browser: 新しいブラウザータブ
 command_palette.new_terminal: 新しいターミナルタブ
+command_palette.new_simulator: 新しい iOS シミュレータタブ
 command_palette.current: 現在
 command_palette.you: あなた
 command_palette.agent: エージェント
@@ -835,6 +836,7 @@ session.rewound_with_stale_refs: "タスクをターン %{turn} の前まで巻�
 
 right_panel.browser: ブラウザ
 right_panel.terminal: ターミナル
+right_panel.simulator: iOS シミュレータ
 right_panel.files: ファイル
 right_panel.diff: レビュー
 right_panel.toggle: 右パネルの表示を切り替える
@@ -842,6 +844,7 @@ right_panel.open_surface: パネルを開く
 right_panel.choose_surface: 右パネルに表示する内容を選択します
 right_panel.browser_description: ローカルアプリまたは URL を開きます
 right_panel.terminal_description: このワークスペースでシェルを起動します
+right_panel.simulator_description: iPhone や iPad を実行して操作します
 right_panel.files_description: ワークスペースのファイルを閲覧します
 right_panel.side_chat_description: タスクを中断せずに横から質問します
 right_panel.terminal_unavailable: ターミナルを利用できません
@@ -1564,6 +1567,9 @@ right_panel.share_revoke_all: "すべてのエージェントアクセスを取�
 right_panel.share_all_current_members: "現在のすべてのメンバー"
 right_panel.share_origin_label: "オリジン: %{origin}"
 right_panel.share_suspended_notice: "オリジン変更により停止 — 再有効化するには再共有してください"
+right_panel.share_device_changed_notice: "デバイスの切り替えにより停止中 — 再度共有すると有効になります"
+right_panel.share_device_changed_toast: "共有されませんでした — タブに別のデバイスが表示されています"
+right_panel.share_simulator_note: "このタブを共有します。エージェントはデバイス自体をいつでも開けます。"
 right_panel.share_granted_toast: "%{surface} の読み取りアクセスを共有しました"
 right_panel.share_revoked_toast: "エージェントアクセスを取り消しました"
 right_panel.open_tab: "タブを開く"
@@ -1574,8 +1580,10 @@ composer.share_live_group_note: "ライブ読み取りアクセスのみを付�
 composer.share_live_surface: "対象: %{surface}"
 activity.action_browser: "ブラウザ"
 activity.action_terminal: "ターミナル"
+activity.action_simulator: "iOS シミュレータ"
 activity.status_timed_out: "タイムアウト"
 permission.allow_origin_for_task: "このタスクでこのオリジンを許可"
+permission.allow_device_for_task: "このタスクでこのデバイスを許可"
 permission.deny: "拒否"
 right_panel.share_allow_control: "エージェント操作を許可"
 right_panel.share_control_origin: "%{origin} でエージェント操作が有効"
@@ -1591,3 +1599,30 @@ cli.conflict_detail: "%{path} はこのアプリのものではないため、�
 cli.install_as: "%{name} としてインストール"
 cli.names_taken: "%{path} も別のプログラムです。削除するか名前を変更してから、もう一度お試しください。"
 cli.move_to_applications: "Raku をアプリケーションフォルダに移動し、そこから開いてもう一度お試しください。"
+simulator.no_window: シミュレータをこのウインドウに表示できませんでした。
+simulator.service_stopped: シミュレータとの接続が続けて切れました。
+simulator.choose_device: デバイスを選択
+simulator.booted: 実行中
+simulator.device_menu: デバイスの操作
+simulator.send_tab: Tab キーを送信
+simulator.shut_down: システム終了
+simulator.home: ホーム
+simulator.dismiss: 閉じる
+simulator.untested_xcode: "Raku は Xcode %{version} でテストされていません。一部の機能が動作しない場合があります。"
+simulator.checking: シミュレータを探しています…
+simulator.no_xcode: Xcode が必要です
+simulator.no_xcode_description: "Xcode %{version} 以降をインストールし、Xcode の「Locations」設定で選択してください。"
+simulator.xcode_too_old: "Xcode %{version} 以降が必要です"
+simulator.xcode_too_old_description: "現在は Xcode %{version} が選択されています。Xcode の「Locations」設定で新しいものを選択してください。"
+simulator.check_again: 再確認
+simulator.no_devices: シミュレータがありません
+simulator.no_devices_description: Xcode で iPhone または iPad のシミュレータを追加してください。
+simulator.shut_down_state: このシミュレータは終了しています。
+simulator.boot: 起動
+simulator.booting: シミュレータを起動しています…
+simulator.shutting_down: 終了しています…
+simulator.connecting: 接続しています…
+simulator.unsupported_xcode: この Xcode のバージョンには対応していません
+simulator.unsupported_xcode_description: "Xcode %{version} のシミュレータを使用できませんでした: %{detail}"
+simulator.reconnect: 再接続
+simulator.failed: シミュレータを利用できません

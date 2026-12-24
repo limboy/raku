@@ -1546,7 +1546,7 @@ pub fn strip_surfaces_context(text: &str) -> String {
         .to_owned()
 }
 
-/// Which Raku-hosted browser or terminal tool is requested or enabled.
+/// Which Raku-hosted browser, terminal, or simulator tool is requested or enabled.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum HostToolKind {
@@ -1554,14 +1554,18 @@ pub enum HostToolKind {
     BrowserAct,
     TerminalRead,
     TerminalWrite,
+    SimulatorInspect,
+    SimulatorAct,
 }
 
 impl HostToolKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::BrowserInspect,
         Self::BrowserAct,
         Self::TerminalRead,
         Self::TerminalWrite,
+        Self::SimulatorInspect,
+        Self::SimulatorAct,
     ];
 
     pub const fn tool_name(self) -> &'static str {
@@ -1570,6 +1574,8 @@ impl HostToolKind {
             Self::BrowserAct => "browser_act",
             Self::TerminalRead => "terminal_read",
             Self::TerminalWrite => "terminal_write",
+            Self::SimulatorInspect => "simulator_inspect",
+            Self::SimulatorAct => "simulator_act",
         }
     }
 
@@ -1579,6 +1585,8 @@ impl HostToolKind {
             Self::BrowserAct => "raku_browser_act",
             Self::TerminalRead => "raku_terminal_read",
             Self::TerminalWrite => "raku_terminal_write",
+            Self::SimulatorInspect => "raku_simulator_inspect",
+            Self::SimulatorAct => "raku_simulator_act",
         }
     }
 
@@ -1596,12 +1604,17 @@ impl HostToolKind {
             "browser_act" => Some(Self::BrowserAct),
             "terminal_read" => Some(Self::TerminalRead),
             "terminal_write" => Some(Self::TerminalWrite),
+            "simulator_inspect" => Some(Self::SimulatorInspect),
+            "simulator_act" => Some(Self::SimulatorAct),
             _ => None,
         }
     }
 
     pub const fn is_read_only(self) -> bool {
-        matches!(self, Self::BrowserInspect | Self::TerminalRead)
+        matches!(
+            self,
+            Self::BrowserInspect | Self::TerminalRead | Self::SimulatorInspect
+        )
     }
 
     pub const fn is_browser(self) -> bool {
@@ -1610,6 +1623,10 @@ impl HostToolKind {
 
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::TerminalRead | Self::TerminalWrite)
+    }
+
+    pub const fn is_simulator(self) -> bool {
+        matches!(self, Self::SimulatorInspect | Self::SimulatorAct)
     }
 }
 
@@ -1863,6 +1880,80 @@ pub fn host_tool_definition(tool: HostToolKind) -> HostToolDefinition {
                 "additionalProperties": false
             }),
             read_only: true,
+        },
+        HostToolKind::SimulatorInspect => HostToolDefinition {
+            name: tool.tool_name(),
+            description: "Look at iOS simulators in Raku's right panel. `list` returns this Mac's devices and the simulator tabs you can reach. `screenshot` returns what a tab shows. `snapshot` returns the frontmost app's accessibility elements with their frames. All positions are in points from the top left of the screen as currently rotated; a screenshot's image may be scaled, so use its `screen` size, not the image's pixels, to work out where to tap.".to_owned(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "screenshot", "snapshot"]
+                    },
+                    "tab_id": {
+                        "type": "string",
+                        "description": "Simulator tab id from list or open; defaults to this task's active reachable simulator tab."
+                    },
+                    "max_edge": {
+                        "type": "integer",
+                        "minimum": 256,
+                        "maximum": 1920
+                    },
+                    "max_nodes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+            read_only: true,
+        },
+        HostToolKind::SimulatorAct => HostToolDefinition {
+            name: tool.tool_name(),
+            description: "Control an iOS simulator in Raku's right panel. `open` boots the device with that udid if needed and gives you a tab; every other action except `shutdown` works on a tab. `tap` touches x,y (hold_ms makes it a long press). `swipe` drags from x,y to to_x,to_y over duration_ms (hold_ms waits before moving, to pick an item up). `type` enters text into the focused field. `press_button` presses home. `install` takes the path of a simulator .app build and returns its bundle_id for `launch`. `open_url` opens a web page or deep link. `close` closes your tab and leaves the device running. `shutdown` stops a device that you booted. Positions are in points from the top left of the screen as currently rotated.".to_owned(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["open", "tap", "swipe", "type", "press_button", "install", "launch", "open_url", "close", "shutdown"]
+                    },
+                    "udid": {
+                        "type": "string",
+                        "description": "Device from simulator_inspect list. Only for open and shutdown."
+                    },
+                    "tab_id": {
+                        "type": "string",
+                        "description": "Defaults to this task's active reachable simulator tab. Required for close."
+                    },
+                    "reveal": { "type": "boolean" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "to_x": { "type": "number" },
+                    "to_y": { "type": "number" },
+                    "hold_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10000
+                    },
+                    "duration_ms": {
+                        "type": "integer",
+                        "minimum": 50,
+                        "maximum": 10000
+                    },
+                    "text": { "type": "string", "maxLength": 1000 },
+                    "button": { "type": "string", "enum": ["home"] },
+                    "app_path": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "url": { "type": "string" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+            read_only: false,
         },
         HostToolKind::TerminalWrite => HostToolDefinition {
             name: tool.tool_name(),
@@ -7591,6 +7682,11 @@ mod tests {
             Some(HostToolKind::TerminalWrite)
         );
         assert_eq!(HostToolKind::from_tool_name("subagent"), None);
+        for kind in HostToolKind::ALL {
+            assert_eq!(HostToolKind::from_tool_name(kind.tool_name()), Some(kind));
+            assert_eq!(HostToolKind::from_tool_name(kind.codex_tool_name()), Some(kind));
+            assert_eq!(host_tool_definition(kind).read_only, kind.is_read_only());
+        }
 
         let err = host_tool_error_response(
             "not_attached",

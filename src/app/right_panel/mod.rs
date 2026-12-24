@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
+use crate::simulator::SimulatorView;
 
 mod diff;
 mod editor;
@@ -85,6 +86,7 @@ fn focus_existing_surface_target(
 pub(super) enum RightPanelSurface {
     Browser(Uuid),
     Terminal(Uuid),
+    Simulator(Uuid),
     BackgroundWork {
         key: BackgroundWorkKey,
         title: String,
@@ -119,6 +121,29 @@ impl RightPanelSurface {
         Self::Terminal(Uuid::new_v4())
     }
 
+    pub(super) fn new_simulator() -> Self {
+        Self::Simulator(Uuid::new_v4())
+    }
+
+    /// A tab of `kind` that already exists.
+    pub(super) fn of_kind(kind: host_tools::PanelSurfaceKind, id: Uuid) -> Self {
+        match kind {
+            host_tools::PanelSurfaceKind::Browser => Self::Browser(id),
+            host_tools::PanelSurfaceKind::Terminal => Self::Terminal(id),
+            host_tools::PanelSurfaceKind::Simulator => Self::Simulator(id),
+        }
+    }
+
+    /// The tab's identity for surfaces agents can use.
+    fn shareable(&self) -> Option<(Uuid, host_tools::PanelSurfaceKind)> {
+        match self {
+            Self::Browser(id) => Some((*id, host_tools::PanelSurfaceKind::Browser)),
+            Self::Terminal(id) => Some((*id, host_tools::PanelSurfaceKind::Terminal)),
+            Self::Simulator(id) => Some((*id, host_tools::PanelSurfaceKind::Simulator)),
+            _ => None,
+        }
+    }
+
     pub(super) fn terminal_id(&self) -> Option<Uuid> {
         match self {
             Self::Terminal(id) => Some(*id),
@@ -129,6 +154,19 @@ impl RightPanelSurface {
     pub(super) fn browser_id(&self) -> Option<Uuid> {
         match self {
             Self::Browser(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Tabs an agent loses when it closes them or its task ends. Terminals
+    /// are handed to the user instead.
+    fn closable_id(&self) -> Option<Uuid> {
+        self.browser_id().or_else(|| self.simulator_id())
+    }
+
+    pub(super) fn simulator_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Simulator(id) => Some(*id),
             _ => None,
         }
     }
@@ -146,6 +184,7 @@ impl RightPanelSurface {
         match self {
             Self::Browser(_) => tr!("right_panel.browser"),
             Self::Terminal(_) => tr!("right_panel.terminal"),
+            Self::Simulator(_) => tr!("right_panel.simulator"),
             Self::BackgroundWork { key, title } => {
                 if title.is_empty() {
                     match key.kind {
@@ -171,6 +210,7 @@ impl RightPanelSurface {
         match self {
             Self::Browser(_) => "icons/globe.svg",
             Self::Terminal(_) => "icons/terminal.svg",
+            Self::Simulator(_) => "icons/ant/mobile-app.svg",
             Self::BackgroundWork { key, .. } => work_kind_icon(key.kind),
             Self::Files => "icons/folder.svg",
             Self::Diff => "icons/file-diff.svg",
@@ -385,10 +425,20 @@ pub(super) enum RightPanelEvent {
         url: String,
         document_generation: u64,
     },
+    SimulatorDeviceChanged {
+        simulator_id: Uuid,
+        udid: Option<String>,
+    },
     SurfaceGrantRevoked {
         surface_id: Uuid,
         caller_session_id: Option<Uuid>,
     },
+}
+
+/// Sharing covers the device the menu was opened for, not one that has
+/// replaced it since.
+fn device_to_share(showing: Option<String>, expected: Option<String>) -> Option<String> {
+    showing.filter(|device| expected.as_ref() == Some(device))
 }
 
 #[derive(Clone, Default)]
@@ -501,7 +551,9 @@ fn reusable_surface_index(
     requested: &RightPanelSurface,
 ) -> Option<usize> {
     match requested {
-        RightPanelSurface::Browser(_) | RightPanelSurface::Terminal(_) => None,
+        RightPanelSurface::Browser(_)
+        | RightPanelSurface::Terminal(_)
+        | RightPanelSurface::Simulator(_) => None,
         RightPanelSurface::BackgroundWork { key, .. } => surfaces.iter().position(|surface| {
             matches!(surface, RightPanelSurface::BackgroundWork { key: candidate, .. } if candidate == key)
         }),
@@ -675,6 +727,7 @@ pub(super) struct RightPanel {
     pending_tab_reveal: Option<usize>,
     pending_terminal_focus: Option<Uuid>,
     pending_browser_focus: Option<Uuid>,
+    pending_simulator_focus: Option<Uuid>,
 
     pub(super) files_filter: Entity<TextInput>,
     pub(super) files_list_state: ListState,
@@ -725,6 +778,7 @@ pub(super) struct RightPanel {
 
     pub(super) terminals: HashMap<Uuid, Entity<TerminalView>>,
     pub(super) browsers: HashMap<Uuid, Entity<BrowserView>>,
+    pub(super) simulators: HashMap<Uuid, Entity<SimulatorView>>,
     agent_data_stores: HashMap<
         Uuid,
         crate::browser::BrowserRetained<crate::browser::BrowserWebsiteDataStore>,
@@ -799,6 +853,7 @@ impl RightPanel {
             pending_tab_reveal: None,
             pending_terminal_focus: None,
             pending_browser_focus: None,
+            pending_simulator_focus: None,
             files_filter,
             files_list_state: ListState::new(0, ListAlignment::Top, px(180.0))
                 .with_uniform_item_height(px(30.0)),
@@ -846,6 +901,7 @@ impl RightPanel {
             diff_tree_cursor: None,
             terminals: HashMap::new(),
             browsers: HashMap::new(),
+            simulators: HashMap::new(),
             agent_data_stores: HashMap::new(),
             browser_download_blocks: HashMap::new(),
         }
@@ -1100,6 +1156,9 @@ impl RightPanel {
                     self.browsers.remove(&browser_id);
                     self.browser_download_blocks.remove(&browser_id);
                 }
+                if let Some(simulator_id) = surface.simulator_id() {
+                    self.simulators.remove(&simulator_id);
+                }
             }
             for meta in state.surface_meta.values() {
                 if let host_tools::SurfaceOwner::Agent { caller_session_id } = &meta.owner {
@@ -1263,6 +1322,7 @@ impl RightPanel {
             // drop those requests so the next render keeps focus on the strip.
             self.pending_terminal_focus = None;
             self.pending_browser_focus = None;
+            self.pending_simulator_focus = None;
             self.focus_tab(index.min(last), window, cx);
         }
     }
@@ -1389,6 +1449,32 @@ impl RightPanel {
         }
     }
 
+    pub(super) fn open_or_focus_simulator(
+        &mut self,
+        host: &RightPanelHostContext,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        match focus_existing_surface_target(&self.surfaces, self.active_surface, |surface| {
+            surface.simulator_id().is_some()
+        }) {
+            FocusSurfaceTarget::KeepActive => {
+                self.request_active_browser_focus();
+                cx.notify();
+            }
+            FocusSurfaceTarget::ActivateTab(index) => {
+                self.activate_tab(index, cx);
+                self.request_active_browser_focus();
+            }
+            FocusSurfaceTarget::OpenNew => {
+                return self.open_surface(RightPanelSurface::new_simulator(), host, cx);
+            }
+        }
+        RightPanelEffects {
+            visible: Some(true),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn is_side_chat_active(&self, session_id: Uuid) -> bool {
         matches!(
             self.active_surface(),
@@ -1433,12 +1519,16 @@ impl RightPanel {
     pub(super) fn clear_pending_focus(&mut self) {
         self.pending_terminal_focus = None;
         self.pending_browser_focus = None;
+        self.pending_simulator_focus = None;
     }
 
     pub(super) fn request_active_browser_focus(&mut self) {
         self.pending_browser_focus = self
             .active_surface()
             .and_then(RightPanelSurface::browser_id);
+        self.pending_simulator_focus = self
+            .active_surface()
+            .and_then(RightPanelSurface::simulator_id);
     }
 
     /// The file the active editor surface is showing, whether via a File tab
@@ -1640,6 +1730,7 @@ impl RightPanel {
             }
             RightPanelSurface::Browser(_)
             | RightPanelSurface::Terminal(_)
+            | RightPanelSurface::Simulator(_)
             | RightPanelSurface::BackgroundWork { .. }
             | RightPanelSurface::Context
             | RightPanelSurface::SideChat { .. } => None,
@@ -1695,6 +1786,7 @@ impl RightPanel {
             }
             RightPanelSurface::Browser(_)
             | RightPanelSurface::Terminal(_)
+            | RightPanelSurface::Simulator(_)
             | RightPanelSurface::BackgroundWork { .. }
             | RightPanelSurface::Context
             | RightPanelSurface::SideChat { .. } => None,
@@ -1758,19 +1850,14 @@ impl RightPanel {
         if let Some(terminal_id) = surface.terminal_id() {
             self.ensure_terminal(terminal_id, host.workspace_path.as_deref(), cx);
         }
-        if matches!(
-            surface,
-            RightPanelSurface::Browser(_) | RightPanelSurface::Terminal(_)
-        ) {
-            if let Some(id) = surface.browser_id().or_else(|| surface.terminal_id()) {
-                self.surface_meta
-                    .entry(id)
-                    .or_insert_with(host_tools::SurfaceMetadata::user);
-            }
+        if let Some((id, _)) = surface.shareable() {
+            self.surface_meta
+                .entry(id)
+                .or_insert_with(host_tools::SurfaceMetadata::user);
             effects.surfaces_changed = true;
         }
-        // Browser views are created on the surface's first render, which has
-        // the `Window` their webview must attach to.
+        // Browser and simulator views are created on the surface's first render, which has
+        // the `Window` their native view must attach to.
         let index = match reusable_index {
             Some(index) => index,
             None => {
@@ -1834,6 +1921,12 @@ impl RightPanel {
             effects.surfaces_changed = true;
             effects.closed_surfaces.push(browser_id);
         }
+        if let Some(simulator_id) = closed.simulator_id() {
+            self.simulators.remove(&simulator_id);
+            self.surface_meta.remove(&simulator_id);
+            effects.surfaces_changed = true;
+            effects.closed_surfaces.push(simulator_id);
+        }
         if let RightPanelSurface::PastedText { id, .. } = &closed {
             self.pasted_text_views.remove(id);
             self.pasted_text_plain.remove(id);
@@ -1859,6 +1952,7 @@ impl RightPanel {
             self.pending_tab_reveal = None;
             self.pending_terminal_focus = None;
             self.pending_browser_focus = None;
+            self.pending_simulator_focus = None;
             effects.visible = Some(false);
         }
         if was_files_active != self.files_are_active() {
@@ -1964,6 +2058,27 @@ impl RightPanel {
         self.subscribe_browser_view(browser_id, &browser, cx);
         self.browsers.insert(browser_id, browser.clone());
 
+        let effects = self.insert_agent_tab(
+            RightPanelSurface::Browser(browser_id),
+            browser_id,
+            selected_session,
+            surface_session_id,
+            caller_session_id,
+            reveal,
+        );
+        cx.notify();
+        (browser_id, browser, effects)
+    }
+
+    fn insert_agent_tab(
+        &mut self,
+        surface: RightPanelSurface,
+        id: Uuid,
+        selected_session: Option<Uuid>,
+        surface_session_id: Uuid,
+        caller_session_id: Uuid,
+        reveal: bool,
+    ) -> RightPanelEffects {
         let mut effects = RightPanelEffects {
             surfaces_changed: true,
             ..Default::default()
@@ -1972,8 +2087,8 @@ impl RightPanel {
         if selected_session == Some(surface_session_id) {
             let was_files_active = self.files_are_active();
             let index = self.surfaces.len();
-            self.surfaces.push(RightPanelSurface::Browser(browser_id));
-            self.surface_meta.insert(browser_id, meta);
+            self.surfaces.push(surface);
+            self.surface_meta.insert(id, meta);
             if reveal {
                 self.active_surface = Some(index);
                 self.reveal_tab(index);
@@ -1988,39 +2103,139 @@ impl RightPanel {
                 .entry(surface_session_id)
                 .or_insert_with(|| RightPanelSessionState::empty(false));
             let index = state.surfaces.len();
-            state.surfaces.push(RightPanelSurface::Browser(browser_id));
-            state.surface_meta.insert(browser_id, meta);
+            state.surfaces.push(surface);
+            state.surface_meta.insert(id, meta);
             if reveal {
                 state.active_surface = Some(index);
                 state.visible = true;
                 state.pending_tab_reveal = Some(index);
             }
         }
-        cx.notify();
-        (browser_id, browser, effects)
+        effects
     }
 
-    pub(super) fn close_browser_tab_by_id(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_agent_simulator_tab(
         &mut self,
         selected_session: Option<Uuid>,
         surface_session_id: Uuid,
-        browser_id: Uuid,
+        caller_session_id: Uuid,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Uuid, Entity<SimulatorView>, RightPanelEffects) {
+        let id = Uuid::new_v4();
+        let simulator = cx.new(|cx| SimulatorView::new_agent(window, cx));
+        self.subscribe_simulator_view(id, &simulator, cx);
+        self.simulators.insert(id, simulator.clone());
+        let effects = self.insert_agent_tab(
+            RightPanelSurface::Simulator(id),
+            id,
+            selected_session,
+            surface_session_id,
+            caller_session_id,
+            reveal,
+        );
+        cx.notify();
+        (id, simulator, effects)
+    }
+
+    fn subscribe_simulator_view(
+        &mut self,
+        simulator_id: Uuid,
+        simulator: &Entity<SimulatorView>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.observe(simulator, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(simulator, move |this, simulator, event, cx| match event {
+            crate::simulator::SimulatorEvent::DeviceChanged => {
+                let udid = simulator.read(cx).udid().map(str::to_owned);
+                this.suspend_grants_on_target_change(simulator_id, udid.as_deref(), cx);
+                cx.emit(RightPanelEvent::SimulatorDeviceChanged { simulator_id, udid });
+            }
+        })
+        .detach();
+    }
+
+    /// Whether a tab that `caller` does not own shows this device.
+    pub(super) fn others_show_device(&self, caller: Uuid, udid: &str, cx: &App) -> bool {
+        self.simulators
+            .iter()
+            .filter(|(_, simulator)| simulator.read(cx).udid() == Some(udid))
+            .any(|(id, _)| {
+                let meta = self.surface_meta.get(id).or_else(|| {
+                    self.session_states
+                        .values()
+                        .find_map(|state| state.surface_meta.get(id))
+                });
+                !meta.is_some_and(|meta| {
+                    matches!(
+                        meta.owner,
+                        host_tools::SurfaceOwner::Agent { caller_session_id }
+                            if caller_session_id == caller
+                    )
+                })
+            })
+    }
+
+    fn ensure_simulator(
+        &mut self,
+        simulator_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SimulatorView> {
+        if let Some(simulator) = self.simulators.get(&simulator_id) {
+            return simulator.clone();
+        }
+        let simulator = cx.new(|cx| SimulatorView::new(window, cx));
+        self.subscribe_simulator_view(simulator_id, &simulator, cx);
+        self.simulators.insert(simulator_id, simulator.clone());
+        simulator
+    }
+
+    /// Shows the active tab's simulator and hides every other one. Hidden
+    /// simulators stop streaming.
+    pub(super) fn sync_simulators(
+        &mut self,
+        right_panel_visible: bool,
+        sliding: bool,
+        overlay_open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Like a webview, the picture ignores the panel's clip mid-slide.
+        let active = self
+            .active_surface()
+            .and_then(RightPanelSurface::simulator_id)
+            .filter(|_| right_panel_visible && !sliding);
+        for (id, simulator) in &self.simulators {
+            simulator.update(cx, |view, _| {
+                view.sync_native_state(active == Some(*id), overlay_open);
+            });
+        }
+    }
+
+    /// Closes a browser or simulator tab in any session.
+    pub(super) fn close_tab_by_id(
+        &mut self,
+        selected_session: Option<Uuid>,
+        surface_session_id: Uuid,
+        id: Uuid,
         cx: &mut Context<Self>,
     ) -> Option<RightPanelEffects> {
         if selected_session == Some(surface_session_id) {
             let pos = self
                 .surfaces
                 .iter()
-                .position(|s| s.browser_id() == Some(browser_id))?;
+                .position(|s| s.closable_id() == Some(id))?;
             return Some(self.close_surface(pos, cx));
         }
         let state = self.session_states.get_mut(&surface_session_id)?;
         let pos = state
             .surfaces
             .iter()
-            .position(|s| s.browser_id() == Some(browser_id))?;
+            .position(|s| s.closable_id() == Some(id))?;
         state.surfaces.remove(pos);
-        state.surface_meta.remove(&browser_id);
+        state.surface_meta.remove(&id);
         state.active_surface = if state.surfaces.is_empty() {
             None
         } else {
@@ -2031,12 +2246,13 @@ impl RightPanel {
                 None => 0,
             })
         };
-        self.browsers.remove(&browser_id);
-        self.browser_download_blocks.remove(&browser_id);
+        self.browsers.remove(&id);
+        self.browser_download_blocks.remove(&id);
+        self.simulators.remove(&id);
         cx.notify();
         Some(RightPanelEffects {
             surfaces_changed: true,
-            closed_surfaces: vec![browser_id],
+            closed_surfaces: vec![id],
             ..Default::default()
         })
     }
@@ -2061,7 +2277,7 @@ impl RightPanel {
             })
             .collect();
         for id in active_ids {
-            if let Some(pos) = self.surfaces.iter().position(|s| s.browser_id() == Some(id)) {
+            if let Some(pos) = self.surfaces.iter().position(|s| s.closable_id() == Some(id)) {
                 effects.merge(self.close_surface(pos, cx));
             }
         }
@@ -2080,7 +2296,7 @@ impl RightPanel {
                 })
                 .collect();
             for id in bg_ids {
-                if let Some(pos) = state.surfaces.iter().position(|s| s.browser_id() == Some(id)) {
+                if let Some(pos) = state.surfaces.iter().position(|s| s.closable_id() == Some(id)) {
                     state.surfaces.remove(pos);
                     state.surface_meta.remove(&id);
                     state.active_surface = if state.surfaces.is_empty() {
@@ -2095,6 +2311,7 @@ impl RightPanel {
                     };
                     self.browsers.remove(&id);
                     self.browser_download_blocks.remove(&id);
+                    self.simulators.remove(&id);
                     effects.surfaces_changed = true;
                     effects.closed_surfaces.push(id);
                 }
@@ -2164,7 +2381,7 @@ impl RightPanel {
         self.ensure_browser_view_with(browser_id, true, window, cx)
     }
 
-    /// Drop browser views whose tab or file editor no longer exists in any session.
+    /// Drop browser and simulator views whose tab or file editor no longer exists in any session.
     pub(super) fn retain_browsers(&mut self) {
         let retained_browser_ids = self
             .surfaces
@@ -2190,6 +2407,14 @@ impl RightPanel {
             .collect::<HashSet<_>>();
         self.browsers
             .retain(|browser_id, _| retained_browser_ids.contains(browser_id));
+        let retained_simulator_ids = self
+            .surfaces
+            .iter()
+            .chain(self.session_states.values().flat_map(|state| &state.surfaces))
+            .filter_map(RightPanelSurface::simulator_id)
+            .collect::<HashSet<_>>();
+        self.simulators
+            .retain(|id, _| retained_simulator_ids.contains(id));
     }
 
     fn active_file_webview_id(&self, display_path: &str, editor_path: &str) -> Option<Uuid> {
@@ -2227,10 +2452,18 @@ impl RightPanel {
         !self.browsers.is_empty()
     }
 
-    pub(super) fn any_browser_overlay_open(&self, cx: &App) -> bool {
+    pub(super) fn has_simulators(&self) -> bool {
+        !self.simulators.is_empty()
+    }
+
+    pub(super) fn any_native_view_overlay_open(&self, cx: &App) -> bool {
         self.browsers
             .values()
             .any(|browser| browser.read(cx).overlay_open(cx))
+            || self
+                .simulators
+                .values()
+                .any(|simulator| simulator.read(cx).overlay_open())
     }
 
     pub(super) fn sync_browser_webviews(
@@ -2493,26 +2726,17 @@ impl RightPanel {
         surfaces
             .iter()
             .enumerate()
-            .filter_map(|(idx, surface)| match surface {
-                RightPanelSurface::Browser(id) => Some(host_tools::PanelSurfaceEntry {
-                    id: *id,
-                    kind: host_tools::PanelSurfaceKind::Browser,
+            .filter_map(|(idx, surface)| {
+                let (id, kind) = surface.shareable()?;
+                Some(host_tools::PanelSurfaceEntry {
+                    id,
+                    kind,
                     active: active_surface == Some(idx),
                     metadata: surface_meta
-                        .get(id)
+                        .get(&id)
                         .cloned()
                         .unwrap_or_else(host_tools::SurfaceMetadata::user),
-                }),
-                RightPanelSurface::Terminal(id) => Some(host_tools::PanelSurfaceEntry {
-                    id: *id,
-                    kind: host_tools::PanelSurfaceKind::Terminal,
-                    active: active_surface == Some(idx),
-                    metadata: surface_meta
-                        .get(id)
-                        .cloned()
-                        .unwrap_or_else(host_tools::SurfaceMetadata::user),
-                }),
-                _ => None,
+                })
             })
             .collect()
     }
@@ -2564,7 +2788,7 @@ impl RightPanel {
     pub(super) fn grant_surface_read(
         &mut self,
         surface_id: Uuid,
-        is_browser: bool,
+        kind: host_tools::PanelSurfaceKind,
         callers: &[Uuid],
         surface_label: String,
         expected_origin: Option<String>,
@@ -2572,7 +2796,7 @@ impl RightPanel {
     ) {
         self.grant_surface_access(
             surface_id,
-            is_browser,
+            kind,
             callers,
             host_tools::AttachGrant::Read,
             surface_label,
@@ -2584,17 +2808,17 @@ impl RightPanel {
     pub(super) fn grant_surface_access(
         &mut self,
         surface_id: Uuid,
-        is_browser: bool,
+        kind: host_tools::PanelSurfaceKind,
         callers: &[Uuid],
         grant: host_tools::AttachGrant,
         surface_label: String,
-        expected_origin: Option<String>,
+        expected_target: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if callers.is_empty() {
             return;
         }
-        let bound_origin = if is_browser {
+        let bound_origin = if kind == host_tools::PanelSurfaceKind::Browser {
             let Some(browser) = self.browsers.get(&surface_id) else {
                 return;
             };
@@ -2603,7 +2827,7 @@ impl RightPanel {
             if bv.has_pending_cross_origin_navigation()
                 || bv.has_load_failure()
                 || committed.is_none()
-                || committed != expected_origin
+                || committed != expected_target
             {
                 cx.emit(RightPanelEvent::ApplyEffects(RightPanelEffects {
                     toast: Some(tr!("composer.share_live_origin_changed")),
@@ -2612,6 +2836,20 @@ impl RightPanel {
                 return;
             }
             committed
+        } else if kind == host_tools::PanelSurfaceKind::Simulator {
+            let showing = self
+                .simulators
+                .get(&surface_id)
+                .and_then(|simulator| simulator.read(cx).udid().map(str::to_owned));
+            let device = device_to_share(showing, expected_target);
+            if device.is_none() {
+                cx.emit(RightPanelEvent::ApplyEffects(RightPanelEffects {
+                    toast: Some(tr!("right_panel.share_device_changed_toast")),
+                    ..Default::default()
+                }));
+                return;
+            }
+            device
         } else {
             None
         };
@@ -2625,7 +2863,7 @@ impl RightPanel {
         for &caller in callers {
             meta.grant_for_caller(caller, grant, bound_origin.clone(), None);
         }
-        if is_browser {
+        if kind == host_tools::PanelSurfaceKind::Browser {
             self.sync_browser_download_policy(surface_id);
         }
         cx.emit(RightPanelEvent::ApplyEffects(RightPanelEffects {
@@ -2713,17 +2951,27 @@ impl RightPanel {
         cx: &mut Context<Self>,
     ) -> Vec<Uuid> {
         let new_origin = new_url.and_then(crate::browser::url_origin_key);
+        self.suspend_grants_on_target_change(browser_id, new_origin.as_deref(), cx)
+    }
+
+    /// `target` is the browser's origin or the simulator's device.
+    fn suspend_grants_on_target_change(
+        &mut self,
+        surface_id: Uuid,
+        target: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Uuid> {
         let mut suspended = Vec::new();
-        if let Some(meta) = self.surface_meta.get_mut(&browser_id) {
-            suspended.extend(meta.suspend_if_origin_changed(new_origin.as_deref()));
+        if let Some(meta) = self.surface_meta.get_mut(&surface_id) {
+            suspended.extend(meta.suspend_if_origin_changed(target));
         }
         for state in self.session_states.values_mut() {
-            if let Some(meta) = state.surface_meta.get_mut(&browser_id) {
-                suspended.extend(meta.suspend_if_origin_changed(new_origin.as_deref()));
+            if let Some(meta) = state.surface_meta.get_mut(&surface_id) {
+                suspended.extend(meta.suspend_if_origin_changed(target));
             }
         }
         if !suspended.is_empty() {
-            self.sync_browser_download_policy(browser_id);
+            self.sync_browser_download_policy(surface_id);
             cx.notify();
         }
         suspended
@@ -2790,17 +3038,22 @@ impl RightPanel {
     fn build_surface_share_menu_items(
         weak: WeakEntity<Self>,
         surface_id: Uuid,
-        is_browser: bool,
+        kind: host_tools::PanelSurfaceKind,
         meta: Option<&host_tools::SurfaceMetadata>,
         surface_label: String,
-        origin: Option<String>,
-        browser_share_blocked: bool,
+        target: Option<String>,
+        share_blocked: bool,
         share_ctx: &ShareContextSnapshot,
         now: std::time::Instant,
     ) -> Vec<MenuItem> {
         if !Self::can_open_surface_share_menu(meta, share_ctx) {
             return Vec::new();
         }
+
+        // A device's identifier would mean nothing in the menu.
+        let origin = target
+            .clone()
+            .filter(|_| kind != host_tools::PanelSurfaceKind::Simulator);
 
         let mut items = vec![MenuItem::Header(tr!("right_panel.share_menu_title").into())];
 
@@ -2820,6 +3073,15 @@ impl RightPanel {
             return items;
         }
 
+        let suspended_notice = if kind == host_tools::PanelSurfaceKind::Simulator {
+            items.push(MenuItem::Header(
+                tr!("right_panel.share_simulator_note").into(),
+            ));
+            tr!("right_panel.share_device_changed_notice")
+        } else {
+            tr!("right_panel.share_suspended_notice")
+        };
+
         if share_ctx.is_group {
             if let Some(ref origin_str) = origin {
                 items.push(MenuItem::Header(
@@ -2829,32 +3091,30 @@ impl RightPanel {
             if meta.is_some_and(|m| {
                 m.active_grants_count(now) == 0 && m.suspended_origin_note.is_some()
             }) {
-                items.push(MenuItem::Header(
-                    tr!("right_panel.share_suspended_notice").into(),
-                ));
+                items.push(MenuItem::Header(suspended_notice.into()));
             }
 
             let active_members = share_ctx.group_members.clone();
             let member_ids: Vec<Uuid> = active_members.iter().map(|(id, _)| *id).collect();
             let grant_label = surface_label.clone();
             let grant_weak = weak.clone();
-            let grant_origin = origin.clone();
+            let grant_target = target.clone();
             let all_ids = member_ids.clone();
             items.push(
                 MenuItem::new(tr!("right_panel.share_all_current_members"), move |_, cx| {
                     let _ = grant_weak.update(cx, |panel, cx| {
                         panel.grant_surface_read(
                             surface_id,
-                            is_browser,
+                            kind,
                             &all_ids,
                             grant_label.clone(),
-                            grant_origin.clone(),
+                            grant_target.clone(),
                             cx,
                         );
                     });
                 })
                 .icon("icons/eye.svg")
-                .disabled(member_ids.is_empty() || browser_share_blocked),
+                .disabled(member_ids.is_empty() || share_blocked),
             );
             items.push(MenuItem::Separator);
 
@@ -2865,7 +3125,7 @@ impl RightPanel {
                     .is_some();
                 let member_weak = weak.clone();
                 let member_label = surface_label.clone();
-                let member_origin = origin.clone();
+                let member_target = target.clone();
                 items.push(
                     MenuItem::new(member_name.clone(), move |_, cx| {
                         let _ = member_weak.update(cx, |panel, cx| {
@@ -2874,17 +3134,17 @@ impl RightPanel {
                             } else {
                                 panel.grant_surface_read(
                                     surface_id,
-                                    is_browser,
+                                    kind,
                                     &[member_id],
                                     member_label.clone(),
-                                    member_origin.clone(),
+                                    member_target.clone(),
                                     cx,
                                 );
                             }
                         });
                     })
                     .selected(is_granted)
-                    .disabled(!is_granted && browser_share_blocked),
+                    .disabled(!is_granted && share_blocked),
                 );
             }
 
@@ -2902,6 +3162,7 @@ impl RightPanel {
             let ctrl_weak = weak.clone();
             let ctrl_label = surface_label;
             let ctrl_origin = origin;
+            let ctrl_target = target;
             items.push(
                 MenuItem::submenu(tr!("right_panel.share_allow_control"), move |_| {
                     let mut sub = Vec::new();
@@ -2915,19 +3176,19 @@ impl RightPanel {
                     let all_ctrl_weak = ctrl_weak.clone();
                     let all_ctrl_ids: Vec<Uuid> =
                         ctrl_rows.iter().map(|(id, _, _)| *id).collect();
-                    let all_ctrl_disabled = all_ctrl_ids.is_empty() || browser_share_blocked;
+                    let all_ctrl_disabled = all_ctrl_ids.is_empty() || share_blocked;
                     let all_ctrl_label = ctrl_label.clone();
-                    let all_ctrl_origin = ctrl_origin.clone();
+                    let all_ctrl_target = ctrl_target.clone();
                     sub.push(
                         MenuItem::new(tr!("right_panel.share_all_current_members"), move |_, cx| {
                             let _ = all_ctrl_weak.update(cx, |panel, cx| {
                                 panel.grant_surface_access(
                                     surface_id,
-                                    is_browser,
+                                    kind,
                                     &all_ctrl_ids,
                                     host_tools::AttachGrant::Control,
                                     all_ctrl_label.clone(),
-                                    all_ctrl_origin.clone(),
+                                    all_ctrl_target.clone(),
                                     cx,
                                 );
                             });
@@ -2941,7 +3202,7 @@ impl RightPanel {
                         let has_ctrl = *has_ctrl;
                         let m_weak = ctrl_weak.clone();
                         let m_label = ctrl_label.clone();
-                        let m_origin = ctrl_origin.clone();
+                        let m_target = ctrl_target.clone();
                         sub.push(
                             MenuItem::new(member_name.clone(), move |_, cx| {
                                 let _ = m_weak.update(cx, |panel, cx| {
@@ -2952,18 +3213,18 @@ impl RightPanel {
                                     } else {
                                         panel.grant_surface_access(
                                             surface_id,
-                                            is_browser,
+                                            kind,
                                             &[member_id],
                                             host_tools::AttachGrant::Control,
                                             m_label.clone(),
-                                            m_origin.clone(),
+                                            m_target.clone(),
                                             cx,
                                         );
                                     }
                                 });
                             })
                             .selected(has_ctrl)
-                            .disabled(!has_ctrl && browser_share_blocked),
+                            .disabled(!has_ctrl && share_blocked),
                         );
                     }
                     sub
@@ -3001,13 +3262,11 @@ impl RightPanel {
             if meta.is_some_and(|m| {
                 m.active_grants_count(now) == 0 && m.suspended_origin_note.is_some()
             }) {
-                items.push(MenuItem::Header(
-                    tr!("right_panel.share_suspended_notice").into(),
-                ));
+                items.push(MenuItem::Header(suspended_notice.into()));
             }
             let read_weak = weak.clone();
             let read_label = surface_label.clone();
-            let read_origin = origin.clone();
+            let read_target = target.clone();
             items.push(
                 MenuItem::new(tr!("right_panel.share_with_task"), move |_, cx| {
                     let _ = read_weak.update(cx, |panel, cx| {
@@ -3016,10 +3275,10 @@ impl RightPanel {
                         } else {
                             panel.grant_surface_read(
                                 surface_id,
-                                is_browser,
+                                kind,
                                 &[session_id],
                                 read_label.clone(),
-                                read_origin.clone(),
+                                read_target.clone(),
                                 cx,
                             );
                         }
@@ -3027,11 +3286,11 @@ impl RightPanel {
                 })
                 .icon("icons/eye.svg")
                 .selected(has_read)
-                .disabled(!has_read && browser_share_blocked),
+                .disabled(!has_read && share_blocked),
             );
             let ctrl_weak = weak.clone();
             let ctrl_label = surface_label;
-            let ctrl_origin = origin;
+            let ctrl_target = target;
             items.push(
                 MenuItem::new(tr!("right_panel.share_allow_control"), move |_, cx| {
                     let _ = ctrl_weak.update(cx, |panel, cx| {
@@ -3040,11 +3299,11 @@ impl RightPanel {
                         } else {
                             panel.grant_surface_access(
                                 surface_id,
-                                is_browser,
+                                kind,
                                 &[session_id],
                                 host_tools::AttachGrant::Control,
                                 ctrl_label.clone(),
-                                ctrl_origin.clone(),
+                                ctrl_target.clone(),
                                 cx,
                             );
                         }
@@ -3052,7 +3311,7 @@ impl RightPanel {
                 })
                 .icon("icons/lock-open.svg")
                 .selected(has_control)
-                .disabled(!has_control && browser_share_blocked),
+                .disabled(!has_control && share_blocked),
             );
             if active_grant.is_some() {
                 items.push(MenuItem::Separator);
@@ -3075,26 +3334,33 @@ impl RightPanel {
         &self,
         weak: WeakEntity<Self>,
         surface_id: Uuid,
-        is_browser: bool,
+        kind: host_tools::PanelSurfaceKind,
         share_ctx: &ShareContextSnapshot,
         cx: &App,
     ) -> Vec<MenuItem> {
         let now = std::time::Instant::now();
         let meta = self.surface_meta.get(&surface_id);
-        let surface_label = if is_browser {
-            self.browsers
+        let surface_label = match kind {
+            host_tools::PanelSurfaceKind::Browser => self
+                .browsers
                 .get(&surface_id)
                 .and_then(|b| b.read(cx).tab_label())
-                .unwrap_or_else(|| tr!("right_panel.browser"))
-        } else {
-            self.terminals
+                .unwrap_or_else(|| tr!("right_panel.browser")),
+            host_tools::PanelSurfaceKind::Terminal => self
+                .terminals
                 .get(&surface_id)
                 .map(|t| t.read(cx).title().to_owned())
                 .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| tr!("right_panel.terminal"))
+                .unwrap_or_else(|| tr!("right_panel.terminal")),
+            host_tools::PanelSurfaceKind::Simulator => self
+                .simulators
+                .get(&surface_id)
+                .and_then(|simulator| simulator.read(cx).tab_label())
+                .unwrap_or_else(|| tr!("right_panel.simulator")),
         };
-        let (origin, browser_share_blocked) = if is_browser {
-            self.browsers
+        let (target, share_blocked) = match kind {
+            host_tools::PanelSurfaceKind::Browser => self
+                .browsers
                 .get(&surface_id)
                 .map(|b| {
                     let bv = b.read(cx);
@@ -3104,18 +3370,25 @@ impl RightPanel {
                         || bv.has_load_failure();
                     (committed, blocked)
                 })
-                .unwrap_or((None, true))
-        } else {
-            (None, false)
+                .unwrap_or((None, true)),
+            host_tools::PanelSurfaceKind::Terminal => (None, false),
+            host_tools::PanelSurfaceKind::Simulator => {
+                let device = self
+                    .simulators
+                    .get(&surface_id)
+                    .and_then(|simulator| simulator.read(cx).udid().map(str::to_owned));
+                let blocked = device.is_none();
+                (device, blocked)
+            }
         };
         Self::build_surface_share_menu_items(
             weak,
             surface_id,
-            is_browser,
+            kind,
             meta,
             surface_label,
-            origin,
-            browser_share_blocked,
+            target,
+            share_blocked,
             share_ctx,
             now,
         )
@@ -3255,11 +3528,13 @@ impl RightPanel {
         let theme = Theme::current(cx);
         let browser_focus = self.control_focus("right-panel-launcher-browser", cx);
         let terminal_focus = self.control_focus("right-panel-launcher-terminal", cx);
+        let simulator_focus = self.control_focus("right-panel-launcher-simulator", cx);
         let files_focus = self.control_focus("right-panel-launcher-files", cx);
         let side_chat_focus = self.control_focus("right-panel-launcher-side-chat", cx);
         let mut focuses = vec![
             browser_focus.clone(),
             terminal_focus.clone(),
+            simulator_focus.clone(),
             files_focus.clone(),
         ];
 
@@ -3367,6 +3642,15 @@ impl RightPanel {
                                 cx,
                             ))
                             .child(self.render_right_panel_launcher_surface_row(
+                                "right-panel-launcher-simulator",
+                                "icons/ant/mobile-app.svg",
+                                tr!("right_panel.simulator"),
+                                tr!("right_panel.simulator_description"),
+                                &simulator_focus,
+                                |this, host, cx| this.open_or_focus_simulator(host, cx),
+                                cx,
+                            ))
+                            .child(self.render_right_panel_launcher_surface_row(
                                 "right-panel-launcher-files",
                                 "icons/folder.svg",
                                 tr!("right_panel.files"),
@@ -3445,6 +3729,11 @@ impl RightPanel {
                     .get(browser_id)
                     .and_then(|browser| browser.read(cx).tab_label())
                     .unwrap_or_else(|| surface.label()),
+                RightPanelSurface::Simulator(simulator_id) => self
+                    .simulators
+                    .get(simulator_id)
+                    .and_then(|simulator| simulator.read(cx).tab_label())
+                    .unwrap_or_else(|| surface.label()),
                 // A side chat's title can arrive after its tab opened.
                 RightPanelSurface::SideChat { id, .. } => side_chat_tab_meta
                     .get(id)
@@ -3469,11 +3758,7 @@ impl RightPanel {
                 && self.files_selected_path.is_some();
             let activate_weak = cx.entity().downgrade();
             let close_weak = cx.entity().downgrade();
-            let tab_surface_info = match &surface {
-                RightPanelSurface::Browser(id) => Some((*id, true)),
-                RightPanelSurface::Terminal(id) => Some((*id, false)),
-                _ => None,
-            };
+            let tab_surface_info = surface.shareable();
             let badge = tab_surface_info.and_then(|(id, _)| self.surface_badge(id, share_ctx));
             let has_badge = badge.is_some();
             let tab_menu = tab_surface_info.and_then(|(id, _)| {
@@ -3642,7 +3927,7 @@ impl RightPanel {
                     let _ = activate_weak.update(cx, |this, cx| this.activate_tab(index, cx));
                 });
 
-            if let (Some((surface_id, is_browser)), Some(tab_menu)) = (tab_surface_info, tab_menu) {
+            if let (Some((surface_id, kind)), Some(tab_menu)) = (tab_surface_info, tab_menu) {
                 let menu_weak = cx.entity().downgrade();
                 let menu_share_ctx = share_ctx.clone();
                 tabs = tabs.child(context_menu(
@@ -3655,7 +3940,7 @@ impl RightPanel {
                                 panel.surface_share_menu_items(
                                     menu_weak.clone(),
                                     surface_id,
-                                    is_browser,
+                                    kind,
                                     &menu_share_ctx,
                                     cx,
                                 )
@@ -3761,6 +4046,7 @@ impl RightPanel {
                                     let mut items: Vec<MenuItem> = [
                                         RightPanelSurface::new_browser(),
                                         RightPanelSurface::new_terminal(),
+                                        RightPanelSurface::new_simulator(),
                                         RightPanelSurface::Files,
                                         RightPanelSurface::Diff,
                                     ]
@@ -3995,6 +4281,18 @@ impl Render for RightPanel {
                 }
                 browser.into_any_element()
             }
+            Some(RightPanelSurface::Simulator(simulator_id)) => {
+                let simulator = self.ensure_simulator(simulator_id, window, cx);
+                if self
+                    .pending_simulator_focus
+                    .take_if(|pending| *pending == simulator_id)
+                    .is_some()
+                {
+                    let focus = simulator.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+                simulator.into_any_element()
+            }
         };
 
         div()
@@ -4202,6 +4500,20 @@ impl Raku {
                 document_generation,
             } => {
                 self.invalidate_browser_approvals(*browser_id, Some(url), Some(*document_generation));
+            }
+            RightPanelEvent::SimulatorDeviceChanged { simulator_id, udid } => {
+                let cancelled = self.host_tools.cancel_matching(|_, _, item| {
+                    item.pinned().is_some_and(|pinned| {
+                        pinned.surface_id == *simulator_id && pinned.bound_origin != *udid
+                    })
+                });
+                self.apply_host_tool_cancel(
+                    cancelled,
+                    host_tools::CancelDisposition::ReplyError {
+                        code: "not_attached",
+                        message: "The simulator tab now shows another device",
+                    },
+                );
             }
             RightPanelEvent::SurfaceGrantRevoked {
                 surface_id,
@@ -4470,16 +4782,17 @@ impl Raku {
             || self.automation_dialog.is_some()
             || self.image_preview.is_some()
             || self.composer.read(cx).context_menu_open(cx)
-            || self.right_panel.read(cx).any_browser_overlay_open(cx)
+            || self.right_panel.read(cx).any_native_view_overlay_open(cx)
     }
 
     /// Once per frame, from the very top of the app's render: push down to
-    /// every browser whether its native view belongs on screen. This is the
+    /// every browser and simulator whether its native view belongs on screen. This is the
     /// single authority — tab switches, panel toggles, session switches and
     /// overlay menus all funnel through here, so a webview
     /// can never linger over unrelated UI.
-    pub(super) fn sync_browser_webviews(&mut self, cx: &mut Context<Self>) {
-        if !self.right_panel.read(cx).has_browsers() {
+    pub(super) fn sync_native_views(&mut self, cx: &mut Context<Self>) {
+        let panel = self.right_panel.read(cx);
+        if !panel.has_browsers() && !panel.has_simulators() {
             return;
         }
         // With the scene overlay compositing GPUI's deferred draws above
@@ -4490,6 +4803,7 @@ impl Raku {
         let sliding = self.right_panel_slide.is_some();
         self.right_panel.update(cx, |panel, cx| {
             panel.sync_browser_webviews(right_panel_visible, sliding, overlay_open, cx);
+            panel.sync_simulators(right_panel_visible, sliding, overlay_open, cx);
         });
     }
 }

@@ -241,6 +241,8 @@ command_palette.new_browser:
   en: New browser tab
 command_palette.new_terminal:
   en: New terminal tab
+command_palette.new_simulator:
+  en: New iOS Simulator tab
 command_palette.current:
   en: Current
 command_palette.you:
@@ -1636,6 +1638,8 @@ right_panel.browser:
   en: Browser
 right_panel.terminal:
   en: Terminal
+right_panel.simulator:
+  en: iOS Simulator
 right_panel.files:
   en: Files
 right_panel.diff:
@@ -1650,6 +1654,8 @@ right_panel.browser_description:
   en: Open a local app or URL
 right_panel.terminal_description:
   en: Start a shell in this workspace
+right_panel.simulator_description:
+  en: Run and control an iPhone or iPad
 right_panel.files_description:
   en: Browse and read workspace files
 right_panel.side_chat_description:
@@ -3080,6 +3086,12 @@ right_panel.share_origin_label:
   en: "Origin: %{origin}"
 right_panel.share_suspended_notice:
   en: "Suspended after origin change — share again to re-enable"
+right_panel.share_device_changed_notice:
+  en: "Suspended after switching device — share again to re-enable"
+right_panel.share_device_changed_toast:
+  en: "Not shared — the tab now shows another device"
+right_panel.share_simulator_note:
+  en: "Shares this tab. Agents can already open the device themselves."
 right_panel.share_granted_toast:
   en: "Shared read access to %{surface}"
 right_panel.share_revoked_toast:
@@ -3100,10 +3112,14 @@ activity.action_browser:
   en: "Browser"
 activity.action_terminal:
   en: "Terminal"
+activity.action_simulator:
+  en: "iOS Simulator"
 activity.status_timed_out:
   en: "Timed out"
 permission.allow_origin_for_task:
   en: "Allow this origin for this task"
+permission.allow_device_for_task:
+  en: "Allow on this device for this task"
 permission.deny:
   en: "Deny"
 right_panel.share_allow_control:
@@ -3134,3 +3150,57 @@ cli.names_taken:
   en: "%{path} is another program too. Remove or rename it, then try again."
 cli.move_to_applications:
   en: "Move Raku to the Applications folder and open it from there, then try again."
+simulator.no_window:
+  en: The simulator could not attach to this window.
+simulator.service_stopped:
+  en: The simulator connection stopped several times in a row.
+simulator.choose_device:
+  en: Choose a device
+simulator.booted:
+  en: Running
+simulator.device_menu:
+  en: Device actions
+simulator.send_tab:
+  en: Send Tab key
+simulator.shut_down:
+  en: Shut down
+simulator.home:
+  en: Home
+simulator.dismiss:
+  en: Dismiss
+simulator.untested_xcode:
+  en: "Raku has not been tested with Xcode %{version}. Some things may not work."
+simulator.checking:
+  en: Looking for simulators…
+simulator.no_xcode:
+  en: Xcode is required
+simulator.no_xcode_description:
+  en: "Install Xcode %{version} or later, then select it in Xcode's Locations settings."
+simulator.xcode_too_old:
+  en: "Xcode %{version} or later is required"
+simulator.xcode_too_old_description:
+  en: "Xcode %{version} is selected. Choose a newer one in Xcode's Locations settings."
+simulator.check_again:
+  en: Check again
+simulator.no_devices:
+  en: No simulators
+simulator.no_devices_description:
+  en: Add an iPhone or iPad simulator in Xcode.
+simulator.shut_down_state:
+  en: This simulator is shut down.
+simulator.boot:
+  en: Boot
+simulator.booting:
+  en: Starting the simulator…
+simulator.shutting_down:
+  en: Shutting down…
+simulator.connecting:
+  en: Connecting…
+simulator.unsupported_xcode:
+  en: This Xcode version is not supported
+simulator.unsupported_xcode_description:
+  en: "Raku could not use the simulator in Xcode %{version}: %{detail}"
+simulator.reconnect:
+  en: Reconnect
+simulator.failed:
+  en: The simulator is unavailable

@@ -1,6 +1,6 @@
 //! Desktop host-tool ownership, permissions, and execution bridge.
 //!
-//! Coordinates `browser_inspect` / `terminal_read` (and future action tools)
+//! Coordinates the browser, terminal, and simulator tools
 //! over the client-level owner channel while keeping UI-thread frames free of
 //! blocking I/O, full-scrollback locks, and image encoding.
 
@@ -34,6 +34,8 @@ use crate::terminal::{
     TERMINAL_WAIT_DEFAULT_TIMEOUT_MS, TERMINAL_WAIT_MAX_TIMEOUT_MS, TerminalReadMode,
     TerminalSignal, TerminalWaitCondition, TerminalWriteError,
 };
+
+mod simulator;
 
 const MAX_SCREENSHOT_PNG_BYTES: usize = 1_572_864;
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 2_097_152;
@@ -92,7 +94,6 @@ pub(super) struct PendingHostToolApproval {
     pub(super) snapshot_ref: Option<String>,
     pub(super) workspace_root: Option<std::path::PathBuf>,
     pub(super) surface_session_id: Uuid,
-    pub(super) surface_id: Option<Uuid>,
 }
 
 /// Classification of a browser target URL under the navigation security policy.
@@ -309,7 +310,14 @@ pub(super) fn evaluate_write_policy(
     }
 
     match tool {
-        HostToolKind::BrowserInspect | HostToolKind::TerminalRead => WritePolicyOutcome::Allow,
+        HostToolKind::BrowserInspect
+        | HostToolKind::TerminalRead
+        | HostToolKind::SimulatorInspect => WritePolicyOutcome::Allow,
+        // Has its own rules in `simulator::evaluate_policy`.
+        HostToolKind::SimulatorAct => WritePolicyOutcome::Prompt {
+            offer_allow_origin: false,
+            policy_origin: None,
+        },
         HostToolKind::BrowserAct => {
             if action == "close" && !agent_owned {
                 return WritePolicyOutcome::Deny {
@@ -716,6 +724,23 @@ impl SurfaceAccess {
 pub(super) enum PanelSurfaceKind {
     Browser,
     Terminal,
+    Simulator,
+}
+
+impl PanelSurfaceKind {
+    pub(super) const fn of(tool: HostToolKind) -> Self {
+        match tool {
+            HostToolKind::BrowserInspect | HostToolKind::BrowserAct => Self::Browser,
+            HostToolKind::TerminalRead | HostToolKind::TerminalWrite => Self::Terminal,
+            HostToolKind::SimulatorInspect | HostToolKind::SimulatorAct => Self::Simulator,
+        }
+    }
+
+    /// Sharing covers only what the tab showed at the time: one origin for a
+    /// browser, one device for a simulator.
+    const fn grants_are_bound(self) -> bool {
+        !matches!(self, Self::Terminal)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -788,6 +813,7 @@ pub(super) fn resolve_caller_context_from_sessions(
 pub(super) fn host_tools_launch_for_sessions(
     sessions: &[AgentSession],
     session: &AgentSession,
+    simulators: bool,
 ) -> HostToolLaunch {
     let Some(ctx) = resolve_caller_context_from_sessions(sessions, session.id) else {
         return HostToolLaunch::default();
@@ -800,6 +826,12 @@ pub(super) fn host_tools_launch_for_sessions(
             HostToolKind::TerminalRead,
             HostToolKind::TerminalWrite,
         ];
+    }
+    if simulators {
+        enabled_tools.push(HostToolKind::SimulatorInspect);
+        if ctx.provider == ProviderKind::Codex || !ctx.effective_read_only {
+            enabled_tools.push(HostToolKind::SimulatorAct);
+        }
     }
     HostToolLaunch { enabled_tools }
 }
@@ -821,7 +853,7 @@ pub(super) fn evaluate_surface_access(
         else {
             return Err(("not_found", "No matching surface exists in this session"));
         };
-        let current_origin = if kind == PanelSurfaceKind::Browser {
+        let current_origin = if kind.grants_are_bound() {
             current_origin_for(surface_id)
         } else {
             None
@@ -829,7 +861,7 @@ pub(super) fn evaluate_surface_access(
         let access = entry.metadata.effective_access_for(
             caller_session_id,
             current_origin.as_deref(),
-            kind == PanelSurfaceKind::Browser,
+            kind.grants_are_bound(),
             now,
         );
         return match access {
@@ -847,7 +879,7 @@ pub(super) fn evaluate_surface_access(
 
     let mut reachable: Vec<(Uuid, SurfaceAccess, &PanelSurfaceEntry)> = Vec::new();
     for entry in panels.iter().filter(|entry| entry.kind == kind) {
-        let current_origin = if kind == PanelSurfaceKind::Browser {
+        let current_origin = if kind.grants_are_bound() {
             current_origin_for(entry.id)
         } else {
             None
@@ -855,7 +887,7 @@ pub(super) fn evaluate_surface_access(
         let access = entry.metadata.effective_access_for(
             caller_session_id,
             current_origin.as_deref(),
-            kind == PanelSurfaceKind::Browser,
+            kind.grants_are_bound(),
             now,
         );
         if access.is_reachable() {
@@ -896,6 +928,16 @@ pub(super) struct AmbientTerminalRow {
     pub(super) fg_process: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct AmbientSimulatorRow {
+    pub(super) tab_id: Uuid,
+    pub(super) owner: &'static str,
+    pub(super) grant: Option<&'static str>,
+    pub(super) device: String,
+    pub(super) udid: String,
+    pub(super) running: bool,
+}
+
 fn sanitize_ambient_attr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -913,11 +955,12 @@ fn sanitize_ambient_attr(raw: &str) -> String {
 pub(super) fn build_ambient_surfaces_suffix(
     browsers: &[AmbientBrowserRow],
     terminals: &[AmbientTerminalRow],
+    simulators: &[AmbientSimulatorRow],
 ) -> Option<String> {
-    if browsers.is_empty() && terminals.is_empty() {
+    if browsers.is_empty() && terminals.is_empty() && simulators.is_empty() {
         return None;
     }
-    let mut lines = Vec::with_capacity(browsers.len() + terminals.len() + 2);
+    let mut lines = Vec::with_capacity(browsers.len() + terminals.len() + simulators.len() + 2);
     lines.push(SURFACES_NOTE_START.to_owned());
     for b in browsers {
         let grant_part = b
@@ -955,6 +998,21 @@ pub(super) fn build_ambient_surfaces_suffix(
             fg_part
         ));
     }
+    for s in simulators {
+        let grant_part = s
+            .grant
+            .map(|g| format!(" grant={g}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "simulator: tab={} owner={}{} device=\"{}\" udid={} running={}",
+            s.tab_id,
+            s.owner,
+            grant_part,
+            sanitize_ambient_attr(&s.device),
+            s.udid,
+            s.running
+        ));
+    }
     lines.push(SURFACES_NOTE_END.to_owned());
     Some(lines.join("\n"))
 }
@@ -988,6 +1046,23 @@ pub(super) struct PinnedTarget {
     pub(super) document_generation: Option<u64>,
 }
 
+impl PinnedTarget {
+    /// Writes that share a lock run one at a time. Tabs on the same
+    /// simulator share the device's, whose UDID is a UUID.
+    fn write_lock(&self) -> Uuid {
+        if self.kind == PanelSurfaceKind::Simulator
+            && let Some(device) = self.bound_origin.as_deref().and_then(device_write_lock)
+        {
+            return device;
+        }
+        self.surface_id
+    }
+}
+
+fn device_write_lock(udid: &str) -> Option<Uuid> {
+    Uuid::parse_str(udid).ok()
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct QueuedHostToolRequest {
     pub(super) key: HostToolKey,
@@ -1000,7 +1075,8 @@ pub(super) struct QueuedHostToolRequest {
 #[derive(Clone, Debug)]
 pub(super) struct QueuedSurfaceWrite {
     pub(super) item: QueuedHostToolRequest,
-    pub(super) pinned: PinnedTarget,
+    /// `None` for a simulator action on a device rather than a tab.
+    pub(super) pinned: Option<PinnedTarget>,
 }
 
 #[derive(Clone, Debug)]
@@ -1117,10 +1193,12 @@ pub(super) struct HostToolsState {
     pub(super) call_timed_out: HashSet<String>,
     /// Origins explicitly allowed for the remainder of a caller's task under Auto mode.
     pub(super) allowed_origins: HashSet<(Uuid, String)>,
-    /// Surface IDs currently executing or awaiting approval on a mutating host tool.
+    /// Write locks (see [`PinnedTarget::write_lock`]) of surfaces executing or awaiting approval on a mutating host tool.
     pub(super) active_surface_writes: HashMap<Uuid, HostToolKey>,
     /// Per-surface queued mutations waiting for the active write to finish.
     pub(super) queued_surface_writes: HashMap<Uuid, VecDeque<QueuedSurfaceWrite>>,
+    /// Simulators booted by an agent: who, and which boot.
+    pub(super) agent_boots: HashMap<String, (Uuid, u32)>,
     /// Dynamic non-user-gesture navigation gates attached to agent-owned browser tabs.
     pub(super) agent_tab_policies: HashMap<Uuid, Rc<RefCell<AgentTabNavPolicy>>>,
 }
@@ -1164,6 +1242,34 @@ impl HostToolsState {
             request,
         });
         true
+    }
+
+    /// Takes `lock` for `write` and returns it to run now, or queues it behind
+    /// the writes that came first.
+    fn start_or_queue_write(
+        &mut self,
+        lock: Uuid,
+        write: QueuedSurfaceWrite,
+    ) -> Option<QueuedSurfaceWrite> {
+        if self.active_surface_writes.contains_key(&lock)
+            || self.queued_surface_writes.contains_key(&lock)
+        {
+            self.queued_surface_writes
+                .entry(lock)
+                .or_default()
+                .push_back(write);
+            return None;
+        }
+        self.active_surface_writes
+            .insert(lock, write.item.key.clone());
+        Some(write)
+    }
+
+    /// The write lock a call holds. A call never holds more than one.
+    fn write_lock_of(&self, key: &HostToolKey) -> Option<Uuid> {
+        self.active_surface_writes
+            .iter()
+            .find_map(|(lock, holder)| (holder == key).then_some(*lock))
     }
 
     pub(super) fn register_in_flight(
@@ -1247,11 +1353,15 @@ impl HostToolsState {
         self.requests = kept;
 
         // 2. Drain items waiting on per-surface mutation serialization.
-        for (&surface_id, queue) in &mut self.queued_surface_writes {
+        for queue in self.queued_surface_writes.values_mut() {
             let mut kept_surface = VecDeque::with_capacity(queue.len());
             while let Some(entry) = queue.pop_front() {
-                let meta = HostToolRequestOrPinned::SurfaceQueued(surface_id, &entry);
-                if predicate(&entry.item.key, entry.pinned.grant_generation, &meta) {
+                let meta = HostToolRequestOrPinned::SurfaceQueued(&entry);
+                if predicate(
+                    &entry.item.key,
+                    entry.pinned.as_ref().map_or(0, |p| p.grant_generation),
+                    &meta,
+                ) {
                     removed_keys.insert(entry.item.key.clone());
                     removed.push((entry.item.key, entry.item.connection_id));
                 } else {
@@ -1298,7 +1408,7 @@ impl HostToolsState {
 
 pub(super) enum HostToolRequestOrPinned<'a> {
     Queued(&'a QueuedHostToolRequest),
-    SurfaceQueued(Uuid, &'a QueuedSurfaceWrite),
+    SurfaceQueued(&'a QueuedSurfaceWrite),
     InFlight(&'a InFlightHostTool),
 }
 
@@ -1306,7 +1416,7 @@ impl HostToolRequestOrPinned<'_> {
     pub(super) fn connection_id(&self) -> Option<Uuid> {
         match self {
             Self::Queued(item) => Some(item.connection_id),
-            Self::SurfaceQueued(_, entry) => Some(entry.item.connection_id),
+            Self::SurfaceQueued(entry) => Some(entry.item.connection_id),
             Self::InFlight(entry) => Some(entry.connection_id),
         }
     }
@@ -1314,7 +1424,7 @@ impl HostToolRequestOrPinned<'_> {
     pub(super) fn is_write(&self) -> bool {
         match self {
             Self::Queued(item) => !item.request.tool.is_read_only(),
-            Self::SurfaceQueued(_, entry) => !entry.item.request.tool.is_read_only(),
+            Self::SurfaceQueued(entry) => !entry.item.request.tool.is_read_only(),
             Self::InFlight(entry) => entry.is_write,
         }
     }
@@ -1322,7 +1432,7 @@ impl HostToolRequestOrPinned<'_> {
     pub(super) fn surface_id(&self) -> Option<Uuid> {
         match self {
             Self::Queued(_) => None,
-            Self::SurfaceQueued(id, _) => Some(*id),
+            Self::SurfaceQueued(entry) => entry.pinned.as_ref().map(|p| p.surface_id),
             Self::InFlight(entry) => entry.pinned.as_ref().map(|p| p.surface_id),
         }
     }
@@ -1330,7 +1440,7 @@ impl HostToolRequestOrPinned<'_> {
     pub(super) fn pinned(&self) -> Option<&PinnedTarget> {
         match self {
             Self::Queued(_) => None,
-            Self::SurfaceQueued(_, entry) => Some(&entry.pinned),
+            Self::SurfaceQueued(entry) => entry.pinned.as_ref(),
             Self::InFlight(entry) => entry.pinned.as_ref(),
         }
     }
@@ -1364,7 +1474,7 @@ pub(super) fn revalidate_pinned_target(
     let access = entry.metadata.effective_access_for(
         ctx.caller_session_id,
         current_origin,
-        pinned.kind == PanelSurfaceKind::Browser,
+        pinned.kind.grants_are_bound(),
         now,
     );
     match access {
@@ -1416,6 +1526,9 @@ pub(super) fn activity_host_tool_action_label(kind: HostToolKind) -> String {
         HostToolKind::BrowserInspect | HostToolKind::BrowserAct => tr!("activity.action_browser"),
         HostToolKind::TerminalRead | HostToolKind::TerminalWrite => {
             tr!("activity.action_terminal")
+        }
+        HostToolKind::SimulatorInspect | HostToolKind::SimulatorAct => {
+            tr!("activity.action_simulator")
         }
     }
 }
@@ -1526,6 +1639,10 @@ pub(super) fn activity_host_tool_detail(activity: &ActivityItem) -> Option<Strin
             "" => activity.title.clone(),
             other => format!("Write ({other})"),
         },
+        HostToolKind::SimulatorInspect | HostToolKind::SimulatorAct => match action {
+            "" => activity.title.clone(),
+            action => simulator::activity_summary(action, obj),
+        },
     };
     Some(summary)
 }
@@ -1565,10 +1682,10 @@ pub(super) fn activity_host_tool_surface(
     {
         return Some(*hit);
     }
-    let key = if kind.is_browser() {
-        "tab_id"
-    } else {
+    let key = if kind.is_terminal() {
         "terminal_id"
+    } else {
+        "tab_id"
     };
     if let Some(args) = activity.arguments.as_deref()
         && let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(args)
@@ -1618,6 +1735,9 @@ impl super::Raku {
     ) -> Option<String> {
         let short_id = &surface_id.to_string()[..8];
         let owner = if agent_owned { "agent" } else { "user" };
+        if kind.is_simulator() {
+            return self.simulator_target_label(surface_id, owner, cx);
+        }
         if kind.is_browser() {
             let label = self
                 .browser_view_for_surface(surface_id, cx)
@@ -1653,7 +1773,11 @@ impl super::Raku {
     }
 
     pub(super) fn host_tools_launch_for(&self, session: &AgentSession) -> HostToolLaunch {
-        host_tools_launch_for_sessions(&self.state.sessions, session)
+        host_tools_launch_for_sessions(
+            &self.state.sessions,
+            session,
+            crate::simulator::xcode::is_available(),
+        )
     }
 
     pub(super) fn panel_surfaces_for(
@@ -1694,6 +1818,7 @@ impl super::Raku {
         let entries = panel.panel_surfaces_for(self.state.selected_session, ctx.surface_session_id);
         let mut browsers = Vec::new();
         let mut terminals = Vec::new();
+        let mut simulators = Vec::new();
 
         for entry in entries {
             match entry.kind {
@@ -1721,6 +1846,32 @@ impl super::Raku {
                         errors: view.console_error_count(),
                     });
                 }
+                PanelSurfaceKind::Simulator => {
+                    let Some(view) = panel.simulators.get(&entry.id) else {
+                        continue;
+                    };
+                    let view = view.read(cx);
+                    let access = entry.metadata.effective_access_for(
+                        caller_session_id,
+                        view.udid(),
+                        true,
+                        now,
+                    );
+                    if !access.is_reachable() {
+                        continue;
+                    }
+                    let Some(device) = view.device() else {
+                        continue;
+                    };
+                    simulators.push(AmbientSimulatorRow {
+                        tab_id: entry.id,
+                        owner: access.owner_label(),
+                        grant: access.grant_label(),
+                        device: format!("{} ({})", device.name, device.runtime),
+                        udid: device.udid.clone(),
+                        running: view.is_live(),
+                    });
+                }
                 PanelSurfaceKind::Terminal => {
                     let Some(view_entity) = panel.terminals.get(&entry.id) else {
                         continue;
@@ -1746,7 +1897,7 @@ impl super::Raku {
                 }
             }
         }
-        build_ambient_surfaces_suffix(&browsers, &terminals)
+        build_ambient_surfaces_suffix(&browsers, &terminals, &simulators)
     }
 
     pub(super) fn send_host_tool_response_if_live(
@@ -1916,9 +2067,8 @@ impl super::Raku {
         let key = approval.key.clone();
         let deadline = approval.deadline;
         let Some(runtime) = self.runtimes.get_mut(&session_id) else {
-            if let Some(sid) = approval.surface_id {
-                self.release_surface_write_and_drain(sid, &key, cx);
-            }
+            self.host_tools.take_in_flight(&key);
+            self.release_write_and_drain(&key, cx);
             return;
         };
         runtime.pending_approvals.push_back(PendingApproval {
@@ -1967,7 +2117,7 @@ impl super::Raku {
                     && matches!(
                         item,
                         HostToolRequestOrPinned::Queued(_)
-                            | HostToolRequestOrPinned::SurfaceQueued(_, _)
+                            | HostToolRequestOrPinned::SurfaceQueued(_)
                     )
             })
         } else {
@@ -1976,10 +2126,6 @@ impl super::Raku {
         if found.is_none() && queued_removed.is_empty() {
             return;
         }
-        let surface_id = removed_entry
-            .as_ref()
-            .and_then(|e| e.pinned.as_ref().map(|p| p.surface_id))
-            .or_else(|| found.as_ref().and_then(|h| h.surface_id));
         if let Some(entry) = removed_entry {
             self.send_host_tool_response_if_live(
                 key,
@@ -2013,9 +2159,7 @@ impl super::Raku {
                 );
             }
         }
-        if let Some(sid) = surface_id {
-            self.release_surface_write_and_drain(sid, key, cx);
-        }
+        self.release_write_and_drain(key, cx);
         cx.notify();
     }
 
@@ -2042,11 +2186,7 @@ impl super::Raku {
         };
 
         self.restore_session_status_after_approval(session_id);
-        let surface_id = approval
-            .pinned
-            .as_ref()
-            .map(|p| p.surface_id)
-            .or(approval.surface_id);
+        let surface_id = self.host_tools.write_lock_of(&approval.key);
 
         if decision == HostToolApprovalDecision::Deny {
             self.host_tools.take_in_flight(&approval.key);
@@ -2144,6 +2284,9 @@ impl super::Raku {
                     })
                     .unwrap_or((None, None, None)),
                 PanelSurfaceKind::Terminal => (None, None, None),
+                PanelSurfaceKind::Simulator => {
+                    (self.simulator_udid(pinned.surface_id, cx), None, None)
+                }
             };
             if let Err((code, msg)) = revalidate_pinned_target(
                 Some(&ctx),
@@ -2248,6 +2391,9 @@ impl super::Raku {
             }
             HostToolKind::TerminalWrite => {
                 self.execute_approved_terminal_write(approval, ctx, cx);
+            }
+            HostToolKind::SimulatorAct => {
+                self.execute_approved_simulator_act(approval, ctx, cx);
             }
             _ => {
                 let surface_id = approval.pinned.as_ref().map(|p| p.surface_id);
@@ -2443,15 +2589,18 @@ impl super::Raku {
         cx: &mut Context<Self>,
     ) {
         let host = self.right_panel_context();
-        let surface = if kind.is_browser() {
-            RightPanelSurface::Browser(surface_id)
-        } else {
-            RightPanelSurface::Terminal(surface_id)
-        };
+        let surface = RightPanelSurface::of_kind(PanelSurfaceKind::of(kind), surface_id);
         let effects = self
             .right_panel
             .update(cx, |panel, cx| panel.reveal_surface_by_id(surface, &host, cx));
         self.apply_right_panel_effects(effects, cx);
+    }
+
+    /// Ends the write `key` holds, if any, and starts the next one.
+    fn release_write_and_drain(&mut self, key: &HostToolKey, cx: &mut gpui::Context<Self>) {
+        if let Some(lock) = self.host_tools.write_lock_of(key) {
+            self.release_surface_write_and_drain(lock, key, cx);
+        }
     }
 
     fn release_surface_write_and_drain(
@@ -2554,20 +2703,23 @@ impl super::Raku {
             }
 
             let panels = self.panel_surfaces_for(ctx.surface_session_id, cx);
-            let (cur_origin, cur_doc_gen) = match pinned.kind {
-                PanelSurfaceKind::Browser => self
+            let (cur_origin, cur_doc_gen) = match pinned.as_ref().map(|p| (p.kind, p.surface_id)) {
+                Some((PanelSurfaceKind::Browser, _)) => self
                     .browser_view_for_surface(surface_id, cx)
                     .map(|b| {
                         let b = b.read(cx);
                         (b.current_origin(), Some(b.document_generation()))
                     })
                     .unwrap_or((None, None)),
-                PanelSurfaceKind::Terminal => (None, None),
+                Some((PanelSurfaceKind::Terminal, _)) | None => (None, None),
+                Some((PanelSurfaceKind::Simulator, tab_id)) => {
+                    (self.simulator_udid(tab_id, cx), None)
+                }
             };
             if let Err((code, message)) = revalidate_pinned_target(
                 Some(&ctx),
                 &panels,
-                Some(&pinned),
+                pinned.as_ref(),
                 cur_origin.as_deref(),
                 cur_doc_gen,
                 Instant::now(),
@@ -2580,8 +2732,8 @@ impl super::Raku {
                 continue;
             }
 
-            match q_req.tool {
-                HostToolKind::BrowserAct => {
+            match (q_req.tool, pinned) {
+                (HostToolKind::BrowserAct, Some(pinned)) => {
                     self.host_tools
                         .active_surface_writes
                         .insert(surface_id, q_key.clone());
@@ -2596,11 +2748,26 @@ impl super::Raku {
                     );
                     break;
                 }
-                HostToolKind::TerminalWrite => {
+                (HostToolKind::TerminalWrite, Some(pinned)) => {
                     self.host_tools
                         .active_surface_writes
                         .insert(surface_id, q_key.clone());
                     self.dispatch_terminal_write_for_pinned(
+                        q_key,
+                        q_conn,
+                        q_received_at,
+                        ctx,
+                        q_req,
+                        pinned,
+                        cx,
+                    );
+                    break;
+                }
+                (HostToolKind::SimulatorAct, pinned) => {
+                    self.host_tools
+                        .active_surface_writes
+                        .insert(surface_id, q_key.clone());
+                    self.dispatch_simulator_act_with_lock(
                         q_key,
                         q_conn,
                         q_received_at,
@@ -2719,6 +2886,12 @@ impl super::Raku {
             HostToolKind::TerminalWrite => {
                 self.dispatch_terminal_write(key, conn, cancel_generation, received_at, ctx, req, cx);
             }
+            HostToolKind::SimulatorInspect => {
+                self.dispatch_simulator_inspect(key, conn, ctx, req, cx);
+            }
+            HostToolKind::SimulatorAct => {
+                self.dispatch_simulator_act(key, conn, cancel_generation, received_at, ctx, req, cx);
+            }
         }
     }
 
@@ -2736,7 +2909,7 @@ impl super::Raku {
         };
         let released_surface = entry
             .is_write
-            .then(|| entry.pinned.as_ref().map(|p| p.surface_id))
+            .then(|| entry.pinned.as_ref().map(PinnedTarget::write_lock))
             .flatten();
 
         if entry.connection_id != conn || self.active_owner_connection_id != Some(conn) {
@@ -3496,7 +3669,6 @@ impl super::Raku {
                         &ctx,
                         None,
                         None,
-                        None,
                         policy_origin,
                         offer_allow_origin,
                         None,
@@ -3658,7 +3830,7 @@ impl super::Raku {
                         received_at,
                         request: req,
                     },
-                    pinned: queued_pinned,
+                    pinned: Some(queued_pinned),
                 });
             return;
         }
@@ -3832,7 +4004,6 @@ impl super::Raku {
                     received_at,
                     req,
                     &ctx,
-                    Some(tab_id),
                     Some(pinned),
                     target_label,
                     policy_origin,
@@ -3971,7 +4142,7 @@ impl super::Raku {
                 {
                     let selected = raku.state.selected_session;
                     if let Some(close_fx) = raku.right_panel.update(cx, |panel, cx| {
-                        panel.close_browser_tab_by_id(selected, surface_session_id, tab_id, cx)
+                        panel.close_tab_by_id(selected, surface_session_id, tab_id, cx)
                     }) {
                         raku.apply_right_panel_effects(close_fx, cx);
                     }
@@ -4069,7 +4240,7 @@ impl super::Raku {
                 if let Err(NavWaitError::Blocked(blocked_url)) = &nav_res {
                     let selected = raku.state.selected_session;
                     if let Some(close_fx) = raku.right_panel.update(cx, |panel, cx| {
-                        panel.close_browser_tab_by_id(selected, surface_session_id, tab_id, cx)
+                        panel.close_tab_by_id(selected, surface_session_id, tab_id, cx)
                     }) {
                         raku.apply_right_panel_effects(close_fx, cx);
                     }
@@ -4185,7 +4356,7 @@ impl super::Raku {
             }
             let selected = self.state.selected_session;
             let closed_effects = self.right_panel.update(cx, |panel, cx| {
-                panel.close_browser_tab_by_id(selected, ctx.surface_session_id, tab_id, cx)
+                panel.close_tab_by_id(selected, ctx.surface_session_id, tab_id, cx)
             });
             if let Some(mut effects) = closed_effects {
                 // Suppress duplicate surface cancellation since we are answering `close` directly.
@@ -5390,7 +5561,6 @@ impl super::Raku {
                         &ctx,
                         None,
                         None,
-                        None,
                         policy_origin,
                         offer_allow_origin,
                         None,
@@ -5524,7 +5694,7 @@ impl super::Raku {
                         received_at,
                         request: req,
                     },
-                    pinned: queued_pinned,
+                    pinned: Some(queued_pinned),
                 });
             return;
         }
@@ -5627,7 +5797,6 @@ impl super::Raku {
                     received_at,
                     req,
                     &ctx,
-                    Some(terminal_id),
                     Some(pinned),
                     target_label,
                     policy_origin,
@@ -6555,7 +6724,6 @@ fn build_host_tool_approval(
     received_at: Instant,
     request: HostToolRequest,
     ctx: &CallerContext,
-    surface_id: Option<Uuid>,
     pinned: Option<PinnedTarget>,
     surface_target_label: Option<String>,
     policy_origin: Option<String>,
@@ -6756,6 +6924,9 @@ fn build_host_tool_approval(
                 .to_owned(),
             _ => String::new(),
         },
+        HostToolKind::SimulatorAct => args
+            .map(|args| simulator::approval_summary(&action, args))
+            .unwrap_or_default(),
         _ => String::new(),
     };
     let target_summary = if request.tool == HostToolKind::BrowserAct {
@@ -6792,7 +6963,10 @@ fn build_host_tool_approval(
         target_summary
     };
     let mut detail_parts = Vec::new();
-    if let Some(ref origin) = policy_origin {
+    // A simulator's label already names its device better than the UDID does.
+    if let Some(ref origin) = policy_origin
+        && !request.tool.is_simulator()
+    {
         detail_parts.push(origin.clone());
     }
     if let Some(ref target_label) = surface_target_label {
@@ -6830,7 +7004,6 @@ fn build_host_tool_approval(
         snapshot_ref,
         workspace_root,
         surface_session_id: ctx.surface_session_id,
-        surface_id,
     }
 }
 
@@ -7069,9 +7242,10 @@ mod tests {
                 errors: 0,
             }],
             &[],
+            &[],
         );
         assert!(ambient_a.is_some());
-        assert!(build_ambient_surfaces_suffix(&[], &[]).is_none());
+        assert!(build_ambient_surfaces_suffix(&[], &[], &[]).is_none());
 
         // Removing member A revokes grants & disqualifies caller; rejoining does not restore grant.
         let mut state = HostToolsState::default();
@@ -7193,17 +7367,17 @@ mod tests {
         let sessions = vec![parent.clone(), side_chat.clone(), subagent.clone()];
 
         assert!(
-            !host_tools_launch_for_sessions(&sessions, &parent)
+            !host_tools_launch_for_sessions(&sessions, &parent, false)
                 .enabled_tools
                 .is_empty()
         );
         assert!(
-            host_tools_launch_for_sessions(&sessions, &side_chat)
+            host_tools_launch_for_sessions(&sessions, &side_chat, true)
                 .enabled_tools
                 .is_empty()
         );
         assert!(
-            host_tools_launch_for_sessions(&sessions, &subagent)
+            host_tools_launch_for_sessions(&sessions, &subagent, true)
                 .enabled_tools
                 .is_empty()
         );
@@ -7407,9 +7581,20 @@ mod tests {
 
         let sessions = vec![codex_ro.clone(), claude_ro.clone(), group, member_c.clone(), member_x.clone()];
 
+        // Simulator tools follow the same rule, once a usable Xcode is found.
+        assert!(
+            host_tools_launch_for_sessions(&sessions, &claude_ro, true)
+                .enabled_tools
+                .ends_with(&[HostToolKind::SimulatorInspect, HostToolKind::SimulatorAct])
+        );
+        assert!(
+            host_tools_launch_for_sessions(&sessions, &member_c, true)
+                .enabled_tools
+                .ends_with(&[HostToolKind::TerminalRead, HostToolKind::SimulatorInspect])
+        );
         // Writable sessions declare all 4 host tools alongside read tools.
         assert_eq!(
-            host_tools_launch_for_sessions(&sessions, &claude_ro).enabled_tools,
+            host_tools_launch_for_sessions(&sessions, &claude_ro, false).enabled_tools,
             vec![
                 HostToolKind::BrowserInspect,
                 HostToolKind::BrowserAct,
@@ -7419,11 +7604,11 @@ mod tests {
         );
         // Read-only group members hide write tools on Claude, but keep them declared on Codex.
         assert_eq!(
-            host_tools_launch_for_sessions(&sessions, &member_c).enabled_tools,
+            host_tools_launch_for_sessions(&sessions, &member_c, false).enabled_tools,
             vec![HostToolKind::BrowserInspect, HostToolKind::TerminalRead]
         );
         assert_eq!(
-            host_tools_launch_for_sessions(&sessions, &member_x).enabled_tools,
+            host_tools_launch_for_sessions(&sessions, &member_x, false).enabled_tools,
             vec![
                 HostToolKind::BrowserInspect,
                 HostToolKind::BrowserAct,
@@ -7832,7 +8017,6 @@ mod tests {
             Instant::now(),
             req1.clone(),
             &agy_ctx,
-            Some(tab_id),
             Some(pinned1.clone()),
             None,
             Some("http://localhost:3000".into()),
@@ -7849,7 +8033,6 @@ mod tests {
             Instant::now(),
             req1.clone(),
             &agy_ctx,
-            Some(tab_id),
             Some(pinned1.clone()),
             None,
             Some("http://localhost:3000".into()),
@@ -7894,10 +8077,10 @@ mod tests {
                         arguments: serde_json::json!({"action": "scroll", "delta_y": 200}),
                     },
                 },
-                pinned: PinnedTarget {
+                pinned: Some(PinnedTarget {
                     document_generation: None,
                     ..pinned1
-                },
+                }),
             });
 
         assert!(state.has_work() == false); // active write blocks queued write
@@ -8159,7 +8342,7 @@ mod tests {
                         }),
                     },
                 },
-                pinned: pinned_term,
+                pinned: Some(pinned_term),
             });
 
         // Entering Plan mode or revoking caller grant cancels both active & queued entries.
@@ -8197,7 +8380,6 @@ mod tests {
                 }),
             },
             &agy_ctx,
-            Some(term_id),
             None,
             None,
             None,
@@ -8397,8 +8579,6 @@ mod tests {
         let ws_session = Uuid::new_v4();
         let rt = Uuid::new_v4();
         let conn = Uuid::new_v4();
-        let tab_id = Uuid::new_v4();
-        let term_id = Uuid::new_v4();
         let ctx = CallerContext {
             caller_session_id: caller,
             surface_session_id: ws_session,
@@ -8435,7 +8615,6 @@ mod tests {
                 }),
             },
             &ctx,
-            Some(tab_id),
             None,
             None,
             Some("https://app.example".into()),
@@ -8470,7 +8649,6 @@ mod tests {
                 }),
             },
             &ctx,
-            Some(tab_id),
             None,
             None,
             Some("https://app.example".into()),
@@ -8502,7 +8680,6 @@ mod tests {
                 }),
             },
             &ctx,
-            Some(tab_id),
             None,
             None,
             None,
@@ -8535,7 +8712,6 @@ mod tests {
                 }),
             },
             &ctx,
-            Some(term_id),
             None,
             Some("Terminal #1 (/repo)".into()),
             None,
@@ -8565,7 +8741,6 @@ mod tests {
                 }),
             },
             &ctx,
-            Some(term_id),
             None,
             Some("Terminal #2 (/repo)".into()),
             None,
@@ -8636,7 +8811,6 @@ mod tests {
                 arguments: serde_json::json!({"action": "run_command", "command": "pwd"}),
             },
             &agy_ctx,
-            None,
             None,
             None,
             None,

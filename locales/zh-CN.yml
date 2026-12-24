@@ -119,6 +119,7 @@ command_palette.show_right_panel: 显示右侧面板
 command_palette.hide_right_panel: 隐藏右侧面板
 command_palette.new_browser: 新建浏览器标签页
 command_palette.new_terminal: 新建终端标签页
+command_palette.new_simulator: 新建 iOS 模拟器标签页
 command_palette.current: 当前
 command_palette.you: 你
 command_palette.agent: 智能体
@@ -801,6 +802,7 @@ session.rewound: 已回退到第 %{turn} 轮任务之前
 session.rewound_with_stale_refs: "已回退到第 %{turn} 轮任务之前，但仍有过期引用：%{error}"
 right_panel.browser: 浏览器
 right_panel.terminal: 终端
+right_panel.simulator: iOS 模拟器
 right_panel.files: 文件
 right_panel.diff: 审阅
 right_panel.toggle: 显示或隐藏右侧面板
@@ -808,6 +810,7 @@ right_panel.open_surface: 打开一个面板
 right_panel.choose_surface: 选择要在右侧面板中显示的内容
 right_panel.browser_description: 打开本地应用或网址
 right_panel.terminal_description: 在此工作区中启动 Shell
+right_panel.simulator_description: 运行并操作 iPhone 或 iPad
 right_panel.files_description: 浏览并阅读工作区文件
 right_panel.side_chat_description: 在不打断当前任务的情况下发起侧聊
 right_panel.terminal_unavailable: 终端不可用
@@ -1516,6 +1519,9 @@ right_panel.share_revoke_all: "撤销所有智能体访问权限"
 right_panel.share_all_current_members: "所有当前成员"
 right_panel.share_origin_label: "源站: %{origin}"
 right_panel.share_suspended_notice: "跨源导航已暂停共享，需重新共享以恢复"
+right_panel.share_device_changed_notice: "切换设备后已暂停 — 重新共享即可恢复"
+right_panel.share_device_changed_toast: "未共享 — 标签页现在显示的是另一台设备"
+right_panel.share_simulator_note: "仅共享此标签页。Agent 本来就可以自行打开该设备。"
 right_panel.share_granted_toast: "已共享 %{surface} 的只读访问权限"
 right_panel.share_revoked_toast: "已撤销智能体访问权限"
 right_panel.open_tab: "打开标签页"
@@ -1526,8 +1532,10 @@ composer.share_live_group_note: "仅授予实时只读权限，不限制已附�
 composer.share_live_surface: "来源: %{surface}"
 activity.action_browser: "浏览器"
 activity.action_terminal: "终端"
+activity.action_simulator: "iOS 模拟器"
 activity.status_timed_out: "已超时"
 permission.allow_origin_for_task: "在此任务中允许此来源站"
+permission.allow_device_for_task: "在此任务中允许此设备"
 permission.deny: "拒绝"
 right_panel.share_allow_control: "允许 Agent 控制"
 right_panel.share_control_origin: "已在 %{origin} 上允许 Agent 控制"
@@ -1543,3 +1551,30 @@ cli.conflict_detail: "%{path} 不属于本应用，不会对其进行更改。�
 cli.install_as: "安装为 %{name}"
 cli.names_taken: "%{path} 也是其他程序。请将其移除或重命名后重试。"
 cli.move_to_applications: "请将 Raku 移到“应用程序”文件夹并从中打开，然后重试。"
+simulator.no_window: 无法在此窗口中显示模拟器。
+simulator.service_stopped: 模拟器连接连续多次中断。
+simulator.choose_device: 选择设备
+simulator.booted: 正在运行
+simulator.device_menu: 设备操作
+simulator.send_tab: 发送 Tab 键
+simulator.shut_down: 关机
+simulator.home: 主屏幕
+simulator.dismiss: 关闭
+simulator.untested_xcode: "Raku 尚未在 Xcode %{version} 上测试，部分功能可能无法使用。"
+simulator.checking: 正在查找模拟器…
+simulator.no_xcode: 需要安装 Xcode
+simulator.no_xcode_description: "请安装 Xcode %{version} 或更高版本，并在 Xcode 的 Locations 设置中选择它。"
+simulator.xcode_too_old: "需要 Xcode %{version} 或更高版本"
+simulator.xcode_too_old_description: "当前选择的是 Xcode %{version}。请在 Xcode 的 Locations 设置中选择更新的版本。"
+simulator.check_again: 重新检查
+simulator.no_devices: 没有模拟器
+simulator.no_devices_description: 请在 Xcode 中添加 iPhone 或 iPad 模拟器。
+simulator.shut_down_state: 此模拟器已关机。
+simulator.boot: 启动
+simulator.booting: 正在启动模拟器…
+simulator.shutting_down: 正在关机…
+simulator.connecting: 正在连接…
+simulator.unsupported_xcode: 不支持此 Xcode 版本
+simulator.unsupported_xcode_description: "Raku 无法使用 Xcode %{version} 中的模拟器：%{detail}"
+simulator.reconnect: 重新连接
+simulator.failed: 模拟器不可用

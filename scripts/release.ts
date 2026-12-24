@@ -18,6 +18,8 @@ const appName = "Raku";
 const executableName = "Raku";
 const daemonExecutableName = "raku-daemon";
 const cliExecutableName = "raku-cli";
+const simulatorServiceName = "raku-simulator-service";
+const simulatorServicePath = join("XPCServices", "raku-simulator.xpc");
 const packageName = "raku";
 const defaultNotaryProfile = "NOTARY";
 const projectRoot = resolve(import.meta.dir, "..");
@@ -45,7 +47,8 @@ Options:
                                 default derives a monotonic number from the
                                 Cargo version)
   --volume-name <name>          Mounted DMG name (default: Raku)
-  --skip-build                  Reuse target/release/raku, raku-daemon, and raku-cli
+  --skip-build                  Reuse target/release/raku, raku-daemon, raku-cli,
+                                and raku-simulator-service
   --skip-notarize               Unnotarized signed DMG (implies --local)
   --adhoc                       Ad-hoc sign, no notarization (implies --local)
   --help                        Show this help
@@ -289,6 +292,7 @@ const releaseDirectory = resolve(
 const releaseExecutable = join(releaseDirectory, packageName);
 const releaseDaemonExecutable = join(releaseDirectory, daemonExecutableName);
 const releaseCliExecutable = join(releaseDirectory, cliExecutableName);
+const releaseSimulatorService = join(releaseDirectory, simulatorServiceName);
 const appBundle = join(releaseDirectory, `${appName}.app`);
 const contentsDirectory = join(appBundle, "Contents");
 const bundledDaemonExecutable = join(
@@ -301,6 +305,7 @@ const bundledCliExecutable = join(
   "MacOS",
   cliExecutableName,
 );
+const bundledSimulatorService = join(contentsDirectory, simulatorServicePath);
 const bundledSparkleFramework = join(
   contentsDirectory,
   "Frameworks",
@@ -331,6 +336,7 @@ try {
       releaseExecutable,
       releaseDaemonExecutable,
       releaseCliExecutable,
+      releaseSimulatorService,
     ]) {
       try {
         await access(executable);
@@ -353,6 +359,7 @@ try {
     join(contentsDirectory, "MacOS", executableName),
     bundledDaemonExecutable,
     bundledCliExecutable,
+    bundledSimulatorService,
     join(bundledSparkleFramework, "Sparkle"),
   ]) {
     await access(artifact);
@@ -363,6 +370,7 @@ try {
 
   await $`codesign --verify --strict --verbose=2 ${bundledDaemonExecutable}`;
   await $`codesign --verify --strict --verbose=2 ${bundledCliExecutable}`;
+  await $`codesign --verify --strict --verbose=2 ${bundledSimulatorService}`;
   logStep(
     adhoc
       ? "Ad-hoc signing the final app bundle"
@@ -412,6 +420,7 @@ try {
     daemonExecutableName,
   );
   const mountedCli = join(mountedContents, "MacOS", cliExecutableName);
+  const mountedSimulatorService = join(mountedContents, simulatorServicePath);
   const mountedSparkleFramework = join(
     mountedContents,
     "Frameworks",
@@ -421,6 +430,7 @@ try {
     join(mountedContents, "MacOS", executableName),
     mountedDaemon,
     mountedCli,
+    mountedSimulatorService,
     join(mountedContents, "Resources", "pi", "session-title.ts"),
     join(mountedContents, "Resources", "pi", "command-descriptions.ts"),
     join(mountedContents, "Resources", "pi", "subagent.ts"),
@@ -444,6 +454,7 @@ try {
   }
   await $`codesign --verify --strict --verbose=2 ${mountedDaemon}`;
   await $`codesign --verify --strict --verbose=2 ${mountedCli}`;
+  await $`codesign --verify --strict --verbose=2 ${mountedSimulatorService}`;
   await $`codesign --verify --strict --verbose=2 ${mountedSparkleFramework}`;
   await $`codesign --verify --deep --strict --verbose=2 ${mountedApp}`;
   await $`diskutil eject ${mountDirectory}`;

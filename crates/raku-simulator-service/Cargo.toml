@@ -1,0 +1,23 @@
+[package]
+name = "raku-simulator-service"
+version = "0.1.0"
+edition = "2024"
+description = "Crash-isolated XPC service that streams and controls iOS simulators for Raku"
+license = "GPL-3.0-only"
+
+[lib]
+name = "raku_simulator_service"
+
+[[bin]]
+name = "raku-simulator-service"
+path = "src/main.rs"
+
+[dependencies]
+block2 = { workspace = true }
+libc = { workspace = true }
+objc2 = { workspace = true, features = ["exception"] }
+objc2-core-foundation = { workspace = true }
+objc2-foundation = { workspace = true, features = ["NSUUID"] }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

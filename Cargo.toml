@@ -15,6 +15,8 @@ members = [
   "crates/raku-input",
   "crates/raku-md",
   "crates/raku-protocol",
+  "crates/raku-simulator",
+  "crates/raku-simulator-service",
   "crates/raku-terminal",
   "crates/raku-ui",
   "crates/raku-updater",
@@ -29,6 +31,8 @@ default-members = [
   "crates/raku-input",
   "crates/raku-md",
   "crates/raku-protocol",
+  "crates/raku-simulator",
+  "crates/raku-simulator-service",
   "crates/raku-terminal",
   "crates/raku-ui",
   "crates/raku-updater",
@@ -187,6 +191,7 @@ raku-client = { path = "crates/raku-client" }
 raku-input = { path = "crates/raku-input" }
 raku-md = { path = "crates/raku-md" }
 raku-protocol = { path = "crates/raku-protocol" }
+raku-simulator = { path = "crates/raku-simulator" }
 raku-terminal = { path = "crates/raku-terminal" }
 raku-ui = { path = "crates/raku-ui" }
 raku-updater = { path = "crates/raku-updater" }

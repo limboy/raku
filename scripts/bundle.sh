@@ -66,9 +66,10 @@ debug_adhoc_requirement="=designated => identifier \"$bundle_identifier\""
 if [ "${RAKU_SKIP_CARGO_BUILD:-0}" != "1" ]; then
   if [ "$profile" = "release" ]; then
     cargo build --release --package raku --bin raku --package raku-daemon --bin raku-daemon \
-      --package raku-cli --bin raku-cli
+      --package raku-cli --bin raku-cli \
+      --package raku-simulator-service --bin raku-simulator-service
   else
-    cargo build --bin raku
+    cargo build --bin raku --bin raku-simulator-service
   fi
 fi
 
@@ -127,6 +128,10 @@ if [ "$profile" = "release" ]; then
   cp "$cargo_target_dir/$profile/raku-cli" "$cli_executable"
   chmod 755 "$daemon_executable" "$cli_executable"
 fi
+# An XPC service only answers from inside the app that uses it, so unlike the
+# daemon it is bundled in debug builds too.
+simulator_service=$(scripts/bundle-simulator-service.sh \
+  "$cargo_target_dir/$profile/raku-simulator-service" "$contents" "$bundle_identifier")
 cp resources/Info.plist "$contents/Info.plist"
 cp "resources/$icon_file" "$contents/Resources/AppIcon.icns"
 # macOS 26 only draws the Liquid Glass app icon from a compiled asset catalog
@@ -168,6 +173,7 @@ fi
 # The app's hardened runtime enforces library validation, so the framework must
 # carry the same identity as the app or dlopen rejects it at launch.
 if [ "$codesign_identity" = "-" ]; then
+  codesign --force --sign - "$simulator_service"
   if [ "$reuse_sparkle" = "0" ]; then
     codesign --force --sign - "$sparkle_framework/Versions/B/Autoupdate"
     codesign --force --sign - "$sparkle_framework/Versions/B/Updater.app"
@@ -196,6 +202,7 @@ elif [ "$profile" = "release" ]; then
   codesign --force --options runtime --timestamp --sign "$codesign_identity" "$sparkle_framework"
   codesign --force --options runtime --timestamp --identifier "$bundle_identifier.daemon" --sign "$codesign_identity" "$daemon_executable"
   codesign --force --options runtime --timestamp --identifier "$bundle_identifier.cli" --sign "$codesign_identity" "$cli_executable"
+  codesign --force --options runtime --timestamp --sign "$codesign_identity" "$simulator_service"
   codesign --force --options runtime --timestamp --sign "$codesign_identity" "$bundle"
 else
   if [ "$reuse_sparkle" = "0" ]; then
@@ -204,11 +211,13 @@ else
     codesign --force --options runtime --sign "$codesign_identity" "$sparkle_framework"
     printf '%s\n' "$expected_sparkle_stamp" > "$sparkle_stamp"
   fi
+  codesign --force --options runtime --sign "$codesign_identity" "$simulator_service"
   codesign --force --options runtime --sign "$codesign_identity" "$bundle"
 fi
 if [ "$profile" = "release" ]; then
   codesign --verify --strict --verbose=2 "$daemon_executable"
   codesign --verify --strict --verbose=2 "$cli_executable"
+  codesign --verify --strict --verbose=2 "$simulator_service"
   codesign --verify --deep --strict --verbose=2 "$bundle"
 fi
 

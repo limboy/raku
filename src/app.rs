@@ -2289,6 +2289,12 @@ impl Raku {
         // The webview sits below GPUI's overlay layer. If that layer is
         // unavailable, freeze the page to a bitmap while an overlay is open.
         let scene_overlay_enabled = window.enable_scene_overlay().is_ok();
+        // Tasks are offered the simulator tools only once this finds Xcode.
+        cx.background_executor()
+            .spawn(async {
+                crate::simulator::xcode::detect();
+            })
+            .detach();
         let updater = cx
             .try_global::<crate::updater::UpdaterState>()
             .and_then(|state| state.0.as_ref());

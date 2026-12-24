@@ -2512,6 +2512,40 @@ fn add_tab_button_sits_next_to_tabs_and_stays_visible_on_overflow(cx: &mut gpui:
 }
 
 #[test]
+fn sharing_a_simulator_covers_only_the_device_the_menu_showed() {
+    let device = |name: &str| Some(name.to_owned());
+    assert_eq!(device_to_share(device("a"), device("a")), device("a"));
+    assert_eq!(device_to_share(device("b"), device("a")), None);
+    assert_eq!(device_to_share(device("a"), None), None);
+    assert_eq!(device_to_share(None, device("a")), None);
+    assert_eq!(device_to_share(None, None), None);
+
+    let session_id = Uuid::new_v4();
+    let items = RightPanel::build_surface_share_menu_items(
+        WeakEntity::new_invalid(),
+        Uuid::new_v4(),
+        host_tools::PanelSurfaceKind::Simulator,
+        None,
+        "iPhone".into(),
+        device("6162ACDB-43F0-4854-B7C8-9BCE3FC18A61"),
+        false,
+        &ShareContextSnapshot {
+            session_id: Some(session_id),
+            is_eligible: true,
+            ..Default::default()
+        },
+        std::time::Instant::now(),
+    );
+    assert!(
+        !items.iter().any(|item| matches!(
+            item,
+            MenuItem::Header(text) if text.contains("6162ACDB")
+        )),
+        "the menu should not show a device identifier"
+    );
+}
+
+#[test]
 fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
     let surface_id = Uuid::new_v4();
     let session_id = Uuid::new_v4();
@@ -2523,7 +2557,7 @@ fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
         RightPanel::build_surface_share_menu_items(
             WeakEntity::new_invalid(),
             surface_id,
-            false,
+            host_tools::PanelSurfaceKind::Terminal,
             None,
             "Terminal".into(),
             None,
@@ -2546,7 +2580,7 @@ fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
     let unshared = RightPanel::build_surface_share_menu_items(
         WeakEntity::new_invalid(),
         surface_id,
-        false,
+        host_tools::PanelSurfaceKind::Terminal,
         None,
         "Terminal".into(),
         None,
@@ -2582,7 +2616,7 @@ fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
     let read_shared = RightPanel::build_surface_share_menu_items(
         WeakEntity::new_invalid(),
         surface_id,
-        false,
+        host_tools::PanelSurfaceKind::Terminal,
         Some(&read_meta),
         "Terminal".into(),
         None,
@@ -2627,7 +2661,7 @@ fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
     let control_shared = RightPanel::build_surface_share_menu_items(
         WeakEntity::new_invalid(),
         surface_id,
-        true,
+        host_tools::PanelSurfaceKind::Browser,
         Some(&control_meta),
         "Example".into(),
         Some("https://example.com".into()),
@@ -2672,7 +2706,7 @@ fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
     let agent_items = RightPanel::build_surface_share_menu_items(
         WeakEntity::new_invalid(),
         surface_id,
-        false,
+        host_tools::PanelSurfaceKind::Terminal,
         Some(&agent_meta),
         "Agent terminal".into(),
         None,

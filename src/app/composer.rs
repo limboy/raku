@@ -168,7 +168,11 @@ impl Raku {
                 if host.offer_allow_origin && host.origin.is_some() {
                     choices.push((
                         "allow-origin",
-                        tr!("permission.allow_origin_for_task"),
+                        if host.tool.is_simulator() {
+                            tr!("permission.allow_device_for_task")
+                        } else {
+                            tr!("permission.allow_origin_for_task")
+                        },
                         HostToolApprovalDecision::AllowOriginForTask,
                         false,
                     ));
@@ -2437,7 +2441,7 @@ impl Raku {
             return Vec::new();
         }
         let panel = self.right_panel.read(cx);
-        let (surface_id, is_browser, live, origin_changed, current_origin, surface_label) =
+        let (surface_id, kind, live, origin_changed, current_origin, surface_label) =
             match source {
                 ComposerSurfaceSource::Browser { tab_id, origin } => {
                     let live = panel.has_live_surface(&right_panel::RightPanelSurface::Browser(tab_id));
@@ -2464,7 +2468,7 @@ impl Raku {
                         .get(&tab_id)
                         .and_then(|b| b.read(cx).tab_label())
                         .unwrap_or_else(|| tr!("right_panel.browser"));
-                    (tab_id, true, live, origin_changed, cur_origin, label)
+                    (tab_id, host_tools::PanelSurfaceKind::Browser, live, origin_changed, cur_origin, label)
                 }
                 ComposerSurfaceSource::Terminal { terminal_id } => {
                     let live =
@@ -2475,7 +2479,14 @@ impl Raku {
                         .map(|t| t.read(cx).title().to_owned())
                         .filter(|t| !t.is_empty())
                         .unwrap_or_else(|| tr!("right_panel.terminal"));
-                    (terminal_id, false, live, false, None, label)
+                    (
+                        terminal_id,
+                        host_tools::PanelSurfaceKind::Terminal,
+                        live,
+                        false,
+                        None,
+                        label,
+                    )
                 }
             };
 
@@ -2540,7 +2551,7 @@ impl Raku {
                                 this.right_panel.update(cx, |panel, cx| {
                                     panel.grant_surface_read(
                                         surface_id,
-                                        is_browser,
+                                        kind,
                                         &all_ids,
                                         all_label,
                                         all_origin,
@@ -2565,7 +2576,7 @@ impl Raku {
                                 this.right_panel.update(cx, |panel, cx| {
                                     panel.grant_surface_read(
                                         surface_id,
-                                        is_browser,
+                                        kind,
                                         &[m_id],
                                         m_label,
                                         m_origin,
@@ -2587,7 +2598,7 @@ impl Raku {
                                 this.right_panel.update(cx, |panel, cx| {
                                     panel.grant_surface_read(
                                         surface_id,
-                                        is_browser,
+                                        kind,
                                         &[session_id],
                                         d_label,
                                         d_origin,

@@ -116,6 +116,7 @@ enum PaletteAction {
     OpenResume,
     NewBrowser,
     NewTerminal,
+    NewSimulator,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1334,6 +1335,11 @@ impl Raku {
                 &["terminal", "shell", "console", "pty"][..],
                 PaletteAction::NewTerminal,
             ),
+            (
+                "command_palette.new_simulator",
+                &["simulator", "ios", "iphone", "ipad", "xcode"][..],
+                PaletteAction::NewSimulator,
+            ),
         ] {
             if action == PaletteAction::ChooseModel
                 && !self
@@ -1744,6 +1750,10 @@ impl Raku {
             PaletteAction::NewTerminal => {
                 self.close_command_palette(window, cx);
                 self.open_right_panel_surface(right_panel::RightPanelSurface::new_terminal(), cx);
+            }
+            PaletteAction::NewSimulator => {
+                self.close_command_palette(window, cx);
+                self.open_right_panel_surface(right_panel::RightPanelSurface::new_simulator(), cx);
             }
             PaletteAction::CompactContext(session_id) => {
                 self.close_command_palette(window, cx);
