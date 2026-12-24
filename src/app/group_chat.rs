@@ -16,7 +16,7 @@ use crate::model::{
 };
 use raku_protocol::group::{
     MAX_GROUP_MEMBERS, MAX_LIVE_GROUP_MEMBERS, format_group_delta,
-    format_group_instructions_update, group_delta, group_member_preamble,
+    format_group_instructions_update, group_delta, group_member_preamble, messages_through,
 };
 
 pub(super) mod dialog;
@@ -39,6 +39,11 @@ struct ActiveRound {
     /// that never started is not mistaken for its previous one.
     started_after: HashMap<Uuid, usize>,
     order: GroupReplyOrder,
+    /// Newest group message a member of a parallel round reads. Members past
+    /// the concurrency limit, and writers taking turns, start after others
+    /// have answered, and must not see those replies until the next round.
+    /// `None` in turn, where each member builds on the replies before it.
+    boundary: Option<Uuid>,
     /// The round's user attachments, handed to every member it addresses.
     attachments: Vec<MessageAttachment>,
     /// Stop was pressed: start nobody else, and cancel live members as soon
@@ -236,6 +241,16 @@ fn membership_notice(member: &GroupMember, event: GroupMembershipEvent) -> Messa
         ..MessageSpeaker::member(member.session_id, member.name())
     });
     message
+}
+
+/// The newest message that is no longer streaming: how far a member handed
+/// `messages` has been brought up to date.
+fn newest_settled_message(messages: &[Message]) -> Option<Uuid> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| !message.streaming)
+        .map(|message| message.id)
 }
 
 /// The roster after an edit: kept and added members in the order chosen, then
@@ -671,6 +686,9 @@ impl Raku {
                 Some((turn_count, path))
             })
             .flatten();
+        let boundary = (spec.reply_order == GroupReplyOrder::Parallel)
+            .then(|| newest_settled_message(&group.messages))
+            .flatten();
         if let Some(session) = self.state.session_mut(group_id) {
             session.status = SessionStatus::Working;
             if let Some(turn) = session.turns.last_mut() {
@@ -685,6 +703,7 @@ impl Raku {
                 live: Vec::new(),
                 started_after: HashMap::new(),
                 order: spec.reply_order,
+                boundary,
                 attachments: submission.attachments,
                 stopped: false,
                 checkpointed,
@@ -896,7 +915,13 @@ impl Raku {
         let Some(origin) = member.group_member.as_ref() else {
             return;
         };
-        let delta = group_delta(&group.messages, member_id, origin.seen_through);
+        let boundary = self
+            .group_chat
+            .rounds
+            .get(&group_id)
+            .and_then(|round| round.boundary);
+        let messages = messages_through(&group.messages, boundary);
+        let delta = group_delta(messages, member_id, origin.seen_through);
         let mut prompt = String::new();
         let send_preamble = member.turns.is_empty() || origin.needs_preamble;
         if let Some(definition) = spec.member(member_id) {
@@ -907,12 +932,7 @@ impl Raku {
             }
         }
         prompt.push_str(&format_group_delta(&delta));
-        let newest = group
-            .messages
-            .iter()
-            .rev()
-            .find(|message| !message.streaming)
-            .map(|message| message.id);
+        let newest = newest_settled_message(messages);
         let display = group
             .messages
             .iter()
@@ -1739,11 +1759,15 @@ impl Raku {
         let previous_id = index
             .checked_sub(1)
             .map(|previous| group.messages[previous].id);
-        let attachments = group
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == MessageRole::User && message.turn_id == Some(turn_id))
+        let question =
+            group.messages.iter().rev().find(|message| {
+                message.role == MessageRole::User && message.turn_id == Some(turn_id)
+            });
+        // A member that never got its prompt still answers independently.
+        let boundary = question
+            .filter(|_| order == GroupReplyOrder::Parallel)
+            .map(|message| message.id);
+        let attachments = question
             .map(|message| message.attachments.clone())
             .unwrap_or_default();
         // The prompt the failed turn sent, when the member got that far.
@@ -1810,6 +1834,7 @@ impl Raku {
                 live: Vec::new(),
                 started_after: HashMap::new(),
                 order,
+                boundary,
                 attachments,
                 stopped: false,
                 checkpointed,
@@ -2360,6 +2385,7 @@ mod tests {
             live: Vec::new(),
             started_after: HashMap::new(),
             order,
+            boundary: None,
             attachments: Vec::new(),
             stopped: false,
             checkpointed: true,

@@ -260,6 +260,11 @@ How they answer depends on `reply_order`:
 | **In turn** (default) | Members answer one after another in roster order, and each one's delta includes the replies already given this round | Review, debate, building on each other |
 | **Parallel** | All addressed members start together, and none sees the others' replies until the next round | Independent second opinions, speed |
 
+A parallel member may still start late: past the four-member limit, or as a
+writer waiting for another. The round therefore fixes its newest visible
+message when it begins (`ActiveRound.boundary`). A late member's delta and
+`seen_through` stop there, so replies already given reach it next round.
+
 - A member's `@other` in its reply is plain text. It addresses nobody in v1.
 - **During a round** the composer queues the next message. It does not steer,
   because steering one of several busy members is ambiguous. The queued
@@ -462,7 +467,8 @@ members, or hide the control.
 3. **Polish.**
    - Auto-update active members when agents change in Settings (done).
    - Export of group transcripts
-     ([session_export.rs](../src/session_export.rs)) with speaker names.
+     ([session_export.rs](../crates/raku-client/src/session_export.rs)) with
+     speaker names (done).
    - Search hits labelled by speaker.
 
 ## Later

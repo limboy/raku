@@ -370,6 +370,16 @@ pub fn group_delta(
         .collect()
 }
 
+/// The group messages up to and including `boundary`, or all of them without
+/// one. A parallel round's members start at different times, so each reads
+/// only what had been said when the round began, never an earlier finisher's
+/// reply.
+pub fn messages_through(messages: &[Message], boundary: Option<Uuid>) -> &[Message] {
+    boundary
+        .and_then(|id| messages.iter().position(|message| message.id == id))
+        .map_or(messages, |index| &messages[..=index])
+}
+
 /// Escapes the group's own delimiters inside message text so no message can
 /// close its block and pose as another speaker. Only `<group` and `</group`
 /// change; code in replies is otherwise left exactly as written.
@@ -662,6 +672,40 @@ mod tests {
             .map(|message| message.content.as_str())
             .collect();
         assert_eq!(next, vec!["RB", "U2"]);
+    }
+
+    #[test]
+    fn a_late_parallel_member_hears_this_rounds_replies_only_next_round() {
+        let group = spec(&["a", "b"]);
+        let (a, b) = (&group.members[0], &group.members[1]);
+        let u1 = Message::new(MessageRole::User, "U1");
+        let ra1 = reply(a, "RA1");
+        let rb1 = reply(b, "RB1");
+        let u2 = Message::new(MessageRole::User, "U2");
+        let contents = |messages: &[Message], seen: Option<Uuid>| -> Vec<String> {
+            group_delta(messages, b.session_id, seen)
+                .iter()
+                .map(|message| message.content.clone())
+                .collect()
+        };
+
+        // `a` has already answered when `b` starts.
+        let mut messages = vec![u1.clone(), ra1];
+        let visible = messages_through(&messages, Some(u1.id));
+        assert_eq!(contents(visible, None), ["U1"]);
+        let seen = visible.last().map(|message| message.id);
+        assert_eq!(seen, Some(u1.id));
+
+        // The withheld reply arrives with the next round, not never.
+        messages.extend([rb1, u2.clone()]);
+        let visible = messages_through(&messages, Some(u2.id));
+        assert_eq!(contents(visible, seen), ["RA1", "U2"]);
+
+        // In turn, there is no boundary: later members read earlier replies.
+        assert_eq!(
+            contents(messages_through(&messages[..2], None), None),
+            ["U1", "RA1"]
+        );
     }
 
     #[test]

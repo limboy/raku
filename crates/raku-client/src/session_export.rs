@@ -3,7 +3,8 @@
 
 use std::fmt::Write as _;
 
-use crate::model::{ActivityItem, AgentSession, MessageAttachment, MessageRole};
+use crate::group::{GroupSpec, MessageSpeaker};
+use crate::model::{ActivityItem, AgentSession, MessageAttachment, MessageRole, ProviderKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportScope {
@@ -58,9 +59,14 @@ pub fn markdown(session: &AgentSession, scope: ExportScope) -> anyhow::Result<St
     let mut out = String::new();
     writeln!(out, "# {}\n", inline(session.display_title())).unwrap();
     writeln!(out, "- Session: {}", session.id).unwrap();
-    writeln!(out, "- Provider: {}", session.provider.display_name()).unwrap();
-    if let Some(model) = &session.model {
-        writeln!(out, "- Model: {}", inline(model)).unwrap();
+    if let Some(group) = &session.group_chat {
+        // A group runs no provider of its own; its members do.
+        write_members(&mut out, group);
+    } else {
+        writeln!(out, "- Provider: {}", session.provider.display_name()).unwrap();
+        if let Some(model) = &session.model {
+            writeln!(out, "- Model: {}", inline(model)).unwrap();
+        }
     }
     writeln!(out, "- Created: {}", timestamp(session.created_at)).unwrap();
     writeln!(out, "- Updated: {}\n", timestamp(session.updated_at)).unwrap();
@@ -88,17 +94,23 @@ pub fn markdown(session: &AgentSession, scope: ExportScope) -> anyhow::Result<St
         if scope == ExportScope::Conversation && message.role == MessageRole::System {
             continue;
         }
-        let role = match message.role {
-            MessageRole::User => "User",
-            MessageRole::Assistant => "Assistant",
-            MessageRole::System => "System",
+        let speaker = message
+            .speaker
+            .as_ref()
+            .filter(|_| message.role == MessageRole::Assistant);
+        let author = match (message.role, speaker) {
+            (_, Some(speaker)) => inline(&speaker.name),
+            (MessageRole::User, _) => "User".into(),
+            (MessageRole::Assistant, _) => "Assistant".into(),
+            (MessageRole::System, _) => "System".into(),
         };
-        writeln!(
-            out,
-            "---\n\n## {role}\n\n{}\n",
-            timestamp(message.created_at)
-        )
-        .unwrap();
+        let mut byline = timestamp(message.created_at);
+        if let Some(runtime) =
+            speaker.and_then(|speaker| speaker_runtime(speaker, session.group_chat.as_ref()))
+        {
+            write!(byline, " · {runtime}").unwrap();
+        }
+        writeln!(out, "---\n\n## {author}\n\n{byline}\n").unwrap();
         body(&mut out, message.visible_content());
         write_attachments(&mut out, &message.attachments);
     }
@@ -116,6 +128,35 @@ pub fn markdown(session: &AgentSession, scope: ExportScope) -> anyhow::Result<St
         }
     }
     Ok(out)
+}
+
+fn write_members(out: &mut String, group: &GroupSpec) {
+    out.push_str("- Members:\n");
+    for member in &group.members {
+        write!(out, "  - {}", inline(member.name())).unwrap();
+        if let Some(provider) = member.agent.provider {
+            let runtime = runtime_label(provider, member.agent.model.as_deref());
+            write!(out, ": {runtime}").unwrap();
+        }
+        out.push_str(if member.removed { " (left)\n" } else { "\n" });
+    }
+}
+
+/// What produced a member's reply: the provider and model recorded when it
+/// settled, or the member's current ones for replies older than that record.
+fn speaker_runtime(speaker: &MessageSpeaker, group: Option<&GroupSpec>) -> Option<String> {
+    if let Some(provider) = speaker.provider {
+        return Some(runtime_label(provider, speaker.model.as_deref()));
+    }
+    let agent = &group?.member(speaker.member_session_id)?.agent;
+    Some(runtime_label(agent.provider?, agent.model.as_deref()))
+}
+
+fn runtime_label(provider: ProviderKind, model: Option<&str>) -> String {
+    match model {
+        Some(model) => format!("{} · {}", provider.display_name(), inline(model)),
+        None => provider.display_name().into(),
+    }
 }
 
 fn write_activity(out: &mut String, activity: &ActivityItem) {
@@ -456,6 +497,63 @@ mod tests {
             "private attachment mention",
         ] {
             assert!(!out.contains(excluded), "unexpected {excluded}");
+        }
+    }
+
+    #[test]
+    fn group_replies_export_under_their_members_names() {
+        use crate::group::GroupMember;
+        use crate::model::SubagentDefinition;
+        let member = |name: &str, provider, model: &str, removed| GroupMember {
+            session_id: Uuid::new_v4(),
+            agent: SubagentDefinition {
+                name: name.into(),
+                provider: Some(provider),
+                model: Some(model.into()),
+                ..SubagentDefinition::builtins().remove(0)
+            },
+            writer: false,
+            removed,
+            instructions_updated: false,
+        };
+        let architect = member("architect", ProviderKind::Claude, "opus-new", false);
+        let reviewer = member("code_reviewer", ProviderKind::Codex, "gpt", true);
+        let reply = |member: &GroupMember, text: &str| {
+            let mut message = Message::new(MessageRole::Assistant, text);
+            message.speaker = Some(MessageSpeaker::member(member.session_id, member.name()));
+            message
+        };
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        session.model = Some("opus-new".into());
+        let mut first = reply(&architect, "Entity");
+        // The member has switched models since it wrote this.
+        let speaker = first.speaker.as_mut().unwrap();
+        speaker.provider = Some(ProviderKind::Pi);
+        speaker.model = Some("opus-old".into());
+        session.messages = vec![
+            Message::new(MessageRole::User, "Entity or global?"),
+            first,
+            reply(&reviewer, "Agree"),
+        ];
+        session.group_chat = Some(GroupSpec {
+            members: vec![architect, reviewer],
+            ..GroupSpec::default()
+        });
+
+        for scope in [ExportScope::All, ExportScope::Conversation] {
+            let out = markdown(&session, scope).unwrap();
+            for included in [
+                "- Members:\n  - architect: Claude Code · opus-new\n  - code\\_reviewer: Codex CLI · gpt (left)\n",
+                "## User\n",
+                "## architect\n",
+                " UTC · Pi · opus-old\n\nEntity\n",
+                "## code\\_reviewer\n",
+                " UTC · Codex CLI · gpt\n\nAgree\n",
+            ] {
+                assert!(out.contains(included), "missing {included}: {out}");
+            }
+            assert!(!out.contains("## Assistant"));
+            assert!(!out.contains("- Provider:"));
         }
     }
 

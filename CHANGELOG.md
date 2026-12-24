@@ -16,6 +16,9 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Fix parallel group chat rounds letting members who start later see replies already given in the same round
+- Name each member and its model when you export, copy, or link a group chat, instead of labeling every reply "Assistant"
+
 ## [4.1.0] - 2026-12-24
 
 - Add an iOS Simulator tab to the right panel, so you can boot, view, and control iPhone and iPad simulators without leaving Raku (requires Xcode 27 or later)
