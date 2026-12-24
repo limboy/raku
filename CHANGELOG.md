@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [4.1.0] - 2026-12-24
+
+- Add an iOS Simulator tab to the right panel, so you can boot, view, and control iPhone and iPad simulators without leaving Raku (requires Xcode 27 or later)
+- Let agents inspect and control the simulator to check their own work
+- Add simulator controls for rotation, device bezels, zoom, appearance, keyboard, location, screenshots, screen recording, and annotations
 - Show Antigravity's questions as a form you can answer, instead of a list in its reply
 
 ## [4.0.0] - 2026-12-23
