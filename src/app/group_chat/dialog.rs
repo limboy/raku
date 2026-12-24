@@ -177,9 +177,9 @@ impl Raku {
             None,
             String::new(),
             options,
-            GroupReplyOrder::InTurn,
+            GroupReplyOrder::Parallel,
             None,
-            false,
+            true,
             window,
             cx,
         );
@@ -627,7 +627,7 @@ impl Raku {
             MenuAlign::BelowRight,
             GROUP_DIALOG_MENU_PRIORITY,
             move |_| {
-                [GroupReplyOrder::InTurn, GroupReplyOrder::Parallel]
+                [GroupReplyOrder::Parallel, GroupReplyOrder::InTurn]
                     .into_iter()
                     .map(|order| {
                         let weak = order_weak.clone();
@@ -641,8 +641,8 @@ impl Raku {
                     .collect()
             },
         );
-        // Who answers a message that @-mentions no one: one selected member,
-        // or everyone.
+        // Who answers a message that @-mentions no one: everyone, or one
+        // selected member.
         let default_handle = self.menu_handle("group-default-reply-menu", cx);
         let default_weak = weak.clone();
         let candidates: Vec<(usize, String)> = dialog
@@ -670,34 +670,31 @@ impl Raku {
             MenuAlign::BelowRight,
             GROUP_DIALOG_MENU_PRIORITY,
             move |_| {
-                let mut items: Vec<MenuItem> = candidates
-                    .iter()
-                    .map(|(index, name)| {
-                        let weak = default_weak.clone();
-                        let index = *index;
-                        MenuItem::new(name.clone(), move |_, cx| {
-                            let _ = weak.update(cx, |raku, cx| {
-                                raku.update_group_dialog(cx, |dialog| {
-                                    dialog.default_member = Some(index);
-                                    dialog.reply_all = false;
-                                });
-                            });
-                        })
-                        .selected(!reply_all && default_member == Some(index))
-                    })
-                    .collect();
                 let weak = default_weak.clone();
-                if !items.is_empty() {
-                    items.push(MenuItem::Separator);
-                }
-                items.push(
+                let mut items = vec![
                     MenuItem::new(tr!("group.default_everyone"), move |_, cx| {
                         let _ = weak.update(cx, |raku, cx| {
                             raku.update_group_dialog(cx, |dialog| dialog.reply_all = true);
                         });
                     })
                     .selected(reply_all),
-                );
+                ];
+                if !candidates.is_empty() {
+                    items.push(MenuItem::Separator);
+                }
+                items.extend(candidates.iter().map(|(index, name)| {
+                    let weak = default_weak.clone();
+                    let index = *index;
+                    MenuItem::new(name.clone(), move |_, cx| {
+                        let _ = weak.update(cx, |raku, cx| {
+                            raku.update_group_dialog(cx, |dialog| {
+                                dialog.default_member = Some(index);
+                                dialog.reply_all = false;
+                            });
+                        });
+                    })
+                    .selected(!reply_all && default_member == Some(index))
+                }));
                 items
             },
         );

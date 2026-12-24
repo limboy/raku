@@ -249,16 +249,16 @@ A user message starts a **round**. The members who answer it are:
    message shows the reference above its bubble, and members receive it as
    `<group from="user" reply-to="name">` with the excerpt quoted. A reply to
    a member that has since left is addressed like any other message.
-3. With no mention or reply, the group's `default_reply`. It defaults to **one member**,
-   the first in the roster. "Everyone" is an explicit choice, because a
-   six-member in-turn round is six turns, one after another, per message.
+3. With no mention or reply, the group's `default_reply`. A new group starts
+   with **Everyone**, answering all at once. Each message then costs a turn per
+   member; choosing one member instead keeps unaddressed messages cheap.
 
 How they answer depends on `reply_order`:
 
 | Order | Behaviour | Good for |
 | --- | --- | --- |
-| **In turn** (default) | Members answer one after another in roster order, and each one's delta includes the replies already given this round | Review, debate, building on each other |
-| **Parallel** | All addressed members start together, and none sees the others' replies until the next round | Independent second opinions, speed |
+| **In turn** | Members answer one after another in roster order, and each one's delta includes the replies already given this round | Review, debate, building on each other |
+| **Parallel** (default for new groups) | All addressed members start together, and none sees the others' replies until the next round | Independent second opinions, speed |
 
 A parallel member may still start late: past the four-member limit, or as a
 writer waiting for another. The round therefore fixes its newest visible

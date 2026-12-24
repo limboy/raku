@@ -18,6 +18,7 @@ the original feature bullet instead of adding separate entries for them.
 
 - Fix parallel group chat rounds letting members who start later see replies already given in the same round
 - Name each member and its model when you export, copy, or link a group chat, instead of labeling every reply "Assistant"
+- Start new group chats with every member answering at once; pick one member or "In turn" when you create or edit the group
 
 ## [4.1.0] - 2026-12-24
 
