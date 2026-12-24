@@ -1869,6 +1869,7 @@ impl Raku {
         let display_content = (!attachments.is_empty()).then(|| prompt.trim().to_owned());
         self.composer_attachments.clear();
         self.discard_current_composer_draft(cx);
+        let route = self.take_group_route();
         let reply_to = self.take_group_reply_target();
         Some(ComposerSubmission {
             prompt: submission,
@@ -1876,6 +1877,7 @@ impl Raku {
             attachments,
             tokens,
             reply_to,
+            route,
         })
     }
 
@@ -2051,7 +2053,7 @@ impl Raku {
             .into_iter()
             .map(ComposerAttachment::from)
             .collect();
-        self.restore_group_reply_target(submission.reply_to);
+        self.restore_group_reply_target(submission.reply_to, submission.route);
         let content = submission.display_content.unwrap_or(submission.prompt);
         self.composer.update(cx, |input, cx| {
             input.set_content_with_atoms(content, submission.tokens, cx)
@@ -2873,21 +2875,25 @@ impl Raku {
                     .hover(|element| element.bg(theme.overlay))
                     .tooltip(Tooltip::text(tr!("composer.edit_in_composer")))
                     .child(icon("icons/queue.svg", 12.0, theme.text_tertiary))
-                    // A queued group reply names the one member it goes to.
-                    .when_some(message.reply_to.as_ref(), |row, reply| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(sp(SMALL_UI_FONT_SIZE))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text_secondary)
-                                .child(icon("icons/ant/reply.svg", 11.0, theme.text_tertiary))
-                                .child(SharedString::from(reply.name.clone())),
-                        )
-                    })
+                    // A queued group message names who it goes to, when it
+                    // does not go to whoever the group's settings say.
+                    .when_some(
+                        super::group_chat::queued_group_recipient(session, message),
+                        |row, name| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(sp(SMALL_UI_FONT_SIZE))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child(icon("icons/ant/reply.svg", 11.0, theme.text_tertiary))
+                                    .child(SharedString::from(name)),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -3204,7 +3210,10 @@ impl Raku {
                         .line_height(sp(14.0))
                         // A group's provider, model and access belong to its
                         // members; its composer only addresses them.
-                        .when_some(group_note, |row, note| row.child(note))
+                        .when_some(group_note, |row, note| {
+                            row.children(self.render_group_route_control(cx))
+                                .child(note)
+                        })
                         .when(group_note_absent, |row| {
                             row.child(self.render_provider_model_control(cx))
                                 .children(self.render_model_traits_control(cx))

@@ -2998,6 +2998,16 @@ group.replying_to:
   en: "Replying to %{name}"
 group.cancel_reply:
   en: "Cancel reply"
+group.route_this_message:
+  en: "This message: %{route}"
+group.route_tooltip:
+  en: "Who answers this message"
+group.route_who:
+  en: "Who answers this message"
+group.route_everyone:
+  en: "Everyone"
+group.route_count:
+  en: "%{count} members"
 errors.claude_mcp_form_unsupported:
   en: "Claude Code requested an MCP input form Raku could not display."
 errors.claude_session_writes_lost:

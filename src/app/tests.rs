@@ -598,6 +598,7 @@ fn submission_tokens_follow_visible_text_through_queueing_and_hidden_context() {
         attachments: Vec::new(),
         tokens: tokens.clone(),
         reply_to: None,
+        route: None,
     };
     assert_eq!(
         submission.transport_tokens(),

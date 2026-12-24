@@ -243,13 +243,22 @@ A user message starts a **round**. The members who answer it are:
    `@reviewer check this` never falls through to everyone.
 2. A **reply**: the Reply button in a member reply's byline makes the next
    message answer that reply (`Message.reply_to`, a `MessageReply` with the
-   member, name and a one-line excerpt). That member answers, plus anyone
-   the message also mentions, instead of the default. A "Replying to …" row
+   member, name and a one-line excerpt). That member answers
+   instead of the default. When the message also mentions members, **they**
+   answer and the reply's author does not (unless mentioned too), so replying
+   to A with `@B` asks only B about it. A "Replying to …" row
    above the composer shows the target and can be cancelled; the sent
    message shows the reference above its bubble, and members receive it as
    `<group from="user" reply-to="name">` with the excerpt quoted. A reply to
    a member that has since left is addressed like any other message.
-3. With no mention or reply, the group's `default_reply`. A new group starts
+3. A **route** (`GroupRoute`), the message's own choice, over the group's
+   settings: everyone or one member, and the reply order. It is set from the
+   recipient control in the composer, which always says who the message being
+   written goes to ("Everyone · All at once", "reviewer answers"), or
+   "This message: …" once it differs. A chosen member answers instead of the
+   one replied to; a mention still reaches its member. The choice is spent by
+   that message, survives the queue, and is not saved with a draft.
+4. With no mention, reply or route, the group's `default_reply`. A new group starts
    with **Everyone**, answering all at once. Each message then costs a turn per
    member; choosing one member instead keeps unaddressed messages cheap.
 

@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use super::*;
 use crate::model::{
     GroupDefaultReply, GroupMember, GroupMemberOrigin, GroupMembershipEvent, GroupReplyOrder,
-    GroupSpec, MessageError, MessageReply, MessageSpeaker, SubagentDefinition,
+    GroupRoute, GroupSpec, MessageError, MessageReply, MessageSpeaker, SubagentDefinition,
 };
 use raku_protocol::group::{
     MAX_GROUP_MEMBERS, MAX_LIVE_GROUP_MEMBERS, format_group_delta,
@@ -243,6 +243,61 @@ fn membership_notice(member: &GroupMember, event: GroupMembershipEvent) -> Messa
     message
 }
 
+fn order_label(order: GroupReplyOrder) -> String {
+    match order {
+        GroupReplyOrder::InTurn => tr!("group.order_in_turn"),
+        GroupReplyOrder::Parallel => tr!("group.order_parallel"),
+    }
+}
+
+/// "Everyone · All at once", "2 members · In turn", or "reviewer answers":
+/// the order only matters once several members answer.
+fn route_summary(
+    members: &[(Uuid, String)],
+    recipients: &[Uuid],
+    order: GroupReplyOrder,
+) -> String {
+    if let [only] = recipients
+        && let Some((_, name)) = members.iter().find(|(id, _)| id == only)
+    {
+        return tr!("group.default_member", name = name);
+    }
+    let who = if recipients.len() == members.len() {
+        tr!("group.route_everyone")
+    } else {
+        tr!("group.route_count", count = recipients.len())
+    };
+    format!("{who} · {}", order_label(order))
+}
+
+/// Who a queued message goes to, when a choice or a reply decides it rather
+/// than the group's settings. A message that only mentions members shows them
+/// in its own text.
+pub(super) fn queued_group_recipient(
+    session: &AgentSession,
+    message: &QueuedMessage,
+) -> Option<String> {
+    let spec = session.group_chat.as_ref()?;
+    let answer = message.route.and_then(|route| route.answer);
+    if answer == Some(GroupDefaultReply::All) {
+        return Some(tr!("group.route_everyone"));
+    }
+    if answer.is_none() && message.reply_to.is_none() {
+        return None;
+    }
+    let names: Vec<&str> = spec
+        .routed_members(
+            message.visible_content(),
+            &message.tokens,
+            message.reply_to.as_ref(),
+            message.route.as_ref(),
+        )
+        .into_iter()
+        .filter_map(|id| spec.member(id).map(GroupMember::name))
+        .collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
 /// The newest message that is no longer streaming: how far a member handed
 /// `messages` has been brought up to date.
 fn newest_settled_message(messages: &[Message]) -> Option<Uuid> {
@@ -295,6 +350,9 @@ pub(super) struct GroupChatState {
     unloadable: HashSet<Uuid>,
     /// Per group, the member reply the composer's next message answers.
     reply_targets: HashMap<Uuid, MessageReply>,
+    /// Per group, who the composer's next message goes to when that is not
+    /// left to the group's settings.
+    routes: HashMap<Uuid, GroupRoute>,
 }
 
 impl GroupChatState {
@@ -652,14 +710,16 @@ impl Raku {
             return;
         };
         let text = submission.human_prompt();
-        let addressed = spec.addressed_members_replying(
+        let addressed = spec.routed_members(
             &text,
             &submission.tokens,
-            submission
-                .reply_to
-                .as_ref()
-                .map(|reply| reply.member_session_id),
+            submission.reply_to.as_ref(),
+            submission.route.as_ref(),
         );
+        let order = submission
+            .route
+            .and_then(|route| route.order)
+            .unwrap_or(spec.reply_order);
         if addressed.is_empty() {
             if let Some(session) = self.state.session_mut(group_id) {
                 session.push_error_message(tr!("group.no_members"), None);
@@ -686,7 +746,7 @@ impl Raku {
                 Some((turn_count, path))
             })
             .flatten();
-        let boundary = (spec.reply_order == GroupReplyOrder::Parallel)
+        let boundary = (order == GroupReplyOrder::Parallel)
             .then(|| newest_settled_message(&group.messages))
             .flatten();
         if let Some(session) = self.state.session_mut(group_id) {
@@ -702,7 +762,7 @@ impl Raku {
                 waiting: addressed.into(),
                 live: Vec::new(),
                 started_after: HashMap::new(),
-                order: spec.reply_order,
+                order,
                 boundary,
                 attachments: submission.attachments,
                 stopped: false,
@@ -963,6 +1023,7 @@ impl Raku {
                 attachments,
                 tokens: Vec::new(),
                 reply_to: None,
+                route: None,
             },
             cx,
         );
@@ -1342,15 +1403,23 @@ impl Raku {
                     .filter(|id| left_ids.contains(id)),
             );
         }
-        // A staged reply to a member who left has no one to answer it.
+        // A staged message to a member who left has no one to answer it: drop
+        // its choice of member, and its reply.
+        let has_left = |id: Uuid| left.iter().any(|member| member.session_id == id);
+        if self
+            .group_chat
+            .routes
+            .get(&group_id)
+            .and_then(GroupRoute::member)
+            .is_some_and(has_left)
+        {
+            self.update_group_route(group_id, |route| route.answer = None);
+        }
         if self
             .group_chat
             .reply_targets
             .get(&group_id)
-            .is_some_and(|reply| {
-                left.iter()
-                    .any(|member| member.session_id == reply.member_session_id)
-            })
+            .is_some_and(|reply| has_left(reply.member_session_id))
         {
             self.group_chat.reply_targets.remove(&group_id);
         }
@@ -1684,9 +1753,78 @@ impl Raku {
         if self.member_is_removed(group_id, reply.member_session_id) {
             return;
         }
+        // The member replied to answers, not one chosen for an earlier draft.
+        self.update_group_route(group_id, |route| route.answer = None);
         self.group_chat.reply_targets.insert(group_id, reply);
         let focus = self.composer_focus(cx);
         window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn update_group_route(&mut self, group_id: Uuid, update: impl FnOnce(&mut GroupRoute)) {
+        let mut route = self.group_chat.routes.remove(&group_id).unwrap_or_default();
+        update(&mut route);
+        if !route.is_empty() {
+            self.group_chat.routes.insert(group_id, route);
+        }
+    }
+
+    /// Who the composer's message would go to under `route`.
+    fn composer_recipients(
+        &self,
+        group: &AgentSession,
+        route: Option<&GroupRoute>,
+        cx: &App,
+    ) -> Vec<Uuid> {
+        let composer = self.composer.read(cx);
+        group.group_chat.as_ref().map_or_else(Vec::new, |spec| {
+            spec.routed_members(
+                composer.content(cx),
+                composer.atoms(cx),
+                self.group_chat.reply_targets.get(&group.id),
+                route,
+            )
+        })
+    }
+
+    /// Choose who answers the next message only. A choice that changes
+    /// nothing is not kept, so the group's settings still apply to it.
+    fn choose_group_answer(
+        &mut self,
+        group_id: Uuid,
+        answer: GroupDefaultReply,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self
+            .selected_session()
+            .filter(|session| session.id == group_id)
+        else {
+            return;
+        };
+        let chosen = GroupRoute {
+            answer: Some(answer),
+            order: None,
+        };
+        let changes = self.composer_recipients(group, Some(&chosen), cx)
+            != self.composer_recipients(group, None, cx);
+        self.update_group_route(group_id, |route| route.answer = changes.then_some(answer));
+        cx.notify();
+    }
+
+    fn choose_group_order(
+        &mut self,
+        group_id: Uuid,
+        order: GroupReplyOrder,
+        cx: &mut Context<Self>,
+    ) {
+        let default = self
+            .selected_session()
+            .filter(|session| session.id == group_id)
+            .and_then(|session| session.group_chat.as_ref())
+            .map(|spec| spec.reply_order);
+        self.update_group_route(group_id, |route| {
+            route.order = (default != Some(order)).then_some(order);
+        });
         cx.notify();
     }
 
@@ -1790,6 +1928,7 @@ impl Raku {
                 attachments: message.attachments.clone(),
                 tokens: message.tokens.clone(),
                 reply_to: None,
+                route: None,
             });
         // Members caught up through the failed reply stay caught up through
         // what preceded it, so removing it neither hides nor repeats anything
@@ -1888,10 +2027,24 @@ impl Raku {
         self.group_chat.reply_targets.remove(&group_id)
     }
 
-    /// Make the selected group's staged reply match a message restored to
-    /// the composer: its reply, or none. A reply to a member that has since
-    /// left is dropped.
-    pub(super) fn restore_group_reply_target(&mut self, reply: Option<MessageReply>) {
+    /// The selected group's choice of who answers, consumed by the message
+    /// being sent.
+    pub(super) fn take_group_route(&mut self) -> Option<GroupRoute> {
+        let group_id = self
+            .selected_session()
+            .filter(|session| session.is_group())?
+            .id;
+        self.group_chat.routes.remove(&group_id)
+    }
+
+    /// Make the selected group's staged reply and choice of who answers match
+    /// a message restored to the composer. Whatever names a member that has
+    /// since left is dropped.
+    pub(super) fn restore_group_reply_target(
+        &mut self,
+        reply: Option<MessageReply>,
+        route: Option<GroupRoute>,
+    ) {
         let Some(group_id) = self
             .selected_session()
             .filter(|session| session.is_group())
@@ -1899,6 +2052,14 @@ impl Raku {
         else {
             return;
         };
+        let mut route = route.unwrap_or_default();
+        if route
+            .member()
+            .is_some_and(|member| self.member_is_removed(group_id, member))
+        {
+            route.answer = None;
+        }
+        self.update_group_route(group_id, |staged| *staged = route);
         match reply.filter(|reply| !self.member_is_removed(group_id, reply.member_session_id)) {
             Some(reply) => {
                 self.group_chat.reply_targets.insert(group_id, reply);
@@ -1979,6 +2140,99 @@ impl Raku {
                         )
                         .child(cancel),
                 )
+                .into_any_element(),
+        )
+    }
+
+    /// Who the message being written goes to, and in what order they answer:
+    /// what its mentions, its reply target and the group's settings come to.
+    /// The menu changes either for this message only. A group of one has
+    /// nothing to choose.
+    pub(super) fn render_group_route_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let group = self
+            .selected_session()
+            .filter(|session| session.is_group())?;
+        let group_id = group.id;
+        let spec = group.group_chat.as_ref()?;
+        let members: Vec<(Uuid, String)> = spec
+            .active_members()
+            .map(|member| (member.session_id, member.name().to_owned()))
+            .collect();
+        if members.len() < 2 {
+            return None;
+        }
+        let route = self.group_chat.routes.get(&group_id);
+        let recipients = self.composer_recipients(group, route, cx);
+        let order = route
+            .and_then(|route| route.order)
+            .unwrap_or(spec.reply_order);
+        let everyone = recipients.len() == members.len();
+        let overridden = route.is_some();
+        let summary = route_summary(&members, &recipients, order);
+        let theme = Theme::current(cx);
+        let handle = self.menu_handle("group-route", cx);
+        let chip = MenuChip::new("group-route")
+            .icon("icons/ant/messages.svg", theme.text_tertiary)
+            .label(if overridden {
+                tr!("group.route_this_message", route = summary)
+            } else {
+                summary
+            })
+            .selected(handle.is_open())
+            .min_w_0();
+        let weak = cx.entity().downgrade();
+        let menu = dropdown_menu(
+            chip,
+            "group-route-menu",
+            &handle,
+            MenuAlign::AboveLeft,
+            move |_| {
+                let answer = |label: String, answer: GroupDefaultReply, selected: bool| {
+                    let weak = weak.clone();
+                    MenuItem::new(label, move |_, cx| {
+                        let _ = weak.update(cx, |raku, cx| {
+                            raku.choose_group_answer(group_id, answer, cx);
+                        });
+                    })
+                    .selected(selected)
+                };
+                let mut items = vec![
+                    MenuItem::Header(tr!("group.route_who").into()),
+                    answer(
+                        tr!("group.route_everyone"),
+                        GroupDefaultReply::All,
+                        everyone,
+                    ),
+                ];
+                items.extend(members.iter().map(|(id, name)| {
+                    answer(
+                        name.clone(),
+                        GroupDefaultReply::Member(*id),
+                        recipients.as_slice() == [*id],
+                    )
+                }));
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::Header(tr!("group.order_label").into()));
+                items.extend(
+                    [GroupReplyOrder::Parallel, GroupReplyOrder::InTurn].map(|option| {
+                        let weak = weak.clone();
+                        MenuItem::new(order_label(option), move |_, cx| {
+                            let _ = weak.update(cx, |raku, cx| {
+                                raku.choose_group_order(group_id, option, cx);
+                            });
+                        })
+                        .selected(option == order)
+                    }),
+                );
+                items
+            },
+        );
+        Some(
+            div()
+                .id("group-route-control")
+                .min_w_0()
+                .tooltip(Tooltip::text(tr!("group.route_tooltip")))
+                .child(menu)
                 .into_any_element(),
         )
     }
@@ -2218,6 +2472,7 @@ impl Raku {
     pub(super) fn forget_group(&mut self, group_id: Uuid) {
         self.group_chat.rounds.remove(&group_id);
         self.group_chat.reply_targets.remove(&group_id);
+        self.group_chat.routes.remove(&group_id);
         if self
             .group_chat
             .dialog
@@ -2494,6 +2749,97 @@ mod tests {
         );
         stopped.baseline_pending = false;
         assert!(stopped.is_done());
+    }
+
+    #[test]
+    fn a_route_reads_as_who_answers_and_how() {
+        let members: Vec<(Uuid, String)> = ["architect", "reviewer", "pi"]
+            .map(|name| (Uuid::new_v4(), name.to_owned()))
+            .into();
+        let ids: Vec<Uuid> = members.iter().map(|(id, _)| *id).collect();
+        let summary =
+            |recipients: &[Uuid]| route_summary(&members, recipients, GroupReplyOrder::InTurn);
+        let in_turn = tr!("group.order_in_turn");
+        assert_eq!(
+            summary(&ids),
+            format!("{} · {in_turn}", tr!("group.route_everyone"))
+        );
+        assert_eq!(
+            summary(&ids[..2]),
+            format!("{} · {in_turn}", tr!("group.route_count", count = 2))
+        );
+        assert_eq!(
+            summary(&ids[1..2]),
+            tr!("group.default_member", name = "reviewer"),
+            "one member answers in no particular order"
+        );
+    }
+
+    #[test]
+    fn a_queued_message_keeps_and_names_who_it_goes_to() {
+        let group_id = Uuid::new_v4();
+        let agent = |name: &str| SubagentDefinition {
+            name: name.into(),
+            provider: Some(ProviderKind::Pi),
+            ..SubagentDefinition::builtins().remove(0)
+        };
+        let [architect, reviewer] = ["architect", "reviewer"].map(|name| {
+            new_member_session(
+                Uuid::new_v4(),
+                group_id,
+                RuntimeMode::Ask,
+                true,
+                agent(name),
+            )
+            .unwrap()
+            .0
+        });
+        let reviewer_id = reviewer.session_id;
+        let mut reply = Message::new(MessageRole::Assistant, "Use a global");
+        reply.speaker = Some(MessageSpeaker::member(architect.session_id, "architect"));
+        let mut group = AgentSession::new(Uuid::new_v4(), ProviderKind::Pi);
+        group.group_chat = Some(GroupSpec {
+            members: vec![architect, reviewer],
+            ..GroupSpec::default()
+        });
+
+        let submission = ComposerSubmission {
+            reply_to: MessageReply::to(&reply),
+            route: Some(GroupRoute {
+                answer: Some(GroupDefaultReply::Member(reviewer_id)),
+                order: Some(GroupReplyOrder::InTurn),
+            }),
+            ..ComposerSubmission::plain("Check it".into())
+        };
+        let queued: QueuedMessage = serde_json::from_str(
+            &serde_json::to_string(&submission.into_queued_message()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            queued_group_recipient(&group, &queued).as_deref(),
+            Some("reviewer"),
+            "a chosen member is named, not the reply's author"
+        );
+        let restored = ComposerSubmission::from_queued_message(queued);
+        assert_eq!(
+            restored.route.and_then(|route| route.member()),
+            Some(reviewer_id)
+        );
+        assert!(restored.reply_to.is_some());
+
+        let plain = QueuedMessage::new("Hi");
+        assert_eq!(queued_group_recipient(&group, &plain), None);
+        let answer = QueuedMessage::new("Why?").with_reply_to(MessageReply::to(&reply));
+        assert_eq!(
+            queued_group_recipient(&group, &answer).as_deref(),
+            Some("architect")
+        );
+        let asked = QueuedMessage::new("@reviewer agree?").with_reply_to(MessageReply::to(&reply));
+        assert_eq!(
+            queued_group_recipient(&group, &asked).as_deref(),
+            Some("reviewer"),
+            "a mention in a reply takes the author's place"
+        );
     }
 
     #[test]

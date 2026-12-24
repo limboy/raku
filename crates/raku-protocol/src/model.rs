@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 pub use crate::group::{
     GroupDefaultReply, GroupMember, GroupMemberOrigin, GroupMembershipEvent, GroupReplyOrder,
-    GroupSpec, MessageReply, MessageSpeaker,
+    GroupRoute, GroupSpec, MessageReply, MessageSpeaker,
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -513,6 +513,9 @@ pub struct QueuedMessage {
     /// The group member reply it answers; see [`Message::reply_to`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<MessageReply>,
+    /// Who answers it in a group, when it overrides the group's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<GroupRoute>,
     pub created_at: u64,
 }
 
@@ -525,6 +528,7 @@ impl QueuedMessage {
             attachments: Vec::new(),
             tokens: Vec::new(),
             reply_to: None,
+            route: None,
             created_at: unix_time(),
         }
     }
@@ -536,6 +540,11 @@ impl QueuedMessage {
 
     pub fn with_reply_to(mut self, reply_to: Option<MessageReply>) -> Self {
         self.reply_to = reply_to;
+        self
+    }
+
+    pub fn with_route(mut self, route: Option<GroupRoute>) -> Self {
+        self.route = route;
         self
     }
 

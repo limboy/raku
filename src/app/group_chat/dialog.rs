@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use super::super::*;
-use super::MemberRoundStatus;
+use super::{MemberRoundStatus, order_label};
 use crate::model::{GroupMember, GroupReplyOrder, SubagentDefinition};
 use crate::ui::ActivationExt as _;
 use crate::ui::menu::dropdown_menu_with_priority;
@@ -613,10 +613,6 @@ impl Raku {
 
         let order_handle = self.menu_handle("group-reply-order-menu", cx);
         let order_weak = weak.clone();
-        let order_label = |order: GroupReplyOrder| match order {
-            GroupReplyOrder::InTurn => tr!("group.order_in_turn"),
-            GroupReplyOrder::Parallel => tr!("group.order_parallel"),
-        };
         let order_field = dropdown_menu_with_priority(
             MenuChip::new("group-reply-order")
                 .label(order_label(reply_order))

@@ -741,6 +741,7 @@ impl Raku {
                 attachments: Vec::new(),
                 tokens: Vec::new(),
                 reply_to: None,
+                route: None,
             },
             cx,
         );
@@ -1197,6 +1198,7 @@ impl Raku {
             attachments: Vec::new(),
             tokens: Vec::new(),
             reply_to: None,
+            route: None,
         };
         let Some(session) = self
             .state

@@ -307,6 +307,8 @@ struct ComposerSubmission {
     tokens: Vec<crate::composer_complete::PromptToken>,
     /// The group member reply this message answers.
     reply_to: Option<crate::model::MessageReply>,
+    /// Who answers this message in a group, over the group's settings.
+    route: Option<crate::model::GroupRoute>,
 }
 
 impl ComposerSubmission {
@@ -317,6 +319,7 @@ impl ComposerSubmission {
             attachments: Vec::new(),
             tokens: Vec::new(),
             reply_to: None,
+            route: None,
         }
     }
 
@@ -324,6 +327,7 @@ impl ComposerSubmission {
         QueuedMessage::with_presentation(self.prompt, self.display_content, self.attachments)
             .with_tokens(self.tokens)
             .with_reply_to(self.reply_to)
+            .with_route(self.route)
     }
 
     fn from_queued_message(message: QueuedMessage) -> Self {
@@ -333,6 +337,7 @@ impl ComposerSubmission {
             attachments: message.attachments,
             tokens: message.tokens,
             reply_to: message.reply_to,
+            route: message.route,
         }
     }
 

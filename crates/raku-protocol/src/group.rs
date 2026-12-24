@@ -93,6 +93,31 @@ pub enum GroupDefaultReply {
     All,
 }
 
+/// One message's own choice of who answers and in what order, over the
+/// group's settings. Chosen in the composer and spent by the message sent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<GroupDefaultReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<GroupReplyOrder>,
+}
+
+impl GroupRoute {
+    pub fn is_empty(&self) -> bool {
+        self.answer.is_none() && self.order.is_none()
+    }
+
+    /// The one member it names, if it names one.
+    pub fn member(&self) -> Option<Uuid> {
+        match self.answer {
+            Some(GroupDefaultReply::Member(id)) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 impl GroupSpec {
     /// Members still in the group, in roster order.
     pub fn active_members(&self) -> impl Iterator<Item = &GroupMember> {
@@ -113,24 +138,37 @@ impl GroupSpec {
     /// or the default reply when it mentions none. A mention is an accepted
     /// agent token or an exact `@name` typed outside code.
     pub fn addressed_members(&self, prompt: &str, tokens: &[PromptToken]) -> Vec<Uuid> {
-        self.addressed_members_replying(prompt, tokens, None)
+        self.routed_members(prompt, tokens, None, None)
     }
 
-    /// [`Self::addressed_members`] for a message that replies to a member's
-    /// reply: that member answers, alongside any the message also mentions,
-    /// instead of the default reply. A reply to a member that has since left
-    /// is addressed like any other message.
-    pub fn addressed_members_replying(
+    /// [`Self::addressed_members`] for a message that answers a member's
+    /// reply or carries its own route. The members it mentions answer, else
+    /// the one replied to, else the default reply. A route's choice answers
+    /// instead, alongside those mentioned. A choice or reply naming a member
+    /// that has since left is ignored.
+    pub fn routed_members(
         &self,
         prompt: &str,
         tokens: &[PromptToken],
-        reply_to: Option<Uuid>,
+        reply_to: Option<&MessageReply>,
+        route: Option<&GroupRoute>,
     ) -> Vec<Uuid> {
+        let all = || self.active_members().map(|member| member.session_id);
+        let chosen = match route.and_then(|route| route.answer) {
+            Some(GroupDefaultReply::All) => return all().collect(),
+            Some(GroupDefaultReply::Member(id)) => Some(id),
+            _ => None,
+        };
+        let typed = if prompt.contains('@') {
+            typed_prompt_ranges(prompt)
+        } else {
+            Vec::new()
+        };
         let mentioned = |member: &GroupMember| {
             tokens
                 .iter()
                 .any(|token| token.kind == PromptTokenKind::Agent && token.name == member.name())
-                || typed_prompt_ranges(prompt).into_iter().any(|range| {
+                || typed.iter().cloned().any(|range| {
                     // Punctuation after a typed name ("@reviewer,") is prose.
                     prompt[range].strip_prefix('@').is_some_and(|word| {
                         word.trim_end_matches(|c: char| {
@@ -139,19 +177,24 @@ impl GroupSpec {
                     })
                 })
         };
-        let mentioned: Vec<Uuid> = self
+        let answering: Vec<Uuid> = self
             .active_members()
-            .filter(|member| Some(member.session_id) == reply_to || mentioned(member))
+            .filter(|member| Some(member.session_id) == chosen || mentioned(member))
             .map(|member| member.session_id)
             .collect();
-        if !mentioned.is_empty() {
-            return mentioned;
+        if !answering.is_empty() {
+            return answering;
+        }
+        // Mentioning someone else in a reply asks them about it, so its
+        // author answers only when no one is mentioned.
+        if let Some(author) = reply_to
+            .map(|reply| reply.member_session_id)
+            .filter(|author| all().any(|member| member == *author))
+        {
+            return vec![author];
         }
         match self.default_reply {
-            GroupDefaultReply::All => self
-                .active_members()
-                .map(|member| member.session_id)
-                .collect(),
+            GroupDefaultReply::All => all().collect(),
             _ => self.default_member().into_iter().collect(),
         }
     }
@@ -583,21 +626,79 @@ mod tests {
         let mut group = spec(&["architect", "reviewer", "pi"]);
         group.default_reply = GroupDefaultReply::All;
         let [architect, reviewer, pi] = [0, 1, 2].map(|index| group.members[index].session_id);
+        let answer = MessageReply::to(&reply(&group.members[1], "Yes"));
         assert_eq!(
-            group.addressed_members_replying("Why?", &[], Some(reviewer)),
+            group.routed_members("Why?", &[], answer.as_ref(), None),
             vec![reviewer],
             "only the member replied to answers"
         );
         assert_eq!(
-            group.addressed_members_replying("@pi do you agree?", &[], Some(reviewer)),
-            vec![reviewer, pi],
-            "mentions still join, in roster order"
+            group.routed_members("@pi do you agree?", &[], answer.as_ref(), None),
+            vec![pi],
+            "a mentioned member answers instead of the one replied to"
         );
         group.members[1].removed = true;
         assert_eq!(
-            group.addressed_members_replying("Why?", &[], Some(reviewer)),
+            group.routed_members("Why?", &[], answer.as_ref(), None),
             vec![architect, pi],
             "a reply to a member that left falls back to the default"
+        );
+    }
+
+    #[test]
+    fn a_messages_route_overrides_the_groups_settings() {
+        let mut group = spec(&["architect", "reviewer", "pi"]);
+        group.default_reply = GroupDefaultReply::All;
+        let [architect, reviewer, pi] = [0, 1, 2].map(|index| group.members[index].session_id);
+        let only = |id| GroupRoute {
+            answer: Some(GroupDefaultReply::Member(id)),
+            order: None,
+        };
+        let everyone = GroupRoute {
+            answer: Some(GroupDefaultReply::All),
+            order: None,
+        };
+        let answer = MessageReply::to(&reply(&group.members[1], "Yes"));
+
+        assert_eq!(
+            group.routed_members("Why?", &[], None, Some(&only(pi))),
+            [pi]
+        );
+        assert_eq!(
+            group.routed_members("Why?", &[], answer.as_ref(), Some(&only(pi))),
+            [pi],
+            "a chosen member answers instead of the one replied to"
+        );
+        assert_eq!(
+            group.routed_members("@architect @pi agree?", &[], answer.as_ref(), None),
+            [architect, pi],
+            "everyone mentioned in a reply answers, in roster order"
+        );
+        assert_eq!(
+            group.routed_members("@reviewer @pi agree?", &[], answer.as_ref(), None),
+            [reviewer, pi],
+            "its author joins only when mentioned too"
+        );
+        assert_eq!(
+            group.routed_members("@architect too", &[], None, Some(&only(pi))),
+            [architect, pi],
+            "a mention always reaches its member"
+        );
+        assert_eq!(
+            group.routed_members("@pi", &[], answer.as_ref(), Some(&everyone)),
+            [architect, reviewer, pi]
+        );
+        // An order alone leaves who answers to the group.
+        let in_turn = GroupRoute {
+            answer: None,
+            order: Some(GroupReplyOrder::InTurn),
+        };
+        assert_eq!(group.routed_members("@pi", &[], None, Some(&in_turn)), [pi]);
+        group.members[2].removed = true;
+        assert_eq!(
+            group.routed_members("Why?", &[], None, Some(&only(pi))),
+            [architect, reviewer],
+            "a chosen member that left falls back to the default"
         );
     }
 

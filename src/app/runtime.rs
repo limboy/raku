@@ -2183,6 +2183,7 @@ impl Raku {
                 attachments,
                 tokens,
                 reply_to: None,
+                route: None,
             },
             cx,
         );
@@ -2216,6 +2217,7 @@ impl Raku {
                 attachments: message.attachments.clone(),
                 tokens: message.tokens.clone(),
                 reply_to: message.reply_to.clone(),
+                route: None,
             });
         let Some(submission) = submission else {
             self.show_toast(tr!("session.message_unavailable"));

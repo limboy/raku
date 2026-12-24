@@ -866,6 +866,7 @@ impl Raku {
                 attachments: Vec::new(),
                 tokens,
                 reply_to: None,
+                route: None,
             }
         } else {
             ComposerSubmission {
