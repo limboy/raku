@@ -19,6 +19,7 @@ pub mod session_link;
 mod workspace_client;
 
 pub use client::{DaemonClient, OwnerRequestEnvelope, PendingResponse};
+pub use diagnostics::install_panic_log;
 pub use process::{DaemonProcess, DaemonSupervisor};
 pub use raku_protocol::*;
 pub use workspace_client::WorkspaceClient;

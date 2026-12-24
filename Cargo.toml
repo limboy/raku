@@ -214,7 +214,9 @@ gpui = { workspace = true, features = ["test-support"] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = true
+# Keep function names, so `panic.log` backtraces and macOS crash reports from
+# shipped builds are readable without a separate symbol archive.
+strip = "debuginfo"
 
 # Keep debug assertions and fast unoptimized incremental builds for workspace
 # code, while optimizing dependencies so GPUI's text shaping and Taffy layout

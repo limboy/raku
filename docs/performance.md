@@ -202,7 +202,8 @@ run. In order of usefulness:
 2. **`sample <pid> 5` during a captured stream**, `awk '/Sort by top of
    stack/,0'` for leaves, ancestor-walk for the hot chain. Good for *what*
    is expensive (taffy vs shaping vs app code), useless for *how often*.
-   The production binary is stripped — profile the debug build.
+   The production binary keeps function names but no line tables — profile
+   the debug build for file and line.
 3. **CPU traces across a whole turn**: poll `ps -o %cpu= -p <pid>` every
    500 ms from trigger until settle. Averages over a turn hide phase
    plateaus; report both.

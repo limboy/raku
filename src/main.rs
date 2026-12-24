@@ -197,6 +197,7 @@ impl RakuApplicationExt for Application {
 }
 
 fn run() {
+    raku_client::install_panic_log(env!("CARGO_PKG_VERSION"));
     let launched_in_background =
         std::env::args().any(|argument| argument == raku_protocol::cli::BACKGROUND_ARGUMENT);
     let restore_error = match raku_client::restore::apply_staged()

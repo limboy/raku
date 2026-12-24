@@ -18,3 +18,10 @@ Transport errors and recovery attempts are retained in `daemon-connection.log`
 beside the task database (`temp/` in Debug; Raku's application data directory in
 Release). The log rotates at 256 KiB and retains one previous file. It records
 connection diagnostics without request payloads or authentication tokens.
+
+Panics in the desktop app are retained in `panic.log` in the same directory,
+with the same rotation. Each record has the app version, local time, thread,
+panic message and location, and a backtrace. When a panic aborts the app, read
+the first of its records: the later ones only report that it could not unwind.
+Panic messages can quote the text being processed, so read a log before sharing
+it.
