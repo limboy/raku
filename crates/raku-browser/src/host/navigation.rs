@@ -13,8 +13,8 @@ use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSData, NSDictionary, NSError, NSKeyValueChangeKey,
-    NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration,
-    NSObjectProtocol, NSString, NSURL, NSURLResponse, ns_string,
+    NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol,
+    NSString, NSURL, NSURLResponse, ns_string,
 };
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKFrameInfo, WKMediaCaptureType, WKNavigation,
@@ -185,7 +185,10 @@ define_class!(
             let suggested = suggested_filename.to_string();
             if let Some(dest) = (self.ivars().on_started)(&url, &suggested) {
                 let key = download as *const WKDownload as usize;
-                self.ivars().destinations.borrow_mut().insert(key, dest.clone());
+                self.ivars()
+                    .destinations
+                    .borrow_mut()
+                    .insert(key, dest.clone());
                 let ns_path = NSString::from_str(&dest.to_string_lossy());
                 let file_url = NSURL::fileURLWithPath_isDirectory(&ns_path, false);
                 completion_handler.call((Retained::as_ptr(&file_url) as *mut NSURL,));
@@ -314,11 +317,7 @@ define_class!(
         }
 
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
-        fn did_start_provisional(
-            &self,
-            web_view: &WKWebView,
-            navigation: Option<&WKNavigation>,
-        ) {
+        fn did_start_provisional(&self, web_view: &WKWebView, navigation: Option<&WKNavigation>) {
             let url = unsafe { web_view.URL() }
                 .and_then(|u| u.absoluteString())
                 .map(|s| s.to_string());

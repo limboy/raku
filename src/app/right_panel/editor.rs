@@ -377,7 +377,10 @@ pub(super) fn read_attachment_file(
                 };
                 bytes
             };
-            super::super::artifacts::materialize_pdf_preview_cache(&attachment.editor_path(), &bytes)
+            super::super::artifacts::materialize_pdf_preview_cache(
+                &attachment.editor_path(),
+                &bytes,
+            )
         })();
         return LoadedRightPanelFile::pdf(pdf.map_err(|error| error.to_string()), None);
     }
@@ -747,8 +750,13 @@ impl RightPanel {
             .as_ref()
             .map(|attachment| attachment.name.to_string())
             .unwrap_or_else(|| relative_path.clone());
-        let (editor_state, writable, _) =
-            self.ensure_right_panel_file_editor(&relative_path, attachment.clone(), host, window, cx);
+        let (editor_state, writable, _) = self.ensure_right_panel_file_editor(
+            &relative_path,
+            attachment.clone(),
+            host,
+            window,
+            cx,
+        );
 
         let is_markdown = file_highlighter_language(&display_path) == "markdown";
         let is_image = attachment.is_none() && is_image_file(&display_path);
@@ -784,11 +792,7 @@ impl RightPanel {
             .and_then(|id| self.browsers.get(&id))
             .is_some_and(|browser| browser.read(cx).is_loading());
         let body = if initial_loading {
-            self.render_empty_message(
-                tr!("files.loading_file"),
-                tr!("files.preparing_editor"),
-                cx,
-            )
+            self.render_empty_message(tr!("files.loading_file"), tr!("files.preparing_editor"), cx)
         } else if is_pdf {
             self.render_file_pdf_preview(&relative_path, window, cx)
         } else if is_html && preview && html_unavailable {
@@ -803,7 +807,13 @@ impl RightPanel {
                 cx,
             )
         } else if is_tabular && preview {
-            self.render_file_csv_preview(&relative_path, &display_path, host.can_side_chat, window, cx)
+            self.render_file_csv_preview(
+                &relative_path,
+                &display_path,
+                host.can_side_chat,
+                window,
+                cx,
+            )
         } else if is_image && preview {
             self.render_file_image_preview(&relative_path, cx)
         } else if preview {
@@ -1310,11 +1320,9 @@ impl RightPanel {
                             }),
                     )
             }
-            Some(Err(error)) => self.render_empty_message(
-                tr!("attachments.preview_unavailable"),
-                error.clone(),
-                cx,
-            ),
+            Some(Err(error)) => {
+                self.render_empty_message(tr!("attachments.preview_unavailable"), error.clone(), cx)
+            }
             None => self.render_empty_message(
                 if editor.writable || editor.reading {
                     tr!("files.loading_file")
@@ -1744,9 +1752,7 @@ impl RightPanel {
                 if !matches!(event, InputEvent::Edited) {
                     return;
                 }
-                let session_id = this
-                    .host_context(cx)
-                    .and_then(|host| host.selected_session);
+                let session_id = this.host_context(cx).and_then(|host| host.selected_session);
                 this.refresh_csv_visible_rows(session_id, &edited_path, cx);
             },
         )
@@ -1793,9 +1799,7 @@ impl RightPanel {
             Some((col, super::super::artifacts::CsvSortDirection::Desc)) if col == column => None,
             _ => Some((column, super::super::artifacts::CsvSortDirection::Asc)),
         };
-        let session_id = self
-            .host_context(cx)
-            .and_then(|host| host.selected_session);
+        let session_id = self.host_context(cx).and_then(|host| host.selected_session);
         self.refresh_csv_visible_rows(session_id, relative_path, cx);
         cx.notify();
     }
@@ -1833,13 +1837,15 @@ impl RightPanel {
         let sort = view.sort;
         let relative_path = relative_path.to_owned();
         cx.spawn(async move |panel, cx| {
-            let rows = cx
-                .background_executor()
-                .spawn({
-                    let table = Arc::clone(&table);
-                    async move { super::super::artifacts::compute_visible_rows(&table, &query, sort) }
-                })
-                .await;
+            let rows =
+                cx.background_executor()
+                    .spawn({
+                        let table = Arc::clone(&table);
+                        async move {
+                            super::super::artifacts::compute_visible_rows(&table, &query, sort)
+                        }
+                    })
+                    .await;
             let _ = panel.update(cx, |panel, cx| {
                 let current_session = panel
                     .host_context(cx)

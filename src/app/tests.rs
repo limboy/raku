@@ -2856,7 +2856,8 @@ fn estimate_markdown_height_covers_prose_wrapping_cjk_code_headings_and_tables()
     let single = estimate_markdown_height("Hello world", 720.0, metrics);
     assert_eq!(single, metrics.line_height);
 
-    let two_paragraphs = estimate_markdown_height("First paragraph\n\nSecond paragraph", 720.0, metrics);
+    let two_paragraphs =
+        estimate_markdown_height("First paragraph\n\nSecond paragraph", 720.0, metrics);
     assert_eq!(
         two_paragraphs,
         metrics.line_height * 2.0 + metrics.block_gap
@@ -2911,7 +2912,10 @@ fn transcript_row_height_cache_hits_and_invalidates_on_layout_changes() {
     assert_eq!(cache.get(sig, session_a, &key), Some(px(42.0)));
     assert_eq!(cache.get(sig, session_b, &key), None);
 
-    let narrower = TranscriptLayoutSignature { width_px: 500, ..sig };
+    let narrower = TranscriptLayoutSignature {
+        width_px: 500,
+        ..sig
+    };
     assert_eq!(cache.get(narrower, session_a, &key), None);
 
     let larger_font = TranscriptLayoutSignature {
@@ -3024,7 +3028,11 @@ fn estimate_transcript_row_height_matches_row_kinds_and_caps_user_messages() {
     // Assistant message reflects its markdown body + wrapper padding.
     assert_eq!(
         estimate(3),
-        px(8.0 + 8.0 + MarkdownMetrics::BODY.line_height * 2.0 + MarkdownMetrics::BODY.block_gap + 8.0)
+        px(8.0
+            + 8.0
+            + MarkdownMetrics::BODY.line_height * 2.0
+            + MarkdownMetrics::BODY.block_gap
+            + 8.0)
     );
 
     // Terminal ResponseFooter has pt(0), 27px footer, pb(22).
@@ -3114,15 +3122,12 @@ fn bottom_aligned_list_with_size_hints_preserves_extent_and_reaches_top(
             _window: &mut gpui::Window,
             _cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
-            gpui::div()
-                .w(px(320.0))
-                .h(px(240.0))
-                .child(
-                    gpui::list(self.list_state.clone(), |_, _, _| {
-                        gpui::div().w_full().h(px(80.0)).into_any_element()
-                    })
-                    .size_full(),
-                )
+            gpui::div().w(px(320.0)).h(px(240.0)).child(
+                gpui::list(self.list_state.clone(), |_, _, _| {
+                    gpui::div().w_full().h(px(80.0)).into_any_element()
+                })
+                .size_full(),
+            )
         }
     }
 

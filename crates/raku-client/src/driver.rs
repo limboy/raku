@@ -468,11 +468,7 @@ impl DriverControl for RemoteDriverControl {
         });
     }
 
-    fn respond_user_input(
-        &self,
-        request_id: String,
-        answers: Vec<UserInputAnswer>,
-    ) {
+    fn respond_user_input(&self, request_id: String, answers: Vec<UserInputAnswer>) {
         self.notify(crate::Command::RespondUserInput {
             request_id,
             answers,

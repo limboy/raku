@@ -448,7 +448,8 @@ impl Raku {
         self.transcript_rows.splice(range.clone(), new_count);
         self.seed_transcript_row_hints(&self.transcript_rows, range.start..new_end);
         if self.transcript_anchor.get().is_some() {
-            self.anchored_transcript_rows.splice(range.clone(), new_count);
+            self.anchored_transcript_rows
+                .splice(range.clone(), new_count);
             self.seed_transcript_row_hints(&self.anchored_transcript_rows, range.start..new_end);
         }
     }
@@ -1966,7 +1967,10 @@ fn parse_fence_opener(trimmed_start: &str) -> Option<(char, usize)> {
     if marker != '`' && marker != '~' {
         return None;
     }
-    let len = trimmed_start.bytes().take_while(|&b| b as char == marker).count();
+    let len = trimmed_start
+        .bytes()
+        .take_while(|&b| b as char == marker)
+        .count();
     if len < 3 {
         return None;
     }
@@ -1975,7 +1979,10 @@ fn parse_fence_opener(trimmed_start: &str) -> Option<(char, usize)> {
 }
 
 fn is_fence_closer(trimmed_start: &str, marker: char, open_len: usize) -> bool {
-    let len = trimmed_start.bytes().take_while(|&b| b as char == marker).count();
+    let len = trimmed_start
+        .bytes()
+        .take_while(|&b| b as char == marker)
+        .count();
     len >= open_len && trimmed_start[len..].trim().is_empty()
 }
 
@@ -2042,18 +2049,18 @@ fn strip_list_prefix(trimmed_start: &str) -> Option<&str> {
 
 /// Fast single-pass height estimate for unmeasured Markdown rows so long
 /// virtualized lists have accurate scrollbar geometry before scrolling.
-pub(super) fn estimate_markdown_height(
-    text: &str,
-    width: f32,
-    metrics: MarkdownMetrics,
-) -> f32 {
+pub(super) fn estimate_markdown_height(text: &str, width: f32, metrics: MarkdownMetrics) -> f32 {
     if text.trim().is_empty() {
         return 0.0;
     }
 
     enum ScanState {
         Normal,
-        Code { marker: char, len: usize, lines: usize },
+        Code {
+            marker: char,
+            len: usize,
+            lines: usize,
+        },
         Math,
     }
 
@@ -2121,7 +2128,8 @@ pub(super) fn estimate_markdown_height(
             continue;
         }
 
-        if trimmed == "$$" || (trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() > 4)
+        if trimmed == "$$"
+            || (trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() > 4)
         {
             if has_block {
                 total += metrics.block_gap;
@@ -2219,8 +2227,7 @@ pub(super) fn estimate_markdown_height(
             }
             in_list = false;
             let quote_body = trimmed_start.trim_start_matches(['>', ' ']);
-            let lines =
-                wrapped_line_count(quote_body, (width - 24.0).max(80.0), metrics.text_size);
+            let lines = wrapped_line_count(quote_body, (width - 24.0).max(80.0), metrics.text_size);
             total += lines as f32 * metrics.line_height;
             continue;
         }
@@ -2384,7 +2391,11 @@ pub(super) fn estimate_row_height_with(inputs: TranscriptRowEstimateInputs<'_>) 
                         } else {
                             0.0
                         };
-                        let reply_h = if message.reply_to.is_some() { 31.0 } else { 0.0 };
+                        let reply_h = if message.reply_to.is_some() {
+                            31.0
+                        } else {
+                            0.0
+                        };
                         let image_count = message.attachments.iter().filter(|a| a.is_image).count();
                         let attachments_h = if image_count > 0 {
                             let stride = SENT_ATTACHMENT_TILE_WIDTH + SENT_ATTACHMENT_GAP;

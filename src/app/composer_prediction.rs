@@ -162,7 +162,11 @@ impl Raku {
         }
         let session_id = self.state.selected_session?;
         self.session_eligible_for_prediction(session_id, cx)?;
-        let pred = self.runtimes.get(&session_id)?.composer_prediction.as_ref()?;
+        let pred = self
+            .runtimes
+            .get(&session_id)?
+            .composer_prediction
+            .as_ref()?;
         if pred.consumed {
             return None;
         }
@@ -229,7 +233,11 @@ impl Raku {
     /// Permanently consume the selected session's active prediction token
     /// (called on first real edit, submission, rollback, fork, etc.) and cancel
     /// any in-flight Codex sample for it.
-    pub(super) fn invalidate_composer_prediction(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn invalidate_composer_prediction(
+        &mut self,
+        session_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
         let mut cleared = false;
         if let Some(runtime) = self.runtimes.get_mut(&session_id)
             && let Some(pred) = runtime.composer_prediction.as_mut()
@@ -415,9 +423,7 @@ mod tests {
             card_context: composer_card_key_context(false, false, true, true),
             events: Vec::new(),
         });
-        let focus = cx.read_entity(&harness, |harness, cx| {
-            harness.composer.read(cx).focus()
-        });
+        let focus = cx.read_entity(&harness, |harness, cx| harness.composer.read(cx).focus());
         cx.update(|window, cx| window.focus(&focus, cx));
         cx.run_until_parked();
 

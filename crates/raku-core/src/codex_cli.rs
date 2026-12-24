@@ -110,7 +110,14 @@ fn has_flag(help: &str, flag: &str) -> bool {
 
 fn disable_feature_args(disable_feature: bool) -> &'static [&'static str] {
     if disable_feature {
-        &["--disable", "hooks", "--disable", "apps", "--disable", "plugins"]
+        &[
+            "--disable",
+            "hooks",
+            "--disable",
+            "apps",
+            "--disable",
+            "plugins",
+        ]
     } else {
         &[]
     }
@@ -153,7 +160,8 @@ mod tests {
 
     #[test]
     fn parses_exec_and_app_server_flags_from_help_output() {
-        let modern_exec = "Usage: codex exec [OPTIONS] [PROMPT]\n  --disable <FEATURE>\n  --ignore-rules\n";
+        let modern_exec =
+            "Usage: codex exec [OPTIONS] [PROMPT]\n  --disable <FEATURE>\n  --ignore-rules\n";
         assert_eq!(
             parse_exec_help(modern_exec),
             CodexExecFeatures {

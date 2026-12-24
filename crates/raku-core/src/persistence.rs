@@ -168,7 +168,9 @@ pub(crate) fn write_bytes_atomically(
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
     if let Some(parent) = parent {
         fs::create_dir_all(parent)?;
     }
@@ -240,11 +242,7 @@ fn cleanup_stale_temp_files_before(path: &Path, cutoff: SystemTime) {
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        if metadata.is_file()
-            && metadata
-                .modified()
-                .is_ok_and(|modified| modified < cutoff)
-        {
+        if metadata.is_file() && metadata.modified().is_ok_and(|modified| modified < cutoff) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -957,7 +955,10 @@ fn select_session_search_snippet_source(
     {
         return piece.to_owned();
     }
-    if let Some(piece) = single_pieces.into_iter().find(|piece| text_matches_all_terms(piece, &lowered_terms)) {
+    if let Some(piece) = single_pieces
+        .into_iter()
+        .find(|piece| text_matches_all_terms(piece, &lowered_terms))
+    {
         return piece.to_owned();
     }
 
@@ -2482,10 +2483,16 @@ fn write_messages(
             if let Some(&(old_id, _)) = prev.get(position)
                 && !old_id.is_nil()
                 && old_id != message.id
-                && !session.messages.iter().any(|candidate| candidate.id == old_id)
+                && !session
+                    .messages
+                    .iter()
+                    .any(|candidate| candidate.id == old_id)
             {
                 transaction
-                    .execute("DELETE FROM messages WHERE id = ?1", params![old_id.to_string()])
+                    .execute(
+                        "DELETE FROM messages WHERE id = ?1",
+                        params![old_id.to_string()],
+                    )
                     .map_err(to_io_error)?;
             }
             let fp = message_fingerprint(message, position);
@@ -2523,7 +2530,10 @@ fn write_messages(
             for &(old_id, _) in prev {
                 if !old_id.is_nil() && !live_ids.contains(&old_id) {
                     transaction
-                        .execute("DELETE FROM messages WHERE id = ?1", params![old_id.to_string()])
+                        .execute(
+                            "DELETE FROM messages WHERE id = ?1",
+                            params![old_id.to_string()],
+                        )
                         .map_err(to_io_error)?;
                 }
             }
@@ -5982,8 +5992,7 @@ mod tests {
 
     #[test]
     fn save_with_hints_persists_tail_updates_replacements_truncations_and_delta_blobs() {
-        let directory =
-            std::env::temp_dir().join(format!("raku-save-hints-{}", Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("raku-save-hints-{}", Uuid::new_v4()));
         let store = store_in(&directory);
         let mut state = store.load().unwrap();
         let project = Project::from_path(directory.join("repo"));
@@ -5992,17 +6001,19 @@ mod tests {
         let id = session.id;
         session.push_message(MessageRole::User, "first");
         session.push_message(MessageRole::Assistant, "second");
-        session.transcript_blocks.push(crate::model::TranscriptBlock {
-            after_message: 1,
-            turn_id: None,
-            activities: vec![crate::model::ActivityItem::new(
-                None,
-                crate::model::ActivityKind::Tool,
-                "First",
-                None,
-                true,
-            )],
-        });
+        session
+            .transcript_blocks
+            .push(crate::model::TranscriptBlock {
+                after_message: 1,
+                turn_id: None,
+                activities: vec![crate::model::ActivityItem::new(
+                    None,
+                    crate::model::ActivityKind::Tool,
+                    "First",
+                    None,
+                    true,
+                )],
+            });
         state.push_session(session);
         store.save(&mut state).unwrap();
 
@@ -6087,7 +6098,9 @@ mod tests {
         let mut real_reply = Message::new(MessageRole::Assistant, "real");
         real_reply.turn_id = Some(turn_id);
         session.messages.push(real_reply);
-        session.messages.push(Message::new(MessageRole::User, "follow"));
+        session
+            .messages
+            .push(Message::new(MessageRole::User, "follow"));
         session.transcript_blocks.push(TranscriptBlock {
             after_message: 2,
             turn_id: Some(turn_id),
@@ -6115,8 +6128,7 @@ mod tests {
 
         // Appending 1 message brings length back to 4; a hinted save must reconcile
         // the shifted positions cleanly without leaving duplicate positions or ".".
-        state
-            .sessions[0]
+        state.sessions[0]
             .messages
             .push(Message::new(MessageRole::Assistant, "after hydrate"));
         let hints = HashMap::from([(

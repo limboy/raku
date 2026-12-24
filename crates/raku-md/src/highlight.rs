@@ -336,7 +336,10 @@ fn spec(lang: Lang) -> LangSpec {
                 "yield",
             ],
             literals: &["true", "false", "null", "undefined", "NaN", "Infinity"],
-            types: &["string", "number", "boolean", "symbol", "bigint", "unknown", "never", "any", "object"],
+            types: &[
+                "string", "number", "boolean", "symbol", "bigint", "unknown", "never", "any",
+                "object",
+            ],
             extra_identifier: &['_', '$'],
             ..DEFAULT_SPEC
         },

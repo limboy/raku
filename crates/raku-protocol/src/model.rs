@@ -7702,7 +7702,10 @@ mod tests {
         assert_eq!(HostToolKind::from_tool_name("subagent"), None);
         for kind in HostToolKind::ALL {
             assert_eq!(HostToolKind::from_tool_name(kind.tool_name()), Some(kind));
-            assert_eq!(HostToolKind::from_tool_name(kind.codex_tool_name()), Some(kind));
+            assert_eq!(
+                HostToolKind::from_tool_name(kind.codex_tool_name()),
+                Some(kind)
+            );
             assert_eq!(host_tool_definition(kind).read_only, kind.is_read_only());
         }
 

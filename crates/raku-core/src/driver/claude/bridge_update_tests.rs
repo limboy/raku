@@ -617,7 +617,10 @@ fn failed_effort_change_rolls_back_driver_state_so_retry_restarts() {
     let (driver, commands) = disconnected_driver();
     driver.supports_flag_settings.store(true, Ordering::Release);
     assert!(driver.apply_options(options(Some("ultracode"))));
-    assert!(matches!(commands.try_recv(), Ok(CommandMessage::Options(_))));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(CommandMessage::Options(_))
+    ));
     assert_eq!(driver.reasoning_effort.lock().as_deref(), Some("ultracode"));
 
     let (events, received) = test_event_channel();
@@ -704,7 +707,15 @@ fn task_run_ids_compare_numerically_and_advance_opaque_uuids_on_task_started() {
         json!({"type":"system","subtype":"task_started","task_id":"num","run_id":"10","task_type":"local_agent","is_backgrounded":true}),
         json!({"type":"system","subtype":"task_notification","task_id":"num","run_id":"9","status":"stopped"}),
     ] {
-        handle_message(&message, "s", &events, &commands, &turn, PermissionPolicy::Ask, &mut state);
+        handle_message(
+            &message,
+            "s",
+            &events,
+            &commands,
+            &turn,
+            PermissionPolicy::Ask,
+            &mut state,
+        );
     }
     assert_eq!(state.task_runs.get("num").map(String::as_str), Some("10"));
     assert!(state.live_tasks.contains("num"));
@@ -716,7 +727,15 @@ fn task_run_ids_compare_numerically_and_advance_opaque_uuids_on_task_started() {
         json!({"type":"system","subtype":"task_started","task_id":"opaq","run_id":"aaa","task_type":"local_agent","is_backgrounded":true}),
         json!({"type":"system","subtype":"task_notification","task_id":"opaq","run_id":"zzz","status":"stopped"}),
     ] {
-        handle_message(&message, "s", &events, &commands, &turn, PermissionPolicy::Ask, &mut state);
+        handle_message(
+            &message,
+            "s",
+            &events,
+            &commands,
+            &turn,
+            PermissionPolicy::Ask,
+            &mut state,
+        );
     }
     assert_eq!(state.task_runs.get("opaq").map(String::as_str), Some("aaa"));
     assert!(state.live_tasks.contains("opaq"));

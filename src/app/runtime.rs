@@ -4033,8 +4033,7 @@ impl Raku {
                     break;
                 };
                 let background_event = matches!(event, DriverEvent::BackgroundWork(_));
-                let prediction_event =
-                    matches!(event, DriverEvent::PromptSuggestionUpdated { .. });
+                let prediction_event = matches!(event, DriverEvent::PromptSuggestionUpdated { .. });
                 let settled_with_token = matches!(
                     event,
                     DriverEvent::TurnFinished {

@@ -25,8 +25,7 @@ use crate::browser::{
 use crate::model::{
     ActivityItem, AgentSession, HostToolContent, HostToolKind, HostToolLaunch, HostToolRequest,
     HostToolResponse, PendingPermission, ProviderKind, RuntimeMode, SURFACES_NOTE_END,
-    SURFACES_NOTE_START, SessionStatus, format_untrusted_surface_block,
-    host_tool_error_response,
+    SURFACES_NOTE_START, SessionStatus, format_untrusted_surface_block, host_tool_error_response,
 };
 use crate::terminal::{
     TERMINAL_READ_DEFAULT_MAX_CHARS, TERMINAL_READ_MAX_CHARS, TERMINAL_RUN_DEFAULT_WAIT_MS,
@@ -351,9 +350,11 @@ pub(super) fn evaluate_write_policy(
                     let is_unallowed = |cls: Option<&UrlPolicyClass>| -> Option<String> {
                         match cls {
                             Some(UrlPolicyClass::External { origin })
-                            | Some(UrlPolicyClass::WorkspaceFile { origin, .. }) => (!allowed_origins
-                                .contains(&(ctx.caller_session_id, origin.clone())))
-                            .then(|| origin.clone()),
+                            | Some(UrlPolicyClass::WorkspaceFile { origin, .. }) => {
+                                (!allowed_origins
+                                    .contains(&(ctx.caller_session_id, origin.clone())))
+                                .then(|| origin.clone())
+                            }
                             _ => None,
                         }
                     };
@@ -429,9 +430,7 @@ impl SurfaceGrantRecord {
 pub(super) enum SurfaceOwner {
     /// Agent-created surface (Phase 3/4).
     #[allow(dead_code)]
-    Agent {
-        caller_session_id: Uuid,
-    },
+    Agent { caller_session_id: Uuid },
     User {
         grants: HashMap<Uuid, SurfaceGrantRecord>,
         generations: HashMap<Uuid, u64>,
@@ -770,10 +769,7 @@ pub(super) fn resolve_caller_context_from_sessions(
 ) -> Option<CallerContext> {
     let session = sessions.iter().find(|s| s.id == caller_session_id)?;
     // Side chats, subagents, and group containers have no host-tool panel access.
-    if session.side_chat.is_some()
-        || session.subagent.is_some()
-        || session.group_chat.is_some()
-    {
+    if session.side_chat.is_some() || session.subagent.is_some() || session.group_chat.is_some() {
         return None;
     }
     if let Some(origin) = &session.group_member {
@@ -963,10 +959,7 @@ pub(super) fn build_ambient_surfaces_suffix(
     let mut lines = Vec::with_capacity(browsers.len() + terminals.len() + simulators.len() + 2);
     lines.push(SURFACES_NOTE_START.to_owned());
     for b in browsers {
-        let grant_part = b
-            .grant
-            .map(|g| format!(" grant={g}"))
-            .unwrap_or_default();
+        let grant_part = b.grant.map(|g| format!(" grant={g}")).unwrap_or_default();
         lines.push(format!(
             "browser: tab={} owner={}{} url=\"{}\" loading={} errors={}",
             b.tab_id,
@@ -978,10 +971,7 @@ pub(super) fn build_ambient_surfaces_suffix(
         ));
     }
     for t in terminals {
-        let grant_part = t
-            .grant
-            .map(|g| format!(" grant={g}"))
-            .unwrap_or_default();
+        let grant_part = t.grant.map(|g| format!(" grant={g}")).unwrap_or_default();
         let fg_part = t
             .fg_process
             .as_deref()
@@ -999,10 +989,7 @@ pub(super) fn build_ambient_surfaces_suffix(
         ));
     }
     for s in simulators {
-        let grant_part = s
-            .grant
-            .map(|g| format!(" grant={g}"))
-            .unwrap_or_default();
+        let grant_part = s.grant.map(|g| format!(" grant={g}")).unwrap_or_default();
         lines.push(format!(
             "simulator: tab={} owner={}{} device=\"{}\" udid={} running={}",
             s.tab_id,
@@ -1378,8 +1365,12 @@ impl HostToolsState {
             .iter()
             .filter_map(|(key, entry)| {
                 let meta = HostToolRequestOrPinned::InFlight(entry);
-                predicate(key, entry.pinned.as_ref().map_or(0, |p| p.grant_generation), &meta)
-                    .then(|| key.clone())
+                predicate(
+                    key,
+                    entry.pinned.as_ref().map_or(0, |p| p.grant_generation),
+                    &meta,
+                )
+                .then(|| key.clone())
             })
             .collect();
 
@@ -1512,7 +1503,10 @@ pub(super) fn revalidate_pinned_target(
         (pinned.document_generation, current_doc_gen)
         && expected_doc_gen != actual_doc_gen
     {
-        return Err(("cancelled", "Document navigated while inspection was in flight"));
+        return Err((
+            "cancelled",
+            "Document navigated while inspection was in flight",
+        ));
     }
     Ok(())
 }
@@ -1804,7 +1798,11 @@ impl super::Raku {
         surface_id: Uuid,
         cx: &App,
     ) -> Option<Entity<crate::terminal::TerminalView>> {
-        self.right_panel.read(cx).terminals.get(&surface_id).cloned()
+        self.right_panel
+            .read(cx)
+            .terminals
+            .get(&surface_id)
+            .cloned()
     }
 
     pub(super) fn ambient_surfaces_suffix(
@@ -1876,12 +1874,10 @@ impl super::Raku {
                     let Some(view_entity) = panel.terminals.get(&entry.id) else {
                         continue;
                     };
-                    let access = entry.metadata.effective_access_for(
-                        caller_session_id,
-                        None,
-                        false,
-                        now,
-                    );
+                    let access =
+                        entry
+                            .metadata
+                            .effective_access_for(caller_session_id, None, false, now);
                     if !access.is_reachable() {
                         continue;
                     }
@@ -2422,7 +2418,12 @@ impl super::Raku {
     ) {
         let new_origin = new_url.and_then(crate::browser::url_origin_key);
         let cancelled = self.host_tools.cancel_matching(|_, _, item| {
-            should_invalidate_on_browser_commit(item, browser_id, new_origin.as_deref(), new_doc_gen)
+            should_invalidate_on_browser_commit(
+                item,
+                browser_id,
+                new_origin.as_deref(),
+                new_doc_gen,
+            )
         });
         if !cancelled.is_empty() {
             self.apply_host_tool_cancel(
@@ -2590,9 +2591,9 @@ impl super::Raku {
     ) {
         let host = self.right_panel_context();
         let surface = RightPanelSurface::of_kind(PanelSurfaceKind::of(kind), surface_id);
-        let effects = self
-            .right_panel
-            .update(cx, |panel, cx| panel.reveal_surface_by_id(surface, &host, cx));
+        let effects = self.right_panel.update(cx, |panel, cx| {
+            panel.reveal_surface_by_id(surface, &host, cx)
+        });
         self.apply_right_panel_effects(effects, cx);
     }
 
@@ -2620,7 +2621,11 @@ impl super::Raku {
         surface_id: Uuid,
         cx: &mut gpui::Context<Self>,
     ) -> bool {
-        if self.host_tools.active_surface_writes.contains_key(&surface_id) {
+        if self
+            .host_tools
+            .active_surface_writes
+            .contains_key(&surface_id)
+        {
             return false;
         }
         let mut progressed = false;
@@ -2671,7 +2676,11 @@ impl super::Raku {
                 self.send_host_tool_response_if_live(
                     &q_key,
                     q_conn,
-                    host_tool_error_response("cancelled", "Caller session is no longer eligible", None),
+                    host_tool_error_response(
+                        "cancelled",
+                        "Caller session is no longer eligible",
+                        None,
+                    ),
                 );
                 continue;
             };
@@ -2884,13 +2893,29 @@ impl super::Raku {
                 self.dispatch_terminal_read(key, conn, ctx, req, cx);
             }
             HostToolKind::TerminalWrite => {
-                self.dispatch_terminal_write(key, conn, cancel_generation, received_at, ctx, req, cx);
+                self.dispatch_terminal_write(
+                    key,
+                    conn,
+                    cancel_generation,
+                    received_at,
+                    ctx,
+                    req,
+                    cx,
+                );
             }
             HostToolKind::SimulatorInspect => {
                 self.dispatch_simulator_inspect(key, conn, ctx, req, cx);
             }
             HostToolKind::SimulatorAct => {
-                self.dispatch_simulator_act(key, conn, cancel_generation, received_at, ctx, req, cx);
+                self.dispatch_simulator_act(
+                    key,
+                    conn,
+                    cancel_generation,
+                    received_at,
+                    ctx,
+                    req,
+                    cx,
+                );
             }
         }
     }
@@ -2950,11 +2975,10 @@ impl super::Raku {
         let response = build_response(pinned);
         let timed_out = !response.is_error
             && response.content.iter().any(|c| match c {
-                HostToolContent::Text { text } => {
-                    text.get(..text.len().min(512))
-                        .unwrap_or(text)
-                        .contains("\"timed_out\":true")
-                }
+                HostToolContent::Text { text } => text
+                    .get(..text.len().min(512))
+                    .unwrap_or(text)
+                    .contains("\"timed_out\":true"),
                 _ => false,
             });
         self.host_tools.record_call_surface(
@@ -2981,7 +3005,11 @@ impl super::Raku {
             self.send_host_tool_response_if_live(
                 &key,
                 conn,
-                host_tool_error_response("invalid_arguments", "Expected JSON object arguments", None),
+                host_tool_error_response(
+                    "invalid_arguments",
+                    "Expected JSON object arguments",
+                    None,
+                ),
             );
             return;
         };
@@ -3101,7 +3129,11 @@ impl super::Raku {
             self.send_host_tool_response_if_live(
                 &key,
                 conn,
-                host_tool_error_response("webview_not_ready", "No page loaded in browser tab", None),
+                host_tool_error_response(
+                    "webview_not_ready",
+                    "No page loaded in browser tab",
+                    None,
+                ),
             );
             return;
         }
@@ -3145,7 +3177,8 @@ impl super::Raku {
                     .unwrap_or(false);
 
                 cx.spawn(async move |this, cx| {
-                    let snap_task = browser.update(cx, |b, cx| b.capture_dom_snapshot(max_nodes, cx));
+                    let snap_task =
+                        browser.update(cx, |b, cx| b.capture_dom_snapshot(max_nodes, cx));
                     let snap_res = futures_lite::future::race(
                         async move { Ok::<_, ()>(snap_task.await) },
                         async {
@@ -3251,7 +3284,8 @@ impl super::Raku {
 
                 cx.spawn(async move |this, cx| {
                     let crop = if let Some(ref sel) = selector {
-                        let rect_task = browser.update(cx, |b, cx| b.capture_selector_rect(sel, cx));
+                        let rect_task =
+                            browser.update(cx, |b, cx| b.capture_selector_rect(sel, cx));
                         let res = futures_lite::future::race(
                             async move { Ok::<_, ()>(rect_task.await) },
                             async {
@@ -3299,7 +3333,8 @@ impl super::Raku {
                         return;
                     }
 
-                    let shot_task = browser.update(cx, |b, cx| b.capture_screenshot_png(crop, max_edge, cx));
+                    let shot_task =
+                        browser.update(cx, |b, cx| b.capture_screenshot_png(crop, max_edge, cx));
                     let Some(mut shot_res) = race_with_cancel(shot_task, &cancel_rx).await else {
                         return;
                     };
@@ -3513,14 +3548,12 @@ impl super::Raku {
             "selection" => {
                 cx.spawn(async move |this, cx| {
                     let task = browser.update(cx, |b, cx| b.capture_selection(cx));
-                    let res = futures_lite::future::race(
-                        async move { Ok::<_, ()>(task.await) },
-                        async {
+                    let res =
+                        futures_lite::future::race(async move { Ok::<_, ()>(task.await) }, async {
                             let _ = cancel_rx.recv().await;
                             Err(())
-                        },
-                    )
-                    .await;
+                        })
+                        .await;
                     let Ok(res) = res else {
                         return;
                     };
@@ -3599,7 +3632,11 @@ impl super::Raku {
             self.send_host_tool_response_if_live(
                 &key,
                 conn,
-                host_tool_error_response("invalid_arguments", "Expected JSON object arguments", None),
+                host_tool_error_response(
+                    "invalid_arguments",
+                    "Expected JSON object arguments",
+                    None,
+                ),
             );
             return;
         };
@@ -3613,7 +3650,11 @@ impl super::Raku {
         };
 
         if let Err((code, msg)) = validate_browser_act_arguments(action, args) {
-            self.send_host_tool_response_if_live(&key, conn, host_tool_error_response(code, msg, None));
+            self.send_host_tool_response_if_live(
+                &key,
+                conn,
+                host_tool_error_response(code, msg, None),
+            );
             return;
         }
 
@@ -3710,7 +3751,11 @@ impl super::Raku {
                     self.send_host_tool_response_if_live(
                         &key,
                         conn,
-                        host_tool_error_response("invalid_arguments", "close requires tab_id", None),
+                        host_tool_error_response(
+                            "invalid_arguments",
+                            "close requires tab_id",
+                            None,
+                        ),
                     );
                     return;
                 }
@@ -3856,12 +3901,20 @@ impl super::Raku {
             self.send_host_tool_response_if_live(
                 &key,
                 conn,
-                host_tool_error_response("invalid_arguments", "Expected JSON object arguments", None),
+                host_tool_error_response(
+                    "invalid_arguments",
+                    "Expected JSON object arguments",
+                    None,
+                ),
             );
             self.release_surface_write_and_drain(tab_id, &key, cx);
             return;
         };
-        let Some(action) = args.get("action").and_then(|v| v.as_str()).map(str::to_owned) else {
+        let Some(action) = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        else {
             self.send_host_tool_response_if_live(
                 &key,
                 conn,
@@ -3897,7 +3950,11 @@ impl super::Raku {
             self.send_host_tool_response_if_live(
                 &key,
                 conn,
-                host_tool_error_response("webview_not_ready", "No page loaded in browser tab", None),
+                host_tool_error_response(
+                    "webview_not_ready",
+                    "No page loaded in browser tab",
+                    None,
+                ),
             );
             self.release_surface_write_and_drain(tab_id, &key, cx);
             return;
@@ -4053,7 +4110,13 @@ impl super::Raku {
         cx: &mut gpui::Context<Self>,
     ) {
         if approval.action == "open" {
-            self.execute_browser_open(approval.key, approval.connection_id, ctx, approval.request, cx);
+            self.execute_browser_open(
+                approval.key,
+                approval.connection_id,
+                ctx,
+                approval.request,
+                cx,
+            );
         } else if let Some(pinned) = approval.pinned {
             self.execute_browser_act_existing_tab(
                 approval.key,
@@ -4127,7 +4190,11 @@ impl super::Raku {
                     raku.send_host_tool_response_if_live(
                         &key,
                         conn,
-                        host_tool_error_response("webview_not_ready", "Main window unavailable", None),
+                        host_tool_error_response(
+                            "webview_not_ready",
+                            "Main window unavailable",
+                            None,
+                        ),
                     );
                 });
                 return;
@@ -4193,8 +4260,12 @@ impl super::Raku {
                 raku.host_tools
                     .active_surface_writes
                     .insert(tab_id, key.clone());
-                raku.host_tools
-                    .record_call_surface(req.call_id.as_deref(), req.tool, tab_id, false);
+                raku.host_tools.record_call_surface(
+                    req.call_id.as_deref(),
+                    req.tool,
+                    tab_id,
+                    false,
+                );
 
                 let nav_task = browser.update(cx, |b, cx| {
                     b.navigate_and_wait(
@@ -4219,15 +4290,9 @@ impl super::Raku {
             }
 
             let timed_out = matches!(&nav_res, Err(NavWaitError::Timeout));
-            let Some(errors_res) = drain_console_errors_bounded(
-                &browser,
-                0,
-                deadline,
-                timed_out,
-                &cancel_rx,
-                cx,
-            )
-            .await
+            let Some(errors_res) =
+                drain_console_errors_bounded(&browser, 0, deadline, timed_out, &cancel_rx, cx)
+                    .await
             else {
                 return;
             };
@@ -4253,7 +4318,9 @@ impl super::Raku {
                         |_| {
                             host_tool_error_response(
                                 "origin_blocked",
-                                format!("Navigation to `{blocked_url}` was blocked by origin policy"),
+                                format!(
+                                    "Navigation to `{blocked_url}` was blocked by origin policy"
+                                ),
                                 None,
                             )
                         },
@@ -4363,8 +4430,12 @@ impl super::Raku {
                 effects.closed_surfaces.retain(|&id| id != tab_id);
                 self.apply_right_panel_effects(effects, cx);
                 self.host_tools.agent_tab_policies.remove(&tab_id);
-                self.host_tools
-                    .record_call_surface(req.call_id.as_deref(), req.tool, tab_id, false);
+                self.host_tools.record_call_surface(
+                    req.call_id.as_deref(),
+                    req.tool,
+                    tab_id,
+                    false,
+                );
                 let payload = serde_json::json!({
                     "closed": true,
                     "tab_id": tab_id.to_string(),
@@ -4434,7 +4505,8 @@ impl super::Raku {
 
         match action.as_str() {
             "navigate" | "back" | "forward" | "reload" => {
-                let wait_until = parse_wait_until(args.get("wait_until")).unwrap_or(WaitUntil::Load);
+                let wait_until =
+                    parse_wait_until(args.get("wait_until")).unwrap_or(WaitUntil::Load);
                 let timeout_ms =
                     parse_timeout_ms(args.get("timeout_ms"), DEFAULT_BROWSER_NAV_TIMEOUT_MS);
                 let timeout = Duration::from_millis(timeout_ms);
@@ -4447,17 +4519,19 @@ impl super::Raku {
                             .unwrap_or("")
                             .trim()
                             .to_owned();
-                        browser.update(cx, |b, cx| b.navigate_and_wait(url, wait_until, timeout, cx))
+                        browser.update(cx, |b, cx| {
+                            b.navigate_and_wait(url, wait_until, timeout, cx)
+                        })
                     }
-                    "back" => browser.update(cx, |b, cx| b.go_back_and_wait(wait_until, timeout, cx)),
+                    "back" => {
+                        browser.update(cx, |b, cx| b.go_back_and_wait(wait_until, timeout, cx))
+                    }
                     "forward" => {
                         browser.update(cx, |b, cx| b.go_forward_and_wait(wait_until, timeout, cx))
                     }
                     _ => {
                         let hard = args.get("hard").and_then(|v| v.as_bool()).unwrap_or(false);
-                        browser.update(cx, |b, cx| {
-                            b.reload_and_wait(hard, wait_until, timeout, cx)
-                        })
+                        browser.update(cx, |b, cx| b.reload_and_wait(hard, wait_until, timeout, cx))
                     }
                 };
 
@@ -4938,8 +5012,9 @@ impl super::Raku {
                     .get("await_promise")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                let timeout_ms = parse_timeout_ms(args.get("timeout_ms"), DEFAULT_BROWSER_EVAL_TIMEOUT_MS)
-                    .min(MAX_BROWSER_EVAL_TIMEOUT_MS);
+                let timeout_ms =
+                    parse_timeout_ms(args.get("timeout_ms"), DEFAULT_BROWSER_EVAL_TIMEOUT_MS)
+                        .min(MAX_BROWSER_EVAL_TIMEOUT_MS);
                 let timeout = Duration::from_millis(timeout_ms);
                 let deadline = Instant::now() + timeout;
                 let eval_task = browser.update(cx, |b, cx| {
@@ -5079,7 +5154,11 @@ impl super::Raku {
             self.send_host_tool_response_if_live(
                 &key,
                 conn,
-                host_tool_error_response("invalid_arguments", "Expected JSON object arguments", None),
+                host_tool_error_response(
+                    "invalid_arguments",
+                    "Expected JSON object arguments",
+                    None,
+                ),
             );
             return;
         };
@@ -5246,9 +5325,9 @@ impl super::Raku {
                     .unwrap_or(TERMINAL_READ_DEFAULT_MAX_CHARS);
 
                 cx.spawn(async move |this, cx| {
-                    let read_task = cx
-                        .background_executor()
-                        .spawn(async move { reader.read_bounded(mode, cursor, tail_lines, max_chars) });
+                    let read_task = cx.background_executor().spawn(async move {
+                        reader.read_bounded(mode, cursor, tail_lines, max_chars)
+                    });
                     let res = futures_lite::future::race(
                         async move { Ok::<_, ()>(read_task.await) },
                         async {
@@ -5490,7 +5569,11 @@ impl super::Raku {
             self.send_host_tool_response_if_live(
                 &key,
                 conn,
-                host_tool_error_response("invalid_arguments", "Expected JSON object arguments", None),
+                host_tool_error_response(
+                    "invalid_arguments",
+                    "Expected JSON object arguments",
+                    None,
+                ),
             );
             return;
         };
@@ -5515,7 +5598,8 @@ impl super::Raku {
                 .and_then(|s| self.workspace_path_for_session(s))
                 .map(Path::to_path_buf);
             let raw_cwd = args.get("cwd").and_then(|v| v.as_str());
-            if let Err((code, msg)) = resolve_terminal_create_cwd(workspace_root.as_deref(), raw_cwd)
+            if let Err((code, msg)) =
+                resolve_terminal_create_cwd(workspace_root.as_deref(), raw_cwd)
             {
                 self.send_host_tool_response_if_live(
                     &key,
@@ -5669,7 +5753,11 @@ impl super::Raku {
             document_generation: None,
         };
 
-        if self.host_tools.active_surface_writes.contains_key(&terminal_id) {
+        if self
+            .host_tools
+            .active_surface_writes
+            .contains_key(&terminal_id)
+        {
             if ctx.provider == ProviderKind::Antigravity {
                 let delay = (received_at + APPROVAL_WAIT_LIMIT_AGY)
                     .saturating_duration_since(Instant::now());
@@ -5702,7 +5790,15 @@ impl super::Raku {
         self.host_tools
             .active_surface_writes
             .insert(terminal_id, key.clone());
-        self.dispatch_terminal_write_for_pinned(key, conn, received_at, ctx, req, queued_pinned, cx);
+        self.dispatch_terminal_write_for_pinned(
+            key,
+            conn,
+            received_at,
+            ctx,
+            req,
+            queued_pinned,
+            cx,
+        );
     }
 
     fn dispatch_terminal_write_for_pinned(
@@ -5720,7 +5816,11 @@ impl super::Raku {
             self.send_host_tool_response_if_live(
                 &key,
                 conn,
-                host_tool_error_response("invalid_arguments", "Expected JSON object arguments", None),
+                host_tool_error_response(
+                    "invalid_arguments",
+                    "Expected JSON object arguments",
+                    None,
+                ),
             );
             self.release_surface_write_and_drain(terminal_id, &key, cx);
             return;
@@ -5986,7 +6086,12 @@ impl super::Raku {
                 ReadyState::Cancelled => {
                     let selected = raku.state.selected_session;
                     if let Some(mut close_fx) = raku.right_panel.update(cx, |panel, cx| {
-                        panel.close_terminal_tab_by_id(selected, surface_session_id, terminal_id, cx)
+                        panel.close_terminal_tab_by_id(
+                            selected,
+                            surface_session_id,
+                            terminal_id,
+                            cx,
+                        )
                     }) {
                         close_fx.closed_surfaces.retain(|&id| id != terminal_id);
                         raku.apply_right_panel_effects(close_fx, cx);
@@ -5995,7 +6100,12 @@ impl super::Raku {
                 ReadyState::Failed(err) => {
                     let selected = raku.state.selected_session;
                     if let Some(mut close_fx) = raku.right_panel.update(cx, |panel, cx| {
-                        panel.close_terminal_tab_by_id(selected, surface_session_id, terminal_id, cx)
+                        panel.close_terminal_tab_by_id(
+                            selected,
+                            surface_session_id,
+                            terminal_id,
+                            cx,
+                        )
                     }) {
                         close_fx.closed_surfaces.retain(|&id| id != terminal_id);
                         raku.apply_right_panel_effects(close_fx, cx);
@@ -6012,10 +6122,7 @@ impl super::Raku {
                 ReadyState::Ready => {
                     let (cwd, cmd_state) = {
                         let view = terminal.read(cx);
-                        (
-                            view.live_cwd(),
-                            view.command_state().label().to_owned(),
-                        )
+                        (view.live_cwd(), view.command_state().label().to_owned())
                     };
                     raku.finish_async_host_tool(
                         &key,
@@ -6081,8 +6188,12 @@ impl super::Raku {
             if let Some(mut effects) = closed_effects {
                 effects.closed_surfaces.retain(|&id| id != terminal_id);
                 self.apply_right_panel_effects(effects, cx);
-                self.host_tools
-                    .record_call_surface(req.call_id.as_deref(), req.tool, terminal_id, false);
+                self.host_tools.record_call_surface(
+                    req.call_id.as_deref(),
+                    req.tool,
+                    terminal_id,
+                    false,
+                );
                 let payload = serde_json::json!({
                     "closed": true,
                     "terminal_id": terminal_id.to_string(),
@@ -6148,14 +6259,12 @@ impl super::Raku {
                         }
                         reader.run_command(&command, wait_ms).await
                     });
-                    let res = futures_lite::future::race(
-                        async move { Ok::<_, ()>(task.await) },
-                        async {
+                    let res =
+                        futures_lite::future::race(async move { Ok::<_, ()>(task.await) }, async {
                             let _ = cancel_rx.recv().await;
                             Err(())
-                        },
-                    )
-                    .await;
+                        })
+                        .await;
                     let Ok(run_res) = res else {
                         return;
                     };
@@ -6217,14 +6326,12 @@ impl super::Raku {
                         }
                         reader.send_keys(&keys, bracketed_paste)
                     });
-                    let res = futures_lite::future::race(
-                        async move { Ok::<_, ()>(task.await) },
-                        async {
+                    let res =
+                        futures_lite::future::race(async move { Ok::<_, ()>(task.await) }, async {
                             let _ = cancel_rx.recv().await;
                             Err(())
-                        },
-                    )
-                    .await;
+                        })
+                        .await;
                     let Ok(send_res) = res else {
                         return;
                     };
@@ -6275,14 +6382,12 @@ impl super::Raku {
                         }
                         reader.send_signal(signal)
                     });
-                    let res = futures_lite::future::race(
-                        async move { Ok::<_, ()>(task.await) },
-                        async {
+                    let res =
+                        futures_lite::future::race(async move { Ok::<_, ()>(task.await) }, async {
                             let _ = cancel_rx.recv().await;
                             Err(())
-                        },
-                    )
-                    .await;
+                        })
+                        .await;
                     let Ok(sig_res) = res else {
                         return;
                     };
@@ -6334,7 +6439,9 @@ impl super::Raku {
     }
 }
 
-fn parse_wait_until(value: Option<&serde_json::Value>) -> Result<WaitUntil, (&'static str, String)> {
+fn parse_wait_until(
+    value: Option<&serde_json::Value>,
+) -> Result<WaitUntil, (&'static str, String)> {
     match value.and_then(|v| v.as_str()) {
         None | Some("load") => Ok(WaitUntil::Load),
         Some("domcontentloaded") => Ok(WaitUntil::DomContentLoaded),
@@ -6400,10 +6507,7 @@ fn validate_browser_act_arguments(
             if let Some(count) = args.get("click_count").and_then(|v| v.as_u64())
                 && !(1..=2).contains(&count)
             {
-                return Err((
-                    "invalid_arguments",
-                    "click_count must be 1 or 2".into(),
-                ));
+                return Err(("invalid_arguments", "click_count must be 1 or 2".into()));
             }
             Ok(())
         }
@@ -6491,7 +6595,9 @@ fn validate_browser_act_arguments(
             if expr.chars().count() > MAX_APPROVAL_EXECUTABLE_CHARS {
                 return Err((
                     "invalid_arguments",
-                    format!("eval expression cannot exceed {MAX_APPROVAL_EXECUTABLE_CHARS} characters"),
+                    format!(
+                        "eval expression cannot exceed {MAX_APPROVAL_EXECUTABLE_CHARS} characters"
+                    ),
                 ));
             }
             Ok(())
@@ -6777,18 +6883,10 @@ fn build_host_tool_approval(
                     .unwrap_or_default();
                 let escaped = escape_approval_control_chars(raw, true);
                 let mut flags = Vec::new();
-                if args
-                    .and_then(|m| m.get("clear"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-                {
+                if args.and_then(|m| m.get("clear")).and_then(|v| v.as_bool()) == Some(true) {
                     flags.push("clear");
                 }
-                if args
-                    .and_then(|m| m.get("submit"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-                {
+                if args.and_then(|m| m.get("submit")).and_then(|v| v.as_bool()) == Some(true) {
                     flags.push("submit");
                 }
                 if flags.is_empty() {
@@ -6843,11 +6941,7 @@ fn build_host_tool_approval(
                 }
             }
             "reload" => {
-                if args
-                    .and_then(|m| m.get("hard"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-                {
+                if args.and_then(|m| m.get("hard")).and_then(|v| v.as_bool()) == Some(true) {
                     "(hard)".to_owned()
                 } else {
                     String::new()
@@ -6889,9 +6983,7 @@ fn build_host_tool_approval(
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
                 let escaped = escape_approval_control_chars(raw, false);
-                if let Some(wait_ms) = args
-                    .and_then(|m| m.get("wait_ms"))
-                    .and_then(|v| v.as_u64())
+                if let Some(wait_ms) = args.and_then(|m| m.get("wait_ms")).and_then(|v| v.as_u64())
                 {
                     format!("{escaped} (wait_ms={wait_ms})")
                 } else {
@@ -6985,8 +7077,8 @@ fn build_host_tool_approval(
     } else {
         format!("{} ({action})", request.tool.tool_name())
     };
-    let deadline = (ctx.provider == ProviderKind::Antigravity)
-        .then(|| received_at + APPROVAL_WAIT_LIMIT_AGY);
+    let deadline =
+        (ctx.provider == ProviderKind::Antigravity).then(|| received_at + APPROVAL_WAIT_LIMIT_AGY);
 
     PendingHostToolApproval {
         approval_id: format!("ht-{}", Uuid::new_v4()),
@@ -7011,13 +7103,10 @@ async fn race_with_cancel<T>(
     fut: impl std::future::Future<Output = T>,
     cancel_rx: &smol::channel::Receiver<()>,
 ) -> Option<T> {
-    futures_lite::future::race(
-        async move { Some(fut.await) },
-        async {
-            let _ = cancel_rx.recv().await;
-            None
-        },
-    )
+    futures_lite::future::race(async move { Some(fut.await) }, async {
+        let _ = cancel_rx.recv().await;
+        None
+    })
     .await
 }
 
@@ -7048,9 +7137,7 @@ async fn drain_console_errors_bounded(
         .map(|res| res.unwrap_or_default())
 }
 
-fn format_console_errors_json(
-    errors: Vec<BrowserConsoleEntry>,
-) -> Vec<serde_json::Value> {
+fn format_console_errors_json(errors: Vec<BrowserConsoleEntry>) -> Vec<serde_json::Value> {
     errors
         .into_iter()
         .map(|entry| {
@@ -7208,15 +7295,17 @@ mod tests {
         let now = Instant::now();
 
         // Only member A sees and inspects the shared tab; member B gets not_attached.
-        assert!(evaluate_surface_access(
-            &panels,
-            member_a,
-            Some(tab_id),
-            PanelSurfaceKind::Browser,
-            &|_| Some(origin.into()),
-            now,
-        )
-        .is_ok());
+        assert!(
+            evaluate_surface_access(
+                &panels,
+                member_a,
+                Some(tab_id),
+                PanelSurfaceKind::Browser,
+                &|_| Some(origin.into()),
+                now,
+            )
+            .is_ok()
+        );
         assert_eq!(
             evaluate_surface_access(
                 &panels,
@@ -7457,9 +7546,8 @@ mod tests {
 
         // Path A: synchronous revocation cancels in-flight first, then late PNG arrives.
         assert!(meta.revoke_caller(caller));
-        let canceled = state.cancel_matching(|_, _, item| {
-            item.pinned().is_some_and(|p| p.surface_id == tab_id)
-        });
+        let canceled = state
+            .cancel_matching(|_, _, item| item.pinned().is_some_and(|p| p.surface_id == tab_id));
         assert_eq!(canceled.len(), 1);
         assert!(state.take_in_flight(&key).is_none());
 
@@ -7579,7 +7667,13 @@ mod tests {
             ],
         );
 
-        let sessions = vec![codex_ro.clone(), claude_ro.clone(), group, member_c.clone(), member_x.clone()];
+        let sessions = vec![
+            codex_ro.clone(),
+            claude_ro.clone(),
+            group,
+            member_c.clone(),
+            member_x.clone(),
+        ];
 
         // Simulator tools follow the same rule, once a usable Xcode is found.
         assert!(
@@ -8084,7 +8178,8 @@ mod tests {
             });
 
         assert!(state.has_work() == false); // active write blocks queued write
-        let cancelled = state.cancel_matching(|k, _, item| k.caller_session_id == caller && item.is_write());
+        let cancelled =
+            state.cancel_matching(|k, _, item| k.caller_session_id == caller && item.is_write());
         assert_eq!(cancelled.len(), 2);
         assert!(cancelled_flag.load(Ordering::Acquire));
         assert!(state.active_surface_writes.is_empty());
@@ -8180,7 +8275,13 @@ mod tests {
         let allowed = HashSet::new();
         for (mode, agent_owned, action, expect_allow, expect_deny) in [
             (RuntimeMode::Ask, true, "run_command", false, false),
-            (RuntimeMode::AutoAcceptEdits, true, "run_command", false, false),
+            (
+                RuntimeMode::AutoAcceptEdits,
+                true,
+                "run_command",
+                false,
+                false,
+            ),
             (RuntimeMode::Auto, true, "run_command", false, false),
             (RuntimeMode::FullAccess, true, "run_command", true, false),
             (RuntimeMode::FullAccess, false, "run_command", false, false),
@@ -8692,7 +8793,10 @@ mod tests {
         assert!(type_approval.detail.contains("\\r\\0"));
 
         // 3. Long shell run_command + wait_ms + terminal identity label, plus interrupt signal.
-        let long_cmd = format!("echo start && {}\n && echo END_CMD_SENTINEL", "y".repeat(220));
+        let long_cmd = format!(
+            "echo start && {}\n && echo END_CMD_SENTINEL",
+            "y".repeat(220)
+        );
         let cmd_approval = build_host_tool_approval(
             HostToolKey {
                 caller_session_id: caller,

@@ -1983,10 +1983,8 @@ impl Raku {
         let turn_started_at = turn.started_at;
         let order = spec.reply_order;
         let projectless = self.project_is_projectless(group.project_id);
-        let checkpointed = !projectless
-            && spec
-                .member(member_id)
-                .is_some_and(|member| member.writer);
+        let checkpointed =
+            !projectless && spec.member(member_id).is_some_and(|member| member.writer);
         let previous_id = caught_up_through(&group.messages[..index]);
         let question =
             group.messages.iter().rev().find(|message| {
@@ -2830,7 +2828,9 @@ mod tests {
 
     #[test]
     fn projectless_parallel_rounds_run_multiple_writers_up_to_concurrency_cap() {
-        let writers: Vec<Uuid> = (0..=MAX_LIVE_GROUP_MEMBERS).map(|_| Uuid::new_v4()).collect();
+        let writers: Vec<Uuid> = (0..=MAX_LIVE_GROUP_MEMBERS)
+            .map(|_| Uuid::new_v4())
+            .collect();
         let writable = |_: Uuid| true;
 
         let mut parallel = round(GroupReplyOrder::Parallel, &writers);

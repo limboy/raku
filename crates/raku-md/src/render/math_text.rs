@@ -4,11 +4,11 @@
 
 use super::*;
 use crate::math;
-use raku_ui::ui::menu::MenuItem;
 use gpui::{
     App, AvailableSpace, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
     ShapedLine, Size, TextAlign,
 };
+use raku_ui::ui::menu::MenuItem;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -173,17 +173,15 @@ impl Geometry {
         let frame = self.0.borrow();
         let (bounds, flow) = frame.as_ref()?;
         let stored_size = self.1.get().font_size;
-        let font_size = if stored_size > 0.0 {
-            stored_size
-        } else {
-            14.0
-        };
+        let font_size = if stored_size > 0.0 { stored_size } else { 14.0 };
         let end = flow.fragments.last().map_or(0, |f| f.token.range.end);
         let index = index.min(end);
         let fragment = flow
             .fragments
             .iter()
-            .find(|fragment| index >= fragment.token.range.start && index < fragment.token.range.end)
+            .find(|fragment| {
+                index >= fragment.token.range.start && index < fragment.token.range.end
+            })
             .or_else(|| flow.fragments.last())?;
         let x = match &fragment.token.content {
             Content::Text(line) => {
@@ -363,11 +361,14 @@ pub(super) fn element(
             .px(px(pad_x))
             .py(px(pad_y))
             .child(
-                canvas(|_, _, _| (), move |bounds, _, _, _| hit_geo.set_hit_bounds(bounds))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, _, _| hit_geo.set_hit_bounds(bounds),
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             );
     }
     let has_links = !flat.links.is_empty();

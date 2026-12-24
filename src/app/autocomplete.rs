@@ -573,8 +573,12 @@ impl Raku {
             .collect::<Vec<_>>(),
             TriggerKind::File => {
                 // Reached on a keystroke, not a frame: the rows are memoized.
-                let surfaces =
-                    filter_surface_mentions(has_browser, has_terminal, &trigger.query, &mut matcher);
+                let surfaces = filter_surface_mentions(
+                    has_browser,
+                    has_terminal,
+                    &trigger.query,
+                    &mut matcher,
+                );
                 let agents = self.composer_agents();
                 let skills =
                     composer_complete::filter_skills(&self.slash_command_index, &trigger.query);
@@ -745,8 +749,10 @@ impl Raku {
                             } else {
                                 snap.title.clone()
                             };
-                            let header = format!("Browser snapshot (tab_id={tab_id}, url={})", snap.url);
-                            let body = crate::model::format_untrusted_surface_block(&header, &snap.tree);
+                            let header =
+                                format!("Browser snapshot (tab_id={tab_id}, url={})", snap.url);
+                            let body =
+                                crate::model::format_untrusted_surface_block(&header, &snap.tree);
                             let origin = super::composer::surface_origin_from_url(&snap.url);
                             raku.stage_named_text_snippet_for_draft(
                                 draft_owner,

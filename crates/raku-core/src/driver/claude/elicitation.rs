@@ -1,9 +1,9 @@
 //! MCP form/URL elicitations over Claude's stream-json control channel.
 
-use super::*;
 use super::super::mcp_elicitation;
 #[cfg(test)]
 use super::super::mcp_elicitation::{property_value, questions};
+use super::*;
 
 pub(super) fn request_elicitation(
     value: &Value,

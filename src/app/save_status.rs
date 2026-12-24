@@ -137,7 +137,12 @@ impl Raku {
                     result,
                 } => match result {
                     Ok(TaskStateSaveOutcome::Saved) => {
-                        SaveStatus::record(&mut self.save_status.task_state, sequence, latest, Ok(()));
+                        SaveStatus::record(
+                            &mut self.save_status.task_state,
+                            sequence,
+                            latest,
+                            Ok(()),
+                        );
                     }
                     Ok(TaskStateSaveOutcome::SyncAdjusted {
                         rejected_session_ids,

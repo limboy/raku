@@ -1688,7 +1688,11 @@ impl StateStore {
         self.sync_baselines.record(baseline);
     }
 
-    pub fn invalidate_sync_baselines(&self, session_ids: &[Uuid], failed_save_id: u64) -> Vec<Uuid> {
+    pub fn invalidate_sync_baselines(
+        &self,
+        session_ids: &[Uuid],
+        failed_save_id: u64,
+    ) -> Vec<Uuid> {
         self.sync_baselines.invalidate(session_ids, failed_save_id)
     }
 
@@ -2080,7 +2084,8 @@ impl StateStore {
                 },
             )
             .map_err(to_io_error)?;
-        self.sync_baselines.commit_prepared(prepared.staged_baselines);
+        self.sync_baselines
+            .commit_prepared(prepared.staged_baselines);
         state.dirty_sessions.clear();
         Ok(PendingTaskStateSave {
             save_id: prepared.save_id,

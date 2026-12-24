@@ -116,10 +116,9 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
                 "delivery": delivery,
             }),
         ),
-        DriverEvent::RequestResolved { request_id } => (
-            "requestResolved",
-            json!({ "requestId": request_id }),
-        ),
+        DriverEvent::RequestResolved { request_id } => {
+            ("requestResolved", json!({ "requestId": request_id }))
+        }
         DriverEvent::SteerAccepted { message } => ("steerAccepted", json!({ "message": message })),
         DriverEvent::SteerRejected { message, reason } => (
             "steerRejected",

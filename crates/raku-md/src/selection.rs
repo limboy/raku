@@ -506,11 +506,8 @@ impl<G, T> SelectionState<G, T> {
 /// boundary segment (with trailing-edge word preference across spaces).
 pub fn word_range(text: &str, offset: usize) -> Range<usize> {
     let offset = clamp_boundary(text, offset);
-    let is_word_segment = |segment: &str| {
-        segment
-            .chars()
-            .any(|ch| ch.is_alphanumeric() || ch == '_')
-    };
+    let is_word_segment =
+        |segment: &str| segment.chars().any(|ch| ch.is_alphanumeric() || ch == '_');
     let mut prev: Option<(usize, &str)> = None;
     for (index, segment) in text.split_word_bound_indices() {
         let end = index + segment.len();
@@ -846,10 +843,7 @@ mod tests {
         // Rows 0 and 1 unmount; registry now holds rows 2 and 3.
         let scrolled_down = slice_registry(&[(2, "two two"), (3, "three three")]);
         assert!(selection.extend_to(&scrolled_down, (1, 5)));
-        assert_eq!(
-            selection.text(),
-            "zero\n\none one\n\ntwo two\n\nthree"
-        );
+        assert_eq!(selection.text(), "zero\n\none one\n\ntwo two\n\nthree");
 
         // Scrolling back so row 0 re-enters the registry resumes normal resolution.
         assert!(selection.extend_to(&full, (1, 7)));
@@ -863,10 +857,7 @@ mod tests {
 
         let scrolled_up = slice_registry(&[(0, "zero zero"), (1, "one one")]);
         assert!(selection.extend_to(&scrolled_up, (0, 5)));
-        assert_eq!(
-            selection.text(),
-            "zero\n\none one\n\ntwo two\n\nthree"
-        );
+        assert_eq!(selection.text(), "zero\n\none one\n\ntwo two\n\nthree");
 
         // Scrolling back down recovers the original anchor cleanly.
         assert!(selection.extend_to(&full, (1, 4)));

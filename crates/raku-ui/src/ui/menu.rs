@@ -30,8 +30,8 @@ use gpui::{
     AnyElement, App, Bounds, Display, Element, ElementId, FocusHandle, FontWeight, GlobalElementId,
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, ListAlignment,
     ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Position, RenderOnce,
-    ScrollHandle, SharedString, Size, StatefulInteractiveElement, Style, Styled, Window, actions, canvas,
-    deferred, div, list, prelude::FluentBuilder, px,
+    ScrollHandle, SharedString, Size, StatefulInteractiveElement, Style, Styled, Window, actions,
+    canvas, deferred, div, list, prelude::FluentBuilder, px,
 };
 
 actions!(
@@ -1809,12 +1809,7 @@ fn render_menu_item(
                     .text_color(theme.text_ghost)
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .when_some(detail, |element, value| {
-                        element.child(
-                            div()
-                                .flex_none()
-                                .text_color(theme.text_ghost)
-                                .child(value),
-                        )
+                        element.child(div().flex_none().text_color(theme.text_ghost).child(value))
                     })
                     .child(icon("icons/chevron-right.svg", 10.0, theme.text_ghost))
                     .into_any_element();
@@ -2720,11 +2715,7 @@ mod tests {
         }
 
         impl gpui::Render for FontListHarness {
-            fn render(
-                &mut self,
-                _: &mut Window,
-                _: &mut gpui::Context<Self>,
-            ) -> impl IntoElement {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
                 div().w(px(300.0)).h(px(320.0)).child(
                     list(self.list_state.clone(), |index, _, _| {
                         div()

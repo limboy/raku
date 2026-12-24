@@ -244,9 +244,14 @@ impl Raku {
         }
         self.state.selected_session = Some(session_id);
         self.task_switcher.record_access(session_id);
-        if let Some((project_id, runtime_mode, is_automation)) = self
-            .selected_session()
-            .map(|session| (session.project_id, session.runtime_mode, session.is_automation()))
+        if let Some((project_id, runtime_mode, is_automation)) =
+            self.selected_session().map(|session| {
+                (
+                    session.project_id,
+                    session.runtime_mode,
+                    session.is_automation(),
+                )
+            })
         {
             self.state.selected_project = Some(project_id);
             self.finished_project_ids.remove(&project_id);
@@ -1077,10 +1082,7 @@ impl Raku {
 
     pub(super) fn reset_session_runtime(&mut self, session_id: Uuid) {
         self.stop_context_fetch(session_id);
-        self.cancel_host_tools_for_caller(
-            session_id,
-            host_tools::CancelDisposition::SuppressReply,
-        );
+        self.cancel_host_tools_for_caller(session_id, host_tools::CancelDisposition::SuppressReply);
         if let Some(runtime) = self.runtimes.remove(&session_id) {
             runtime.driver.cancel();
             runtime.driver.close();
@@ -1538,10 +1540,7 @@ impl Raku {
         self.pending_goal_operations.remove(&session_id);
         self.interrupt_session_compactions(session_id);
         self.drain_owner_request_events(cx);
-        self.cancel_host_tools_for_caller(
-            session_id,
-            host_tools::CancelDisposition::SuppressReply,
-        );
+        self.cancel_host_tools_for_caller(session_id, host_tools::CancelDisposition::SuppressReply);
         let mut runtime = self.runtimes.remove(&session_id);
         if let Some(runtime) = runtime.as_mut() {
             runtime.cancel_generation = runtime.cancel_generation.saturating_add(1);
@@ -1735,9 +1734,14 @@ impl Raku {
         else {
             return;
         };
-        let Some((question_id, multi_select, optional)) = pending
-            .current_question()
-            .map(|question| (question.id.clone(), question.multi_select, question.optional))
+        let Some((question_id, multi_select, optional)) =
+            pending.current_question().map(|question| {
+                (
+                    question.id.clone(),
+                    question.multi_select,
+                    question.optional,
+                )
+            })
         else {
             return;
         };

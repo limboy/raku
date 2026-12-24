@@ -483,7 +483,10 @@ impl Attachment {
     /// the daemon forgets what was held, so a move or release has nothing left
     /// to act on.
     fn revive_daemon(&mut self) {
-        if self.daemon.as_ref().is_some_and(|daemon| !daemon.is_usable())
+        if self
+            .daemon
+            .as_ref()
+            .is_some_and(|daemon| !daemon.is_usable())
             && let Some(daemon) = Daemon::connect(&self.device)
         {
             self.daemon = Some(daemon);
@@ -611,8 +614,7 @@ impl Attachment {
             return;
         }
         let direction = if down { DIRECTION_DOWN } else { DIRECTION_UP };
-        let message =
-            unsafe { (self.frameworks.button_message)(source, direction, BUTTON_TARGET) };
+        let message = unsafe { (self.frameworks.button_message)(source, direction, BUTTON_TARGET) };
         self.send_input(message);
     }
 
@@ -641,8 +643,7 @@ impl Attachment {
                 return;
             }
             let direction = if down { DIRECTION_DOWN } else { DIRECTION_UP };
-            let message =
-                unsafe { hid_arbitrary(BUTTON_TARGET, usage_page, usage, direction) };
+            let message = unsafe { hid_arbitrary(BUTTON_TARGET, usage_page, usage, direction) };
             self.send_input(message);
             return;
         }
@@ -698,7 +699,10 @@ impl Attachment {
             daemon.unplug_keyboard();
         }
         unsafe {
-            if !responds(&self.device, c"setHardwareKeyboardEnabled:keyboardType:error:") {
+            if !responds(
+                &self.device,
+                c"setHardwareKeyboardEnabled:keyboardType:error:",
+            ) {
                 return Err(ServiceError::new(
                     ErrorCode::Input,
                     "This Xcode does not support toggling the hardware keyboard",

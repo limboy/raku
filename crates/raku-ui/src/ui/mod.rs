@@ -398,8 +398,8 @@ mod tests {
     #[test]
     fn every_referenced_icon_is_embedded() {
         use crate::assets::Assets;
-        use raku_protocol::model::ProviderKind;
         use gpui::AssetSource;
+        use raku_protocol::model::ProviderKind;
 
         let mut paths = vec![
             "icons/panel-left.svg",

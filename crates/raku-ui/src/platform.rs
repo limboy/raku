@@ -305,7 +305,8 @@ fn native_ns_view(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::
     unsafe { objc2::rc::Retained::retain(handle.ns_view.cast::<NSView>().as_ptr()) }
 }
 
-type QuickLookResolver = dyn Fn(gpui::Point<gpui::Pixels>, &mut Window, &mut gpui::App) -> Option<LookUpRequest>;
+type QuickLookResolver =
+    dyn Fn(gpui::Point<gpui::Pixels>, &mut Window, &mut gpui::App) -> Option<LookUpRequest>;
 
 struct QuickLookEntry {
     window_cx: gpui::AsyncWindowContext,
@@ -336,10 +337,7 @@ pub fn show_definition(window: &Window, request: LookUpRequest) {
     show_definition_on_view(&ns_view, request);
 }
 
-fn resolve_ns_font(
-    family: Option<&str>,
-    size: f64,
-) -> objc2::rc::Retained<objc2_app_kit::NSFont> {
+fn resolve_ns_font(family: Option<&str>, size: f64) -> objc2::rc::Retained<objc2_app_kit::NSFont> {
     use objc2_app_kit::NSFont;
     use objc2_foundation::NSString;
 
@@ -489,7 +487,8 @@ pub fn install_quick_look_handler(
         }
 
         unsafe {
-            let _: () = objc2::msg_send![super(&*this, NSView::class()), quickLookWithEvent: ns_event];
+            let _: () =
+                objc2::msg_send![super(&*this, NSView::class()), quickLookWithEvent: ns_event];
         }
     }
 

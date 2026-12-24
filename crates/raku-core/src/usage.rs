@@ -705,9 +705,7 @@ pub(crate) fn codex_rate_limit_snapshot_usage(snapshot: Option<&Value>) -> Optio
 /// Parse an `account/rateLimits/read` RPC response (`GetAccountRateLimitsResponse`).
 pub(crate) fn parse_codex_rate_limits_rpc(response: &Value) -> Option<PlanUsage> {
     let result = response.get("result").unwrap_or(response);
-    let by_id = result
-        .get("rateLimitsByLimitId")
-        .and_then(Value::as_object);
+    let by_id = result.get("rateLimitsByLimitId").and_then(Value::as_object);
     let codex_bucket = by_id
         .and_then(|map| map.get("codex"))
         .filter(|value| !value.is_null());
@@ -822,9 +820,9 @@ pub fn openai_plan_label(plan: Option<&str>) -> Option<String> {
             "prolite" | "pro_lite" => "Pro (5x)",
             "promax" | "pro_max" => "Pro Max",
             "team" => "Team",
-            "business"
-            | "self_serve_business_prolite"
-            | "self_serve_business_usage_based" => "Business",
+            "business" | "self_serve_business_prolite" | "self_serve_business_usage_based" => {
+                "Business"
+            }
             "enterprise"
             | "ent26"
             | "enterprise_cbp_automation"
@@ -1601,13 +1599,27 @@ mod tests {
         assert_eq!(usage.windows[1].label, "Weekly limit");
         assert_eq!(usage.windows[2].label, "Weekly · GPT-6-Max");
 
-        assert!(codex_rate_limit_snapshot_usage(rpc.pointer("/rateLimitsByLimitId/gpt_6_spark")).is_none());
-        let scoped = codex_rate_limit_snapshot_usage(rpc.pointer("/rateLimitsByLimitId/codex_bengalfox")).unwrap();
+        assert!(
+            codex_rate_limit_snapshot_usage(rpc.pointer("/rateLimitsByLimitId/gpt_6_spark"))
+                .is_none()
+        );
+        let scoped =
+            codex_rate_limit_snapshot_usage(rpc.pointer("/rateLimitsByLimitId/codex_bengalfox"))
+                .unwrap();
         assert_eq!(scoped.windows.len(), 1);
         assert_eq!(scoped.windows[0].label, "Weekly · GPT-6-Max");
-        assert_eq!(openai_plan_label(Some("sci_plus")).as_deref(), Some("Science Plus"));
-        assert_eq!(openai_plan_label(Some("edu_pro")).as_deref(), Some("Edu Pro"));
-        assert_eq!(openai_plan_label(Some("finserv")).as_deref(), Some("Enterprise"));
+        assert_eq!(
+            openai_plan_label(Some("sci_plus")).as_deref(),
+            Some("Science Plus")
+        );
+        assert_eq!(
+            openai_plan_label(Some("edu_pro")).as_deref(),
+            Some("Edu Pro")
+        );
+        assert_eq!(
+            openai_plan_label(Some("finserv")).as_deref(),
+            Some("Enterprise")
+        );
 
         // When rateLimitsByLimitId omits "codex" and result.rateLimits points to
         // one of the by-id buckets, it must not emit a duplicate unscoped row.

@@ -338,7 +338,11 @@ pub(in crate::app) fn render_diff_code_row(
     );
     let gutter_text = shown_line
         .map(|line| (line.to_string(), number_color))
-        .or_else(|| style.marker_fallback.then(|| (marker.to_owned(), marker_color)));
+        .or_else(|| {
+            style
+                .marker_fallback
+                .then(|| (marker.to_owned(), marker_color))
+        });
     let gutter = div()
         .w(px(style.gutter_width))
         .min_h(px(style.row_height))
@@ -508,9 +512,13 @@ impl RightPanel {
         };
         self.diff_list_state.set_size_hints(
             range.clone(),
-            range
-                .clone()
-                .map(|index| Some(px(estimate_diff_line_height(&snapshot.lines[index], width, code_font_size)))),
+            range.clone().map(|index| {
+                Some(px(estimate_diff_line_height(
+                    &snapshot.lines[index],
+                    width,
+                    code_font_size,
+                )))
+            }),
         );
         if range.start == 0 && range.end == count {
             self.diff_hints_known_width.set(known_width > 0.0);
@@ -686,12 +694,12 @@ impl RightPanel {
             },
         );
 
-        let (additions, deletions, truncated) =
-            self.diff_snapshot
-                .as_ref()
-                .map_or((0, 0, false), |snapshot| {
-                    (snapshot.additions, snapshot.deletions, snapshot.truncated)
-                });
+        let (additions, deletions, truncated) = self
+            .diff_snapshot
+            .as_ref()
+            .map_or((0, 0, false), |snapshot| {
+                (snapshot.additions, snapshot.deletions, snapshot.truncated)
+            });
         let refresh_focus = self.control_focus("right-panel-diff-refresh", cx);
         let refresh_icon: AnyElement = if self.diff_loading {
             motion::spin(icon("icons/loader-circle.svg", 12.0, theme.text_tertiary))
@@ -1211,7 +1219,10 @@ impl RightPanel {
         self.diff_list_state
             .splice(line_index..line_index + 1, expansion.replacement_count);
         let code_font_size = self.diff_code_font_size(Some(cx));
-        self.seed_diff_row_hints(line_index..line_index + expansion.replacement_count, code_font_size);
+        self.seed_diff_row_hints(
+            line_index..line_index + expansion.replacement_count,
+            code_font_size,
+        );
         cx.notify();
     }
 
@@ -1686,9 +1697,12 @@ impl RightPanel {
         let previous_cursor_row = self
             .diff_tree_cursor
             .and_then(|index| self.diff_tree_rows.borrow().get(index).cloned());
-        let rows = self.diff_snapshot.as_ref().map_or_else(Vec::new, |snapshot| {
-            review_diff_tree_rows(&snapshot.files, &self.diff_expanded_paths, &filter)
-        });
+        let rows = self
+            .diff_snapshot
+            .as_ref()
+            .map_or_else(Vec::new, |snapshot| {
+                review_diff_tree_rows(&snapshot.files, &self.diff_expanded_paths, &filter)
+            });
         let cursor = previous_cursor_row
             .as_ref()
             .and_then(|previous| {
@@ -1784,15 +1798,17 @@ impl RightPanel {
                     None
                 }
                 ReviewDiffTreeRow::Directory { depth, .. }
-                | ReviewDiffTreeRow::File { depth, .. } => rows[..current].iter().rposition(|row| {
-                    matches!(
-                        row,
-                        ReviewDiffTreeRow::Directory {
-                            depth: parent_depth,
-                            ..
-                        } if *parent_depth < *depth
-                    )
-                }),
+                | ReviewDiffTreeRow::File { depth, .. } => {
+                    rows[..current].iter().rposition(|row| {
+                        matches!(
+                            row,
+                            ReviewDiffTreeRow::Directory {
+                                depth: parent_depth,
+                                ..
+                            } if *parent_depth < *depth
+                        )
+                    })
+                }
             },
             "right" => match &rows[current] {
                 ReviewDiffTreeRow::Directory {
@@ -2032,5 +2048,8 @@ fn code_review_walk_matches_new_lines_in_the_exact_file() {
     assert_eq!(file, 1);
     assert_eq!(snapshot.lines[row.unwrap()].content, "two");
     assert_eq!(finding_position(&snapshot, "file.rs", 1), None);
-    assert_eq!(finding_position(&snapshot, "a/file.rs", 23), Some((0, None)));
+    assert_eq!(
+        finding_position(&snapshot, "a/file.rs", 23),
+        Some((0, None))
+    );
 }

@@ -765,8 +765,10 @@ fn populate_inline_emphasis(lines: &mut [Line]) {
         let add_len = add_end - add_start;
         if del_len == add_len && del_len <= MAX_EMPHASIS_BLOCK_LINES {
             for offset in 0..del_len {
-                let (old_ranges, new_ranges) =
-                    inline_emphasis_pair(&lines[del_start + offset].content, &lines[add_start + offset].content);
+                let (old_ranges, new_ranges) = inline_emphasis_pair(
+                    &lines[del_start + offset].content,
+                    &lines[add_start + offset].content,
+                );
                 lines[del_start + offset].emphasis = old_ranges;
                 lines[add_start + offset].emphasis = new_ranges;
             }
@@ -1305,19 +1307,35 @@ diff --git a/a.rs b/a.rs
         assert_eq!(dels.len(), 2);
         assert_eq!(adds.len(), 2);
         assert_eq!(
-            dels[0].emphasis.iter().map(|r| &dels[0].content[r.clone()]).collect::<Vec<_>>(),
+            dels[0]
+                .emphasis
+                .iter()
+                .map(|r| &dels[0].content[r.clone()])
+                .collect::<Vec<_>>(),
             vec!["old_one"]
         );
         assert_eq!(
-            adds[0].emphasis.iter().map(|r| &adds[0].content[r.clone()]).collect::<Vec<_>>(),
+            adds[0]
+                .emphasis
+                .iter()
+                .map(|r| &adds[0].content[r.clone()])
+                .collect::<Vec<_>>(),
             vec!["new_one"]
         );
         assert_eq!(
-            dels[1].emphasis.iter().map(|r| &dels[1].content[r.clone()]).collect::<Vec<_>>(),
+            dels[1]
+                .emphasis
+                .iter()
+                .map(|r| &dels[1].content[r.clone()])
+                .collect::<Vec<_>>(),
             vec!["old_two"]
         );
         assert_eq!(
-            adds[1].emphasis.iter().map(|r| &adds[1].content[r.clone()]).collect::<Vec<_>>(),
+            adds[1]
+                .emphasis
+                .iter()
+                .map(|r| &adds[1].content[r.clone()])
+                .collect::<Vec<_>>(),
             vec!["new_two"]
         );
     }

@@ -290,8 +290,8 @@ fn match_item_title(
 ) -> (bool, Option<u32>) {
     let mut best_substring = None;
     let mut best_fuzzy = None;
-    for candidate in std::iter::once(item.search_text.as_str())
-        .chain(item.search_aliases.iter().copied())
+    for candidate in
+        std::iter::once(item.search_text.as_str()).chain(item.search_aliases.iter().copied())
     {
         let score = pattern.score(Utf32Str::new(candidate, utf32), matcher);
         if contains_all_terms_case_insensitive(candidate, terms) {
@@ -1091,10 +1091,10 @@ impl Raku {
                             &mut self.command_palette.matcher,
                         )
                         .map(|score| ScoredPaletteItem {
-                        tier: SearchMatchTier::TitleSubstring,
-                        score,
-                        item,
-                    })
+                            tier: SearchMatchTier::TitleSubstring,
+                            score,
+                            item,
+                        })
                 })
                 .collect::<Vec<_>>();
             scored.sort_by(|a, b| {
@@ -1146,10 +1146,10 @@ impl Raku {
                             &mut self.command_palette.matcher,
                         )
                         .map(|score| ScoredPaletteItem {
-                        tier: SearchMatchTier::TitleSubstring,
-                        score,
-                        item,
-                    })
+                            tier: SearchMatchTier::TitleSubstring,
+                            score,
+                            item,
+                        })
                 })
                 .collect::<Vec<_>>();
             scored.sort_by(|left, right| {
@@ -1312,7 +1312,15 @@ impl Raku {
             ),
             (
                 "automation.command_new",
-                &["new scheduled", "scheduled task", "new automation", "automation", "schedule", "timer", "cron"][..],
+                &[
+                    "new scheduled",
+                    "scheduled task",
+                    "new automation",
+                    "automation",
+                    "schedule",
+                    "timer",
+                    "cron",
+                ][..],
                 PaletteAction::NewAutomation,
             ),
             (
@@ -1322,7 +1330,13 @@ impl Raku {
             ),
             (
                 "command_palette.resume",
-                &["resume", "continue", "terminal session", "terminal", "session"][..],
+                &[
+                    "resume",
+                    "continue",
+                    "terminal session",
+                    "terminal",
+                    "session",
+                ][..],
                 PaletteAction::OpenResume,
             ),
             (
@@ -1369,7 +1383,15 @@ impl Raku {
             candidates.push(CommandPaletteItem {
                 section: PaletteSection::Commands,
                 search_text: label.clone(),
-                search_aliases: &["scheduled", "scheduled task", "automation", "edit", "schedule", "timer", "cron"],
+                search_aliases: &[
+                    "scheduled",
+                    "scheduled task",
+                    "automation",
+                    "edit",
+                    "schedule",
+                    "timer",
+                    "cron",
+                ],
                 label,
                 detail: Some(session.display_title().to_owned()),
                 provider: Some(session.provider),
@@ -1383,7 +1405,14 @@ impl Raku {
                 candidates.push(CommandPaletteItem {
                     section: PaletteSection::Commands,
                     search_text: run_label.clone(),
-                    search_aliases: &["scheduled", "scheduled task", "automation", "run now", "run", "schedule"],
+                    search_aliases: &[
+                        "scheduled",
+                        "scheduled task",
+                        "automation",
+                        "run now",
+                        "run",
+                        "schedule",
+                    ],
                     label: run_label,
                     detail: Some(session.display_title().to_owned()),
                     provider: Some(session.provider),

@@ -1,7 +1,5 @@
 use super::composer_history::{HistoryNext, HistoryPrevious};
-use super::composer_prediction::{
-    AcceptPrediction, DismissPrediction, composer_card_key_context,
-};
+use super::composer_prediction::{AcceptPrediction, DismissPrediction, composer_card_key_context};
 use super::*;
 
 use crate::ui::ActivationExt as _;
@@ -71,7 +69,12 @@ impl Raku {
             .filter_map(|id| self.runtimes.get(id))
             .map(|r| r.pending_approvals.len())
             .sum();
-        let approval = self.runtimes.get(&target)?.pending_approvals.front()?.clone();
+        let approval = self
+            .runtimes
+            .get(&target)?
+            .pending_approvals
+            .front()?
+            .clone();
         let requester = (target != selected)
             .then(|| self.approval_requester_name(target))
             .flatten();
@@ -281,8 +284,7 @@ impl Raku {
                     .bg(theme.raised)
                     .shadow_md()
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape"
-                            && !event.keystroke.modifiers.modified()
+                        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified()
                         {
                             escape_handler(this, cx);
                             cx.stop_propagation();
@@ -1510,7 +1512,10 @@ impl Raku {
             return;
         }
         let daemon = self.daemon.clone();
-        let preview_image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes.clone()));
+        let preview_image = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            png_bytes.clone(),
+        ));
         cx.spawn(async move |raku, cx| {
             let stored = cx
                 .background_executor()
@@ -1737,7 +1742,6 @@ pub(super) fn surface_origin_from_url(raw: &str) -> Option<String> {
 }
 
 impl Raku {
-
     /// Restore a collapsed text snippet attachment into the prompt text field.
     pub(super) fn expand_pasted_text_snippet(
         &mut self,
@@ -2423,10 +2427,8 @@ impl Raku {
                 SharedString::from(format!("composer-attachment-{index}-context-menu")),
                 &menu,
                 move |cx| {
-                    let mut items = image_preview::attachment_menu_items(
-                        reveal_path.clone(),
-                        can_reveal,
-                    );
+                    let mut items =
+                        image_preview::attachment_menu_items(reveal_path.clone(), can_reveal);
                     items.extend(
                         share_weak
                             .read_with(cx, |this, cx| {
@@ -2461,54 +2463,60 @@ impl Raku {
             return Vec::new();
         }
         let panel = self.right_panel.read(cx);
-        let (surface_id, kind, live, origin_changed, current_origin, surface_label) =
-            match source {
-                ComposerSurfaceSource::Browser { tab_id, origin } => {
-                    let live = panel.has_live_surface(&right_panel::RightPanelSurface::Browser(tab_id));
-                    let (cur_origin, pending_cross_origin, has_failure) = panel
-                        .browsers
-                        .get(&tab_id)
-                        .map(|b| {
-                            let bv = b.read(cx);
-                            (
-                                bv.committed_origin(),
-                                bv.has_pending_cross_origin_navigation(),
-                                bv.has_load_failure(),
-                            )
-                        })
-                        .unwrap_or((None, false, false));
-                    let origin_changed = live
-                        && (origin.is_none()
-                            || cur_origin.is_none()
-                            || pending_cross_origin
-                            || has_failure
-                            || origin != cur_origin);
-                    let label = panel
-                        .browsers
-                        .get(&tab_id)
-                        .and_then(|b| b.read(cx).tab_label())
-                        .unwrap_or_else(|| tr!("right_panel.browser"));
-                    (tab_id, host_tools::PanelSurfaceKind::Browser, live, origin_changed, cur_origin, label)
-                }
-                ComposerSurfaceSource::Terminal { terminal_id } => {
-                    let live =
-                        panel.has_live_surface(&right_panel::RightPanelSurface::Terminal(terminal_id));
-                    let label = panel
-                        .terminals
-                        .get(&terminal_id)
-                        .map(|t| t.read(cx).title().to_owned())
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| tr!("right_panel.terminal"));
-                    (
-                        terminal_id,
-                        host_tools::PanelSurfaceKind::Terminal,
-                        live,
-                        false,
-                        None,
-                        label,
-                    )
-                }
-            };
+        let (surface_id, kind, live, origin_changed, current_origin, surface_label) = match source {
+            ComposerSurfaceSource::Browser { tab_id, origin } => {
+                let live = panel.has_live_surface(&right_panel::RightPanelSurface::Browser(tab_id));
+                let (cur_origin, pending_cross_origin, has_failure) = panel
+                    .browsers
+                    .get(&tab_id)
+                    .map(|b| {
+                        let bv = b.read(cx);
+                        (
+                            bv.committed_origin(),
+                            bv.has_pending_cross_origin_navigation(),
+                            bv.has_load_failure(),
+                        )
+                    })
+                    .unwrap_or((None, false, false));
+                let origin_changed = live
+                    && (origin.is_none()
+                        || cur_origin.is_none()
+                        || pending_cross_origin
+                        || has_failure
+                        || origin != cur_origin);
+                let label = panel
+                    .browsers
+                    .get(&tab_id)
+                    .and_then(|b| b.read(cx).tab_label())
+                    .unwrap_or_else(|| tr!("right_panel.browser"));
+                (
+                    tab_id,
+                    host_tools::PanelSurfaceKind::Browser,
+                    live,
+                    origin_changed,
+                    cur_origin,
+                    label,
+                )
+            }
+            ComposerSurfaceSource::Terminal { terminal_id } => {
+                let live =
+                    panel.has_live_surface(&right_panel::RightPanelSurface::Terminal(terminal_id));
+                let label = panel
+                    .terminals
+                    .get(&terminal_id)
+                    .map(|t| t.read(cx).title().to_owned())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| tr!("right_panel.terminal"));
+                (
+                    terminal_id,
+                    host_tools::PanelSurfaceKind::Terminal,
+                    live,
+                    false,
+                    None,
+                    label,
+                )
+            }
+        };
 
         let mut items = vec![MenuItem::Separator];
         if !live {
@@ -2517,7 +2525,9 @@ impl Raku {
                     .icon("icons/eye.svg")
                     .disabled(true),
             );
-            items.push(MenuItem::Header(tr!("composer.share_live_unavailable").into()));
+            items.push(MenuItem::Header(
+                tr!("composer.share_live_unavailable").into(),
+            ));
             return items;
         }
         if origin_changed {
@@ -2547,7 +2557,11 @@ impl Raku {
         items.push(
             MenuItem::submenu(tr!("composer.share_live"), move |_| {
                 let mut sub = vec![MenuItem::Header(
-                    tr!("composer.share_live_surface", surface = surface_label.clone()).into(),
+                    tr!(
+                        "composer.share_live_surface",
+                        surface = surface_label.clone()
+                    )
+                    .into(),
                 )];
                 if let Some(ref origin) = current_origin {
                     sub.push(MenuItem::Header(
@@ -2563,23 +2577,21 @@ impl Raku {
                     let all_label = surface_label.clone();
                     let all_origin = current_origin.clone();
                     sub.push(
-                        MenuItem::new(tr!("right_panel.share_all_current_members"), move |_, cx| {
-                            let all_ids = all_ids.clone();
-                            let all_label = all_label.clone();
-                            let all_origin = all_origin.clone();
-                            let _ = all_weak.update(cx, |this, cx| {
-                                this.right_panel.update(cx, |panel, cx| {
-                                    panel.grant_surface_read(
-                                        surface_id,
-                                        kind,
-                                        &all_ids,
-                                        all_label,
-                                        all_origin,
-                                        cx,
-                                    );
+                        MenuItem::new(
+                            tr!("right_panel.share_all_current_members"),
+                            move |_, cx| {
+                                let all_ids = all_ids.clone();
+                                let all_label = all_label.clone();
+                                let all_origin = all_origin.clone();
+                                let _ = all_weak.update(cx, |this, cx| {
+                                    this.right_panel.update(cx, |panel, cx| {
+                                        panel.grant_surface_read(
+                                            surface_id, kind, &all_ids, all_label, all_origin, cx,
+                                        );
+                                    });
                                 });
-                            });
-                        })
+                            },
+                        )
                         .icon("icons/eye.svg")
                         .disabled(active_members.is_empty()),
                     );
@@ -2773,10 +2785,8 @@ impl Raku {
                 None
             };
             let action_control = primary_action.map(|(icon_path, label, tooltip)| {
-                let focus = self.transcript_control_focus(
-                    format!("queued-message-steer-{message_id}"),
-                    cx,
-                );
+                let focus =
+                    self.transcript_control_focus(format!("queued-message-steer-{message_id}"), cx);
                 div()
                     .id(SharedString::from(format!(
                         "queued-message-steer-{message_id}"
@@ -3106,7 +3116,9 @@ impl Raku {
                 .child(super::autocomplete::composer_card_bounds_probe(
                     self.composer_autocomplete.card_bounds_cell(),
                 ))
-                .when_some(composer_key_context, |card, context| card.key_context(context))
+                .when_some(composer_key_context, |card, context| {
+                    card.key_context(context)
+                })
                 // Only while the popup has selectable rows: the key context
                 // routes arrows, `enter`, `tab` and `escape` here as actions,
                 // out from under the focused field. The loading state takes
@@ -3121,9 +3133,11 @@ impl Raku {
                     .on_action(cx.listener(|this, _: &ConfirmEntry, window, cx| {
                         this.accept_autocomplete(None, window, cx);
                     }))
-                    .on_action(cx.listener(|this, _: &DismissMenu, _, cx| {
-                        this.dismiss_autocomplete(cx);
-                    }))
+                    .on_action(cx.listener(
+                        |this, _: &DismissMenu, _, cx| {
+                            this.dismiss_autocomplete(cx);
+                        },
+                    ))
                 })
                 .when(autocomplete_loading, |card| {
                     card.on_action(cx.listener(|this, _: &DismissMenu, _, cx| {
@@ -3134,17 +3148,21 @@ impl Raku {
                     card.on_action(cx.listener(|this, _: &HistoryPrevious, _, cx| {
                         this.navigate_composer_history(true, cx);
                     }))
-                    .on_action(cx.listener(|this, _: &HistoryNext, _, cx| {
-                        this.navigate_composer_history(false, cx);
-                    }))
+                    .on_action(cx.listener(
+                        |this, _: &HistoryNext, _, cx| {
+                            this.navigate_composer_history(false, cx);
+                        },
+                    ))
                 })
                 .when(prediction_available && autocomplete.is_none(), |card| {
                     card.on_action(cx.listener(|this, _: &AcceptPrediction, _, cx| {
                         this.accept_composer_prediction(cx);
                     }))
-                    .on_action(cx.listener(|this, _: &DismissPrediction, _, cx| {
-                        this.dismiss_composer_prediction(cx);
-                    }))
+                    .on_action(cx.listener(
+                        |this, _: &DismissPrediction, _, cx| {
+                            this.dismiss_composer_prediction(cx);
+                        },
+                    ))
                 })
                 .children(autocomplete)
                 .children(history_position.map(|(current, total)| {
@@ -3670,10 +3688,8 @@ impl Raku {
             .map(|session| session.id);
         let usage_meter = self.render_usage_meter(cx);
         if let Some(session_id) = automation_session_id {
-            let focus = self.transcript_control_focus(
-                format!("automation-footer-chip-{session_id}"),
-                cx,
-            );
+            let focus =
+                self.transcript_control_focus(format!("automation-footer-chip-{session_id}"), cx);
             let chip = div()
                 .id("workspace-automation-chip")
                 .role(gpui::Role::Button)

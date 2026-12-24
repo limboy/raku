@@ -422,7 +422,8 @@ impl BackgroundWorkRegistry {
         if !item.settle_from_output() {
             return false;
         }
-        let is_foreground_subagent = !item.background && item.key.kind == BackgroundWorkKind::Subagent;
+        let is_foreground_subagent =
+            !item.background && item.key.kind == BackgroundWorkKind::Subagent;
         if item.background {
             return true;
         }
@@ -1851,15 +1852,13 @@ fn render_background_summary_card(
                         )
                         .into_any_element()
                     }
-                    BackgroundSummaryRow::AutomationOutput(output) => {
-                        render_automation_output_row(
-                            output.clone(),
-                            row_handle.clone(),
-                            weak.clone(),
-                            &theme,
-                        )
-                        .into_any_element()
-                    }
+                    BackgroundSummaryRow::AutomationOutput(output) => render_automation_output_row(
+                        output.clone(),
+                        row_handle.clone(),
+                        weak.clone(),
+                        &theme,
+                    )
+                    .into_any_element(),
                     BackgroundSummaryRow::AutomationCreateOutput(create_output) => {
                         render_automation_create_output_row(
                             create_output.clone(),
@@ -2306,7 +2305,11 @@ fn render_automation_create_output_row(
         .text_size(sp(13.5))
         .text_color(theme.text_tertiary)
         .focus_visible(|style| style.border_1().border_color(theme.accent))
-        .hover(|style| style.bg(theme.overlay_strong).text_color(theme.text_secondary))
+        .hover(|style| {
+            style
+                .bg(theme.overlay_strong)
+                .text_color(theme.text_secondary)
+        })
         .child(tr!("automation.popover_create_output"))
         .on_click(move |_, window, cx| run(window, cx))
         .on_key_down(move |event: &KeyDownEvent, window, cx| {

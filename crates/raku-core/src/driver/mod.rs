@@ -322,11 +322,7 @@ impl DriverHandle {
         self.inner.respond_subagent(request_id, result);
     }
 
-    pub fn respond_host_tool(
-        &self,
-        request_id: String,
-        response: crate::model::HostToolResponse,
-    ) {
+    pub fn respond_host_tool(&self, request_id: String, response: crate::model::HostToolResponse) {
         self.inner.respond_host_tool(request_id, response);
     }
 
@@ -598,12 +594,8 @@ mod tests {
         let with_tools = crate::model::HostToolLaunch {
             enabled_tools: vec![crate::model::HostToolKind::BrowserInspect],
         };
-        let text_with_tools = system_instructions(
-            false,
-            &launch,
-            &with_tools,
-            Some("Answer in French."),
-        );
+        let text_with_tools =
+            system_instructions(false, &launch, &with_tools, Some("Answer in French."));
         assert!(text_with_tools.contains(HOST_TOOLS_INSTRUCTIONS));
         assert!(text_with_tools.ends_with(&format!(
             "\n\n{CUSTOM_INSTRUCTIONS_HEADER}\n\nAnswer in French."

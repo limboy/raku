@@ -826,10 +826,14 @@ impl Raku {
             )
         };
         let provider_field = dropdown_menu_with_priority(
-            chip("automation-provider", provider_label, provider_handle.is_open())
-                .when(!provider_available, |chip| {
-                    chip.icon("icons/alert.svg", theme.danger)
-                }),
+            chip(
+                "automation-provider",
+                provider_label,
+                provider_handle.is_open(),
+            )
+            .when(!provider_available, |chip| {
+                chip.icon("icons/alert.svg", theme.danger)
+            }),
             "automation-provider-menu",
             &provider_handle,
             MenuAlign::BelowRight,
@@ -1255,12 +1259,16 @@ impl Raku {
             .id("automation-dialog-card")
             .key_context(DIALOG_CONTEXT)
             .track_focus(&dialog.card_focus)
-            .on_action(cx.listener(|raku, _: &ConfirmAutomationDialog, window, cx| {
-                raku.confirm_automation_dialog(false, window, cx);
-            }))
-            .on_action(cx.listener(|raku, _: &DismissAutomationDialog, window, cx| {
-                raku.close_automation_dialog(window, cx);
-            }))
+            .on_action(
+                cx.listener(|raku, _: &ConfirmAutomationDialog, window, cx| {
+                    raku.confirm_automation_dialog(false, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|raku, _: &DismissAutomationDialog, window, cx| {
+                    raku.close_automation_dialog(window, cx);
+                }),
+            )
             .tab_group()
             .tab_stop(false)
             .w_full()

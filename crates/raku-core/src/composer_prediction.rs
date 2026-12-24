@@ -21,12 +21,7 @@ const EXACT_REJECTIONS: &[&str] = &[
     "done",
 ];
 
-const LABEL_PREFIXES: &[&str] = &[
-    "suggestion:",
-    "next prompt:",
-    "user:",
-    "assistant:",
-];
+const LABEL_PREFIXES: &[&str] = &["suggestion:", "next prompt:", "user:", "assistant:"];
 
 const ASSISTANT_VOICE_PREFIXES: &[&str] = &[
     "let me ",
@@ -61,12 +56,7 @@ const EVALUATIVE_FILLER: &[&str] = &[
     "cool",
 ];
 
-const FORBIDDEN_SUBSTRINGS: &[&str] = &[
-    "[[raku-",
-    "```follow-up",
-    "```followup",
-    "```sh run",
-];
+const FORBIDDEN_SUBSTRINGS: &[&str] = &["[[raku-", "```follow-up", "```followup", "```sh run"];
 
 /// Sanitize and filter a candidate prompt suggestion from any provider.
 ///
@@ -133,13 +123,18 @@ pub fn sanitize(raw: &str, previous_user_prompt: Option<&str>) -> Option<String>
     let lower = text.to_lowercase();
 
     // Reject sentinels and bare refusals.
-    let exact_key = lower.trim_end_matches(['.', '!', '?', '。', '！', '？']).trim();
+    let exact_key = lower
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .trim();
     if EXACT_REJECTIONS.contains(&exact_key) {
         return None;
     }
 
     // Reject explicit label prefixes without rejecting conventional commits (`fix: ...`).
-    if LABEL_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+    if LABEL_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
         return None;
     }
 
@@ -300,10 +295,7 @@ mod tests {
         assert_eq!(sanitize("add ```follow-up card", None), None);
         assert_eq!(sanitize("emit ```followup block", None), None);
         assert_eq!(sanitize("use ```sh run ls", None), None);
-        assert_eq!(
-            sanitize("run the tests", Some("  run   the tests ")),
-            None
-        );
+        assert_eq!(sanitize("run the tests", Some("  run   the tests ")), None);
         assert_eq!(
             sanitize("run the unit tests", Some("run the tests")).as_deref(),
             Some("run the unit tests")

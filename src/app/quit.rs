@@ -209,7 +209,8 @@ mod tests {
         member.status = SessionStatus::Working;
 
         let idle_with_detached = started_task(projectless.id, "Watcher", SessionStatus::Idle, 40);
-        let failed_with_detached = started_task(project.id, "Failed proc", SessionStatus::Failed, 50);
+        let failed_with_detached =
+            started_task(project.id, "Failed proc", SessionStatus::Failed, 50);
         let idle_parent_with_child_detached =
             started_task(project.id, "Child detached", SessionStatus::Idle, 10);
         let mut child_detached = AgentSession::new(project.id, ProviderKind::Codex);
@@ -295,7 +296,10 @@ mod tests {
         }];
         let one_detail = quit_running_detail(&one);
         assert!(one_detail.starts_with(&tr!("quit.running_detail_one")));
-        assert!(one_detail.contains(&format!("• {truncated} ({})", tr!("project.no_project_name"))));
+        assert!(one_detail.contains(&format!(
+            "• {truncated} ({})",
+            tr!("project.no_project_name")
+        )));
         assert!(!one_detail.contains(&tr!("quit.running_more", count = 1)));
 
         let five: Vec<_> = (1..=5)

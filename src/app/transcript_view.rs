@@ -568,7 +568,12 @@ impl Raku {
                     .side_chat
                     .composer_target
                     .filter(|target| target == id)
-                    .and_then(|_| self.side_chat.composer.read(cx).look_up_request_at(position, cx))
+                    .and_then(|_| {
+                        self.side_chat
+                            .composer
+                            .read(cx)
+                            .look_up_request_at(position, cx)
+                    })
                     .or_else(|| md::render::look_up_at(&self.side_chat.selection, position))
                     .map(|(req, _)| req),
                 _ => right_panel.look_up_at(position, self.state.markdown_preview, cx),
@@ -603,8 +608,7 @@ impl Raku {
             return Some(request);
         }
         if !render::should_render_empty_state(self.selected_session())
-            && let Some((request, _)) =
-                md::render::look_up_at(&self.transcript_selection, position)
+            && let Some((request, _)) = md::render::look_up_at(&self.transcript_selection, position)
         {
             return Some(request);
         }
@@ -714,7 +718,8 @@ impl Raku {
             }
         }
         let composer = self.composer.read(cx);
-        let composer_focused = self.selected_project().is_some() && composer.focus().is_focused(window);
+        let composer_focused =
+            self.selected_project().is_some() && composer.focus().is_focused(window);
         if composer_focused
             && composer.has_selection(cx)
             && let Some((request, _)) = composer.look_up_request_at_selection(cx)
@@ -726,9 +731,7 @@ impl Raku {
         {
             return Some(request);
         }
-        if composer_focused
-            && let Some((request, _)) = composer.look_up_request_at_selection(cx)
-        {
+        if composer_focused && let Some((request, _)) = composer.look_up_request_at_selection(cx) {
             return Some(request);
         }
         None
@@ -2044,9 +2047,7 @@ impl Raku {
                             }),
                             speaker_retry_focus: self
                                 .selected_session()
-                                .filter(|group| {
-                                    self.group_member_retry_available(group, &message)
-                                })
+                                .filter(|group| self.group_member_retry_available(group, &message))
                                 .map(|_| {
                                     self.transcript_control_focus(
                                         format!("speaker-reply-retry-{}", message.id),
@@ -3836,9 +3837,7 @@ impl Raku {
                     surface.viewports,
                     theme,
                 ));
-            } else if reasoning.is_none()
-                && (has_sections || !activity.image_urls.is_empty())
-            {
+            } else if reasoning.is_none() && (has_sections || !activity.image_urls.is_empty()) {
                 let sections = if has_sections {
                     activity_disclosure_sections(activity)
                 } else {

@@ -119,7 +119,11 @@ impl GroupDialogState {
             return None;
         }
         self.default_member
-            .filter(|index| self.options.get(*index).is_some_and(|option| option.selected))
+            .filter(|index| {
+                self.options
+                    .get(*index)
+                    .is_some_and(|option| option.selected)
+            })
             .or_else(|| self.options.iter().position(|option| option.selected))
     }
 }
@@ -154,7 +158,11 @@ impl Raku {
             .unwrap_or(ProviderKind::Pi)
     }
 
-    pub(in crate::app) fn open_group_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn open_group_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project_id) = self
             .selected_project()
             .map(|project| project.id)
@@ -272,15 +280,14 @@ impl Raku {
             input
         });
         let name_focus = name.read(cx).focus_handle(cx);
-        let subscriptions = vec![cx.subscribe_in(
-            &name,
-            window,
-            |raku, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Submit(_)) {
-                    raku.confirm_group_dialog(window, cx);
-                }
-            },
-        )];
+        let subscriptions =
+            vec![
+                cx.subscribe_in(&name, window, |raku, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Submit(_)) {
+                        raku.confirm_group_dialog(window, cx);
+                    }
+                }),
+            ];
         self.dismiss_overlays_for_dialog(window, cx);
         self.group_chat.dialog = Some(GroupDialogState {
             project_id,
@@ -301,7 +308,11 @@ impl Raku {
         cx.notify();
     }
 
-    pub(in crate::app) fn close_group_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn close_group_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.group_chat.dialog.take().is_none() {
             return;
         }
@@ -327,8 +338,11 @@ impl Raku {
         let Some(dialog) = self.group_chat.dialog.as_ref() else {
             return false;
         };
-        let selected: Vec<&MemberOption> =
-            dialog.options.iter().filter(|option| option.selected).collect();
+        let selected: Vec<&MemberOption> = dialog
+            .options
+            .iter()
+            .filter(|option| option.selected)
+            .collect();
         !selected.is_empty()
             && selected.len() <= MAX_GROUP_MEMBERS
             && selected.iter().all(|option| {
@@ -483,12 +497,14 @@ impl Raku {
                 .and_then(|(group, member)| self.member_round_status(group, member));
             // While switched on, show live round status; once switched off,
             // spell out what Save will do to that member's turn.
-            let round_note = live_status.filter(|_| !selected).map(|status| match status {
-                MemberRoundStatus::Waiting => tr!("group.member_will_skip"),
-                MemberRoundStatus::Replying | MemberRoundStatus::NeedsApproval => {
-                    tr!("group.member_will_stop")
-                }
-            });
+            let round_note = live_status
+                .filter(|_| !selected)
+                .map(|status| match status {
+                    MemberRoundStatus::Waiting => tr!("group.member_will_skip"),
+                    MemberRoundStatus::Replying | MemberRoundStatus::NeedsApproval => {
+                        tr!("group.member_will_stop")
+                    }
+                });
             let active_status = live_status.filter(|_| selected);
             let rejoins = option.removed;
             let toggle = toggle_switch(
@@ -573,7 +589,11 @@ impl Raku {
                                         .gap(px(4.0))
                                         .text_size(sp(11.5))
                                         .text_color(theme.text_tertiary)
-                                        .child(icon("icons/ant/history.svg", 11.0, theme.text_tertiary))
+                                        .child(icon(
+                                            "icons/ant/history.svg",
+                                            11.0,
+                                            theme.text_tertiary,
+                                        ))
                                         .child(tr!("group.member_rejoins")),
                                 )
                             })
@@ -720,9 +740,15 @@ impl Raku {
             .border_color(theme.border)
             .flex()
             .flex_col()
-            .child(row(tr!("group.order_label"), order_field.into_any_element()))
+            .child(row(
+                tr!("group.order_label"),
+                order_field.into_any_element(),
+            ))
             .child(div().mx(px(12.0)).h(px(1.0)).bg(theme.border))
-            .child(row(tr!("group.default_label"), default_field.into_any_element()));
+            .child(row(
+                tr!("group.default_label"),
+                default_field.into_any_element(),
+            ));
 
         let button = |id: &'static str, focus: &FocusHandle, primary: bool, enabled: bool| {
             div()
@@ -746,7 +772,9 @@ impl Raku {
                         .text_color(theme.on_inverse)
                 })
                 .when(!primary, |button| {
-                    button.border_color(theme.border_strong).text_color(theme.text)
+                    button
+                        .border_color(theme.border_strong)
+                        .text_color(theme.text)
                 })
                 .when(!enabled, |button| button.opacity(0.45))
                 .when(enabled, |button| {

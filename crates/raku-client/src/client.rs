@@ -1372,9 +1372,7 @@ mod tests {
                 runtime_id,
                 ht.request_id,
                 HostToolResponse {
-                    content: vec![raku_protocol::HostToolContent::Text {
-                        text: "ok".into(),
-                    }],
+                    content: vec![raku_protocol::HostToolContent::Text { text: "ok".into() }],
                     is_error: false,
                 },
             )

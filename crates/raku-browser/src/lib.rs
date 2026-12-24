@@ -55,8 +55,7 @@ pub use host::navigation::{NavigationActionInfo, NavigationResponseInfo};
 pub use objc2::rc::Retained as BrowserRetained;
 pub use objc2_web_kit::{
     WKNavigationActionPolicy as BrowserNavActionPolicy,
-    WKNavigationResponsePolicy as BrowserNavResponsePolicy,
-    WKNavigationType as BrowserNavType,
+    WKNavigationResponsePolicy as BrowserNavResponsePolicy, WKNavigationType as BrowserNavType,
     WKWebsiteDataStore as BrowserWebsiteDataStore,
 };
 
@@ -391,7 +390,8 @@ fn resolve_waiters_on_dom_ready(waiters: &mut Vec<PendingNavWaiter>, doc_gen: u6
     waiters.retain(|w| !w.tx.is_closed());
     let mut remaining = Vec::with_capacity(waiters.len());
     for waiter in waiters.drain(..) {
-        if waiter.until == WaitUntil::DomContentLoaded && waiter.committed_doc_gen == Some(doc_gen) {
+        if waiter.until == WaitUntil::DomContentLoaded && waiter.committed_doc_gen == Some(doc_gen)
+        {
             let _ = waiter.tx.try_send(Ok(()));
         } else {
             remaining.push(waiter);
@@ -878,31 +878,32 @@ impl BrowserView {
 
         let policy_action = self.policy_state.clone();
         let on_action_blocked = deferred.clone();
-        let on_action: Box<dyn Fn(host::navigation::NavigationActionInfo) -> WKNavigationActionPolicy> =
-            Box::new(move |info| {
-                let mut state = policy_action.borrow_mut();
-                let policy = decide_navigation_action(&state, &info);
-                if policy == WKNavigationActionPolicy::Cancel && info.is_main_frame {
-                    let url = info.url.clone().unwrap_or_default();
-                    on_action_blocked.update(move |this, cx| {
-                        this.handle_navigation_blocked(url, cx);
-                    });
-                } else if policy == WKNavigationActionPolicy::Allow && info.is_main_frame {
-                    let next_origin = info.url.as_deref().and_then(url_origin_key);
-                    if next_origin != state.last_origin {
-                        let crossed = state.last_origin.is_some();
-                        state.provisional_origin = next_origin.clone();
-                        state.last_origin = next_origin;
-                        if crossed {
-                            let url = info.url.clone();
-                            on_action_deferred.update(move |this, cx| {
-                                this.handle_provisional_cross_origin(url, cx);
-                            });
-                        }
+        let on_action: Box<
+            dyn Fn(host::navigation::NavigationActionInfo) -> WKNavigationActionPolicy,
+        > = Box::new(move |info| {
+            let mut state = policy_action.borrow_mut();
+            let policy = decide_navigation_action(&state, &info);
+            if policy == WKNavigationActionPolicy::Cancel && info.is_main_frame {
+                let url = info.url.clone().unwrap_or_default();
+                on_action_blocked.update(move |this, cx| {
+                    this.handle_navigation_blocked(url, cx);
+                });
+            } else if policy == WKNavigationActionPolicy::Allow && info.is_main_frame {
+                let next_origin = info.url.as_deref().and_then(url_origin_key);
+                if next_origin != state.last_origin {
+                    let crossed = state.last_origin.is_some();
+                    state.provisional_origin = next_origin.clone();
+                    state.last_origin = next_origin;
+                    if crossed {
+                        let url = info.url.clone();
+                        on_action_deferred.update(move |this, cx| {
+                            this.handle_provisional_cross_origin(url, cx);
+                        });
                     }
                 }
-                policy
-            });
+            }
+            policy
+        });
 
         let policy_response = self.policy_state.clone();
         let on_response_blocked = deferred.clone();
@@ -925,10 +926,7 @@ impl BrowserView {
             Box::new(move |url, suggested| {
                 let state = policy_dl.borrow();
                 let blocked = state.is_agent_owned
-                    || state
-                        .downloads_blocked_policy
-                        .as_ref()
-                        .is_some_and(|f| f());
+                    || state.downloads_blocked_policy.as_ref().is_some_and(|f| f());
                 if blocked {
                     return None;
                 }
@@ -942,9 +940,9 @@ impl BrowserView {
                 }
             });
 
-        let page_capture_script = self.show_toolbar.then(|| {
-            PAGE_CAPTURE_JS_TEMPLATE.replace("__RAKU_DRAIN_KEY__", &self.page_drain_key)
-        });
+        let page_capture_script = self
+            .show_toolbar
+            .then(|| PAGE_CAPTURE_JS_TEMPLATE.replace("__RAKU_DRAIN_KEY__", &self.page_drain_key));
         let inspector_script = self.show_toolbar.then(|| INSPECTOR_JS.to_owned());
 
         let host_config = WebviewHostConfig {
@@ -974,7 +972,8 @@ impl BrowserView {
                 });
             }),
             on_new_window: Box::new(move |url, user_gesture| {
-                on_new_window.update(move |this, cx| this.handle_popup_navigation(url, user_gesture, cx));
+                on_new_window
+                    .update(move |this, cx| this.handle_popup_navigation(url, user_gesture, cx));
             }),
             on_download_started,
             on_download_completed,
@@ -986,12 +985,7 @@ impl BrowserView {
         }
     }
 
-    fn handle_popup_navigation(
-        &mut self,
-        url: String,
-        user_gesture: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_popup_navigation(&mut self, url: String, user_gesture: bool, cx: &mut Context<Self>) {
         // Popups navigate in place without stealing focus away from composer
         // or other controls when driven by background pages or agent tabs.
         self.navigate_to_url_with_policy(url, false, user_gesture, cx);
@@ -1033,9 +1027,7 @@ impl BrowserView {
                     self.refresh_navigation_state();
                     if prev_origin != next_origin {
                         self.clear_captured_logs();
-                        cx.emit(BrowserEvent::NavigationOriginChanged {
-                            url: Some(url),
-                        });
+                        cx.emit(BrowserEvent::NavigationOriginChanged { url: Some(url) });
                     }
                     cx.notify();
                 }
@@ -1097,7 +1089,11 @@ impl BrowserView {
         }
     }
 
-    fn navigation_failed(&mut self, error: host::navigation::NavigationError, cx: &mut Context<Self>) {
+    fn navigation_failed(
+        &mut self,
+        error: host::navigation::NavigationError,
+        cx: &mut Context<Self>,
+    ) {
         let err_kind = navigation_error_kind(&error.domain, error.code);
         let failed = error.provisional && err_kind == NavigationErrorKind::Failed;
         if failed {
@@ -1183,11 +1179,7 @@ impl BrowserView {
         cx.notify();
     }
 
-    fn handle_provisional_cross_origin(
-        &mut self,
-        url: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_provisional_cross_origin(&mut self, url: Option<String>, cx: &mut Context<Self>) {
         self.document_generation += 1;
         self.snapshot_id += 1;
         self.picker_active = false;
@@ -1568,8 +1560,8 @@ return "ready";
         } else {
             self.navigation_epoch + 1
         };
-        let committed_doc_gen =
-            (already_committed && wait_until == WaitUntil::DomContentLoaded).then_some(self.document_generation);
+        let committed_doc_gen = (already_committed && wait_until == WaitUntil::DomContentLoaded)
+            .then_some(self.document_generation);
         self.wait_for_nav_event(
             self.active_nav_id,
             target_epoch,
@@ -1993,9 +1985,8 @@ return "ready";
         }
         for entry in parsed.network {
             self.network_seq += 1;
-            let text_bytes = entry.method.len()
-                + entry.url.len()
-                + entry.error.as_ref().map_or(0, String::len);
+            let text_bytes =
+                entry.method.len() + entry.url.len() + entry.error.as_ref().map_or(0, String::len);
             let stored = BrowserNetworkEntry {
                 seq: self.network_seq,
                 method: entry.method,
@@ -2087,7 +2078,9 @@ return "ready";
         let weak = cx.entity().downgrade();
         let doc_gen = self.document_generation;
         cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(Duration::from_millis(600)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
             let _ = weak.update(cx, |this, cx| {
                 if this.document_generation == doc_gen && !this.loading {
                     this.refresh_page_logs_detached(cx);
@@ -2246,10 +2239,12 @@ return "ready";
              return JSON.stringify(res);"
         );
         let (tx, rx) = smol::channel::bounded(1);
-        host.call_async_js(JsWorld::DefaultClient, &body, Some(&input_json), move |res| {
-            let parsed = res
-                .map_err(DomActionError::Unavailable)
-                .and_then(|opt| {
+        host.call_async_js(
+            JsWorld::DefaultClient,
+            &body,
+            Some(&input_json),
+            move |res| {
+                let parsed = res.map_err(DomActionError::Unavailable).and_then(|opt| {
                     let raw = opt.ok_or_else(|| {
                         DomActionError::Unavailable("empty DOM action response".to_owned())
                     })?;
@@ -2257,15 +2252,18 @@ return "ready";
                         DomActionError::Unavailable(format!("invalid DOM action payload: {err}"))
                     })
                 });
-            let _ = tx.try_send(parsed);
-        });
+                let _ = tx.try_send(parsed);
+            },
+        );
         let bg = cx.background_executor().clone();
         cx.foreground_executor().spawn(async move {
             smol::future::race(
                 async move {
-                    rx.recv()
-                        .await
-                        .unwrap_or_else(|_| Err(DomActionError::Unavailable("DOM action channel closed".into())))
+                    rx.recv().await.unwrap_or_else(|_| {
+                        Err(DomActionError::Unavailable(
+                            "DOM action channel closed".into(),
+                        ))
+                    })
                 },
                 async move {
                     bg.timer(timeout).await;
@@ -2376,9 +2374,9 @@ try {
         cx.foreground_executor().spawn(async move {
             smol::future::race(
                 async move {
-                    rx.recv()
-                        .await
-                        .unwrap_or_else(|_| Err(PageEvalError::Unavailable("eval cancelled".into())))
+                    rx.recv().await.unwrap_or_else(|_| {
+                        Err(PageEvalError::Unavailable("eval cancelled".into()))
+                    })
                 },
                 async move {
                     bg.timer(timeout).await;
@@ -2441,14 +2439,19 @@ try {
              return JSON.stringify(globalThis.__rakuInspector.snapshot(args.snapshotId, args.maxNodes));"
         );
         let (tx, rx) = smol::channel::bounded(1);
-        host.call_async_js(JsWorld::DefaultClient, &body, Some(&input_json), move |res| {
-            let parsed = res.and_then(|opt| {
-                let raw = opt.ok_or_else(|| "empty snapshot response".to_owned())?;
-                serde_json::from_str::<BrowserSnapshot>(&raw)
-                    .map_err(|err| format!("invalid snapshot payload: {err}"))
-            });
-            let _ = tx.try_send(parsed);
-        });
+        host.call_async_js(
+            JsWorld::DefaultClient,
+            &body,
+            Some(&input_json),
+            move |res| {
+                let parsed = res.and_then(|opt| {
+                    let raw = opt.ok_or_else(|| "empty snapshot response".to_owned())?;
+                    serde_json::from_str::<BrowserSnapshot>(&raw)
+                        .map_err(|err| format!("invalid snapshot payload: {err}"))
+                });
+                let _ = tx.try_send(parsed);
+            },
+        );
         let bg = cx.background_executor().clone();
         cx.foreground_executor().spawn(async move {
             smol::future::race(
@@ -2462,7 +2465,10 @@ try {
         })
     }
 
-    pub fn capture_selection(&self, cx: &mut Context<Self>) -> Task<Result<BrowserSelection, String>> {
+    pub fn capture_selection(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<BrowserSelection, String>> {
         let Some(host) = &self.host else {
             return Task::ready(Err("webview not ready".into()));
         };
@@ -2516,9 +2522,7 @@ try {
             )));
         };
         if !self.navigation_requested || self.load_failure.is_some() {
-            return Task::ready(Err(SelectorRectError::Unavailable(
-                "no page loaded".into(),
-            )));
+            return Task::ready(Err(SelectorRectError::Unavailable("no page loaded".into())));
         }
         let input_json = serde_json::json!({ "selector": selector }).to_string();
         let body = format!(
@@ -2527,18 +2531,21 @@ try {
              return JSON.stringify(globalThis.__rakuInspector.selectorRect(args.selector));"
         );
         let (tx, rx) = smol::channel::bounded(1);
-        host.call_async_js(JsWorld::DefaultClient, &body, Some(&input_json), move |res| {
-            let parsed = res
-                .map_err(SelectorRectError::Unavailable)
-                .and_then(|opt| {
+        host.call_async_js(
+            JsWorld::DefaultClient,
+            &body,
+            Some(&input_json),
+            move |res| {
+                let parsed = res.map_err(SelectorRectError::Unavailable).and_then(|opt| {
                     let raw = opt.ok_or_else(|| {
                         SelectorRectError::Unavailable("empty selector response".to_owned())
                     })?;
-                    let decoded: SelectorRectResult = serde_json::from_str(&raw).map_err(|err| {
-                        SelectorRectError::Unavailable(format!(
-                            "invalid selector rect payload: {err}"
-                        ))
-                    })?;
+                    let decoded: SelectorRectResult =
+                        serde_json::from_str(&raw).map_err(|err| {
+                            SelectorRectError::Unavailable(format!(
+                                "invalid selector rect payload: {err}"
+                            ))
+                        })?;
                     if let Some(err) = decoded.error {
                         let msg = decoded.message.unwrap_or_else(|| err.clone());
                         if err == "offscreen" {
@@ -2553,8 +2560,9 @@ try {
                     let vh = decoded.viewport_height.unwrap_or(1.0);
                     Ok((rect, vw, vh))
                 });
-            let _ = tx.try_send(parsed);
-        });
+                let _ = tx.try_send(parsed);
+            },
+        );
         let bg = cx.background_executor().clone();
         cx.foreground_executor().spawn(async move {
             smol::future::race(
@@ -2867,7 +2875,10 @@ try {
                     .text_color(theme.danger)
                     .child(count.to_string()),
             )
-            .tooltip(Tooltip::text(tr!("browser.send_console_errors", count = count)))
+            .tooltip(Tooltip::text(tr!(
+                "browser.send_console_errors",
+                count = count
+            )))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.send_console_errors_to_agent(cx);
                 cx.stop_propagation();
@@ -3224,11 +3235,8 @@ fn decide_navigation_action(
     state: &BrowserPolicyState,
     info: &NavigationActionInfo,
 ) -> WKNavigationActionPolicy {
-    let downloads_blocked = state.is_agent_owned
-        || state
-            .downloads_blocked_policy
-            .as_ref()
-            .is_some_and(|f| f());
+    let downloads_blocked =
+        state.is_agent_owned || state.downloads_blocked_policy.as_ref().is_some_and(|f| f());
     if info.should_perform_download && downloads_blocked {
         WKNavigationActionPolicy::Cancel
     } else if let Some(policy_fn) = &state.navigation_action_policy {
@@ -3244,11 +3252,8 @@ fn decide_navigation_response(
     state: &BrowserPolicyState,
     info: &NavigationResponseInfo,
 ) -> WKNavigationResponsePolicy {
-    let downloads_blocked = state.is_agent_owned
-        || state
-            .downloads_blocked_policy
-            .as_ref()
-            .is_some_and(|f| f());
+    let downloads_blocked =
+        state.is_agent_owned || state.downloads_blocked_policy.as_ref().is_some_and(|f| f());
     if !info.can_show_mime_type && downloads_blocked {
         WKNavigationResponsePolicy::Cancel
     } else if let Some(policy_fn) = &state.navigation_response_policy {
@@ -3399,8 +3404,9 @@ impl CapturedBitmap {
         use objc2::AnyThread;
         use objc2_app_kit::{NSBitmapFormat, NSBitmapImageRep};
 
-        let cg_image =
-            unsafe { image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None) }?;
+        let cg_image = unsafe {
+            image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None)
+        }?;
         let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &cg_image);
         if rep.isPlanar() || rep.bitsPerSample() != 8 {
             return None;
@@ -3502,8 +3508,10 @@ fn encode_captured_bitmap_png(
         let sy = f64::from(img.height()) / vp_h.max(1.0);
         let pad_x = 8.0 * sx;
         let pad_y = 8.0 * sy;
-        let left = ((rect.x * sx - pad_x).floor()).clamp(0.0, f64::from(img.width().saturating_sub(1))) as u32;
-        let top = ((rect.y * sy - pad_y).floor()).clamp(0.0, f64::from(img.height().saturating_sub(1))) as u32;
+        let left = ((rect.x * sx - pad_x).floor())
+            .clamp(0.0, f64::from(img.width().saturating_sub(1))) as u32;
+        let top = ((rect.y * sy - pad_y).floor())
+            .clamp(0.0, f64::from(img.height().saturating_sub(1))) as u32;
         let right = ((rect.x + rect.width) * sx + pad_x)
             .ceil()
             .clamp(f64::from(left + 1), f64::from(img.width())) as u32;
@@ -3577,9 +3585,9 @@ fn snapshot_render_image(image: &objc2_app_kit::NSImage) -> Option<Arc<gpui::Ren
         format.contains(NSBitmapFormat::ThirtyTwoBitLittleEndian),
     )?;
     let buffer = RgbaImage::from_raw(width as u32, height as u32, bgra)?;
-    Some(Arc::new(gpui::RenderImage::new(vec![
-        image::Frame::new(buffer),
-    ])))
+    Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+        buffer,
+    )])))
 }
 
 fn bgra_from_bitmap(

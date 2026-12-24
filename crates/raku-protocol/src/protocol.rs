@@ -779,7 +779,10 @@ mod tests {
             panic!("expected SaveTaskState");
         };
         assert_eq!(session_deltas.len(), 1);
-        assert_eq!(full_session_revisions.get(&session_id), Some(&next_revision));
+        assert_eq!(
+            full_session_revisions.get(&session_id),
+            Some(&next_revision)
+        );
 
         let rejected = serde_json::to_value(ResponsePayload::TaskStateDeltaRejected {
             session_ids: vec![session_id],

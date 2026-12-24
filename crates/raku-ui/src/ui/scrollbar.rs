@@ -670,7 +670,9 @@ where
                         }
                         // The fade itself animates; ride the shared pulse
                         // clock, which parks shortly after the bar hides.
-                        _ if !reduce_motion => super::motion::pulse_lease(window.current_view(), cx),
+                        _ if !reduce_motion => {
+                            super::motion::pulse_lease(window.current_view(), cx)
+                        }
                         _ => {}
                     }
                 }
@@ -1416,10 +1418,7 @@ mod tests {
             drag_offset_for_thumb_top(Pixels::ZERO, travel, &drag),
             Pixels::ZERO
         );
-        assert_eq!(
-            drag_offset_for_thumb_top(travel, travel, &drag),
-            px(3000.0)
-        );
+        assert_eq!(drag_offset_for_thumb_top(travel, travel, &drag), px(3000.0));
         assert_eq!(
             drag_offset_for_thumb_top(px(90.0), travel, &drag),
             px(1200.0)

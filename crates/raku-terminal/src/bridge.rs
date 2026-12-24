@@ -240,11 +240,7 @@ impl DeltaRingState {
 
     fn extract_command_line_since(&self, start_seq: u64) -> Option<String> {
         let raw = self.slice_from_seq(start_seq, 512);
-        let line = raw
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|l| !l.is_empty())?;
+        let line = raw.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
         Some(line.to_owned())
     }
 
@@ -614,13 +610,7 @@ impl Perform for TeePerformer<'_> {
         }
     }
 
-    fn csi_dispatch(
-        &mut self,
-        params: &Params,
-        intermediates: &[u8],
-        _ignore: bool,
-        action: char,
-    ) {
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
         if intermediates == [b'?'] && matches!(action, 'h' | 'l') {
             let enabled = action == 'h';
             for sub in params.iter() {
@@ -1256,8 +1246,10 @@ impl TerminalReaderHandle {
                 let exited = self.shared.exit_status.lock().0;
                 let ready = match &condition {
                     TerminalWaitCondition::CommandFinish => {
-                        if matches!(delta.command_state, CommandState::Prompt | CommandState::Unknown)
-                            || exited
+                        if matches!(
+                            delta.command_state,
+                            CommandState::Prompt | CommandState::Unknown
+                        ) || exited
                         {
                             Some(TerminalWaitResult {
                                 matched: !matches!(delta.command_state, CommandState::Unknown)
@@ -1297,7 +1289,8 @@ impl TerminalReaderHandle {
                         }
                     }
                     TerminalWaitCondition::Idle(idle_duration) => {
-                        let elapsed = Instant::now().saturating_duration_since(delta.last_output_at);
+                        let elapsed =
+                            Instant::now().saturating_duration_since(delta.last_output_at);
                         if elapsed >= *idle_duration || exited {
                             Some(TerminalWaitResult {
                                 matched: true,
@@ -1461,15 +1454,8 @@ fn process_name_for_pid(pid: libc::pid_t) -> Option<String> {
     }
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let written = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&raw mut info).cast(),
-            size,
-        )
-    };
+    let written =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
     if written <= 0 {
         return None;
     }

@@ -88,7 +88,10 @@ pub struct EventSink {
 
 impl EventSink {
     pub fn send(&self, event: WireDriverEvent) -> anyhow::Result<()> {
-        if matches!(event.kind.as_str(), "hostToolRequested" | "subagentRequested") {
+        if matches!(
+            event.kind.as_str(),
+            "hostToolRequested" | "subagentRequested"
+        ) {
             self.hub
                 .route_to_owner(self.session_id, self.runtime_id, event);
             return Ok(());
@@ -111,7 +114,10 @@ impl EventSink {
     /// is currently attached; replaying raw chunks into a fresh emulator would
     /// also retain an unbounded terminal transcript in daemon memory.
     pub fn send_ephemeral(&self, event: WireDriverEvent) -> anyhow::Result<()> {
-        if matches!(event.kind.as_str(), "hostToolRequested" | "subagentRequested") {
+        if matches!(
+            event.kind.as_str(),
+            "hostToolRequested" | "subagentRequested"
+        ) {
             self.hub
                 .route_to_owner(self.session_id, self.runtime_id, event);
             return Ok(());
@@ -397,7 +403,12 @@ impl Hub {
         Self::cancel_grace_timers(cancels);
     }
 
-    pub(crate) fn resolve_owner_request(&self, session_id: Uuid, runtime_id: Uuid, request_id: &str) {
+    pub(crate) fn resolve_owner_request(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        request_id: &str,
+    ) {
         let cancel = {
             let mut state = self.state.lock();
             state
@@ -433,7 +444,9 @@ impl Hub {
     }
 
     fn route_to_owner(&self, session_id: Uuid, runtime_id: Uuid, event: WireDriverEvent) {
-        let (request_id, owner_request, pending_kind, required_host_tool) = match event.kind.as_str()
+        let (request_id, owner_request, pending_kind, required_host_tool) = match event
+            .kind
+            .as_str()
         {
             "hostToolRequested" => match serde_json::from_value::<HostToolRequest>(event.payload) {
                 Ok(req) => {
@@ -549,12 +562,7 @@ impl Hub {
             if state.active_runtimes.get(&session_id) != Some(&runtime_id) {
                 bail!("runtime {runtime_id} is no longer active");
             }
-            if state
-                .owner
-                .as_ref()
-                .map(|(owner_id, _)| *owner_id)
-                != Some(source_subscriber_id)
-            {
+            if state.owner.as_ref().map(|(owner_id, _)| *owner_id) != Some(source_subscriber_id) {
                 bail!("only the active surface owner may answer owner requests");
             }
             let key = (session_id, runtime_id, request_id.to_owned());
@@ -780,7 +788,9 @@ impl Hub {
                             detail: OwnerFailFast::HostTool {
                                 request_id: key.2,
                                 code: "surface_disconnected",
-                                message: "Desktop surface owner disconnected while handling the request.".into(),
+                                message:
+                                    "Desktop surface owner disconnected while handling the request."
+                                        .into(),
                             },
                         });
                     } else if let Some(entry) = state.pending_owner_requests.get_mut(&key) {
@@ -1533,10 +1543,7 @@ fn validate_handshake(
     if let Some(origin) = request.headers().get("origin") {
         let allowed = origin.to_str().is_ok_and(is_allowed_origin);
         if !allowed {
-            return Err(handshake_error(
-                StatusCode::FORBIDDEN,
-                "disallowed origin",
-            ));
+            return Err(handshake_error(StatusCode::FORBIDDEN, "disallowed origin"));
         }
     }
     Ok(response)
@@ -2902,11 +2909,22 @@ mod tests {
         };
         let ok_response = || HandshakeResponse::new(());
         assert!(validate_handshake(&make_request(None), ok_response()).is_ok());
-        assert!(validate_handshake(&make_request(Some("http://127.0.0.1:3000")), ok_response()).is_ok());
-        assert!(validate_handshake(&make_request(Some("http://localhost:8080")), ok_response()).is_ok());
-        assert!(validate_handshake(&make_request(Some("https://[::1]:4000")), ok_response()).is_ok());
-        assert!(validate_handshake(&make_request(Some("https://evil.example")), ok_response()).is_err());
-        assert!(validate_handshake(&make_request(Some("javascript://127.0.0.1")), ok_response()).is_err());
+        assert!(
+            validate_handshake(&make_request(Some("http://127.0.0.1:3000")), ok_response()).is_ok()
+        );
+        assert!(
+            validate_handshake(&make_request(Some("http://localhost:8080")), ok_response()).is_ok()
+        );
+        assert!(
+            validate_handshake(&make_request(Some("https://[::1]:4000")), ok_response()).is_ok()
+        );
+        assert!(
+            validate_handshake(&make_request(Some("https://evil.example")), ok_response()).is_err()
+        );
+        assert!(
+            validate_handshake(&make_request(Some("javascript://127.0.0.1")), ok_response())
+                .is_err()
+        );
     }
 
     #[test]
@@ -2994,7 +3012,10 @@ mod tests {
         ));
     }
 
-    fn owner_caps(subagents: bool, host_tools: Vec<crate::model::HostToolKind>) -> OwnerCapabilities {
+    fn owner_caps(
+        subagents: bool,
+        host_tools: Vec<crate::model::HostToolKind>,
+    ) -> OwnerCapabilities {
         OwnerCapabilities {
             owner: true,
             subagents,
@@ -3075,7 +3096,10 @@ mod tests {
                 ..
             } if *s == session_id && *r == runtime_id && req.request_id == "sub-1"
         ));
-        assert!(viewer_rx.try_recv().is_err(), "viewer must not receive owner requests");
+        assert!(
+            viewer_rx.try_recv().is_err(),
+            "viewer must not receive owner requests"
+        );
 
         {
             let state = hub.state.lock();
@@ -3207,7 +3231,9 @@ mod tests {
             Subscriber::new(owner2_tx).0,
         );
 
-        let failed = fail_rx.try_recv().expect("displaced host tool must fail immediately");
+        let failed = fail_rx
+            .try_recv()
+            .expect("displaced host tool must fail immediately");
         assert!(matches!(
             failed.2,
             OwnerFailFast::HostTool {
@@ -3216,9 +3242,14 @@ mod tests {
                 ..
             } if request_id == "ht-disp"
         ));
-        assert!(fail_rx.try_recv().is_err(), "subagent must not fail when replacement supports it");
+        assert!(
+            fail_rx.try_recv().is_err(),
+            "subagent must not fail when replacement supports it"
+        );
 
-        let redelivered = owner2_rx.try_recv().expect("subagent should re-deliver once to new owner");
+        let redelivered = owner2_rx
+            .try_recv()
+            .expect("subagent should re-deliver once to new owner");
         assert!(matches!(
             redelivered,
             ServerMessage::OwnerRequest {
@@ -3281,7 +3312,9 @@ mod tests {
         let _ = std::iter::from_fn(|| owner1_rx.try_recv().ok()).count();
 
         hub.unsubscribe(owner1_id);
-        let immediate = fail_rx.try_recv().expect("host tool fails immediately on disconnect");
+        let immediate = fail_rx
+            .try_recv()
+            .expect("host tool fails immediately on disconnect");
         assert!(matches!(
             immediate.2,
             OwnerFailFast::HostTool {
@@ -3290,7 +3323,10 @@ mod tests {
                 ..
             } if request_id == "ht-disc"
         ));
-        assert!(fail_rx.try_recv().is_err(), "subagent should enter grace window");
+        assert!(
+            fail_rx.try_recv().is_err(),
+            "subagent should enter grace window"
+        );
 
         let (owner2_tx, owner2_rx) = unbounded();
         let owner2_id = hub.subscribe_with_owner(
@@ -3298,7 +3334,9 @@ mod tests {
             &owner_caps(true, vec![crate::model::HostToolKind::BrowserInspect]),
             Subscriber::new(owner2_tx).0,
         );
-        let rebound = owner2_rx.try_recv().expect("subagent should re-deliver to reconnected owner");
+        let rebound = owner2_rx
+            .try_recv()
+            .expect("subagent should re-deliver to reconnected owner");
         assert!(matches!(
             rebound,
             ServerMessage::OwnerRequest {

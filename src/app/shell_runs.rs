@@ -250,7 +250,8 @@ fn shell_run_report(code: &str, exit: Option<i32>, output: &str) -> String {
         cut += 1;
     }
     let tail = &output[cut..];
-    let fence = "`".repeat(crate::model::longest_backtick_run(&format!("{code}\n{tail}")).max(2) + 1);
+    let fence =
+        "`".repeat(crate::model::longest_backtick_run(&format!("{code}\n{tail}")).max(2) + 1);
     let status = match exit {
         Some(code) => format!("exit code {code}"),
         None => "terminated by a signal".to_owned(),

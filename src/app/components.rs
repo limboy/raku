@@ -793,17 +793,14 @@ fn speaker_retry_button(
         .child(icon("icons/rotate-cw.svg", 12.0, theme.text_tertiary))
         .tooltip(Tooltip::text(tr!("group.retry_member", name = name)))
         .on_click(move |_, _, cx| {
-            let _ = raku.update(cx, |this, cx| {
-                this.retry_group_member_reply(message_id, cx)
-            });
+            let _ = raku.update(cx, |this, cx| this.retry_group_member_reply(message_id, cx));
         })
         .on_key_down(move |event: &KeyDownEvent, _, cx| {
             if !event.keystroke.modifiers.modified()
                 && matches!(event.keystroke.key.as_str(), "enter" | "space")
             {
-                let _ = key_raku.update(cx, |this, cx| {
-                    this.retry_group_member_reply(message_id, cx)
-                });
+                let _ =
+                    key_raku.update(cx, |this, cx| this.retry_group_member_reply(message_id, cx));
                 cx.stop_propagation();
             }
         })
@@ -1286,8 +1283,7 @@ fn render_sent_message_attachments(
                     })
                     .on_key_down(move |event: &KeyDownEvent, window, cx| {
                         let key = event.keystroke.key.as_str();
-                        if !event.keystroke.modifiers.modified()
-                            && matches!(key, "enter" | "space")
+                        if !event.keystroke.modifiers.modified() && matches!(key, "enter" | "space")
                         {
                             let _ = key_raku.update(cx, |this, cx| {
                                 this.open_image_preview(
@@ -3419,7 +3415,9 @@ mod message_time_tests {
             true,
         )
         .with_tool_name(Some("subagent"))
-        .with_output(Some("<subagent state=\"running\">working</subagent>".into()));
+        .with_output(Some(
+            "<subagent state=\"running\">working</subagent>".into(),
+        ));
 
         let image_read = ActivityItem::new(
             None,
@@ -3449,15 +3447,10 @@ mod message_time_tests {
         )
         .with_output(Some("ok".into()));
 
-        let image_only = ActivityItem::new(
-            None,
-            crate::model::ActivityKind::Tool,
-            "Shot",
-            None,
-            true,
-        )
-        .with_output(Some("{\"type\":\"image\",\"data\":\"abc\"}".into()))
-        .with_image_urls(vec!["waku-blob:a.png".into()]);
+        let image_only =
+            ActivityItem::new(None, crate::model::ActivityKind::Tool, "Shot", None, true)
+                .with_output(Some("{\"type\":\"image\",\"data\":\"abc\"}".into()))
+                .with_image_urls(vec!["waku-blob:a.png".into()]);
 
         let detail_only = ActivityItem::new(
             None,

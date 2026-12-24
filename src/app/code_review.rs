@@ -1229,9 +1229,8 @@ I reviewed the uncommitted changes in [detail.go](file:///Users/dev/project/deta
         assert_eq!(review.findings[0].details[1], "");
 
         for bad_path in ["   ", "../secret.rs", "src/", "/abs/file.rs"] {
-            let payload = format!(
-                r#"{{"findings":[{{"file":"{bad_path}","line":1,"summary":"Bug."}}]}}"#
-            );
+            let payload =
+                format!(r#"{{"findings":[{{"file":"{bad_path}","line":1,"summary":"Bug."}}]}}"#);
             assert!(Review::from_report(&payload).is_none(), "{bad_path}");
         }
 

@@ -107,12 +107,8 @@ enum PendingAudioRequest {
 }
 
 enum PendingCodexApproval {
-    Permissions {
-        granted: Value,
-    },
-    CommandExecution {
-        decisions: HashMap<String, Value>,
-    },
+    Permissions { granted: Value },
+    CommandExecution { decisions: HashMap<String, Value> },
 }
 
 struct CodexTitleRequest {
@@ -1922,11 +1918,7 @@ impl DriverControl for CodexDriver {
             .send(CommandMessage::RespondSubagent { request_id, result });
     }
 
-    fn respond_host_tool(
-        &self,
-        request_id: String,
-        response: crate::model::HostToolResponse,
-    ) {
+    fn respond_host_tool(&self, request_id: String, response: crate::model::HostToolResponse) {
         let _ = self.commands.send(CommandMessage::RespondHostTool {
             request_id,
             response,
@@ -3356,7 +3348,9 @@ fn handle_codex_message(
                     .cloned()
                     .unwrap_or_else(|| json!({"type": "fileChange", "id": item_id}));
                 item["changes"] = params.get("changes").cloned().unwrap_or(Value::Null);
-                stream_state.active_items.insert(item_id.to_owned(), item.clone());
+                stream_state
+                    .active_items
+                    .insert(item_id.to_owned(), item.clone());
                 emit_codex_item_activity(&item, false, events);
             }
         }
@@ -3366,7 +3360,10 @@ fn handle_codex_message(
             }
             if let (Some(item_id), Some(message)) = (
                 params.get("itemId").and_then(Value::as_str),
-                params.get("message").and_then(Value::as_str).filter(|m| !m.trim().is_empty()),
+                params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.trim().is_empty()),
             ) {
                 let activity = if let Some(started) = stream_state.active_items.get(item_id) {
                     ActivityItem::new(
@@ -3802,7 +3799,8 @@ fn handle_codex_message(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|text| !text.is_empty());
-            if params.get("failureReason").and_then(Value::as_str) == Some("reauthenticationRequired")
+            if params.get("failureReason").and_then(Value::as_str)
+                == Some("reauthenticationRequired")
             {
                 let mut message = tr!("notice.codex_mcp_reauth_required", name = name);
                 if let Some(error_text) = error_text {
@@ -3860,15 +3858,14 @@ fn handle_codex_message(
                 .get("callId")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let tool_name = params.get("tool").and_then(Value::as_str).unwrap_or_default();
+            let tool_name = params
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
             if tool_name == crate::model::SUBAGENT_TOOL {
                 let _ = events.send(DriverEvent::SubagentRequested(
-                    crate::model::subagent_request_from_arguments(
-                        rpc_id,
-                        call_id,
-                        &arguments,
-                    ),
+                    crate::model::subagent_request_from_arguments(rpc_id, call_id, &arguments),
                 ));
             } else if let Some(host_tool) = crate::model::HostToolKind::from_tool_name(tool_name)
                 && background_rpcs
@@ -3878,10 +3875,7 @@ fn handle_codex_message(
             {
                 let _ = events.send(DriverEvent::HostToolRequested(
                     crate::model::host_tool_request_from_arguments(
-                        rpc_id,
-                        call_id,
-                        host_tool,
-                        arguments,
+                        rpc_id, call_id, host_tool, arguments,
                     ),
                 ));
             } else {
@@ -4289,7 +4283,11 @@ fn format_hook_failure_notice(params: &Value) -> Option<String> {
         });
     Some(match detail {
         Some(detail) => format!("{event_name} ({status}): {detail}"),
-        None => tr!("notice.codex_hook_failed", event = event_name, status = status),
+        None => tr!(
+            "notice.codex_hook_failed",
+            event = event_name,
+            status = status
+        ),
     })
 }
 
@@ -4305,7 +4303,10 @@ fn format_auto_approval_review_notice(params: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|text| !text.is_empty());
     Some(match rationale {
-        Some(rationale) => format!("{} ({status}): {rationale}", tr!("notice.codex_auto_approval_blocked")),
+        Some(rationale) => format!(
+            "{} ({status}): {rationale}",
+            tr!("notice.codex_auto_approval_blocked")
+        ),
         None => format!("{} ({status})", tr!("notice.codex_auto_approval_blocked")),
     })
 }
@@ -4407,16 +4408,12 @@ fn handle_codex_approval(
                                     label: tr!("permission.always_allow"),
                                     allow: true,
                                 });
-                            } else if let Some(amendment) =
-                                obj.get("applyNetworkPolicyAmendment")
-                            {
+                            } else if let Some(amendment) = obj.get("applyNetworkPolicyAmendment") {
                                 let rule = amendment
                                     .get("network_policy_amendment")
                                     .unwrap_or(amendment);
-                                let host = rule
-                                    .get("host")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("host");
+                                let host =
+                                    rule.get("host").and_then(Value::as_str).unwrap_or("host");
                                 let action = rule
                                     .get("action")
                                     .and_then(Value::as_str)
@@ -4642,7 +4639,11 @@ fn codex_item_title(item: &Value) -> String {
                 .unwrap_or_else(|| tr!("activity.read_file"));
         }
         Some("sleep") => {
-            return match item.get("durationMs").and_then(Value::as_u64).filter(|ms| *ms > 0) {
+            return match item
+                .get("durationMs")
+                .and_then(Value::as_u64)
+                .filter(|ms| *ms > 0)
+            {
                 Some(ms) => tr!("activity.sleep_duration", duration = format_duration_ms(ms)),
                 None => tr!("activity.waiting"),
             };
@@ -4785,7 +4786,13 @@ fn codex_item_arguments(item: &Value) -> Option<String> {
         }
         Some("subAgentActivity") => {
             let mut arguments = serde_json::Map::new();
-            for key in ["kind", "agentPath", "agentThreadId", "model", "reasoningEffort"] {
+            for key in [
+                "kind",
+                "agentPath",
+                "agentThreadId",
+                "model",
+                "reasoningEffort",
+            ] {
                 if let Some(val) = item.get(key).filter(|val| !val.is_null()) {
                     arguments.insert(key.into(), val.clone());
                 }
@@ -5013,7 +5020,9 @@ fn approval_copy(method: &str, params: &Value) -> (String, String) {
         {
             parts.push(command.to_owned());
         }
-        if let Some(net) = params.get("networkApprovalContext").filter(|v| v.is_object())
+        if let Some(net) = params
+            .get("networkApprovalContext")
+            .filter(|v| v.is_object())
             && let Some(host) = net.get("host").and_then(Value::as_str)
         {
             let proto = net
@@ -5330,7 +5339,7 @@ mod tests {
                     },
                     host_tools: Default::default(),
                     custom_instructions: None,
-                composer_predictions_enabled: false,
+                    composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -5505,7 +5514,7 @@ mod tests {
                     subagent: Default::default(),
                     host_tools: Default::default(),
                     custom_instructions: None,
-                composer_predictions_enabled: false,
+                    composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -5599,7 +5608,7 @@ mod tests {
                     subagent: Default::default(),
                     host_tools: Default::default(),
                     custom_instructions: None,
-                composer_predictions_enabled: false,
+                    composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -5621,7 +5630,9 @@ mod tests {
                         eprintln!("live fork test cursor: {provider_cursor:?}");
                     }
                     DriverEvent::TextDelta(delta) => text.push_str(&delta),
-                    DriverEvent::TurnFinished { success, summary, .. } => {
+                    DriverEvent::TurnFinished {
+                        success, summary, ..
+                    } => {
                         assert!(success, "Codex failed: {summary:?}");
                         return text;
                     }
@@ -6049,7 +6060,7 @@ mod tests {
                     },
                     host_tools: Default::default(),
                     custom_instructions: None,
-                composer_predictions_enabled: false,
+                    composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -6082,7 +6093,9 @@ mod tests {
                             ),
                         );
                     }
-                    DriverEvent::TurnFinished { success, summary, .. } => {
+                    DriverEvent::TurnFinished {
+                        success, summary, ..
+                    } => {
                         assert!(success, "Codex failed: {summary:?}");
                         return (cursor, asked);
                     }
@@ -6191,7 +6204,9 @@ mod tests {
                     panic!("the dynamic tool should not need approval, but asked: {title}")
                 }
                 DriverEvent::TextDelta(delta) => reply.push_str(&delta),
-                DriverEvent::TurnFinished { success, summary, .. } => {
+                DriverEvent::TurnFinished {
+                    success, summary, ..
+                } => {
                     assert!(success, "Codex failed: {summary:?}");
                     break;
                 }
@@ -7459,7 +7474,13 @@ mod tests {
             &harness.events,
             &mut stream,
         );
-        assert!(harness.background.lock().pending_elicitations.contains_key("77"));
+        assert!(
+            harness
+                .background
+                .lock()
+                .pending_elicitations
+                .contains_key("77")
+        );
 
         handle_codex_message(
             json!({
@@ -7477,7 +7498,13 @@ mod tests {
             &harness.events,
             &mut stream,
         );
-        assert!(!harness.background.lock().pending_elicitations.contains_key("77"));
+        assert!(
+            !harness
+                .background
+                .lock()
+                .pending_elicitations
+                .contains_key("77")
+        );
 
         let events: Vec<_> = harness.received.try_iter().collect();
         assert!(matches!(
@@ -7598,14 +7625,23 @@ mod tests {
         );
 
         let events: Vec<_> = harness.received.try_iter().collect();
-        let DriverEvent::Permission { options: human_opts, .. } = &events[1] else {
+        let DriverEvent::Permission {
+            options: human_opts,
+            ..
+        } = &events[1]
+        else {
             panic!("expected humanCommand permission: {events:?}");
         };
         assert_eq!(
             human_opts.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
             ["accept", "decline"]
         );
-        let DriverEvent::Permission { options: net_opts, detail: net_detail, .. } = &events[2] else {
+        let DriverEvent::Permission {
+            options: net_opts,
+            detail: net_detail,
+            ..
+        } = &events[2]
+        else {
             panic!("expected network permission: {events:?}");
         };
         assert!(net_detail.contains("https://api.github.com"));
@@ -7780,14 +7816,24 @@ mod tests {
         }
 
         let events: Vec<_> = harness.received.try_iter().collect();
-        let DriverEvent::UserInputRequested { questions, delivery, .. } = &events[0] else {
+        let DriverEvent::UserInputRequested {
+            questions,
+            delivery,
+            ..
+        } = &events[0]
+        else {
             panic!("expected secret user input: {events:?}");
         };
         assert_eq!(*delivery, UserInputDelivery::Request);
         assert!(questions[0].fixed_options);
         assert!(questions[0].secret);
 
-        let DriverEvent::UserInputRequested { questions: q2, delivery: d2, .. } = &events[1] else {
+        let DriverEvent::UserInputRequested {
+            questions: q2,
+            delivery: d2,
+            ..
+        } = &events[1]
+        else {
             panic!("expected nonblocking non-secret user input: {events:?}");
         };
         assert_eq!(*d2, UserInputDelivery::Message);
@@ -7891,7 +7937,8 @@ mod tests {
         assert_eq!(title_params["allowProviderModelFallback"], true);
         assert_eq!(title_params["environments"], json!([]));
 
-        let dir = std::env::temp_dir().join(format!("raku-codex-media-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("raku-codex-media-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let img = dir.join("shot.png");
@@ -7968,11 +8015,17 @@ mod tests {
             .try_iter()
             .map(|cmd| match cmd {
                 CommandMessage::Raw(raw) => raw,
-                other => panic!("expected Raw reply, got {:?}", std::mem::discriminant(&other)),
+                other => panic!(
+                    "expected Raw reply, got {:?}",
+                    std::mem::discriminant(&other)
+                ),
             })
             .collect::<Vec<_>>();
         assert_eq!(replies.len(), 6);
-        assert_eq!(replies[0]["result"], json!({"permissions": {}, "scope": "turn"}));
+        assert_eq!(
+            replies[0]["result"],
+            json!({"permissions": {}, "scope": "turn"})
+        );
         assert_eq!(replies[1]["result"], json!({"decision": "decline"}));
         assert_eq!(replies[2]["result"], json!({"answers": {}}));
         assert_eq!(
@@ -8098,10 +8151,11 @@ mod tests {
             ]
         });
         let start_fallback = strip_local_audio(&start_params).unwrap();
-        harness.background.lock().pending_audio_turns.insert(
-            31,
-            PendingAudioRequest::TurnStart(start_fallback),
-        );
+        harness
+            .background
+            .lock()
+            .pending_audio_turns
+            .insert(31, PendingAudioRequest::TurnStart(start_fallback));
         handle_codex_message(
             json!({"id": 31, "error": {"code": -32602, "message": "unknown variant `localAudio`"}}),
             &harness.thread_id,
@@ -8137,7 +8191,10 @@ mod tests {
             ]
         });
         let steer_fallback = strip_local_audio(&steer_params).unwrap();
-        harness.steers.lock().insert(32, "steer @img.png @clip.wav".into());
+        harness
+            .steers
+            .lock()
+            .insert(32, "steer @img.png @clip.wav".into());
         harness.background.lock().pending_audio_turns.insert(
             32,
             PendingAudioRequest::TurnSteer {
@@ -8161,7 +8218,10 @@ mod tests {
         assert!(!harness.steers.lock().contains_key(&32));
         assert!(harness.received.try_iter().next().is_none());
         match harness.command_rx.try_recv() {
-            Ok(CommandMessage::RetryWithoutAudio(PendingAudioRequest::TurnSteer { params, text })) => {
+            Ok(CommandMessage::RetryWithoutAudio(PendingAudioRequest::TurnSteer {
+                params,
+                text,
+            })) => {
                 assert_eq!(text, "steer @img.png @clip.wav");
                 let items = params["input"].as_array().unwrap();
                 assert_eq!(items.len(), 2);
@@ -8218,7 +8278,9 @@ mod tests {
         let mut reply = String::new();
         let mut finished = false;
         let deadline = Instant::now() + Duration::from_secs(90);
-        while let Ok(event) = event_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        while let Ok(event) =
+            event_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
             match event {
                 DriverEvent::HostToolRequested(req) => {
                     assert_eq!(req.tool, crate::model::HostToolKind::BrowserInspect);
@@ -8242,7 +8304,9 @@ mod tests {
                     );
                 }
                 DriverEvent::TextDelta(delta) => reply.push_str(&delta),
-                DriverEvent::TurnFinished { success, summary, .. } => {
+                DriverEvent::TurnFinished {
+                    success, summary, ..
+                } => {
                     assert!(success, "Codex probe failed: {summary:?}");
                     finished = true;
                     break;

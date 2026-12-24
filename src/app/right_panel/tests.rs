@@ -326,14 +326,13 @@ fn inline_file_references_open_the_resolved_workspace_file() {
 /// positioned fall back to the row index.
 #[test]
 fn diff_row_selection_keys_are_unique_even_without_line_numbers() {
-    let positionless =
-        crate::review_diff::from_file_changes(&[crate::model::ActivityFileChange {
-            path: "a.md".into(),
-            additions: Some(2),
-            deletions: Some(0),
-            status: None,
-            diff: Some("@@\n+one\n+two\n \n+three\n".into()),
-        }]);
+    let positionless = crate::review_diff::from_file_changes(&[crate::model::ActivityFileChange {
+        path: "a.md".into(),
+        additions: Some(2),
+        deletions: Some(0),
+        status: None,
+        diff: Some("@@\n+one\n+two\n \n+three\n".into()),
+    }]);
     let keys = positionless
         .lines
         .iter()
@@ -1832,9 +1831,7 @@ fn active_webview_id_tracks_html_and_pdf_preview_visibility() {
     );
     // Unrelated tabs return None; Browser tabs return their own id.
     assert_eq!(
-        active_webview_id_for_state(true, false, Some(&diff_surface), None, |_, _| Some(
-            html_id
-        )),
+        active_webview_id_for_state(true, false, Some(&diff_surface), None, |_, _| Some(html_id)),
         None
     );
     assert_eq!(
@@ -2323,21 +2320,38 @@ fn detach_agent_terminals_leaves_tabs_intact_under_user_control() {
         RightPanelSurface::Browser(browser_removed),
     ];
     let mut meta = HashMap::from([
-        (term_removed, host_tools::SurfaceMetadata::agent(removed_caller)),
+        (
+            term_removed,
+            host_tools::SurfaceMetadata::agent(removed_caller),
+        ),
         (term_other, host_tools::SurfaceMetadata::agent(other_caller)),
-        (browser_removed, host_tools::SurfaceMetadata::agent(removed_caller)),
+        (
+            browser_removed,
+            host_tools::SurfaceMetadata::agent(removed_caller),
+        ),
     ]);
 
-    assert!(detach_agent_terminals_in(&surfaces, &mut meta, removed_caller));
+    assert!(detach_agent_terminals_in(
+        &surfaces,
+        &mut meta,
+        removed_caller
+    ));
     // Terminal stays in surfaces list, converted to user-owned with no grants.
     assert_eq!(surfaces.len(), 3);
     assert!(!meta[&term_removed].is_agent_owned());
-    assert_eq!(meta[&term_removed].active_grants_count(std::time::Instant::now()), 0);
+    assert_eq!(
+        meta[&term_removed].active_grants_count(std::time::Instant::now()),
+        0
+    );
     // Other caller's terminal and browser tab are untouched by terminal detachment.
     assert!(meta[&term_other].is_agent_owned());
     assert!(meta[&browser_removed].is_agent_owned());
     // Second pass is a no-op.
-    assert!(!detach_agent_terminals_in(&surfaces, &mut meta, removed_caller));
+    assert!(!detach_agent_terminals_in(
+        &surfaces,
+        &mut meta,
+        removed_caller
+    ));
 }
 
 #[test]
@@ -2589,7 +2603,9 @@ fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
         now,
     );
     assert_eq!(unshared.len(), 3);
-    assert!(matches!(&unshared[0], MenuItem::Header(text) if text.as_ref() == tr!("right_panel.share_menu_title")));
+    assert!(
+        matches!(&unshared[0], MenuItem::Header(text) if text.as_ref() == tr!("right_panel.share_menu_title"))
+    );
     assert!(matches!(
         &unshared[1],
         MenuItem::Entry {
@@ -2670,7 +2686,9 @@ fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
         now,
     );
     assert_eq!(control_shared.len(), 6);
-    assert!(matches!(&control_shared[0], MenuItem::Header(text) if text.as_ref() == tr!("right_panel.share_menu_title")));
+    assert!(
+        matches!(&control_shared[0], MenuItem::Header(text) if text.as_ref() == tr!("right_panel.share_menu_title"))
+    );
     assert!(matches!(
         &control_shared[1],
         MenuItem::Header(text)
@@ -2715,7 +2733,9 @@ fn surface_share_menu_items_omit_durations_and_reflect_grant_state() {
         now,
     );
     assert_eq!(agent_items.len(), 2);
-    assert!(matches!(&agent_items[0], MenuItem::Header(text) if text.as_ref() == tr!("right_panel.share_menu_title")));
+    assert!(
+        matches!(&agent_items[0], MenuItem::Header(text) if text.as_ref() == tr!("right_panel.share_menu_title"))
+    );
     assert!(matches!(
         &agent_items[1],
         MenuItem::Entry {
@@ -2801,14 +2821,21 @@ index 1111111..2222222 100644
 ";
     let snapshot = parse_collected(Source::Uncommitted, "1\t1\tsrc/lib.rs\n", patch, false);
     assert!(
-        snapshot.lines.iter().all(|line| !matches!(line.kind, LineKind::Gap(_))),
+        snapshot
+            .lines
+            .iter()
+            .all(|line| !matches!(line.kind, LineKind::Gap(_))),
         "expected compact patch fixture without gaps"
     );
     let full_patch = format!(
         "diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,20 +1,20 @@\n{}\n-old\n+new\n",
-        (1..=19).map(|i| format!(" line {i}")).collect::<Vec<_>>().join("\n"),
+        (1..=19)
+            .map(|i| format!(" line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
     );
-    let full_snapshot = parse_collected(Source::Uncommitted, "1\t1\tsrc/lib.rs\n", &full_patch, true);
+    let full_snapshot =
+        parse_collected(Source::Uncommitted, "1\t1\tsrc/lib.rs\n", &full_patch, true);
     let gap = full_snapshot
         .lines
         .iter()
@@ -2826,7 +2853,10 @@ index 1111111..2222222 100644
         emphasis: Vec::new(),
     };
     let wrapped_hunk = Line {
-        content: format!("@@ -1,3 +1,3 @@ {}", "fn very_long_symbol_name() ".repeat(8)),
+        content: format!(
+            "@@ -1,3 +1,3 @@ {}",
+            "fn very_long_symbol_name() ".repeat(8)
+        ),
         ..short_hunk.clone()
     };
     assert_eq!(estimate_diff_line_height(&short_hunk, 480.0, 13.0), 24.0);
@@ -2867,10 +2897,16 @@ index 1111111..2222222 100644
     };
     let row_13 = (13.0f32 * 1.5).round();
     let row_16 = (16.0f32 * 1.5).round();
-    assert_eq!(estimate_diff_line_height(&short_context, 480.0, 13.0), row_13);
+    assert_eq!(
+        estimate_diff_line_height(&short_context, 480.0, 13.0),
+        row_13
+    );
     assert_eq!(estimate_diff_line_height(&short_add, 480.0, 13.0), row_13);
     assert_eq!(estimate_diff_line_height(&short_del, 480.0, 13.0), row_13);
-    assert_eq!(estimate_diff_line_height(&short_context, 480.0, 16.0), row_16);
+    assert_eq!(
+        estimate_diff_line_height(&short_context, 480.0, 16.0),
+        row_16
+    );
 
     let long_code = Line {
         content: "let value = compute_something(arg_one, arg_two, arg_three); ".repeat(4),
@@ -2906,7 +2942,10 @@ fn diff_list_size_hints_report_full_extent_and_update_on_gap_splice(cx: &mut gpu
     let lines = (0..220)
         .map(|i| {
             let (kind, content) = match i {
-                0 => (crate::review_diff::LineKind::FileHeader, "src/big.rs".into()),
+                0 => (
+                    crate::review_diff::LineKind::FileHeader,
+                    "src/big.rs".into(),
+                ),
                 1 => (
                     crate::review_diff::LineKind::HunkHeader,
                     "@@ -1,220 +1,220 @@".into(),
@@ -2935,10 +2974,7 @@ fn diff_list_size_hints_report_full_extent_and_update_on_gap_splice(cx: &mut gpu
 
     let list_state = ListState::new(0, ListAlignment::Top, px(512.0));
     list_state.reset(lines.len());
-    list_state.set_size_hints(
-        0..lines.len(),
-        row_heights.iter().map(|h| Some(px(*h))),
-    );
+    list_state.set_size_hints(0..lines.len(), row_heights.iter().map(|h| Some(px(*h))));
 
     let (harness, cx) = cx.add_window_view(|_, _| DiffHintHarness {
         list_state: list_state.clone(),
@@ -2976,21 +3012,27 @@ fn diff_list_size_hints_report_full_extent_and_update_on_gap_splice(cx: &mut gpu
     );
 
     // Diff tree list keeps uniform 30px hints across remeasure reset.
-    let tree_list = ListState::new(0, ListAlignment::Top, px(180.0))
-        .with_uniform_item_height(px(30.0));
+    let tree_list =
+        ListState::new(0, ListAlignment::Top, px(180.0)).with_uniform_item_height(px(30.0));
     tree_list.reset_with_uniform_height(50, px(30.0));
     let (tree_harness, cx) = cx.add_window_view(|_, _| DiffHintHarness {
         list_state: tree_list.clone(),
         row_heights: vec![30.0; 50],
     });
     cx.run_until_parked();
-    assert_eq!(tree_list.max_offset_for_scrollbar().y, px(50.0 * 30.0 - 300.0));
+    assert_eq!(
+        tree_list.max_offset_for_scrollbar().y,
+        px(50.0 * 30.0 - 300.0)
+    );
     tree_harness.update(cx, |view, cx| {
         view.list_state.reset_with_uniform_height(50, px(30.0));
         cx.notify();
     });
     cx.run_until_parked();
-    assert_eq!(tree_list.max_offset_for_scrollbar().y, px(50.0 * 30.0 - 300.0));
+    assert_eq!(
+        tree_list.max_offset_for_scrollbar().y,
+        px(50.0 * 30.0 - 300.0)
+    );
 }
 
 #[test]
@@ -3136,16 +3178,22 @@ fn cached_panel_delivers_clicks_to_nested_simulator_screen(cx: &mut gpui::TestAp
                 .flex()
                 .child(div().flex_1().h_full())
                 .child(
-                    div().h_full().flex_none().w(px(400.0)).flex().relative().child(
-                        self.panel.clone().cached(
-                            StyleRefinement::default()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .w(px(400.0))
-                                .h_full(),
+                    div()
+                        .h_full()
+                        .flex_none()
+                        .w(px(400.0))
+                        .flex()
+                        .relative()
+                        .child(
+                            self.panel.clone().cached(
+                                StyleRefinement::default()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .w(px(400.0))
+                                    .h_full(),
+                            ),
                         ),
-                    ),
                 )
         }
     }
@@ -3202,7 +3250,10 @@ fn cached_panel_delivers_clicks_to_nested_simulator_screen(cx: &mut gpui::TestAp
 
     assert_eq!(downs.get(), 1, "mouse_down should fire after cached replay");
     assert_eq!(ups.get(), 1, "mouse_up should fire after cached replay");
-    assert!(moves.get() >= 1, "mouse_moved should fire after cached replay");
+    assert!(
+        moves.get() >= 1,
+        "mouse_moved should fire after cached replay"
+    );
     let (cu, cv) = last_uv.get().expect("uv recorded");
     assert!((cu - 0.5).abs() < 0.01 && (cv - 0.5).abs() < 0.01);
 }

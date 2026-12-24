@@ -617,8 +617,8 @@ fn pi_host_tool_request(
     let Some(tool_name) = call.get("tool").and_then(Value::as_str) else {
         return Some(Err(request_id));
     };
-    let Some(tool) = crate::model::HostToolKind::from_tool_name(tool_name)
-        .filter(|kind| enabled.contains(kind))
+    let Some(tool) =
+        crate::model::HostToolKind::from_tool_name(tool_name).filter(|kind| enabled.contains(kind))
     else {
         return Some(Err(request_id));
     };
@@ -628,15 +628,9 @@ fn pi_host_tool_request(
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
-    let arguments = call
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let arguments = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
     Some(Ok(crate::model::host_tool_request_from_arguments(
-        request_id,
-        call_id,
-        tool,
-        arguments,
+        request_id, call_id, tool, arguments,
     )))
 }
 
@@ -1752,11 +1746,7 @@ impl DriverControl for PiDriver {
         });
     }
 
-    fn respond_host_tool(
-        &self,
-        request_id: String,
-        response: crate::model::HostToolResponse,
-    ) {
+    fn respond_host_tool(&self, request_id: String, response: crate::model::HostToolResponse) {
         let Ok(value) = serde_json::to_string(&response) else {
             return;
         };
@@ -5625,7 +5615,9 @@ mod launch_tests {
                     );
                 }
                 DriverEvent::TextDelta(text) => reply.push_str(&text),
-                DriverEvent::TurnFinished { success, summary, .. } => {
+                DriverEvent::TurnFinished {
+                    success, summary, ..
+                } => {
                     assert!(success, "Pi probe failed: {summary:?}");
                     finished = true;
                     break;
@@ -5634,7 +5626,10 @@ mod launch_tests {
                 _ => {}
             }
         }
-        assert!(saw_request, "Pi did not call browser_inspect in read_only --tools --no-mcp mode");
+        assert!(
+            saw_request,
+            "Pi did not call browser_inspect in read_only --tools --no-mcp mode"
+        );
         assert!(finished);
         assert!(
             reply.contains("PI-HOST-OK") && reply.to_ascii_lowercase().contains("red"),

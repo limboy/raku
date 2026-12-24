@@ -687,7 +687,10 @@ mod tests {
         });
         let breakdown = codex_breakdown(
             Some(&usage),
-            &["/Users/limboy/.codex/AGENTS.md".into(), "/repo/AGENTS.md".into()],
+            &[
+                "/Users/limboy/.codex/AGENTS.md".into(),
+                "/repo/AGENTS.md".into(),
+            ],
         );
         assert_eq!(breakdown.total_tokens, Some(9300));
         assert_eq!(breakdown.window, Some(272000));

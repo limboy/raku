@@ -248,9 +248,14 @@ impl WebviewHost {
         unsafe {
             prefs.setTabFocusesLinks(true);
             prefs.setElementFullscreenEnabled(true);
-            prefs.setValue_forKey(Some(&yes), ns_string!("allowsPictureInPictureMediaPlayback"));
+            prefs.setValue_forKey(
+                Some(&yes),
+                ns_string!("allowsPictureInPictureMediaPlayback"),
+            );
             prefs.setValue_forKey(Some(&yes), ns_string!("developerExtrasEnabled"));
-            let os_major = NSProcessInfo::processInfo().operatingSystemVersion().majorVersion;
+            let os_major = NSProcessInfo::processInfo()
+                .operatingSystemVersion()
+                .majorVersion;
             if os_major >= 14 && config_opts.is_agent_owned {
                 prefs.setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::None);
             }
@@ -260,26 +265,28 @@ impl WebviewHost {
         if let Some(page_script) = config_opts.page_capture_script {
             unsafe {
                 let world = WKContentWorld::pageWorld(mtm);
-                let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
-                    WKUserScript::alloc(mtm),
-                    &NSString::from_str(&page_script),
-                    WKUserScriptInjectionTime::AtDocumentStart,
-                    true,
-                    &world,
-                );
+                let script =
+                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                        WKUserScript::alloc(mtm),
+                        &NSString::from_str(&page_script),
+                        WKUserScriptInjectionTime::AtDocumentStart,
+                        true,
+                        &world,
+                    );
                 user_content.addUserScript(&script);
             }
         }
         if let Some(inspector_script) = config_opts.inspector_script {
             unsafe {
                 let world = WKContentWorld::defaultClientWorld(mtm);
-                let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
-                    WKUserScript::alloc(mtm),
-                    &NSString::from_str(&inspector_script),
-                    WKUserScriptInjectionTime::AtDocumentStart,
-                    true,
-                    &world,
-                );
+                let script =
+                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                        WKUserScript::alloc(mtm),
+                        &NSString::from_str(&inspector_script),
+                        WKUserScriptInjectionTime::AtDocumentStart,
+                        true,
+                        &world,
+                    );
                 user_content.addUserScript(&script);
             }
         }
@@ -293,8 +300,9 @@ impl WebviewHost {
         let wk_alloc = RakuWebView::alloc(mtm).set_ivars(RakuWebViewIvars {
             accept_first_mouse: Bool::YES,
         });
-        let wk: Retained<RakuWebView> =
-            unsafe { msg_send![super(wk_alloc), initWithFrame: init_frame, configuration: &*config] };
+        let wk: Retained<RakuWebView> = unsafe {
+            msg_send![super(wk_alloc), initWithFrame: init_frame, configuration: &*config]
+        };
 
         unsafe {
             wk.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
@@ -332,9 +340,9 @@ impl WebviewHost {
         lower_below_scene_overlay(&wk);
 
         let wk_super: Retained<WKWebView> = Retained::into_super(wk.clone());
-        let responder_observer = wk_super
-            .window()
-            .map(|ns_window| ResponderObserver::new(ns_window, wk_super.clone(), callbacks.on_responder_change));
+        let responder_observer = wk_super.window().map(|ns_window| {
+            ResponderObserver::new(ns_window, wk_super.clone(), callbacks.on_responder_change)
+        });
         let load_observer = LoadObserver::new(wk_super, callbacks.on_kvo_change);
 
         Ok(Self {
@@ -407,8 +415,8 @@ impl WebviewHost {
             return (false, None);
         };
         let request = NSURLRequest::requestWithURL(&ns_url);
-        let nav_id = unsafe { self.wk.loadRequest(&request) }
-            .map(|nav| Retained::as_ptr(&nav) as usize);
+        let nav_id =
+            unsafe { self.wk.loadRequest(&request) }.map(|nav| Retained::as_ptr(&nav) as usize);
         (true, nav_id)
     }
 

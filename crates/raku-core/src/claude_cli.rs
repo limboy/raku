@@ -89,9 +89,7 @@ mod tests {
         let current = Features::from_help(
             "  --safe-mode  Skip customizations\n  --forward-subagent-text  Forward text\n  --prompt-suggestions  Emit suggestions",
         );
-        assert!(
-            current.safe_mode && current.forward_subagent_text && current.prompt_suggestions
-        );
+        assert!(current.safe_mode && current.forward_subagent_text && current.prompt_suggestions);
     }
 
     #[test]

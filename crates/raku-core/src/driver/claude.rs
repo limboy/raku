@@ -1039,8 +1039,10 @@ impl ClaudeDriver {
         let reported_result_error = Arc::new(AtomicBool::new(false));
         let shared_reasoning_effort = Arc::new(Mutex::new(reasoning_effort.clone()));
         let applied_effort = Arc::new(Mutex::new(reasoning_effort));
-        let pending_effort_requests =
-            Arc::new(Mutex::new(HashMap::<String, (Option<String>, Option<String>)>::new()));
+        let pending_effort_requests = Arc::new(Mutex::new(HashMap::<
+            String,
+            (Option<String>, Option<String>),
+        >::new()));
         let prompt_prediction = Arc::new(Mutex::new(ClaudePromptPredictionState::default()));
         // Both requests are queued ahead of every prompt. The empty settings
         // overlay probes the actual control handler without changing settings;
@@ -1596,11 +1598,7 @@ impl DriverControl for ClaudeDriver {
         )));
     }
 
-    fn respond_host_tool(
-        &self,
-        request_id: String,
-        response: crate::model::HostToolResponse,
-    ) {
+    fn respond_host_tool(&self, request_id: String, response: crate::model::HostToolResponse) {
         let Some(rpc_id) = self.host_tool_calls.lock().remove(&request_id) else {
             return;
         };
@@ -3584,7 +3582,10 @@ fn handle_message(
         Some("prompt_suggestion") => {
             let (armed, previous_prompt) = {
                 let mut pred = state.prompt_prediction.lock();
-                (pred.armed_completion_token.take(), pred.last_user_prompt.clone())
+                (
+                    pred.armed_completion_token.take(),
+                    pred.last_user_prompt.clone(),
+                )
             };
             let Some(completion_token) = armed else {
                 return;
@@ -4068,7 +4069,7 @@ mod tests {
                     subagent: Default::default(),
                     host_tools: Default::default(),
                     custom_instructions: None,
-                composer_predictions_enabled: false,
+                    composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -6479,7 +6480,7 @@ mod permission_policy_tests {
                         ],
                     },
                     custom_instructions: None,
-                composer_predictions_enabled: false,
+                    composer_predictions_enabled: false,
                 },
                 events,
             )
@@ -6494,7 +6495,9 @@ mod permission_policy_tests {
             while let Ok(event) = event_rx.recv_timeout(std::time::Duration::from_secs(120)) {
                 match event {
                     DriverEvent::Permission { title, detail, .. } => {
-                        panic!("host tool must not trigger can_use_tool (read_only={read_only}): {title} {detail}");
+                        panic!(
+                            "host tool must not trigger can_use_tool (read_only={read_only}): {title} {detail}"
+                        );
                     }
                     DriverEvent::HostToolRequested(req) => {
                         assert_eq!(req.tool, crate::model::HostToolKind::BrowserInspect);
@@ -6518,8 +6521,13 @@ mod permission_policy_tests {
                         );
                     }
                     DriverEvent::TextDelta(text) => reply.push_str(&text),
-                    DriverEvent::TurnFinished { success, summary, .. } => {
-                        assert!(success, "Claude probe failed (read_only={read_only}): {summary:?}");
+                    DriverEvent::TurnFinished {
+                        success, summary, ..
+                    } => {
+                        assert!(
+                            success,
+                            "Claude probe failed (read_only={read_only}): {summary:?}"
+                        );
                         finished = true;
                         break;
                     }
@@ -6527,7 +6535,10 @@ mod permission_policy_tests {
                     _ => {}
                 }
             }
-            assert!(saw_request, "Claude did not call browser_inspect (read_only={read_only})");
+            assert!(
+                saw_request,
+                "Claude did not call browser_inspect (read_only={read_only})"
+            );
             assert!(finished);
             assert!(
                 reply.contains("CLAUDE-HOST-OK") && reply.to_ascii_lowercase().contains("red"),

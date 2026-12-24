@@ -234,10 +234,7 @@ pub(crate) fn questions(request: &Value) -> Option<Vec<UserInputQuestion>> {
             None => format!("{message}\n\n{title}"),
         };
         let (prefill, prefilled_selections) = if options.is_empty() {
-            (
-                property.get("default").and_then(scalar_label),
-                Vec::new(),
-            )
+            (property.get("default").and_then(scalar_label), Vec::new())
         } else if multi_select {
             let mut seen_defaults = HashSet::new();
             let defaults = property
@@ -480,7 +477,9 @@ fn property_value_inner(property: &Value, values: &[String]) -> Option<Value> {
         }
     }
     if let Some(enums) = property.get("enum").and_then(Value::as_array) {
-        let matched = enums.iter().find(|entry| json_values_equal(entry, &value))?;
+        let matched = enums
+            .iter()
+            .find(|entry| json_values_equal(entry, &value))?;
         value = matched.clone();
     }
     if let Some(enums) = property

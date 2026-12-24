@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
-use raku_ui::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{BidirectionalIterator, Dimensions, Scroll};
@@ -32,6 +31,7 @@ use gpui::{
     Task, TextRun, UnderlineStyle, Window, canvas, div, px, rgb,
 };
 use parking_lot::Mutex;
+use raku_ui::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
 
 use raku_client::persistence::DEFAULT_RIGHT_PANEL_WIDTH;
 use raku_ui::theme::{SMALL_UI_FONT_SIZE, Theme, default_font, sp};
@@ -307,7 +307,9 @@ impl TerminalSession {
         }
         let shell_args = match command {
             Some(command) => command_shell_args(command),
-            None => shell_integration::prepare_interactive_shell_args_and_env(&shell, &mut options.env),
+            None => {
+                shell_integration::prepare_interactive_shell_args_and_env(&shell, &mut options.env)
+            }
         };
         options.shell = Some(Shell::new(shell.to_string_lossy().into_owned(), shell_args));
 
@@ -817,7 +819,12 @@ impl TerminalView {
     /// An inline terminal that runs `command` once and then stays readable.
     /// Emits [`TerminalCommandFinished`] when it exits.
     pub fn command(working_directory: PathBuf, command: String, cx: &mut Context<Self>) -> Self {
-        Self::start(working_directory.clone(), working_directory, Some(command), cx)
+        Self::start(
+            working_directory.clone(),
+            working_directory,
+            Some(command),
+            cx,
+        )
     }
 
     fn start(
@@ -2456,7 +2463,10 @@ mod tests {
             make_cell('a', Flags::empty()),
         ]);
         assert_eq!(row.text, "你 a");
-        assert_eq!(row.runs.iter().map(|run| run.len).sum::<usize>(), row.text.len());
+        assert_eq!(
+            row.runs.iter().map(|run| run.len).sum::<usize>(),
+            row.text.len()
+        );
     }
 
     #[test]
@@ -2612,7 +2622,9 @@ mod tests {
         let mut parser = alacritty_terminal::vte::Parser::new();
 
         // Feed progress overwrites via `\r`, alt-screen spam (`?1049h` .. `?1049l`), and final line.
-        handle.shared.feed_bytes(&mut parser, b"compile 10%\rcompile 100%\r\n");
+        handle
+            .shared
+            .feed_bytes(&mut parser, b"compile 10%\rcompile 100%\r\n");
         let after_first = handle.read_bounded(TerminalReadMode::Delta, None, 200, 16_384);
         assert_eq!(after_first.text, "compile 100%\n");
         assert!(!after_first.alt_screen);
@@ -2673,10 +2685,9 @@ mod tests {
 
         // Without shell integration, wait(command_finish) returns immediately with Unknown.
         let started = std::time::Instant::now();
-        let finish_wait = smol::block_on(handle.wait_for(
-            TerminalWaitCondition::CommandFinish,
-            Duration::from_secs(5),
-        ));
+        let finish_wait = smol::block_on(
+            handle.wait_for(TerminalWaitCondition::CommandFinish, Duration::from_secs(5)),
+        );
         assert!(!finish_wait.matched);
         assert!(!finish_wait.timed_out);
         assert_eq!(finish_wait.command_state, CommandState::Unknown);
@@ -2693,31 +2704,36 @@ mod tests {
 
     #[test]
     fn tee_pty_preserves_wakeup_and_resize_with_real_shell() {
-        let handle = match TerminalSession::new(Path::new("/tmp"), 40, 10, Some("printf 'TEE_PTY_OK\\n'")) {
-            Ok((session, _wake)) => {
-                let h = TerminalReaderHandle {
-                    term: session.term.clone(),
-                    shared: session.tee.clone(),
-                    sender: TerminalInputSink::Pty(session.sender.clone()),
-                };
-                let waited = smol::block_on(h.wait_for(
-                    TerminalWaitCondition::Pattern(regex::Regex::new("TEE_PTY_OK").unwrap()),
-                    Duration::from_secs(5),
-                ));
-                assert!(waited.matched, "real PTY output should reach TeePty waiter: {waited:?}");
-                drop(session);
-                h
-            }
-            Err(error) => {
-                // Sandbox may block openpty; fail only on non-permission errors.
-                let msg = format!("{error:#}");
-                assert!(
-                    msg.contains("Operation not permitted") || msg.contains("Permission denied"),
-                    "unexpected PTY spawn failure: {msg}"
-                );
-                return;
-            }
-        };
+        let handle =
+            match TerminalSession::new(Path::new("/tmp"), 40, 10, Some("printf 'TEE_PTY_OK\\n'")) {
+                Ok((session, _wake)) => {
+                    let h = TerminalReaderHandle {
+                        term: session.term.clone(),
+                        shared: session.tee.clone(),
+                        sender: TerminalInputSink::Pty(session.sender.clone()),
+                    };
+                    let waited = smol::block_on(h.wait_for(
+                        TerminalWaitCondition::Pattern(regex::Regex::new("TEE_PTY_OK").unwrap()),
+                        Duration::from_secs(5),
+                    ));
+                    assert!(
+                        waited.matched,
+                        "real PTY output should reach TeePty waiter: {waited:?}"
+                    );
+                    drop(session);
+                    h
+                }
+                Err(error) => {
+                    // Sandbox may block openpty; fail only on non-permission errors.
+                    let msg = format!("{error:#}");
+                    assert!(
+                        msg.contains("Operation not permitted")
+                            || msg.contains("Permission denied"),
+                        "unexpected PTY spawn failure: {msg}"
+                    );
+                    return;
+                }
+            };
         let status = handle.status_snapshot();
         assert_eq!(status.grid_size, (40, 10));
     }
@@ -2772,10 +2788,7 @@ mod tests {
             &mut parser,
             b"\x1b]7;file://localhost/tmp/project%20name\x07",
         );
-        assert_eq!(
-            handle.live_cwd(),
-            PathBuf::from("/tmp/project name")
-        );
+        assert_eq!(handle.live_cwd(), PathBuf::from("/tmp/project name"));
 
         // wait_for(CommandFinish) settles immediately once 133;D arrives.
         handle
@@ -2789,10 +2802,9 @@ mod tests {
                 .shared
                 .feed_bytes(&mut bg_parser, b"done\r\n\x1b]133;D;0\x07");
         });
-        let finish = smol::block_on(handle.wait_for(
-            TerminalWaitCondition::CommandFinish,
-            Duration::from_secs(2),
-        ));
+        let finish = smol::block_on(
+            handle.wait_for(TerminalWaitCondition::CommandFinish, Duration::from_secs(2)),
+        );
         assert!(finish.matched);
         assert!(!finish.timed_out);
         assert_eq!(finish.last_exit_code, Some(0));
@@ -2808,7 +2820,11 @@ mod tests {
         let secret_lflag = libc::ICANON; // ECHO bit clear, ICANON set
         assert!(classify_secret_prompt(secret_lflag, &running, false));
         // Idle shell prompt does not trip secret heuristic even with flags clear.
-        assert!(!classify_secret_prompt(secret_lflag, &CommandState::Prompt, true));
+        assert!(!classify_secret_prompt(
+            secret_lflag,
+            &CommandState::Prompt,
+            true
+        ));
         // Raw TUI mode (ICANON clear) does not trip secret heuristic.
         assert!(!classify_secret_prompt(0, &running, false));
 
@@ -2825,7 +2841,10 @@ mod tests {
             TerminalReaderHandle::format_command_bytes("echo hi\n", true),
             b"echo hi\r".to_vec()
         );
-        let multi = TerminalReaderHandle::format_command_bytes("echo a\x1b[201~evil\x1b[200~\necho b", true);
+        let multi = TerminalReaderHandle::format_command_bytes(
+            "echo a\x1b[201~evil\x1b[200~\necho b",
+            true,
+        );
         assert_eq!(multi, b"\x1b[200~echo aevil\necho b\x1b[201~\r".to_vec());
     }
 

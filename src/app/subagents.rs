@@ -249,11 +249,10 @@ impl SubagentsState {
         runtime_id: Option<Uuid>,
         request: SubagentRequest,
     ) -> Option<String> {
-        if let Some((_, cached)) = self
-            .recent_answers
-            .iter()
-            .rev()
-            .find(|(key, _)| key.0 == parent && key.1 == runtime_id && key.2 == request.request_id)
+        if let Some((_, cached)) =
+            self.recent_answers.iter().rev().find(|(key, _)| {
+                key.0 == parent && key.1 == runtime_id && key.2 == request.request_id
+            })
         {
             return Some(cached.clone());
         }
@@ -273,7 +272,13 @@ impl SubagentsState {
         None
     }
 
-    fn record_answer(&mut self, parent: Uuid, runtime_id: Option<Uuid>, request_id: String, result: String) {
+    fn record_answer(
+        &mut self,
+        parent: Uuid,
+        runtime_id: Option<Uuid>,
+        request_id: String,
+        result: String,
+    ) {
         if self.recent_answers.len() >= MAX_RECENT_SUBAGENT_ANSWERS {
             self.recent_answers.pop_front();
         }
@@ -857,7 +862,12 @@ impl Raku {
             return;
         };
         if background {
-            self.answer_subagent_call(parent_id, runtime_id, request_id, Self::running_result(child));
+            self.answer_subagent_call(
+                parent_id,
+                runtime_id,
+                request_id,
+                Self::running_result(child),
+            );
         }
     }
 
@@ -1142,9 +1152,7 @@ impl Raku {
             .pending
             .iter_mut()
             .filter(|(_, call)| call.parent == parent && call.request_id.is_some())
-            .filter_map(|(child, call)| {
-                Some((*child, call.runtime_id, call.request_id.take()?))
-            })
+            .filter_map(|(child, call)| Some((*child, call.runtime_id, call.request_id.take()?)))
             .collect::<Vec<_>>();
         for (child, runtime_id, request_id) in promoted {
             if let Some(origin) = self

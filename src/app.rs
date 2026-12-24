@@ -14,9 +14,8 @@ use gpui::{
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, NavigationDirection, ObjectFit, PathPromptOptions, Pixels, Point, Render,
     ScrollHandle, SharedString, Stateful, StyleRefinement, TextRun, WeakEntity, Window,
-    WindowBounds, canvas,
-    div, ease_out_quint, fill, img, linear_color_stop, linear_gradient, list, point, prelude::*,
-    pulsating_between, px, rgb,
+    WindowBounds, canvas, div, ease_out_quint, fill, img, linear_color_stop, linear_gradient, list,
+    point, prelude::*, pulsating_between, px, rgb,
 };
 use uuid::Uuid;
 
@@ -72,11 +71,12 @@ use crate::ui::{
 };
 use crate::{
     CancelTaskSwitch, CancelTurn, CloseFind, CloseWindow, ConfirmTaskSwitch, CopySelection,
-    FindNext, FindPrevious, FocusComposer, LookUp, NavigateBack, NavigateForward, NewGroupChat, NewProject,
-    NewSession, OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings, ReplaceAllMatches,
-    SaveFile, SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward,
-    ToggleCommandPalette, ToggleFindCaseSensitive, ToggleFindRegex, ToggleFindWholeWord,
-    ToggleFpsCounter, ToggleModelPicker, ToggleProjects, ToggleRightPanel, ToggleUsagePanel,
+    FindNext, FindPrevious, FocusComposer, LookUp, NavigateBack, NavigateForward, NewGroupChat,
+    NewProject, NewSession, OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings,
+    ReplaceAllMatches, SaveFile, SelectFirstTask, SelectLastTask, SwitchTaskBackward,
+    SwitchTaskForward, ToggleCommandPalette, ToggleFindCaseSensitive, ToggleFindRegex,
+    ToggleFindWholeWord, ToggleFpsCounter, ToggleModelPicker, ToggleProjects, ToggleRightPanel,
+    ToggleUsagePanel,
 };
 
 const TRAFFIC_LIGHT_CLEARANCE: f32 = 86.0;
@@ -957,7 +957,11 @@ impl PendingUserInput {
                 }
             } else if let Some(prefill) = question.prefill.as_ref() {
                 if question.fixed_options && !question.options.is_empty() {
-                    if question.options.iter().any(|option| &option.label == prefill) {
+                    if question
+                        .options
+                        .iter()
+                        .any(|option| &option.label == prefill)
+                    {
                         selections.insert(question.id.clone(), vec![prefill.clone()]);
                     }
                 } else {
@@ -980,7 +984,8 @@ impl PendingUserInput {
     }
 
     fn current_question_is_secret(&self) -> bool {
-        self.current_question().is_some_and(|question| question.secret)
+        self.current_question()
+            .is_some_and(|question| question.secret)
     }
 
     fn can_advance(&self) -> bool {
@@ -1724,14 +1729,14 @@ mod activity_read;
 mod approvals;
 mod artifacts;
 mod autocomplete;
+mod automation_dialog;
+mod automations;
 mod background_work;
 mod backup_settings;
 mod branches;
 mod cli;
 mod cli_install;
 mod code_review;
-mod automation_dialog;
-mod automations;
 mod command_palette;
 mod command_palette_filters;
 mod commit_dialog;
@@ -1777,6 +1782,7 @@ mod transcript_view;
 mod usage_meter;
 
 pub use autocomplete::init as init_composer_autocomplete;
+pub use automation_dialog::init as init_automation_dialog_keys;
 use background_work::{
     BackgroundWorkRegistry, work_kind_icon, work_status_color, work_status_label,
 };
@@ -1790,7 +1796,6 @@ pub use goal_dialog::init as init_goal_dialog_keys;
 pub use group_chat::dialog::init as init_group_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
 use right_panel::{RightPanel, RightPanelEvent, RightPanelSurface};
-pub use automation_dialog::init as init_automation_dialog_keys;
 pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;
 use sidebar::{SidebarDateBoundaries, SidebarProjectFilter, SidebarRow};
@@ -2093,8 +2098,8 @@ impl Raku {
                 .placeholder(tr!("input.detected_automatically"))
         });
         let menus = Rc::new(RefCell::new(HashMap::new()));
-        let right_panel =
-            cx.new(|cx| RightPanel::new(daemon.clone(), composer.clone(), menus.clone(), window, cx));
+        let right_panel = cx
+            .new(|cx| RightPanel::new(daemon.clone(), composer.clone(), menus.clone(), window, cx));
         let navigation_rail = cx.new(ConversationNavigationRail::new);
         let sidebar_pane = RakuPane::new(Raku::sidebar_pane_content, cx);
         let transcript_pane = RakuPane::new(Raku::transcript_pane_content, cx);
@@ -2644,12 +2649,15 @@ impl Raku {
                 },
             )
             .detach();
-            cx.subscribe(&skills_search, |this: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Edited) {
-                    this.skills_selected = None;
-                    cx.notify();
-                }
-            })
+            cx.subscribe(
+                &skills_search,
+                |this: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Edited) {
+                        this.skills_selected = None;
+                        cx.notify();
+                    }
+                },
+            )
             .detach();
             cx.subscribe(
                 &session_rename_input,
@@ -3020,7 +3028,9 @@ impl Raku {
                 message_edit: None,
                 transcript_rows,
                 anchored_transcript_rows,
-                transcript_row_heights: RefCell::new(transcript::TranscriptRowHeightCache::default()),
+                transcript_row_heights: RefCell::new(
+                    transcript::TranscriptRowHeightCache::default(),
+                ),
                 transcript_rows_session_id: Cell::new(None),
                 sidebar_list_state,
                 sidebar_scrollbar: ScrollbarState::new(),

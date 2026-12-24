@@ -609,7 +609,10 @@ impl Raku {
             .and_then(|parent| self.standard_side_chat_id(parent.id));
         if self.right_panel_visible
             && let Some(standard) = standard
-            && let Some(index) = self.right_panel.read(cx).active_side_chat_tab_index(standard)
+            && let Some(index) = self
+                .right_panel
+                .read(cx)
+                .active_side_chat_tab_index(standard)
         {
             self.close_right_panel_surface(index, cx);
             let focus = self.composer_focus(cx);
@@ -715,18 +718,14 @@ impl Raku {
         cx.notify();
     }
 
-    fn sync_side_chat_composer_placeholder(
-        &self,
-        placeholder: SideChatPlaceholder,
-        cx: &mut App,
-    ) {
+    fn sync_side_chat_composer_placeholder(&self, placeholder: SideChatPlaceholder, cx: &mut App) {
         if self.side_chat.placeholder.get() == placeholder {
             return;
         }
         self.side_chat.placeholder.set(placeholder);
-        self.side_chat
-            .composer
-            .update(cx, |composer, cx| composer.set_placeholder(placeholder.label(), cx));
+        self.side_chat.composer.update(cx, |composer, cx| {
+            composer.set_placeholder(placeholder.label(), cx)
+        });
     }
 
     /// Park the composer's text as the current side chat's draft and load
@@ -1025,10 +1024,13 @@ impl Raku {
                 match message.role {
                     MessageRole::User => {
                         let bubble_width = (content_width * 0.88 - 24.0).max(80.0);
-                        let metrics = self.transcript_markdown_metrics(MarkdownMetrics::USER_MESSAGE);
-                        let body =
-                            estimate_markdown_height(message.visible_content(), bubble_width, metrics)
-                                + 16.0;
+                        let metrics =
+                            self.transcript_markdown_metrics(MarkdownMetrics::USER_MESSAGE);
+                        let body = estimate_markdown_height(
+                            message.visible_content(),
+                            bubble_width,
+                            metrics,
+                        ) + 16.0;
                         let has_quote = session.is_some_and(|session| {
                             let first_user = session
                                 .messages
@@ -1045,8 +1047,11 @@ impl Raku {
                     }
                     MessageRole::Assistant => {
                         let metrics = self.transcript_markdown_metrics(MarkdownMetrics::BODY);
-                        let body =
-                            estimate_markdown_height(message.visible_content(), content_width, metrics);
+                        let body = estimate_markdown_height(
+                            message.visible_content(),
+                            content_width,
+                            metrics,
+                        );
                         let has_footer = session.is_some_and(|session| {
                             let ends_turn = session
                                 .messages
@@ -1275,8 +1280,11 @@ impl Raku {
             .and_then(|origin| origin.anchor.as_ref())
             .filter(|_| session.messages.is_empty() && session.turns.is_empty())
             .map(|anchor| (anchor.quote.clone(), anchor.source_path.clone()));
-        let placeholder =
-            side_chat_composer_placeholder(session.is_subagent(), busy, self.session_can_steer(session));
+        let placeholder = side_chat_composer_placeholder(
+            session.is_subagent(),
+            busy,
+            self.session_can_steer(session),
+        );
         let (rows, tail_len) = Self::side_chat_rows(session, busy);
         let empty = rows.is_empty();
         if !loaded {

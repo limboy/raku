@@ -907,7 +907,10 @@ impl Raku {
         };
         let show_replying_dot = !self.right_panel_visible && self.selected_side_chat_is_replying();
         let tooltip = if show_replying_dot {
-            format!("{label} (⌘⇧B) · {}", tr!("side_chat.popover_tooltip_replying"))
+            format!(
+                "{label} (⌘⇧B) · {}",
+                tr!("side_chat.popover_tooltip_replying")
+            )
         } else {
             format!("{label} (⌘⇧B)")
         };
@@ -1096,7 +1099,10 @@ impl Raku {
                 .pending_session_activation
                 .as_ref()
                 .is_none_or(|pending| {
-                    !self.state.favorite_session_ids.contains(&pending.session_id)
+                    !self
+                        .state
+                        .favorite_session_ids
+                        .contains(&pending.session_id)
                 })
     }
 
@@ -1996,10 +2002,8 @@ impl Raku {
                                     .child(icon("icons/ant/pause.svg", 12.0, theme.text_ghost)),
                             )
                         } else {
-                            let tooltip = tr!(
-                                "automation.sidebar_tooltip_active",
-                                schedule = schedule
-                            );
+                            let tooltip =
+                                tr!("automation.sidebar_tooltip_active", schedule = schedule);
                             element.child(
                                 div()
                                     .id(SharedString::from(format!(
@@ -2403,14 +2407,10 @@ impl Raku {
             } else {
                 ("icons/ant/alarm-clock.svg", theme.accent)
             };
-            let run_focus = self.transcript_control_focus(
-                format!("automation-ready-run-{session_id}"),
-                cx,
-            );
-            let edit_focus = self.transcript_control_focus(
-                format!("automation-ready-edit-{session_id}"),
-                cx,
-            );
+            let run_focus =
+                self.transcript_control_focus(format!("automation-ready-run-{session_id}"), cx);
+            let edit_focus =
+                self.transcript_control_focus(format!("automation-ready-edit-{session_id}"), cx);
             return div()
                 .flex_1()
                 .flex()
@@ -2481,9 +2481,7 @@ impl Raku {
                                 .role(gpui::Role::Button)
                                 .track_focus(&run_focus)
                                 .tab_index(0)
-                                .focus_visible(|style| {
-                                    style.border_1().border_color(theme.accent)
-                                })
+                                .focus_visible(|style| style.border_1().border_color(theme.accent))
                                 .h(px(30.0))
                                 .px(px(14.0))
                                 .rounded_full()
@@ -2522,9 +2520,7 @@ impl Raku {
                                 .role(gpui::Role::Button)
                                 .track_focus(&edit_focus)
                                 .tab_index(0)
-                                .focus_visible(|style| {
-                                    style.border_1().border_color(theme.accent)
-                                })
+                                .focus_visible(|style| style.border_1().border_color(theme.accent))
                                 .h(px(30.0))
                                 .px(px(14.0))
                                 .rounded_full()
@@ -2740,11 +2736,14 @@ fn sidebar_session_menu_items(
                 });
             },
         ));
-        items.push(MenuItem::new(tr!("automation.edit_menu"), move |window, cx| {
-            let _ = edit_raku.update(cx, |raku, cx| {
-                raku.open_edit_automation_dialog(session_id, window, cx);
-            });
-        }));
+        items.push(MenuItem::new(
+            tr!("automation.edit_menu"),
+            move |window, cx| {
+                let _ = edit_raku.update(cx, |raku, cx| {
+                    raku.open_edit_automation_dialog(session_id, window, cx);
+                });
+            },
+        ));
         items.push(MenuItem::Separator);
     }
     let pin_raku = raku.clone();

@@ -244,7 +244,9 @@ pub fn set_clipboard(xcode: &Xcode, udid: &str, text: &str) -> anyhow::Result<()
 }
 
 pub fn get_clipboard(xcode: &Xcode, udid: &str) -> anyhow::Result<String> {
-    let output = run(simctl(xcode).env("LANG", "en_US.UTF-8").args(["pbpaste", udid]))?;
+    let output = run(simctl(xcode)
+        .env("LANG", "en_US.UTF-8")
+        .args(["pbpaste", udid]))?;
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
@@ -337,7 +339,19 @@ fn is_media_file(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "heic" | "heif" | "gif" | "webp" | "tif" | "tiff" | "bmp" | "mov" | "mp4" | "m4v"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "heic"
+            | "heif"
+            | "gif"
+            | "webp"
+            | "tif"
+            | "tiff"
+            | "bmp"
+            | "mov"
+            | "mp4"
+            | "m4v"
     )
 }
 
@@ -365,10 +379,7 @@ fn unique_destination(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
         return candidate;
     }
     let path = Path::new(name);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = path.extension().and_then(|s| s.to_str());
     for index in 2..10_000 {
         let next = match ext {

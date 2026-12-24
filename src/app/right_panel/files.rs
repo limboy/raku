@@ -568,7 +568,11 @@ pub(super) fn visible_working_tree_entries(
 pub(super) fn split_breadcrumb_path(path: &str) -> (Option<String>, String) {
     match path.rsplit_once('/') {
         Some((parent, name)) if !parent.is_empty() && !name.is_empty() => {
-            let formatted = parent.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" / ");
+            let formatted = parent
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / ");
             if formatted.is_empty() {
                 (None, name.to_owned())
             } else {
@@ -695,7 +699,12 @@ impl RightPanel {
             .then(|| fitted_file_tree_width(panel_width, self.file_tree_width));
         let pane_width = panel_width - tree_width.unwrap_or_default();
         let tree = tree_width.map(|width| {
-            self.render_file_tree(selected_path.as_deref(), width, host.has_selected_project, cx)
+            self.render_file_tree(
+                selected_path.as_deref(),
+                width,
+                host.has_selected_project,
+                cx,
+            )
         });
         let editor = if let Some(path) = selected_path {
             self.render_right_panel_file(path, None, pane_width, host, window, cx)
@@ -811,12 +820,7 @@ impl RightPanel {
                                 .text_color(theme.text_tertiary)
                                 .child(" / "),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(theme.text)
-                                .child(file_name),
-                        );
+                        .child(div().flex_none().text_color(theme.text).child(file_name));
                 } else {
                     container = container.child(
                         div()

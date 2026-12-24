@@ -490,9 +490,7 @@ pub fn load_chrome(identifier: &str) -> Option<Arc<DeviceChrome>> {
 }
 
 fn load_chrome_uncached(identifier: &str) -> Option<DeviceChrome> {
-    let short = identifier
-        .strip_prefix(CHROME_PREFIX)
-        .unwrap_or(identifier);
+    let short = identifier.strip_prefix(CHROME_PREFIX).unwrap_or(identifier);
     let resources = PathBuf::from(DEVICEKIT_CHROME_DIR)
         .join(format!("{short}.devicechrome"))
         .join("Contents/Resources");

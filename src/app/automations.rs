@@ -121,7 +121,10 @@ pub(super) fn automation_schedule_label(schedule: AutomationSchedule) -> String 
             tr!("automation.every_minutes", count = minutes)
         }
         AutomationSchedule::Daily { hour, minute } => {
-            tr!("automation.daily_at", time = automation_time_label(hour, minute))
+            tr!(
+                "automation.daily_at",
+                time = automation_time_label(hour, minute)
+            )
         }
         AutomationSchedule::Weekly {
             weekday,
@@ -1012,8 +1015,9 @@ impl Raku {
                     let mut session = AgentSession::new(project_id, provider);
                     session.model = model.clone();
                     session.reasoning_effort = reasoning_effort.clone();
-                    session.runtime_mode =
-                        AutomationAccess::resolve(access, provider).launch(provider).0;
+                    session.runtime_mode = AutomationAccess::resolve(access, provider)
+                        .launch(provider)
+                        .0;
                     session.detail_loaded = true;
                     session.automation = Some(SessionAutomation::new(
                         prompt.clone(),
@@ -1103,7 +1107,9 @@ impl Raku {
         session.provider = provider;
         session.model = model;
         session.reasoning_effort = reasoning_effort;
-        session.runtime_mode = AutomationAccess::resolve(access, provider).launch(provider).0;
+        session.runtime_mode = AutomationAccess::resolve(access, provider)
+            .launch(provider)
+            .0;
         session.updated_at = now;
 
         if prompt_changed || delivery_changed || target_changed {
@@ -1707,9 +1713,7 @@ mod tests {
         let error = parse_change_probe_response("{\"has_update\": tru}")
             .expect_err("invalid json")
             .to_string();
-        assert!(
-            error.starts_with("scheduled check reply has no <has_update> tag or valid JSON: ")
-        );
+        assert!(error.starts_with("scheduled check reply has no <has_update> tag or valid JSON: "));
     }
 
     #[test]
@@ -1808,7 +1812,10 @@ mod tests {
         assert!(attached.prompt.contains("<automation_updates>"));
         assert!(attached.prompt.contains("Fresh digest"));
         assert!(!attached.prompt.contains("old reply"));
-        assert_eq!(attached.display_content.as_deref(), Some("Summarize item 1"));
+        assert_eq!(
+            attached.display_content.as_deref(),
+            Some("Summarize item 1")
+        );
     }
 
     #[test]

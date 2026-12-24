@@ -21,10 +21,10 @@ use crate::model::{
 };
 use crate::persistence::{ComposerDraftStore, PersistedState, SessionDeltaHint, StateStore};
 use crate::settings::DaemonSettingsStore;
-use raku_protocol::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
 pub use raku_protocol::encode_enum;
 #[cfg(test)]
 use raku_protocol::event_from_wire;
+use raku_protocol::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
 use raku_protocol::{decode_enum, event_to_wire};
 
 /// How many fully hydrated transcripts the daemon keeps resident.
@@ -52,10 +52,9 @@ struct CheckpointCaptureLockGuard<'a> {
 impl Drop for CheckpointCaptureLockGuard<'_> {
     fn drop(&mut self) {
         let mut locks = self.locks.lock();
-        if locks
-            .get(&self.key)
-            .is_some_and(|existing| Arc::ptr_eq(existing, &self.entry) && Arc::strong_count(existing) == 2)
-        {
+        if locks.get(&self.key).is_some_and(|existing| {
+            Arc::ptr_eq(existing, &self.entry) && Arc::strong_count(existing) == 2
+        }) {
             locks.remove(&self.key);
         }
     }
@@ -497,10 +496,8 @@ impl Backend for RakuBackend {
                         .get(&id)
                         .copied()
                         .unwrap_or_else(Uuid::new_v4);
-                    if let Some(existing) = state
-                        .sessions
-                        .iter_mut()
-                        .find(|existing| existing.id == id)
+                    if let Some(existing) =
+                        state.sessions.iter_mut().find(|existing| existing.id == id)
                     {
                         if !session.detail_loaded {
                             // Moving to another project also resets the
@@ -549,10 +546,8 @@ impl Backend for RakuBackend {
                         rejected_session_ids.push(id);
                         continue;
                     }
-                    let Some(existing_index) = state
-                        .sessions
-                        .iter()
-                        .position(|existing| existing.id == id)
+                    let Some(existing_index) =
+                        state.sessions.iter().position(|existing| existing.id == id)
                     else {
                         rejected_session_ids.push(id);
                         continue;

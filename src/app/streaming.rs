@@ -674,11 +674,10 @@ impl Raku {
                 // Starting a child needs every runtime in place; the drain
                 // loop acts on this once it has put them back.
                 let req_id = request.request_id.clone();
-                if let Some(cached) = self.subagents.queue_owner_request(
-                    session_id,
-                    runtime.runtime_id,
-                    request,
-                ) {
+                if let Some(cached) =
+                    self.subagents
+                        .queue_owner_request(session_id, runtime.runtime_id, request)
+                {
                     runtime.driver.respond_subagent(req_id, cached);
                 }
             }

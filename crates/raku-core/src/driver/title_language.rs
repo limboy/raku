@@ -183,7 +183,8 @@ impl TitleLanguageContext {
         // title follows the language of the user's own question. Strip any
         // appended [[raku-surfaces]] note so surface paths/URLs never skew it.
         let cleaned = crate::model::strip_surfaces_context(&prompt);
-        let Some(language) = predominant_language(crate::model::side_chat_question(&cleaned)) else {
+        let Some(language) = predominant_language(crate::model::side_chat_question(&cleaned))
+        else {
             return prompt;
         };
         if self.pending.swap(false, Ordering::AcqRel) {

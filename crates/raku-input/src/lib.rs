@@ -8,14 +8,6 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use raku_client::composer_complete::PromptToken;
-use raku_md::highlight::{self, Lang, TokenClass};
-use raku_md::selection::{SelectionGranularity, word_range as md_word_range};
-use raku_ui::platform::{
-    LookUpRequest, utf16_offset_to_utf8, utf8_offset_to_utf16,
-};
-use raku_ui::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
-use raku_ui::ui::scrollbar::{self, ScrollbarState};
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, DispatchPhase, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
@@ -24,6 +16,12 @@ use gpui::{
     ScrollHandle, SharedString, StyledText, Subscription, Task, TextLayout, TextRun,
     UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, size,
 };
+use raku_client::composer_complete::PromptToken;
+use raku_md::highlight::{self, Lang, TokenClass};
+use raku_md::selection::{SelectionGranularity, word_range as md_word_range};
+use raku_ui::platform::{LookUpRequest, utf8_offset_to_utf16, utf16_offset_to_utf8};
+use raku_ui::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
+use raku_ui::ui::scrollbar::{self, ScrollbarState};
 use unicode_segmentation::UnicodeSegmentation;
 
 use raku_ui::theme::{Theme, sp};
@@ -1031,11 +1029,7 @@ impl TextInput {
 
     /// Show or clear an empty-composer ghost prediction without mutating the
     /// placeholder or resizing the composer.
-    pub fn set_prediction(
-        &mut self,
-        prediction: Option<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_prediction(&mut self, prediction: Option<SharedString>, cx: &mut Context<Self>) {
         if self.prediction != prediction {
             self.prediction = prediction;
             cx.notify();
@@ -1686,7 +1680,8 @@ impl TextInput {
         let (current_row, goal_x) = if let Some(navigation) = continuing {
             (navigation.visual_row, navigation.goal_x)
         } else {
-            let Some(position) = layout.position_for_index(self.content_offset_to_display(anchor)) else {
+            let Some(position) = layout.position_for_index(self.content_offset_to_display(anchor))
+            else {
                 self.vertical_navigation = None;
                 cx.propagate();
                 return;
@@ -1712,7 +1707,8 @@ impl TextInput {
             return;
         }
 
-        let Some((display_offset, cursor_x)) = visual_row_offset_for_x(&layout, target_row, goal_x) else {
+        let Some((display_offset, cursor_x)) = visual_row_offset_for_x(&layout, target_row, goal_x)
+        else {
             self.vertical_navigation = None;
             cx.propagate();
             return;
@@ -2385,7 +2381,12 @@ impl TextInput {
     /// capture pass, so whatever the press lands on can still take focus in
     /// its own bubble pass; a press on nothing focusable leaves the window's
     /// focus-lost fallback to pick the next home.
-    fn on_mouse_down_out(&mut self, _: &MouseDownEvent, window: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_down_out(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
         if self.focus_handle.is_focused(window) {
             window.blur();
         }
@@ -2618,9 +2619,7 @@ impl TextInput {
         let (slice_start, slice_end) = if end <= line.end {
             let s = clamp_char_boundary(
                 &self.content,
-                start
-                    .saturating_sub(MAX_SLICE_BYTES / 2)
-                    .max(line.start),
+                start.saturating_sub(MAX_SLICE_BYTES / 2).max(line.start),
             );
             let mut e = end.saturating_add(MAX_SLICE_BYTES / 2).min(line.end);
             while e < line.end && !self.content.is_char_boundary(e) {
@@ -2641,7 +2640,8 @@ impl TextInput {
         let atoms_clone = self.atoms.clone();
         let baseline_origin = Rc::new(move |adjusted_utf16: Range<usize>| {
             let local_byte = utf16_offset_to_utf8(&slice_clone, adjusted_utf16.start);
-            let content_byte = snap_atom_offset(&atoms_clone, (slice_start + local_byte).min(slice_end));
+            let content_byte =
+                snap_atom_offset(&atoms_clone, (slice_start + local_byte).min(slice_end));
             let display_byte = clamp_char_boundary(&content_clone, content_byte);
             baseline_origin_for_display_index(&layout, display_byte)
                 .map_or_else(|| layout.bounds().origin, |(pt, _)| pt)
@@ -2684,9 +2684,7 @@ impl TextInput {
         let line = logical_line_range(&self.content, offset);
         let slice_start = clamp_char_boundary(
             &self.content,
-            offset
-                .saturating_sub(CONTEXT_RADIUS_BYTES)
-                .max(line.start),
+            offset.saturating_sub(CONTEXT_RADIUS_BYTES).max(line.start),
         )
         .min(word.start);
         let mut slice_end = offset
@@ -2765,10 +2763,7 @@ impl TextInput {
                 }
             }
             SelectionGranularity::Word => {
-                let anchor = self
-                    .selected_word_range
-                    .clone()
-                    .unwrap_or(offset..offset);
+                let anchor = self.selected_word_range.clone().unwrap_or(offset..offset);
                 let head = self.snap_selection(word_range_at(&self.content, offset));
                 let head_start = if head.is_empty() { offset } else { head.start };
                 let head_end = if head.is_empty() { offset } else { head.end };
@@ -2788,10 +2783,7 @@ impl TextInput {
                     self.selected_range = 0..self.content.len();
                     self.selection_reversed = false;
                 } else {
-                    let anchor = self
-                        .selected_word_range
-                        .clone()
-                        .unwrap_or(offset..offset);
+                    let anchor = self.selected_word_range.clone().unwrap_or(offset..offset);
                     let head = self.snap_selection(logical_line_range(&self.content, offset));
                     if offset < anchor.start {
                         self.selected_range = head.start..anchor.end;
@@ -3040,8 +3032,8 @@ fn baseline_origin_for_display_index(
                 let is_last_row_of_line = row_ix + 1 == row_count;
                 if index < row_end || is_last_row_of_line {
                     let clamped = index.clamp(row_start, row_end);
-                    let x = bounds.left() + unwrapped.x_for_index(clamped - line_start)
-                        - row_start_x;
+                    let x =
+                        bounds.left() + unwrapped.x_for_index(clamped - line_start) - row_start_x;
                     let padding_top = (line_height - unwrapped.ascent - unwrapped.descent) / 2.0;
                     let baseline_y = row_top + padding_top + unwrapped.ascent;
                     return Some((point(x, baseline_y), f32::from(unwrapped.font_size)));
@@ -3743,9 +3735,15 @@ impl Element for InputElement {
         let theme = Theme::current(cx);
         let content_is_empty = content.is_empty();
         let masked = input.masked;
-        let display_selected = (!content_is_empty).then(|| input.content_range_to_display(&input.selected_range));
+        let display_selected =
+            (!content_is_empty).then(|| input.content_range_to_display(&input.selected_range));
         let display_marked = (!content_is_empty)
-            .then(|| input.marked_range.as_ref().map(|range| input.content_range_to_display(range)))
+            .then(|| {
+                input
+                    .marked_range
+                    .as_ref()
+                    .map(|range| input.content_range_to_display(range))
+            })
             .flatten();
         let code_editor = input.code_editor;
         let code_theme = raku_md::code_theme::CodeTheme::from_theme(&theme);
@@ -3753,9 +3751,19 @@ impl Element for InputElement {
             if input.prediction.is_some() {
                 // Keep one transparent space in layout so caret index 0 and
                 // line height remain valid without resizing for long predictions.
-                (SharedString::from(" "), gpui::transparent_black(), None, None)
+                (
+                    SharedString::from(" "),
+                    gpui::transparent_black(),
+                    None,
+                    None,
+                )
             } else {
-                (input.placeholder.clone(), ghost_text_color(&theme), None, None)
+                (
+                    input.placeholder.clone(),
+                    ghost_text_color(&theme),
+                    None,
+                    None,
+                )
             }
         } else if masked {
             (
@@ -3991,7 +3999,8 @@ impl Element for InputElement {
                 Pixels::ZERO
             };
             let active_left = bounds.left() - px(6.0);
-            let active_width = (clip_bounds.right().max(bounds.right()) - active_left).max(Pixels::ZERO);
+            let active_width =
+                (clip_bounds.right().max(bounds.right()) - active_left).max(Pixels::ZERO);
             let mut y = bounds.origin.y;
             for (line_ix, line) in text_layout.line_layouts().iter().enumerate() {
                 let row_count = line.wrap_boundaries().len() + 1;
@@ -4117,9 +4126,10 @@ impl Render for TextInput {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_context_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .when(!self.keep_focus_on_outside_click && !self.read_only, |field| {
-                field.on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
-            })
+            .when(
+                !self.keep_focus_on_outside_click && !self.read_only,
+                |field| field.on_mouse_down_out(cx.listener(Self::on_mouse_down_out)),
+            )
             .w_full()
             .text_color(theme.text)
             // An auto-height field owns its metrics; any other multi-line
@@ -4427,11 +4437,7 @@ impl ComposerInput {
     }
 
     /// Forwarded [`TextInput::set_prediction`].
-    pub fn set_prediction(
-        &mut self,
-        prediction: Option<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_prediction(&mut self, prediction: Option<SharedString>, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_prediction(prediction, cx));
     }
@@ -4640,7 +4646,9 @@ fn compute_indent_guides(content: &str) -> (bool, u16, Vec<u16>) {
         } else if uses_tabs {
             raw.push(Some(tabs.min(u16::MAX as usize) as u16));
         } else {
-            raw.push(Some((spaces / indent_step as usize).min(u16::MAX as usize) as u16));
+            raw.push(Some(
+                (spaces / indent_step as usize).min(u16::MAX as usize) as u16
+            ));
         }
     }
 
@@ -6178,9 +6186,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn character_index_and_look_up_respect_bounds_clip_mask_and_masking(
-        cx: &mut TestAppContext,
-    ) {
+    fn character_index_and_look_up_respect_bounds_clip_mask_and_masking(cx: &mut TestAppContext) {
         use gpui::{Bounds, EntityInputHandler, point, size};
 
         let (input, cx) = setup_input(cx, "hello 世界\nclipped line", px(200.));
@@ -6219,7 +6225,9 @@ mod tests {
         // When pointer sits inside an active selection, look_up_request_at returns the whole selection.
         input.update(cx, |input, cx| input.select_range(0..12, cx));
         cx.read_entity(&input, |input, _| {
-            let (_, preview) = input.look_up_request_at(char_pos).expect("selection lookup");
+            let (_, preview) = input
+                .look_up_request_at(char_pos)
+                .expect("selection lookup");
             assert_eq!(preview, "hello 世界");
         });
 

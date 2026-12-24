@@ -299,16 +299,16 @@ impl Shared {
                     });
                 }
                 for request_id in cancelled_req_ids {
-                    let _ = self.events.send(DriverEvent::RequestResolved { request_id });
+                    let _ = self
+                        .events
+                        .send(DriverEvent::RequestResolved { request_id });
                 }
             }
             return None;
         }
         let id = message.get("id").filter(|id| !id.is_null())?.clone();
         let reply = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
-        let error = |code: i64, text: String| {
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}})
-        };
+        let error = |code: i64, text: String| json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}});
         Some(match method {
             Some("initialize") => reply(json!({
                 "protocolVersion": message
@@ -353,9 +353,10 @@ impl Shared {
                 {
                     match self.call_host_tool(id.clone(), host_tool, &arguments) {
                         Some(response) => reply(encode_mcp_host_tool_response(response)),
-                        None => {
-                            error(-32000, "Raku stopped before the host tool completed.".into())
-                        }
+                        None => error(
+                            -32000,
+                            "Raku stopped before the host tool completed.".into(),
+                        ),
                     }
                 } else {
                     error(-32602, "Unknown tool.".into())
@@ -652,11 +653,7 @@ fn read_chunked_body(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
     }
 }
 
-fn write_response(
-    writer: &mut impl Write,
-    response: &HttpResponse,
-    close: bool,
-) -> io::Result<()> {
+fn write_response(writer: &mut impl Write, response: &HttpResponse, close: bool) -> io::Result<()> {
     let body = response.body.as_deref().unwrap_or_default();
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Length: {}\r\n",
@@ -698,7 +695,8 @@ mod tests {
     ) -> (u16, Vec<u8>) {
         let mut stream = TcpStream::connect(addr).unwrap();
         let bytes = body.unwrap_or_default();
-        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
         if let Some(auth) = auth {
             req.push_str(&format!("Authorization: {auth}\r\n"));
         }
@@ -753,7 +751,14 @@ mod tests {
             200
         );
         assert_eq!(
-            send_http(bridge.addr, "POST", MCP_PATH, Some(&auth), Some(b"not-json")).0,
+            send_http(
+                bridge.addr,
+                "POST",
+                MCP_PATH,
+                Some(&auth),
+                Some(b"not-json")
+            )
+            .0,
             400
         );
 
@@ -853,8 +858,7 @@ mod tests {
             send_http(addr, "POST", MCP_PATH, Some(&auth_clone), Some(&call_body))
         });
 
-        let Ok(DriverEvent::SubagentRequested(request)) =
-            rx.recv_timeout(Duration::from_secs(2))
+        let Ok(DriverEvent::SubagentRequested(request)) = rx.recv_timeout(Duration::from_secs(2))
         else {
             panic!("expected SubagentRequested");
         };
@@ -891,8 +895,7 @@ mod tests {
         let handle = thread::spawn(move || {
             send_http(addr, "POST", MCP_PATH, Some(&auth), Some(&reject_body))
         });
-        let Ok(DriverEvent::SubagentRequested(request)) =
-            rx.recv_timeout(Duration::from_secs(3))
+        let Ok(DriverEvent::SubagentRequested(request)) = rx.recv_timeout(Duration::from_secs(3))
         else {
             panic!("expected second SubagentRequested");
         };
@@ -1013,8 +1016,16 @@ mod tests {
         .unwrap();
 
         // Identical `{ "action": "list" }` arguments across different tools must not collide.
-        bridge.announce("call_browser_list", "browser_inspect", json!({ "action": "list" }));
-        bridge.announce("call_term_list", "terminal_read", json!({ "action": "list" }));
+        bridge.announce(
+            "call_browser_list",
+            "browser_inspect",
+            json!({ "action": "list" }),
+        );
+        bridge.announce(
+            "call_term_list",
+            "terminal_read",
+            json!({ "action": "list" }),
+        );
         assert_eq!(
             bridge
                 .shared
@@ -1031,8 +1042,16 @@ mod tests {
         );
 
         // Two identical calls preserve FIFO order.
-        bridge.announce("call_b1", "browser_inspect", json!({ "action": "snapshot" }));
-        bridge.announce("call_b2", "browser_inspect", json!({ "action": "snapshot" }));
+        bridge.announce(
+            "call_b1",
+            "browser_inspect",
+            json!({ "action": "snapshot" }),
+        );
+        bridge.announce(
+            "call_b2",
+            "browser_inspect",
+            json!({ "action": "snapshot" }),
+        );
         assert_eq!(
             bridge
                 .shared
@@ -1069,9 +1088,8 @@ mod tests {
             },
         }))
         .unwrap();
-        let handle = thread::spawn(move || {
-            send_http(addr, "POST", MCP_PATH, Some(&auth), Some(&call_body))
-        });
+        let handle =
+            thread::spawn(move || send_http(addr, "POST", MCP_PATH, Some(&auth), Some(&call_body)));
         let Ok(DriverEvent::HostToolRequested(req)) = rx.recv_timeout(Duration::from_secs(4))
         else {
             panic!("expected HostToolRequested");

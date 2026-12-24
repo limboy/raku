@@ -203,7 +203,9 @@ enum PinchMode {
     /// Two fingers mirrored across the screen center (`⌥` + drag).
     MirrorCenter,
     /// Two fingers moving together (`⌥⇧` + drag).
-    Parallel { offset: (f64, f64) },
+    Parallel {
+        offset: (f64, f64),
+    },
 }
 
 /// A finger that a scroll gesture holds on the screen.
@@ -851,9 +853,9 @@ impl SimulatorView {
             .map_or(2.0, |host| host.backing_scale_factor());
         self.chrome_generation += 1;
         let generation = self.chrome_generation;
-        let loading = cx
-            .background_executor()
-            .spawn(async move { chrome::prepare_chrome(&identifier, screen_points, backing_scale) });
+        let loading = cx.background_executor().spawn(async move {
+            chrome::prepare_chrome(&identifier, screen_points, backing_scale)
+        });
         self._chrome_load = Some(cx.spawn(async move |this, cx| {
             let raster = loading.await;
             let _ = this.update(cx, |this, cx| {
@@ -1521,9 +1523,8 @@ impl SimulatorView {
         }
         let orientation = self.display_orientation();
         let (x, y) = orientation.to_framebuffer(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
-        let second = second.map(|(u2, v2)| {
-            orientation.to_framebuffer(u2.clamp(0.0, 1.0), v2.clamp(0.0, 1.0))
-        });
+        let second = second
+            .map(|(u2, v2)| orientation.to_framebuffer(u2.clamp(0.0, 1.0), v2.clamp(0.0, 1.0)));
         self.send(|attachment| Request::Touch {
             attachment,
             phase,
@@ -1599,7 +1600,10 @@ impl SimulatorView {
                 );
                 (PinchMode::Parallel { offset }, Some(second))
             } else if event.modifiers.alt {
-                let second = ((1.0 - at.0).clamp(0.02, 0.98), (1.0 - at.1).clamp(0.02, 0.98));
+                let second = (
+                    (1.0 - at.0).clamp(0.02, 0.98),
+                    (1.0 - at.1).clamp(0.02, 0.98),
+                );
                 (PinchMode::MirrorCenter, Some(second))
             } else {
                 (PinchMode::Single, None)
@@ -1650,9 +1654,10 @@ impl SimulatorView {
             if let Some(at) = self.position(event.position) {
                 let second = match touch.pinch_mode {
                     PinchMode::Single => None,
-                    PinchMode::MirrorCenter => {
-                        Some(((1.0 - at.0).clamp(0.02, 0.98), (1.0 - at.1).clamp(0.02, 0.98)))
-                    }
+                    PinchMode::MirrorCenter => Some((
+                        (1.0 - at.0).clamp(0.02, 0.98),
+                        (1.0 - at.1).clamp(0.02, 0.98),
+                    )),
                     PinchMode::Parallel { offset } => Some((
                         (at.0 + offset.0).clamp(0.02, 0.98),
                         (at.1 + offset.1).clamp(0.02, 0.98),
@@ -1697,9 +1702,10 @@ impl SimulatorView {
             let at = self.position(event.position).unwrap_or(last.primary);
             let second = match last.pinch_mode {
                 PinchMode::Single => None,
-                PinchMode::MirrorCenter => {
-                    Some(((1.0 - at.0).clamp(0.02, 0.98), (1.0 - at.1).clamp(0.02, 0.98)))
-                }
+                PinchMode::MirrorCenter => Some((
+                    (1.0 - at.0).clamp(0.02, 0.98),
+                    (1.0 - at.1).clamp(0.02, 0.98),
+                )),
                 PinchMode::Parallel { offset } => Some((
                     (at.0 + offset.0).clamp(0.02, 0.98),
                     (at.1 + offset.1).clamp(0.02, 0.98),
@@ -2263,12 +2269,10 @@ impl SimulatorView {
                             }),
                             MenuItem::Separator,
                             MenuItem::new(tr!("simulator.copy_from_device"), move |_, cx| {
-                                let _ =
-                                    copy_view.update(cx, |this, cx| this.copy_from_device(cx));
+                                let _ = copy_view.update(cx, |this, cx| this.copy_from_device(cx));
                             }),
                             MenuItem::new(tr!("simulator.paste_to_device"), move |_, cx| {
-                                let _ =
-                                    paste_view.update(cx, |this, cx| this.paste_to_device(cx));
+                                let _ = paste_view.update(cx, |this, cx| this.paste_to_device(cx));
                             }),
                         ]
                     })
@@ -2415,13 +2419,7 @@ impl SimulatorView {
                 .items_center()
                 .gap(px(2.0))
                 .children(color_swatches)
-                .child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(16.0))
-                        .mx(px(4.0))
-                        .bg(theme.border),
-                )
+                .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(theme.border))
                 .child(self.icon_button(
                     "simulator-annotate-undo",
                     &self.home_focus,
@@ -2450,13 +2448,7 @@ impl SimulatorView {
                     },
                     cx,
                 ))
-                .child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(16.0))
-                        .mx(px(4.0))
-                        .bg(theme.border),
-                )
+                .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(theme.border))
                 .child(self.icon_button(
                     "simulator-annotate-cancel",
                     &self.screenshot_focus,
@@ -2626,10 +2618,10 @@ impl SimulatorView {
                 ))
         };
 
-        let banner_message = self.status_message.clone().or_else(|| {
-            self.annotating
-                .then(|| tr!("simulator.annotate_hint"))
-        });
+        let banner_message = self
+            .status_message
+            .clone()
+            .or_else(|| self.annotating.then(|| tr!("simulator.annotate_hint")));
 
         div()
             .flex_none()
@@ -2809,7 +2801,9 @@ impl SimulatorView {
                     .min_h_0()
                     .relative()
                     .when(annotating, |s| s.cursor_crosshair())
-                    .when(!annotating && hovered_button.is_some(), |s| s.cursor_pointer())
+                    .when(!annotating && hovered_button.is_some(), |s| {
+                        s.cursor_pointer()
+                    })
                     .drag_over::<ExternalPaths>(move |style, _, _, _| {
                         style.border_2().border_color(theme.accent)
                     })
@@ -2880,12 +2874,11 @@ impl SimulatorView {
                                 {
                                     let ring = placed.outer_bounds.dilate(px(3.0));
                                     let clamped = ring.intersect(&bounds);
-                                    if clamped.size.width > px(0.0)
-                                        && clamped.size.height > px(0.0)
+                                    if clamped.size.width > px(0.0) && clamped.size.height > px(0.0)
                                     {
-                                        let max_r = f32::from(
-                                            clamped.size.width.min(clamped.size.height),
-                                        ) / 2.0;
+                                        let max_r =
+                                            f32::from(clamped.size.width.min(clamped.size.height))
+                                                / 2.0;
                                         let radius = if show_bezel {
                                             ((76.0 * placed.scale) as f32).min(max_r)
                                         } else {
@@ -2900,12 +2893,14 @@ impl SimulatorView {
 
                                 // Track pointer movement & release even outside the screen.
                                 let moving = view.clone();
-                                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                                    if phase.bubble() {
-                                        let _ = moving
-                                            .update(cx, |this, cx| this.mouse_moved(event, cx));
-                                    }
-                                });
+                                window.on_mouse_event(
+                                    move |event: &MouseMoveEvent, phase, _, cx| {
+                                        if phase.bubble() {
+                                            let _ = moving
+                                                .update(cx, |this, cx| this.mouse_moved(event, cx));
+                                        }
+                                    },
+                                );
                                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                                     if phase.bubble() && event.button == MouseButton::Left {
                                         let _ =
@@ -2927,8 +2922,7 @@ impl SimulatorView {
                                     canvas(
                                         |_, _, _| {},
                                         move |_, _, window, _| {
-                                            let Some(placed) =
-                                                overlay_placement.borrow().clone()
+                                            let Some(placed) = overlay_placement.borrow().clone()
                                             else {
                                                 return;
                                             };
@@ -3318,8 +3312,11 @@ mod tests {
             image::Rgba([255, 255, 255, 255]),
         ));
         let mut bytes = Vec::new();
-        base.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
-            .unwrap();
+        base.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
         let strokes = vec![AnnotationStroke {
             color: AnnotationColor::Red,
             points: vec![(0.25, 0.5), (0.75, 0.5)],

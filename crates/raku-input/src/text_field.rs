@@ -1,7 +1,6 @@
 use gpui::{
     AnyElement, App, Div, ElementId, InteractiveElement, Interactivity, MouseButton, ParentElement,
-    RenderOnce,
-    Stateful, StyleRefinement, Styled, Window, div, prelude::*, px,
+    RenderOnce, Stateful, StyleRefinement, Styled, Window, div, prelude::*, px,
 };
 
 use crate::TextInput;

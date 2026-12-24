@@ -751,12 +751,7 @@ impl Raku {
             },
             self.finished_session_ids.clone(),
         );
-        signals.automation_running = self
-            .automation_checks
-            .in_flight
-            .keys()
-            .copied()
-            .collect();
+        signals.automation_running = self.automation_checks.in_flight.keys().copied().collect();
         signals
     }
 
@@ -1247,9 +1242,17 @@ mod tests {
             Uuid::new_v4()
         ));
         assert!(favorites.is_empty());
-        assert!(sidebar::toggle_listed_session(&sessions, &mut favorites, id));
+        assert!(sidebar::toggle_listed_session(
+            &sessions,
+            &mut favorites,
+            id
+        ));
         assert_eq!(target(&favorites), Some(id));
-        assert!(sidebar::toggle_listed_session(&sessions, &mut favorites, id));
+        assert!(sidebar::toggle_listed_session(
+            &sessions,
+            &mut favorites,
+            id
+        ));
         assert_eq!(target(&favorites), None);
         assert!(!sessions[0].detail_loaded);
     }
@@ -1435,7 +1438,11 @@ mod tests {
         let mut normal_chat = AgentSession::new(regular_projectless.id, ProviderKind::Codex);
         normal_chat.push_message(MessageRole::User, "Hello");
 
-        let sessions = [auto_running.clone(), auto_unread.clone(), normal_chat.clone()];
+        let sessions = [
+            auto_running.clone(),
+            auto_unread.clone(),
+            normal_chat.clone(),
+        ];
         let signals = TaskSignals {
             automation_running: HashSet::from([auto_running.id]),
             finished: HashSet::from([auto_unread.id]),
@@ -1749,10 +1756,8 @@ mod tests {
             parent_detached_subagent_idle.id,
             child_with_detached_subagent.id,
         ]);
-        let proc_counts = HashMap::from([
-            (failed_with_proc.id, 1usize),
-            (child_with_proc.id, 2usize),
-        ]);
+        let proc_counts =
+            HashMap::from([(failed_with_proc.id, 1usize), (child_with_proc.id, 2usize)]);
 
         let signals = collect_task_signals(
             &sessions,
@@ -1789,7 +1794,10 @@ mod tests {
             resolve_session_indicator_status(&failed_with_proc, &signals),
             SessionStatus::Failed
         );
-        assert_eq!(signals.detached_processes.get(&failed_with_proc.id), Some(&3));
+        assert_eq!(
+            signals.detached_processes.get(&failed_with_proc.id),
+            Some(&3)
+        );
 
         let (rows, _) = project_snapshot(
             &sessions,
@@ -1807,13 +1815,22 @@ mod tests {
             .map(|row| (row.filter, row.activity))
             .collect();
 
-        assert_eq!(activity_by_filter[&Filter::Project(project_a.id)].running, 1);
-        assert_eq!(activity_by_filter[&Filter::Project(project_b.id)].waiting, 1);
+        assert_eq!(
+            activity_by_filter[&Filter::Project(project_a.id)].running,
+            1
+        );
+        assert_eq!(
+            activity_by_filter[&Filter::Project(project_b.id)].waiting,
+            1
+        );
         assert_eq!(
             activity_by_filter[&Filter::Project(project_c.id)].background,
             2
         );
-        assert_eq!(activity_by_filter[&Filter::Project(project_d.id)].running, 1);
+        assert_eq!(
+            activity_by_filter[&Filter::Project(project_d.id)].running,
+            1
+        );
         assert_eq!(
             activity_by_filter[&Filter::Project(project_e.id)].processes,
             3
