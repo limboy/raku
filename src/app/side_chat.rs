@@ -48,11 +48,13 @@ impl SideChatPlaceholder {
 fn side_chat_composer_placeholder(
     is_subagent: bool,
     busy: bool,
+    started: bool,
     can_steer: bool,
 ) -> SideChatPlaceholder {
     if !is_subagent {
         SideChatPlaceholder::SideChat
-    } else if !busy {
+    } else if !busy || !started {
+        // Whether a starting one can be steered is not known yet.
         SideChatPlaceholder::SubagentFollowUp
     } else if can_steer {
         SideChatPlaceholder::SubagentSteer
@@ -758,6 +760,7 @@ impl Raku {
                 Some(side_chat_composer_placeholder(
                     session.is_subagent(),
                     busy,
+                    super::runtime::session_has_active_provider_turn(session),
                     self.session_can_steer(session),
                 ))
             })
@@ -815,31 +818,20 @@ impl Raku {
         let first = session.messages.is_empty() && session.turns.is_empty();
         if busy {
             // A running subagent steers on Enter too: a queued follow-up waits
-            // for the running turn to finish. A regular side chat steers on
+            // for the running turn to finish. One still starting is steered
+            // as soon as its turn runs. A regular side chat steers on
             // the steer chord (`prefer_steer`) and queues on plain Enter.
             let want_steer = prefer_steer || session.is_subagent();
-            let steer = (want_steer && self.session_can_steer(session))
-                .then(|| self.resolve_skill_submission(session.provider, &prompt, &tokens));
+            let submission = ComposerSubmission {
+                tokens,
+                ..ComposerSubmission::plain(prompt)
+            };
             self.side_chat.drafts.remove(&id);
-            if let Some(provider_prompt) = steer
-                && let Some(runtime) = self.runtimes.get_mut(&id)
-            {
-                runtime.driver.steer(provider_prompt);
-                runtime.pending_steers.push_back(ComposerSubmission {
-                    tokens: tokens.clone(),
-                    ..ComposerSubmission::plain(prompt)
-                });
-                cx.notify();
-                return;
+            if want_steer {
+                self.steer_submission_for_session(id, submission, cx);
+            } else {
+                self.enqueue_follow_up_submission(id, submission, cx);
             }
-            self.enqueue_follow_up_submission(
-                id,
-                ComposerSubmission {
-                    tokens: tokens.clone(),
-                    ..ComposerSubmission::plain(prompt)
-                },
-                cx,
-            );
             return;
         }
         let submission = if first {
@@ -1283,11 +1275,13 @@ impl Raku {
         let placeholder = side_chat_composer_placeholder(
             session.is_subagent(),
             busy,
+            super::runtime::session_has_active_provider_turn(session),
             self.session_can_steer(session),
         );
         // What the send button does, as `submit_side_chat` decides it.
         let send_label = match placeholder {
             _ if !busy => tr!("side_chat.send"),
+            SideChatPlaceholder::SubagentFollowUp => tr!("side_chat.send"),
             SideChatPlaceholder::SubagentSteer => tr!("composer.steer"),
             _ => tr!("composer.queue_followup"),
         };
@@ -2331,29 +2325,23 @@ mod tests {
 
     #[test]
     fn subagent_composer_placeholder_reflects_steer_capability_and_state() {
-        assert_eq!(
-            side_chat_composer_placeholder(false, false, false),
-            SideChatPlaceholder::SideChat
-        );
-        assert_eq!(
-            side_chat_composer_placeholder(false, true, true),
-            SideChatPlaceholder::SideChat
-        );
-        assert_eq!(
-            side_chat_composer_placeholder(true, true, true),
-            SideChatPlaceholder::SubagentSteer
-        );
-        assert_eq!(
-            side_chat_composer_placeholder(true, true, false),
-            SideChatPlaceholder::SubagentQueue
-        );
-        assert_eq!(
-            side_chat_composer_placeholder(true, false, false),
-            SideChatPlaceholder::SubagentFollowUp
-        );
-        assert_eq!(
-            side_chat_composer_placeholder(true, false, true),
-            SideChatPlaceholder::SubagentFollowUp
-        );
+        use SideChatPlaceholder::*;
+        // (is_subagent, busy, started, can_steer)
+        for (state, expected) in [
+            ((false, false, false, false), SideChat),
+            ((false, true, true, true), SideChat),
+            ((true, true, true, true), SubagentSteer),
+            ((true, true, true, false), SubagentQueue),
+            ((true, true, false, false), SubagentFollowUp),
+            ((true, false, false, false), SubagentFollowUp),
+            ((true, false, true, true), SubagentFollowUp),
+        ] {
+            let (is_subagent, busy, started, can_steer) = state;
+            assert_eq!(
+                side_chat_composer_placeholder(is_subagent, busy, started, can_steer),
+                expected,
+                "{state:?}"
+            );
+        }
     }
 }

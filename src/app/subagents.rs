@@ -90,6 +90,44 @@ fn subagent_row_status(
     }
 }
 
+/// A message the user sent to a child that was still starting. It is queued
+/// until `turn`, and only that one, can take it.
+#[derive(Clone, Copy)]
+struct EarlyMessage {
+    child: Uuid,
+    turn: Uuid,
+    message: Uuid,
+}
+
+/// What becomes of an [`EarlyMessage`].
+#[derive(Debug, Eq, PartialEq)]
+enum EarlyMessageStep {
+    Wait,
+    Steer,
+    /// An ordinary follow-up from here on, or no longer queued at all.
+    LeaveQueued,
+}
+
+fn early_message_step(
+    child: &AgentSession,
+    early: EarlyMessage,
+    can_steer: bool,
+) -> EarlyMessageStep {
+    let queued = child
+        .queued_messages
+        .iter()
+        .any(|queued| queued.id == early.message);
+    if !queued || child.active_turn_id() != Some(early.turn) {
+        EarlyMessageStep::LeaveQueued
+    } else if can_steer {
+        EarlyMessageStep::Steer
+    } else if super::runtime::session_has_active_provider_turn(child) {
+        EarlyMessageStep::LeaveQueued
+    } else {
+        EarlyMessageStep::Wait
+    }
+}
+
 /// What [`Raku::settled_subagent_report`] found.
 enum SettledReport {
     Ready(SubagentOutcome, String),
@@ -117,6 +155,14 @@ struct PendingSubagentCall {
     /// The child settled with a report too long to hand over whole. The call
     /// stays pending, and its turn open, until the report is in a file.
     long_report: Option<LongReport>,
+    /// What the task's model steered into the run, each standing for one
+    /// message. Any other message that joined it came from the user.
+    asked: Vec<String>,
+    /// The report of a run that finished before the child took up one of
+    /// `asked`, and what the user told the child during it. Both go over
+    /// together with the answer to that.
+    earlier_report: Option<String>,
+    earlier_user_messages: Vec<String>,
 }
 
 /// A long report on its way to a file, or what to hand over once it is there.
@@ -170,13 +216,16 @@ impl PendingSubagentCall {
             && turn.is_some_and(|turn| turn.id == long.turn)
         {
             return match &long.handover {
-                Some(report) => SettledStep::Ready(long.outcome, report.clone()),
+                Some(report) => {
+                    SettledStep::Ready(long.outcome, self.with_user_messages(child, report))
+                }
                 None => SettledStep::Storing,
             };
         }
         let (outcome, report) = subagent_report(child);
+        let report = self.with_earlier_report(report);
         let Some(turn) = turn.filter(|_| crate::model::subagent_report_is_long(&report)) else {
-            return SettledStep::Ready(outcome, report);
+            return SettledStep::Ready(outcome, self.with_user_messages(child, &report));
         };
         self.long_report = Some(LongReport {
             turn: turn.id,
@@ -201,6 +250,99 @@ impl PendingSubagentCall {
             return false;
         };
         long.handover = Some(report);
+        true
+    }
+
+    /// What the user told the child during its last run, as quotes, and which
+    /// of `asked` did not join that run. The same text can come from both, so
+    /// each request accounts for one message only.
+    fn split_last_run(&self, child: &AgentSession) -> (Vec<String>, Vec<String>) {
+        let mut open = self.asked.clone();
+        let turn = child.turns.last().map(|turn| turn.id);
+        let quotes = child
+            .messages
+            .iter()
+            .filter(|message| {
+                turn.is_some() && message.turn_id == turn && message.role == MessageRole::User
+            })
+            // The first one started the run.
+            .skip(1)
+            .filter(|message| {
+                let request = open
+                    .iter()
+                    .position(|asked| same_message(asked, &message.content));
+                if let Some(index) = request {
+                    open.remove(index);
+                }
+                request.is_none()
+            })
+            .map(|message| quoted_user_message(message.visible_content()))
+            .collect();
+        (quotes, open)
+    }
+
+    /// `report`, after what the user told the child. The model would
+    /// otherwise take a change of course for a mistake.
+    fn with_user_messages(&self, child: &AgentSession, report: &str) -> String {
+        let mut quotes = self.earlier_user_messages.clone();
+        quotes.extend(self.split_last_run(child).0);
+        if quotes.is_empty() {
+            return report.to_owned();
+        }
+        format!(
+            "While the subagent worked, the user told it:\n\n{}\n\nIts report:\n\n{report}",
+            quotes.join("\n\n")
+        )
+    }
+
+    /// `report` after the reports of the runs before it.
+    fn with_earlier_report(&self, report: String) -> String {
+        match &self.earlier_report {
+            Some(earlier) => format!("{earlier}\n\n{report}"),
+            None => report,
+        }
+    }
+
+    /// Whether `child` finished its turn before the provider said what became
+    /// of a request from the task's model. If it came too late, the child
+    /// still has to answer it, so the report waits. `steers` are the child's
+    /// steers without an outcome.
+    fn awaits_late_request(
+        &self,
+        child: &AgentSession,
+        steers: &VecDeque<ComposerSubmission>,
+    ) -> bool {
+        if self.asked.is_empty() || steers.is_empty() || !finished_cleanly(child) {
+            return false;
+        }
+        let (_, open) = self.split_last_run(child);
+        steers
+            .iter()
+            .any(|steer| open.iter().any(|asked| same_message(asked, &steer.prompt)))
+    }
+
+    /// Let a settled child go on when the task's model asked it for more and
+    /// that arrived too late to join the run. Keeps the finished run's report
+    /// and puts the request at the front of the queue. Returns whether there
+    /// was one.
+    fn take_up_queued_request(&mut self, child: &mut AgentSession) -> bool {
+        let (quotes, mut open) = self.split_last_run(child);
+        let Some((request, queued)) = open.iter().enumerate().find_map(|(index, asked)| {
+            let queued = child
+                .queued_messages
+                .iter()
+                .position(|message| same_message(asked, &message.content))?;
+            Some((index, queued))
+        }) else {
+            return false;
+        };
+        open.remove(request);
+        self.asked = open;
+        self.earlier_user_messages.extend(quotes);
+        self.earlier_report = Some(self.with_earlier_report(subagent_report(child).1));
+        self.long_report = None;
+        let request = child.queued_messages.remove(queued);
+        child.queued_messages.insert(0, request);
         true
     }
 
@@ -373,6 +515,8 @@ pub(super) struct SubagentsState {
     /// Calls seen while draining driver or owner channels, started once every
     /// runtime has been put back.
     requests: Vec<(Uuid, Option<Uuid>, SubagentRequest)>,
+    /// Steered in once their turn runs.
+    early_messages: Vec<EarlyMessage>,
     /// Bounded recent `(parent, runtime_id, request_id) -> result` answers for
     /// idempotent owner-channel reconnect delivery.
     recent_answers: VecDeque<((Uuid, Option<Uuid>, String), String)>,
@@ -388,6 +532,7 @@ impl SubagentsState {
         Self {
             pending: HashMap::new(),
             requests: Vec::new(),
+            early_messages: Vec::new(),
             recent_answers: VecDeque::new(),
             index: RefCell::new(None),
             reconciling: false,
@@ -538,6 +683,44 @@ fn written_so_far(session: &AgentSession, turn: Uuid) -> String {
         .join("\n\n")
 }
 
+/// The queue and the transcript may trim a message on the way.
+fn same_message(one: &str, other: &str) -> bool {
+    one.trim() == other.trim()
+}
+
+/// Whether `child` is idle after a turn that ended well. Only then do queued
+/// messages run on their own.
+fn finished_cleanly(child: &AgentSession) -> bool {
+    !child.is_busy()
+        && child
+            .turns
+            .last()
+            .is_some_and(|turn| turn.status == TurnStatus::Completed)
+}
+
+/// Whether a steer the provider gave back runs next by itself. A task's stays
+/// with the user. Nobody may be watching a subagent's queue, and its own task
+/// may be waiting for the answer.
+pub(super) fn withdrawn_steer_runs_next(session: &AgentSession) -> bool {
+    session.is_subagent() && finished_cleanly(session)
+}
+
+/// A message as a Markdown quote. A long one is cut: the report matters more.
+fn quoted_user_message(text: &str) -> String {
+    const MAX_CHARS: usize = 500;
+    let text = text.trim();
+    let end = text.char_indices().nth(MAX_CHARS).map(|(end, _)| end);
+    let mut quote = text[..end.unwrap_or(text.len())]
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if end.is_some() {
+        quote.push('…');
+    }
+    quote
+}
+
 /// How a settled child's last turn ended, and the text to report for it.
 fn subagent_report(session: &AgentSession) -> (SubagentOutcome, String) {
     let Some(turn) = session.turns.last() else {
@@ -546,14 +729,13 @@ fn subagent_report(session: &AgentSession) -> (SubagentOutcome, String) {
             "The subagent could not be started.".to_owned(),
         );
     };
-    let last_reply = session
-        .messages
-        .iter()
-        .rev()
-        .take_while(|message| message.role != MessageRole::User)
-        .find(|message| {
-            message.role == MessageRole::Assistant && !message.visible_content().trim().is_empty()
-        });
+    // A steer joins the turn as a user message. When nothing was written after
+    // it, the reply before it is still the answer.
+    let last_reply = session.messages.iter().rev().find(|message| {
+        message.turn_id == Some(turn.id)
+            && message.role == MessageRole::Assistant
+            && !message.visible_content().trim().is_empty()
+    });
     match turn.status {
         TurnStatus::Completed => match last_reply.filter(|message| message.error.is_none()) {
             Some(message) => (
@@ -762,6 +944,9 @@ impl Raku {
         self.subagents.pending.remove(&id);
         self.subagents.pending.retain(|_, call| call.parent != id);
         self.subagents
+            .early_messages
+            .retain(|early| early.child != id);
+        self.subagents
             .requests
             .retain(|(parent, _, _)| *parent != id);
         self.invalidate_subagent_index();
@@ -967,6 +1152,9 @@ impl Raku {
                 request_id: call,
                 call_ids: call_id.into_iter().collect(),
                 long_report: None,
+                asked: Vec::new(),
+                earlier_report: None,
+                earlier_user_messages: Vec::new(),
             },
         );
         if let Some(request_id) = blocking_request_id {
@@ -1163,6 +1351,7 @@ impl Raku {
                     call.parent_turn = parent_turn;
                     call.runtime_id = runtime_id;
                     call.call_ids.extend(request.call_id.clone());
+                    call.asked.push(request.prompt.clone());
                 }
                 self.link_resumed_call(child, request.call_id);
                 if let Some(runtime) = self.runtimes.get_mut(&child) {
@@ -1220,6 +1409,9 @@ impl Raku {
                 request_id: (!background).then(|| request.request_id.clone()),
                 call_ids: request.call_id.into_iter().collect(),
                 long_report: None,
+                asked: Vec::new(),
+                earlier_report: None,
+                earlier_user_messages: Vec::new(),
             },
         );
         if !background {
@@ -1575,13 +1767,90 @@ impl Raku {
         SettledReport::Storing
     }
 
-    /// Whether a settled child's report is on its way to a file. A new turn
+    /// Whether a settled child's report is held back: it is on its way to a
+    /// file, or the child may have a late request to answer first. A new turn
     /// would take its place, so messages to the child queue until then.
-    pub(super) fn subagent_report_is_storing(&self, child: Uuid) -> bool {
+    pub(super) fn subagent_report_is_held(&self, child: Uuid) -> bool {
         self.subagents
             .pending
             .get(&child)
             .is_some_and(PendingSubagentCall::is_storing)
+            || self.subagent_awaits_late_request(child)
+    }
+
+    fn subagent_awaits_late_request(&self, child_id: Uuid) -> bool {
+        let (Some(call), Some(runtime)) = (
+            self.subagents.pending.get(&child_id),
+            self.runtimes.get(&child_id),
+        ) else {
+            return false;
+        };
+        !runtime.pending_steers.is_empty()
+            && self
+                .state
+                .sessions
+                .iter()
+                .find(|session| session.id == child_id)
+                .is_some_and(|child| call.awaits_late_request(child, &runtime.pending_steers))
+    }
+
+    /// Whether a settled child still owes its report, so that its queued
+    /// messages wait: the turn they start would replace it. A request from
+    /// the task's own model does not wait, as its answer belongs to the
+    /// report.
+    pub(super) fn subagent_report_comes_first(&mut self, child_id: Uuid) -> bool {
+        // Another request may follow; they are taken up one at a time.
+        if self.subagent_awaits_late_request(child_id) {
+            return true;
+        }
+        let Some(call) = self.subagents.pending.get_mut(&child_id) else {
+            return false;
+        };
+        self.state
+            .session_mut(child_id)
+            .is_some_and(|child| !call.take_up_queued_request(child))
+    }
+
+    /// Remember that the message just queued on a starting child is meant for
+    /// the turn being started.
+    pub(super) fn steer_last_queued_once_started(&mut self, child_id: Uuid) {
+        if let Some(early) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == child_id)
+            .and_then(|session| {
+                Some(EarlyMessage {
+                    child: child_id,
+                    turn: session.active_turn_id()?,
+                    message: session.queued_messages.last()?.id,
+                })
+            })
+        {
+            self.subagents.early_messages.push(early);
+        }
+    }
+
+    /// Steer the messages sent to children while they started, now that some
+    /// may have. One whose provider cannot steer stays queued.
+    pub(super) fn steer_started_subagents(&mut self, cx: &mut Context<Self>) {
+        for early in std::mem::take(&mut self.subagents.early_messages) {
+            let Some(child) = self
+                .state
+                .sessions
+                .iter()
+                .find(|session| session.id == early.child)
+            else {
+                continue;
+            };
+            match early_message_step(child, early, self.session_can_steer(child)) {
+                EarlyMessageStep::Wait => self.subagents.early_messages.push(early),
+                EarlyMessageStep::Steer => {
+                    self.steer_queued_message(early.child, early.message, cx);
+                }
+                EarlyMessageStep::LeaveQueued => {}
+            }
+        }
     }
 
     /// Start queued delegations and settle the subagents that finished.
@@ -1621,6 +1890,10 @@ impl Raku {
             // A blocking call waits while both run; a background child only
             // needs to finish, whatever its task is doing.
             if child_busy && (parent_waiting || !blocking) {
+                continue;
+            }
+            // The provider's answer about the request wakes the event pump.
+            if self.subagent_awaits_late_request(child_id) {
                 continue;
             }
             // Nothing reads the report of a call whose task stopped.
@@ -1734,6 +2007,9 @@ mod tests {
                 request_id: Some("foreground".into()),
                 call_ids: vec!["call".into()],
                 long_report: None,
+                asked: Vec::new(),
+                earlier_report: None,
+                earlier_user_messages: Vec::new(),
             };
             assert!(!call.holds_turn(&session));
             // The 165s promotion completes the MCP call while the child runs.
@@ -1847,6 +2123,9 @@ mod tests {
             request_id: None,
             call_ids: Vec::new(),
             long_report: None,
+            asked: Vec::new(),
+            earlier_report: None,
+            earlier_user_messages: Vec::new(),
         };
         assert!(!call.holds_turn(&session), "independent /agent command");
         call.parent_turn = Some(turn);
@@ -2038,6 +2317,9 @@ mod tests {
             request_id: Some("call".into()),
             call_ids: vec!["call-1".into()],
             long_report: None,
+            asked: Vec::new(),
+            earlier_report: None,
+            earlier_user_messages: Vec::new(),
         }
     }
 
@@ -2352,6 +2634,300 @@ mod tests {
         };
         let excerpt = crate::model::subagent_report_excerpt(&report, Path::new("/repo/report.md"));
         assert!(excerpt.starts_with("The subagent was stopped before it finished"));
+    }
+
+    #[test]
+    fn a_steer_neither_hides_the_answer_before_it_nor_goes_unmentioned() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let run = |messages: &[(MessageRole, &str)]| {
+            let mut child = settled_child(&parent, "the first run's report");
+            child.begin_turn("look again");
+            for (role, text) in messages {
+                child.push_message(*role, *text);
+            }
+            child.finish_active_turn(TurnStatus::Completed);
+            child
+        };
+        use MessageRole::{Assistant, User};
+
+        // Nothing follows the steer, so the answer before it stands.
+        let child = run(&[(Assistant, "All good."), (User, "skip a.rs\nand b.rs")]);
+        let noted = |quote: &str, report: &str| {
+            SettledStep::Ready(
+                SubagentOutcome::Completed,
+                format!(
+                    "While the subagent worked, the user told it:\n\n{quote}\n\n\
+                     Its report:\n\n{report}"
+                ),
+            )
+        };
+        let note = "> skip a.rs\n> and b.rs";
+        assert_eq!(call_for(&parent).settle(&child), noted(note, "All good."));
+
+        // What follows it is the answer.
+        let child = run(&[
+            (Assistant, "Looking."),
+            (User, "skip a.rs\nand b.rs"),
+            (Assistant, "Only c.rs matters."),
+        ]);
+        let noted_answer = noted(note, "Only c.rs matters.");
+        assert_eq!(call_for(&parent).settle(&child), noted_answer);
+
+        // The model knows what it asked itself.
+        let mut call = call_for(&parent);
+        call.asked.push("skip a.rs\nand b.rs ".into());
+        assert_eq!(
+            call.settle(&child),
+            SettledStep::Ready(SubagentOutcome::Completed, "Only c.rs matters.".into())
+        );
+
+        // An earlier run's report never passes for this run's.
+        let child = run(&[(User, "hello?")]);
+        assert_eq!(subagent_report(&child).0, SubagentOutcome::Failed);
+
+        // The note stays out of the file, but goes over with its excerpt.
+        let long = "line\n".repeat(3_000);
+        let child = run(&[(User, "everything"), (Assistant, &long)]);
+        let mut call = call_for(&parent);
+        let SettledStep::Store { turn, report, .. } = call.settle(&child) else {
+            panic!("a long report goes to a file");
+        };
+        assert_eq!(report, long);
+        assert!(call.report_stored(turn, "excerpt".into()));
+        assert_eq!(call.settle(&child), noted("> everything", "excerpt"));
+    }
+
+    #[test]
+    fn a_long_user_message_is_cut_in_the_note() {
+        let quote = quoted_user_message(&"é".repeat(600));
+        assert_eq!(quote, format!("> {}…", "é".repeat(500)));
+        assert_eq!(quoted_user_message(" a\n\nb "), "> a\n> \n> b");
+    }
+
+    #[test]
+    fn only_the_models_own_request_runs_before_the_report_is_handed_over() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let mut child = settled_child(&parent, "First answer.");
+        let queue = |child: &mut AgentSession, text: &str| {
+            child
+                .queued_messages
+                .push(ComposerSubmission::plain(text.into()).into_queued_message());
+        };
+        let mut call = call_for(&parent);
+        queue(&mut child, "a question from the user");
+        assert!(!call.take_up_queued_request(&mut child));
+        assert_eq!(
+            call.settle(&child),
+            SettledStep::Ready(SubagentOutcome::Completed, "First answer.".into())
+        );
+
+        // The model's request goes first, and the report covers both runs.
+        call.asked.push("check b.rs too".into());
+        queue(&mut child, "check b.rs too");
+        assert!(call.take_up_queued_request(&mut child));
+        assert_eq!(child.queued_messages[0].content, "check b.rs too");
+        assert_eq!(child.queued_messages.len(), 2);
+        child.queued_messages.remove(0);
+        child.begin_turn("check b.rs too");
+        child.push_message(MessageRole::Assistant, "Second answer.");
+        child.finish_active_turn(TurnStatus::Completed);
+        assert!(!call.take_up_queued_request(&mut child));
+        assert_eq!(
+            call.settle(&child),
+            SettledStep::Ready(
+                SubagentOutcome::Completed,
+                "First answer.\n\nSecond answer.".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_late_request_holds_the_report_until_the_provider_answers() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Pi);
+        let mut child = settled_child(&parent, "First answer.");
+        let steer = |text: &str| ComposerSubmission::plain(text.into());
+        let mut call = call_for(&parent);
+        let mut steers = VecDeque::from([steer("a word from the user")]);
+        // The user's own late message never delays the report.
+        assert!(!call.awaits_late_request(&child, &steers));
+        call.asked.push("check b.rs too".into());
+        assert!(!call.awaits_late_request(&child, &steers));
+
+        steers.push_back(steer("check b.rs too"));
+        assert!(call.awaits_late_request(&child, &steers));
+        // A child still at work, stopped or failed has nothing to wait for.
+        child.status = SessionStatus::Working;
+        assert!(!call.awaits_late_request(&child, &steers));
+        child.status = SessionStatus::Idle;
+        for status in [TurnStatus::Interrupted, TurnStatus::Failed] {
+            child.turns.last_mut().unwrap().status = status;
+            assert!(!call.awaits_late_request(&child, &steers));
+        }
+        child.turns.last_mut().unwrap().status = TurnStatus::Completed;
+
+        // Turned down: it moves to the queue and runs before the report goes.
+        let request = steers.pop_back().unwrap();
+        child
+            .queued_messages
+            .insert(0, request.into_queued_message());
+        assert!(!call.awaits_late_request(&child, &steers));
+        assert!(call.take_up_queued_request(&mut child));
+        // Taken up once, it is not waited for again.
+        assert!(call.asked.is_empty());
+    }
+
+    #[test]
+    fn a_withdrawn_steer_runs_next_only_for_a_subagent_that_finished_well() {
+        let parent = settled_child(
+            &AgentSession::new(Uuid::new_v4(), ProviderKind::Pi),
+            "a task's reply",
+        );
+        let mut child = settled_child(&parent, "done");
+        assert!(withdrawn_steer_runs_next(&child));
+        // Stopped, or already busy with a newer turn.
+        child.turns.last_mut().unwrap().status = TurnStatus::Interrupted;
+        assert!(!withdrawn_steer_runs_next(&child));
+        child.begin_turn("next");
+        child.status = SessionStatus::Working;
+        assert!(!withdrawn_steer_runs_next(&child));
+
+        let mut task = parent;
+        task.subagent = None;
+        assert!(!withdrawn_steer_runs_next(&task));
+    }
+
+    #[test]
+    fn a_report_over_two_runs_quotes_the_user_once_and_in_order() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        for long in [false, true] {
+            let answers = if long {
+                ["one\n".repeat(3_000), "two\n".repeat(3_000)]
+            } else {
+                ["one".to_owned(), "two".to_owned()]
+            };
+            let mut call = call_for(&parent);
+            call.asked.push("check b.rs too".into());
+            let mut child = child_of(&parent, "call-1");
+            for (prompt, steer, answer) in [
+                ("review", "skip a.rs", &answers[0]),
+                ("check b.rs too", "be brief", &answers[1]),
+            ] {
+                child.begin_turn(prompt);
+                child.push_message(MessageRole::User, steer);
+                child.push_message(MessageRole::Assistant, answer);
+                child.finish_active_turn(TurnStatus::Completed);
+                if prompt == "review" {
+                    child.queued_messages.push(
+                        ComposerSubmission::plain("check b.rs too".into()).into_queued_message(),
+                    );
+                    assert!(call.take_up_queued_request(&mut child));
+                    child.queued_messages.clear();
+                }
+            }
+            let both = format!("{}\n\n{}", answers[0], answers[1]);
+            let body = if long {
+                let SettledStep::Store { turn, report, .. } = call.settle(&child) else {
+                    panic!("a long report goes to a file");
+                };
+                // The file holds the subagent's words only.
+                assert_eq!(report, both);
+                assert!(call.report_stored(turn, "excerpt".into()));
+                "excerpt".to_owned()
+            } else {
+                both
+            };
+            assert_eq!(
+                call.settle(&child),
+                SettledStep::Ready(
+                    SubagentOutcome::Completed,
+                    format!(
+                        "While the subagent worked, the user told it:\n\n\
+                         > skip a.rs\n\n> be brief\n\nIts report:\n\n{body}"
+                    )
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_never_stands_for_the_users_message_of_the_same_words() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let mut call = call_for(&parent);
+        call.asked.push("continue".into());
+        let mut child = child_of(&parent, "call-1");
+        child.begin_turn("review");
+        child.push_message(MessageRole::User, "continue");
+        child.push_message(MessageRole::Assistant, "done");
+        child.finish_active_turn(TurnStatus::Completed);
+
+        // The request joined the run, so what is queued is the user's.
+        child
+            .queued_messages
+            .push(ComposerSubmission::plain("continue".into()).into_queued_message());
+        assert!(!call.take_up_queued_request(&mut child));
+        assert_eq!(
+            call.settle(&child),
+            SettledStep::Ready(SubagentOutcome::Completed, "done".into())
+        );
+
+        // Both joined it: one of them is the user's.
+        let turn = child.turns[0].id;
+        child
+            .messages
+            .push(Message::new_for_turn(MessageRole::User, "continue", turn));
+        assert_eq!(call.split_last_run(&child).0, ["> continue"]);
+    }
+
+    #[test]
+    fn a_message_to_a_starting_subagent_joins_only_the_turn_being_started() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let mut child = child_of(&parent, "call-1");
+        child
+            .queued_messages
+            .push(ComposerSubmission::plain("skip a.rs".into()).into_queued_message());
+        let turn = child.begin_turn("review");
+        child.status = SessionStatus::Working;
+        let early = EarlyMessage {
+            child: child.id,
+            turn,
+            message: child.queued_messages[0].id,
+        };
+
+        assert_eq!(
+            early_message_step(&child, early, false),
+            EarlyMessageStep::Wait
+        );
+        child.mark_active_turn_provider_started();
+        assert_eq!(
+            early_message_step(&child, early, true),
+            EarlyMessageStep::Steer
+        );
+        // A provider that cannot steer keeps it as a follow-up.
+        assert_eq!(
+            early_message_step(&child, early, false),
+            EarlyMessageStep::LeaveQueued
+        );
+
+        // The user took it back.
+        let queued = std::mem::take(&mut child.queued_messages);
+        assert_eq!(
+            early_message_step(&child, early, true),
+            EarlyMessageStep::LeaveQueued
+        );
+        child.queued_messages = queued;
+
+        // Stopped, or it never started: a later turn does not get it.
+        child.finish_active_turn(TurnStatus::Interrupted);
+        assert_eq!(
+            early_message_step(&child, early, true),
+            EarlyMessageStep::LeaveQueued
+        );
+        child.begin_turn("something else");
+        child.mark_active_turn_provider_started();
+        assert_eq!(
+            early_message_step(&child, early, true),
+            EarlyMessageStep::LeaveQueued
+        );
     }
 
     #[test]

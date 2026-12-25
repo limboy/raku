@@ -435,6 +435,7 @@ read the same. `"handled"` (an input hook consumed it), an older Pi that
 reports no disposition, or an error settle it from the response. Pi also
 queues a steer that arrives after the run settled; the driver withdraws it,
 as it does any steer still waiting when a run ends or a new prompt is sent.
+For a subagent whose turn ended well, a steer withdrawn this way runs next.
 
 **Rewind and branch** — both go through `get_fork_messages` → `fork {entryId}`
 or `clone` when nothing is removed, then `get_state`. Rewind adopts the fork

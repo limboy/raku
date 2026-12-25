@@ -880,7 +880,8 @@ impl Raku {
                     .unwrap_or_else(|| ComposerSubmission::plain(message));
                 // The provider never saw it: the user stopped the turn, or it
                 // ended with the steer still queued. Hand it back exactly like
-                // a queued follow-up — visible, editable, not run on its own —
+                // a queued follow-up — visible, editable, and not run on its own
+                // unless it was for a subagent whose turn ended well —
                 // and without the rejection toast, since nothing failed and a
                 // newer turn may already be running. It predates anything
                 // queued since, so it goes first.
@@ -905,6 +906,9 @@ impl Raku {
                         .queued_messages
                         .insert(0, submission.into_queued_message());
                     session.updated_at = unix_time();
+                    if allow_queue_drain && subagents::withdrawn_steer_runs_next(session) {
+                        self.pending_queue_drains.push(session_id);
+                    }
                     self.state.mark_session_dirty(session_id);
                 }
             }

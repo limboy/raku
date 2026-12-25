@@ -3226,6 +3226,9 @@ impl Raku {
         // SteerRejected once it is handed off.
         if !self.session_can_steer(&session) {
             self.enqueue_follow_up_submission(session.id, submission, cx);
+            if session.is_subagent() && !session_has_active_provider_turn(&session) {
+                self.steer_last_queued_once_started(session.id);
+            }
             return;
         }
         let provider_prompt = self.resolve_skill_submission(
@@ -3286,7 +3289,7 @@ impl Raku {
             && !self.response_fork_preparations.contains_key(&session.id)
             && !self.ending_checkpoint_pending(session.id)
             && !self.goal_runtime_starts.contains(&session.id)
-            && !self.subagent_report_is_storing(session.id)
+            && !self.subagent_report_is_held(session.id)
     }
 
     /// Resolve presentation-preserving composer syntax immediately before a
@@ -3482,7 +3485,7 @@ impl Raku {
         {
             return;
         }
-        if self.subagent_report_is_storing(session_id) {
+        if self.subagent_report_comes_first(session_id) {
             self.defer_queue_drain(session_id);
             return;
         }
@@ -3564,9 +3567,9 @@ impl Raku {
             self.enqueue_follow_up_submission(session_id, submission, cx);
             return None;
         }
-        // A new turn would take the place of the report being stored, and the
+        // A new turn would take the place of the report being held, and the
         // task would be handed the answer to this message instead.
-        if self.subagent_report_is_storing(session_id) {
+        if self.subagent_report_is_held(session_id) {
             self.enqueue_follow_up_submission(session_id, submission, cx);
             self.defer_queue_drain(session_id);
             return None;
@@ -4139,6 +4142,7 @@ impl Raku {
             }
         }
 
+        self.steer_started_subagents(cx);
         if !self.pending_queue_drains.is_empty() {
             let drains = std::mem::take(&mut self.pending_queue_drains);
             for session_id in drains {

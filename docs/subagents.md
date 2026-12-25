@@ -280,8 +280,8 @@ any other content, which it also never deletes
 ([subagent_report.rs](../crates/raku-core/src/subagent_report.rs)).
 
 The write runs off the UI thread. Until it finishes, the call stays pending
-and its turn open, and a message sent to the child queues, since a new turn
-would replace the report. If the write fails, the model gets the whole report.
+and its turn open, and a message sent to the child queues (see
+[Messages from the user](#lifecycle)). If the write fails, the model gets the whole report.
 
 The file is only a copy: the subagent panel shows the full report from the
 child's own session. The daemon deletes a child's files when it removes the
@@ -325,6 +325,18 @@ a task moves to another project.
   call (foreground or background). A running background child is steered and
   the call answered `running`; its pending report covers both and now belongs
   to the steering turn, which waits for it. Any other busy child is rejected.
+- **Messages from the user.** A message sent in the child's panel is steered
+  into its turn. One sent while the child is still starting waits in the queue
+  and is steered in once that turn runs; if the start is stopped or fails, it
+  stays in the queue. If the provider cannot steer, or the
+  steer comes too late, it stays queued and runs only after the child's report
+  is handed over; its answer stays in the panel. The report quotes what the
+  user steered in, so the model does not take a change of course for a
+  mistake. When the child writes nothing after a steer, its reply before the
+  steer is the report. A steer from the task's own model that comes too late
+  runs before the report is handed over, which then covers both runs. When a
+  child finishes while the provider has not yet said what became of such a
+  steer, the report waits for that answer.
 - **App quit mid-run.** The parent's Pi process, and with it any blocked call,
   ends with the app; on relaunch a child's turn is marked interrupted like any
   orphaned runtime. Nothing is delivered for it yet: reporting

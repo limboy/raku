@@ -18,6 +18,7 @@ the original feature bullet instead of adding separate entries for them.
 
 - Commands Antigravity is running can now be stopped one at a time from Background processes, without stopping the turn
 - The message field in side chats and subagent panels is more compact, and its buttons match the task composer's. While the agent works, a send button now appears beside Stop once you type
+- Messages you send to a running subagent no longer cost the task its report. The report now mentions what you told the subagent while it worked. A message that comes too late for that runs after the report is handed over. A message sent while a subagent is still starting now joins its work instead of waiting for it to finish
 - Stopping a subagent no longer throws away its work. The task gets everything it had written so far, marked as incomplete
 - See what each subagent is doing, such as "Reading theme.rs", and for how long, right on its row in the task. A finished one shows how long it took. When a task goes back to a subagent, that row can open it too
 - Subagents now write shorter reports, so they take up less of the task's context. A very long one is saved to a file in the project that Git ignores, and the task gets its start, its end, and the path to the rest
