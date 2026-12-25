@@ -235,7 +235,8 @@ fn parse_claude_models(value: &Value) -> Vec<ProviderModel> {
                 .or_else(|| resolved.map(display_name_from_slug))
                 .unwrap_or_else(|| display_name_from_slug(id));
 
-            let mut model = ProviderModel::new(id, name);
+            let mut model =
+                ProviderModel::new(id, name).description(description.unwrap_or_default());
             model.is_default =
                 id == "default" || entry.get("isDefault").and_then(Value::as_bool) == Some(true);
             if entry.get("supportsEffort").and_then(Value::as_bool) != Some(false) {
@@ -604,7 +605,12 @@ fn parse_codex_model_response(response: &Value) -> Vec<ProviderModel> {
                 .filter(|name| !name.trim().is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| display_name_from_slug(id));
-            let mut model = ProviderModel::new(id, normalize_codex_name(&name));
+            let mut model = ProviderModel::new(id, normalize_codex_name(&name)).description(
+                value
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            );
             model.is_default = value
                 .get("isDefault")
                 .and_then(Value::as_bool)
@@ -1423,6 +1429,7 @@ printf '%s\n' '{"type":"control_response","response":{"request_id":"raku-initial
             "id": 1,
             "result": {
                 "data": [{
+                    "description": " Fast and affordable. ",
                     "model": "gpt-5.6-luna",
                     "displayName": "gpt-5.6-luna",
                     "isDefault": true,
@@ -1441,6 +1448,10 @@ printf '%s\n' '{"type":"control_response","response":{"request_id":"raku-initial
             }
         });
         let models = parse_codex_model_response(&response);
+        assert_eq!(
+            models[0].description.as_deref(),
+            Some("Fast and affordable.")
+        );
         assert_eq!(models[0].name, "GPT-5.6-Luna");
         assert!(models[0].is_default);
         assert_eq!(models[0].reasoning_efforts[1].label, "Extra High");

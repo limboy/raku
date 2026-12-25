@@ -217,6 +217,9 @@ impl ProviderModelOption {
 pub struct ProviderModel {
     pub id: String,
     pub name: String,
+    /// What the provider's own catalog says this model is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_provider: Option<String>,
     #[serde(default)]
@@ -286,6 +289,7 @@ impl ProviderModel {
         Self {
             id: id.into(),
             name: name.into(),
+            description: None,
             sub_provider: None,
             is_default: false,
             reasoning_efforts: Vec::new(),
@@ -299,6 +303,12 @@ impl ProviderModel {
 
     pub fn default(mut self) -> Self {
         self.is_default = true;
+        self
+    }
+
+    pub fn description(mut self, description: &str) -> Self {
+        let description = description.trim();
+        self.description = (!description.is_empty()).then(|| description.to_owned());
         self
     }
 

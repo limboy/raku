@@ -157,6 +157,13 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
         } => WorkspaceResult::SessionTitle {
             title: crate::text_generation::session_title(&conversation, &invocation)?,
         },
+        WorkspaceOperation::GenerateAgentDescription {
+            request,
+            invocation,
+        } => {
+            let (description, model) = crate::agent_description::generate(&request, &invocation)?;
+            WorkspaceResult::AgentDescription { description, model }
+        }
         WorkspaceOperation::Commit {
             cwd,
             message,

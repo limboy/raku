@@ -2,14 +2,16 @@
 //! inline editor for one of them.
 
 use super::super::*;
+use super::description_draft::DescriptionDraft;
 use crate::model::SubagentDefinition;
 
 pub(in crate::app) struct SubagentSettingsState {
     pub(in crate::app) name: Entity<TextInput>,
     pub(in crate::app) description: Entity<TextInput>,
     pub(in crate::app) instructions: Entity<TextInput>,
+    pub(super) draft: DescriptionDraft,
     /// Index into the stored list of the agent whose editor is open.
-    editing: Option<usize>,
+    pub(super) editing: Option<usize>,
     /// Name the edited agent had when loaded (or last synced), so renaming an
     /// agent can auto-update active group members that still carry the old name.
     editing_original_name: Option<String>,
@@ -47,8 +49,16 @@ impl SubagentSettingsState {
             name: cx.new(|cx| {
                 TextInput::new_detached(cx).placeholder(tr!("subagent.name_placeholder"))
             }),
+            // Wraps so a whole description can be read, but stays one
+            // paragraph: Enter adds no line, and breaks are folded on save.
             description: cx.new(|cx| {
-                TextInput::new_detached(cx).placeholder(tr!("subagent.description_placeholder"))
+                let mut input = TextInput::new_detached(cx)
+                    .multi_line()
+                    .submit_on_enter()
+                    .auto_height_within(px(22.0), px(132.0))
+                    .placeholder(tr!("subagent.description_placeholder"));
+                input.set_auto_height_text_size(px(SMALL_UI_FONT_SIZE), cx);
+                input
             }),
             // Five lines when empty, growing to twelve before the text
             // scrolls inside the box; a fixed box let long instructions
@@ -62,6 +72,7 @@ impl SubagentSettingsState {
                 input.set_auto_height_text_size(px(SMALL_UI_FONT_SIZE), cx);
                 input
             }),
+            draft: DescriptionDraft::default(),
             editing: None,
             editing_original_name: None,
             dirty: false,
@@ -242,7 +253,7 @@ impl Raku {
             .read(cx)
             .content()
             .trim()
-            .to_owned();
+            .replace(['\r', '\n'], " ");
         let instructions = self
             .subagents
             .settings
@@ -261,6 +272,7 @@ impl Raku {
         }
         if agent.description != description {
             agent.description = description;
+            self.subagents.settings.draft.description_edited();
             changed = true;
         }
         if agent.instructions != instructions {
@@ -320,6 +332,7 @@ impl Raku {
         };
         self.subagents.settings.editing = Some(index);
         self.subagents.settings.editing_original_name = Some(agent.name.clone());
+        self.subagents.settings.draft.reset();
         let settings = &self.subagents.settings;
         settings
             .name
@@ -552,7 +565,12 @@ impl Raku {
         update: impl FnOnce(&mut SubagentDefinition),
     ) {
         if let Some(agent) = self.state.subagents.get_mut(index) {
+            let model = (agent.provider, agent.model.clone());
             update(agent);
+            if model != (agent.provider, agent.model.clone()) {
+                let described = !agent.description.is_empty();
+                self.subagents.settings.draft.model_changed(described);
+            }
             self.subagent_settings_changed(cx);
         }
     }
@@ -801,6 +819,19 @@ impl Raku {
                                     .line_height(sp(16.0))
                                     .text_color(theme.text_tertiary)
                                     .child(single_line_label(&agent.description)),
+                            )
+                        })
+                        .when(agent.description.is_empty() && enabled, |column| {
+                            column.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(sp(SMALL_UI_FONT_SIZE))
+                                    .line_height(sp(16.0))
+                                    .text_color(theme.text_tertiary)
+                                    .child(icon("icons/alert.svg", 11.0, theme.text_tertiary))
+                                    .child(tr!("subagent.description_missing")),
                             )
                         }),
                 )
@@ -1233,13 +1264,7 @@ impl Raku {
             .gap(px(2.0))
             .child(field_row(tr!("subagent.name"), name_control))
             .children(name_hint)
-            .child(field_row(
-                tr!("subagent.description"),
-                TextField::new("subagent-description-field", settings.description.clone())
-                    .w_full()
-                    .max_w(px(360.0))
-                    .into_any_element(),
-            ))
+            .child(self.render_description_row(cx))
             .child(field_row(
                 tr!("side_chat.provider"),
                 provider_selector.into_any_element(),

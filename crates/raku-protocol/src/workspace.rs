@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::composer::{FileEntry, SlashCommand};
 use crate::git::{AgentInvocation, BranchSnapshot, CommitSnapshot, CreatedWorktree, WorktreeEntry};
-use crate::model::{Checkpoint, ProviderKind};
+use crate::model::{Checkpoint, ProviderKind, ProviderModel, SubagentToolAgent};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +40,29 @@ pub struct WorkingTreeEntry {
     pub is_dir: bool,
     pub expanded: bool,
     pub depth: usize,
+}
+
+/// Everything known about a subagent that can say what it is for.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AgentDescriptionRequest {
+    pub name: String,
+    /// What the description says so far: a few rough words, a full
+    /// description to improve, or nothing.
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub read_only: bool,
+    /// The model it runs on. `None` when it takes its task's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ProviderModel>,
+    /// Short labels of work it was given before, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past_tasks: Vec<String>,
+    /// The other agents a delegating model chooses between.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<SubagentToolAgent>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -116,6 +139,12 @@ pub enum WorkspaceOperation {
     },
     GenerateSessionTitle {
         conversation: String,
+        invocation: AgentInvocation,
+    },
+    /// A draft of what a subagent is for. Looks its model up in a public
+    /// model list, then asks the text-generation model in `invocation`.
+    GenerateAgentDescription {
+        request: AgentDescriptionRequest,
         invocation: AgentInvocation,
     },
     Commit {
@@ -233,6 +262,12 @@ pub enum WorkspaceResult {
     },
     SessionTitle {
         title: String,
+    },
+    AgentDescription {
+        description: String,
+        /// Public name of the model whose listing the draft drew on. `None`
+        /// when no public entry matched or the list could not be read.
+        model: Option<String>,
     },
     Checkpoint {
         checkpoint: Checkpoint,

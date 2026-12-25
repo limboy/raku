@@ -2519,7 +2519,23 @@ subagent.name_invalid:
 subagent.description:
   en: "Description"
 subagent.description_placeholder:
-  en: "When the task agent should delegate to this agent…"
+  en: "When to use it, or a few words to draft from…"
+subagent.description_missing:
+  en: "No description"
+subagent.description_model_changed:
+  en: "The model has changed. Check that the description still fits."
+subagent.description_generate:
+  en: "Write with AI, using this text, past tasks, and public model info"
+subagent.description_generating:
+  en: "Writing… Click to stop"
+errors.generate_agent_description:
+  en: "Couldn’t generate a description."
+subagent.description_undo:
+  en: "Undo"
+subagent.description_undo_source:
+  en: "Undo. Written with public info about %{model} from OpenRouter"
+errors.agent_description_needs_words:
+  en: "There isn’t enough to go on yet. Add a few words about what you use this agent for."
 subagent.default_model:
   en: "Default"
 subagent.access:

@@ -78,7 +78,7 @@ pub fn session_title(conversation: &str, invocation: &AgentInvocation) -> anyhow
         })
 }
 
-fn generate(prompt: &str, invocation: &AgentInvocation) -> anyhow::Result<String> {
+pub(crate) fn generate(prompt: &str, invocation: &AgentInvocation) -> anyhow::Result<String> {
     if !invocation.provider.capabilities().text_generation {
         bail!(tr!(
             "errors.provider_text_generation_unsupported",

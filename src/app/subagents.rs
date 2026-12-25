@@ -1378,6 +1378,7 @@ impl Raku {
     }
 }
 
+mod description_draft;
 pub(super) mod settings_page;
 
 #[cfg(test)]

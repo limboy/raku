@@ -22,6 +22,7 @@ pub struct TextField {
     input: gpui::Entity<TextInput>,
     icon: Option<(&'static str, f32)>,
     trailing: Vec<AnyElement>,
+    grows: bool,
 }
 
 impl TextField {
@@ -31,7 +32,15 @@ impl TextField {
             input,
             icon: None,
             trailing: Vec::new(),
+            grows: false,
         }
+    }
+
+    /// Let the shell grow with an auto-height input. Trailing controls stay on
+    /// the first line, close to the edge.
+    pub fn grows(mut self) -> Self {
+        self.grows = true;
+        self
     }
 
     /// Leading icon, tinted tertiary like the address bar's lock.
@@ -65,8 +74,14 @@ impl RenderOnce for TextField {
         let focused = self.input.read(cx).is_visually_focused(window);
         let input_focus = self.input.read(cx).focus();
         self.base
-            .h(px(28.0))
             .px(px(8.0))
+            .map(|shell| {
+                if self.grows {
+                    shell.min_h(px(28.0)).py(px(2.0)).pr(px(2.0)).items_start()
+                } else {
+                    shell.h(px(28.0)).items_center()
+                }
+            })
             .rounded(px(6.0))
             .border_1()
             .bg(theme.field)
@@ -76,7 +91,6 @@ impl RenderOnce for TextField {
                 theme.border_strong
             })
             .flex()
-            .items_center()
             .gap(px(6.0))
             .text_size(sp(SMALL_UI_FONT_SIZE))
             .line_height(sp(16.0))

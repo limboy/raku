@@ -208,6 +208,31 @@ all projects. The app sends the enabled list to the bridge when a runtime
 starts and again when the list changes, so the tool description and the
 composer autocomplete always agree.
 
+**Writing a description with AI.** An agent without a description is marked in
+the list, because the delegating model cannot tell when to pick it. The
+sparkle button in the field writes one in place with the
+[text generation model](../src/app/text_generation.rs), from whatever the
+field holds: nothing, a few rough words, or a description to improve. Pressing
+it again stops, and so does typing. An undo button restores the previous text
+until the new one is edited; ⌘Z does the same
+([description_draft.rs](../src/app/subagents/description_draft.rs),
+[agent_description.rs](../crates/raku-core/src/agent_description.rs)). It reads:
+
+- the field's text, the instructions, access, and the labels of up to 12
+  earlier delegations to the agent. These decide its role.
+- the model's blurb in the provider's own catalog (`ProviderModel::description`,
+  from Codex and Claude Code), and its entry in OpenRouter's public model list.
+  These only add strengths and limits.
+- the other enabled agents' descriptions, so the new one can differ from them.
+
+The daemon downloads OpenRouter's whole list without a key, keeps it for an
+hour, and searches it locally, so the request never names the agent or model.
+A model matches by id or name, ignoring punctuation; no match or more than one
+means no listing is used rather than a guess, and the undo button's tooltip
+names the listing that was. With nothing but a name to go on, the user is asked
+for a few words instead. After an agent's model changes, a warning icon asks
+the user to check the description written for the old one.
+
 An agent whose provider is missing or disabled stays in the list, marked
 unavailable with an icon and text, and is left out of the tool description and
 autocomplete.

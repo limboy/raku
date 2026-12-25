@@ -9,6 +9,7 @@
 #[macro_use]
 extern crate raku_protocol;
 
+pub mod agent_description;
 pub mod attachments;
 pub mod backup;
 pub mod blob_store;
