@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [4.3.1] - 2026-12-26
+
+- Add a read-only `session_history` tool so agents can check conversation overviews, list sessions, search messages, and read excerpts in the current project or across all projects (unavailable in side chats)
+
 ## [4.3.0] - 2026-12-25
 
 - Center the text input caret vertically within each line
