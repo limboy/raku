@@ -109,6 +109,9 @@ model as a failed tool call. A `running` result tells the model the subagent
 is working in the background, that its report will arrive as a message, and
 that it must not sleep, poll or duplicate the work.
 
+A report too long to hand over whole arrives as its start and end; see
+[Report length](#report-length).
+
 ## Triggering
 
 A subagent starts in one of four ways. The first two need no UI at all.
@@ -255,6 +258,36 @@ addition; Settings is the only source for now.
   with the subagent, oldest request first
   ([approvals.rs](../src/app/approvals.rs)). The task's sidebar row shows
   Waiting meanwhile.
+
+## Report length
+
+A report is sent again with every later request of its task until the task
+compacts, so a long one keeps costing. Two measures hold it down:
+
+- **The child is asked to be brief.** Its instructions ask it to lead with the
+  answer, stay under about 400 words unless the task asks for more, and point
+  to code by path and line instead of quoting it.
+- **A long report goes to a file.** Above 8,000 characters, the daemon writes
+  it to `.raku/reports/<child>-<turn>.md` in the child's workspace. The model
+  gets about the first 2,000 and last 1,000 characters, cut between lines
+  where possible, around a note with the omitted size and the file's path.
+
+The file sits in the workspace because every provider can read there in every
+access mode. `.raku/reports` holds a `.gitignore` of `*`, so its files stay out
+of status, commits and checkpoints, and a rewind's `git clean` leaves them. The
+daemon refuses a symlinked `.raku` or `reports`, and a `.gitignore` there with
+any other content, which it also never deletes
+([subagent_report.rs](../crates/raku-core/src/subagent_report.rs)).
+
+The write runs off the UI thread. Until it finishes, the call stays pending
+and its turn open, and a message sent to the child queues, since a new turn
+would replace the report. If the write fails, the model gets the whole report.
+
+The file is only a copy: the subagent panel shows the full report from the
+child's own session. The daemon deletes a child's files when it removes the
+child, because only its stored session is sure to name the worktree. A child
+removed while its report is written leaves none behind. Files stay behind when
+a task moves to another project.
 
 ## Lifecycle
 

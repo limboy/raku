@@ -1830,6 +1830,43 @@ impl StateStore {
         Ok(())
     }
 
+    /// Where a stored session works, without loading its transcript. `None`
+    /// when nothing is stored for it.
+    pub fn stored_workspace(&self, session_id: Uuid) -> io::Result<Option<SessionWorkspace>> {
+        #[derive(serde::Deserialize)]
+        struct Stored {
+            #[serde(default)]
+            workspace: SessionWorkspace,
+        }
+        let mut guard = self.storage.lock();
+        if guard.is_none() {
+            *guard = Some(Storage {
+                connection: self.open()?,
+                persisted_sessions: HashSet::new(),
+                written_messages: HashMap::new(),
+                written_blocks: HashMap::new(),
+                saved_projects: 0,
+                saved_app_settings: 0,
+                saved_app_state: 0,
+            });
+        }
+        let data: Option<String> = guard
+            .as_ref()
+            .expect("storage opened above")
+            .connection
+            .query_row(
+                "SELECT data FROM session_details WHERE session_id = ?1",
+                params![session_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(to_io_error)?;
+        data.map(|data| from_persisted_json::<Stored>(data.as_bytes()))
+            .transpose()
+            .map(|stored| stored.map(|stored| stored.workspace))
+            .map_err(to_io_error)
+    }
+
     /// Returns `(provider, native_id)` pairs for every persisted session that
     /// holds a stored resume cursor, including unhydrated or evicted sessions.
     pub fn imported_provider_cursors(

@@ -43,6 +43,15 @@ struct NewSubagent<'a> {
     runtime_id: Option<Uuid>,
 }
 
+/// What [`Raku::settled_subagent_report`] found.
+enum SettledReport {
+    Ready(SubagentOutcome, String),
+    /// On its way to a file; reconciling runs again when it is there.
+    Storing,
+    /// The child was deleted.
+    Gone,
+}
+
 /// A subagent still working for its task.
 struct PendingSubagentCall {
     parent: Uuid,
@@ -54,9 +63,102 @@ struct PendingSubagentCall {
     /// is: a background launch, `/agent`, or a call promoted by a steer. Its
     /// result is then delivered to the parent as a message.
     request_id: Option<String>,
+    /// The child settled with a report too long to hand over whole. The call
+    /// stays pending, and its turn open, until the report is in a file.
+    long_report: Option<LongReport>,
+}
+
+/// A long report on its way to a file, or what to hand over once it is there.
+struct LongReport {
+    /// The child's turn that wrote it; a later turn makes it stale.
+    turn: Uuid,
+    outcome: SubagentOutcome,
+    /// `None` while the file is being written.
+    handover: Option<String>,
+}
+
+/// What [`PendingSubagentCall::settle`] decided.
+#[derive(Debug, Eq, PartialEq)]
+enum SettledStep {
+    Ready(SubagentOutcome, String),
+    /// The caller puts this report in a file; asked again meanwhile, the call
+    /// answers [`SettledStep::Storing`].
+    Store {
+        turn: Uuid,
+        turn_count: usize,
+        report: String,
+    },
+    Storing,
+}
+
+/// What the delegating model gets for a long report. One that could not be
+/// put in a file goes over whole: a long report beats a lost one.
+fn handed_over_report(
+    report: String,
+    stored: anyhow::Result<raku_client::WorkspaceResult>,
+) -> String {
+    match stored {
+        Ok(raku_client::WorkspaceResult::SubagentReportStored { path }) => {
+            crate::model::subagent_report_excerpt(&report, &path)
+        }
+        Ok(_) => report,
+        Err(error) => {
+            eprintln!("could not store a subagent report: {error:#}");
+            report
+        }
+    }
 }
 
 impl PendingSubagentCall {
+    /// The next step for the report of `child`, which finished its turn. Every
+    /// pass of the event pump asks while a report is being stored, so that
+    /// answer comes before the report is copied.
+    fn settle(&mut self, child: &AgentSession) -> SettledStep {
+        let turn = child.turns.last();
+        if let Some(long) = &self.long_report
+            && turn.is_some_and(|turn| turn.id == long.turn)
+        {
+            return match &long.handover {
+                Some(report) => SettledStep::Ready(long.outcome, report.clone()),
+                None => SettledStep::Storing,
+            };
+        }
+        let (outcome, report) = subagent_report(child);
+        let Some(turn) = turn.filter(|_| crate::model::subagent_report_is_long(&report)) else {
+            return SettledStep::Ready(outcome, report);
+        };
+        self.long_report = Some(LongReport {
+            turn: turn.id,
+            outcome,
+            handover: None,
+        });
+        SettledStep::Store {
+            turn: turn.id,
+            turn_count: turn.turn_count,
+            report,
+        }
+    }
+
+    /// Keep what to hand over for `turn`. Returns whether the call was
+    /// waiting for it.
+    fn report_stored(&mut self, turn: Uuid, report: String) -> bool {
+        let Some(long) = self
+            .long_report
+            .as_mut()
+            .filter(|long| long.turn == turn && long.handover.is_none())
+        else {
+            return false;
+        };
+        long.handover = Some(report);
+        true
+    }
+
+    fn is_storing(&self) -> bool {
+        self.long_report
+            .as_ref()
+            .is_some_and(|long| long.handover.is_none())
+    }
+
     fn holds_turn(&self, session: &AgentSession) -> bool {
         self.parent == session.id
             && self.parent_turn.is_some()
@@ -733,6 +835,7 @@ impl Raku {
                 parent_turn,
                 runtime_id,
                 request_id: call,
+                long_report: None,
             },
         );
         if let Some(request_id) = blocking_request_id {
@@ -895,7 +998,9 @@ impl Raku {
             );
             return;
         };
-        let busy = self.submission_preparations.contains(&child)
+        // A settled child still owes its report while that goes to a file.
+        let busy = self.subagents.pending.contains_key(&child)
+            || self.submission_preparations.contains(&child)
             || self
                 .state
                 .sessions
@@ -977,6 +1082,7 @@ impl Raku {
                 parent_turn,
                 runtime_id,
                 request_id: (!background).then(|| request.request_id.clone()),
+                long_report: None,
             },
         );
         if !background {
@@ -1273,6 +1379,74 @@ impl Raku {
         self.submit_submission_for_session(parent, submission, cx);
     }
 
+    /// What a settled child reports to its task. A long report is first put
+    /// in a file, off the UI thread; reconciling resumes once it is there.
+    fn settled_subagent_report(&mut self, child_id: Uuid, cx: &mut Context<Self>) -> SettledReport {
+        let (Some(child), Some(call)) = (
+            self.state
+                .sessions
+                .iter()
+                .find(|session| session.id == child_id),
+            self.subagents.pending.get_mut(&child_id),
+        ) else {
+            return SettledReport::Gone;
+        };
+        let (turn, turn_count, report) = match call.settle(child) {
+            SettledStep::Ready(outcome, report) => return SettledReport::Ready(outcome, report),
+            SettledStep::Storing => return SettledReport::Storing,
+            SettledStep::Store {
+                turn,
+                turn_count,
+                report,
+            } => (turn, turn_count, report),
+        };
+        let root = self
+            .workspace_path_for_session(child)
+            .map(Path::to_path_buf);
+        let workspace = raku_client::WorkspaceClient::new(self.daemon.client());
+        cx.spawn(async move |raku, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move {
+                    let stored = root
+                        .ok_or_else(|| anyhow::anyhow!("its project is gone"))
+                        .and_then(|root| {
+                            workspace.request(
+                                raku_client::WorkspaceOperation::StoreSubagentReport {
+                                    root,
+                                    child: child_id,
+                                    turn: turn_count,
+                                    report: report.clone(),
+                                },
+                            )
+                        });
+                    handed_over_report(report, stored)
+                })
+                .await;
+            let _ = raku.update(cx, |raku, cx| {
+                if raku
+                    .subagents
+                    .pending
+                    .get_mut(&child_id)
+                    .is_some_and(|call| call.report_stored(turn, report))
+                {
+                    raku.reconcile_subagents(cx);
+                }
+            });
+        })
+        .detach();
+        SettledReport::Storing
+    }
+
+    /// Whether a settled child's report is on its way to a file. A new turn
+    /// would take its place, so messages to the child queue until then.
+    pub(super) fn subagent_report_is_storing(&self, child: Uuid) -> bool {
+        self.subagents
+            .pending
+            .get(&child)
+            .is_some_and(PendingSubagentCall::is_storing)
+    }
+
     /// Start queued delegations and settle the subagents that finished.
     /// Cheap when nothing is pending, and safe to call from any path that
     /// changes a session's status.
@@ -1286,6 +1460,7 @@ impl Raku {
         }
         let children = self.subagents.pending.keys().copied().collect::<Vec<_>>();
         let mut settled = false;
+        let mut resumed_queue = false;
         for child_id in children {
             let Some((parent_id, blocking)) = self
                 .subagents
@@ -1311,16 +1486,23 @@ impl Raku {
             if child_busy && (parent_waiting || !blocking) {
                 continue;
             }
+            // Nothing reads the report of a call whose task stopped.
+            let report = if blocking && !parent_waiting {
+                None
+            } else {
+                match self.settled_subagent_report(child_id, cx) {
+                    SettledReport::Ready(outcome, report) => Some((outcome, report)),
+                    SettledReport::Storing => continue,
+                    SettledReport::Gone => None,
+                }
+            };
             let Some(call) = self.subagents.pending.remove(&child_id) else {
                 continue;
             };
             settled = true;
-            let child = self
-                .state
-                .sessions
-                .iter()
-                .find(|session| session.id == child_id);
-            match (call.request_id, child) {
+            // Messages held back while the report was stored start now.
+            resumed_queue |= self.pending_queue_drains.contains(&child_id);
+            match (call.request_id, report) {
                 (Some(_), _) if !parent_waiting => {
                     // The task stopped or failed; nothing is waiting for this
                     // child any more, so it stops too.
@@ -1328,8 +1510,7 @@ impl Raku {
                         self.cancel_session_turn(child_id, cx);
                     }
                 }
-                (Some(request_id), Some(child)) => {
-                    let (outcome, report) = subagent_report(child);
+                (Some(request_id), Some((outcome, report))) => {
                     self.answer_subagent_call(
                         call.parent,
                         call.runtime_id,
@@ -1349,8 +1530,7 @@ impl Raku {
                         ),
                     );
                 }
-                (None, Some(child)) => {
-                    let (outcome, report) = subagent_report(child);
+                (None, Some((outcome, report))) => {
                     self.deliver_subagent_report(
                         call.parent,
                         call.parent_turn,
@@ -1371,6 +1551,9 @@ impl Raku {
             }
         }
         self.subagents.reconciling = false;
+        if resumed_queue {
+            signal_event_pump(&self.event_wake_tx);
+        }
         if settled {
             self.save();
             cx.notify();
@@ -1410,6 +1593,7 @@ mod tests {
                 parent_turn: Some(turn),
                 runtime_id: None,
                 request_id: Some("foreground".into()),
+                long_report: None,
             };
             assert!(!call.holds_turn(&session));
             // The 165s promotion completes the MCP call while the child runs.
@@ -1521,6 +1705,7 @@ mod tests {
             parent_turn: None,
             runtime_id: None,
             request_id: None,
+            long_report: None,
         };
         assert!(!call.holds_turn(&session), "independent /agent command");
         call.parent_turn = Some(turn);
@@ -1692,6 +1877,97 @@ mod tests {
         let child = child_of(&parent, "call-1");
         let (outcome, _) = subagent_report(&child);
         assert_eq!(outcome, SubagentOutcome::Failed);
+    }
+
+    fn settled_child(parent: &AgentSession, report: &str) -> AgentSession {
+        let mut child = child_of(parent, "call-1");
+        child.begin_turn("write it up");
+        child.push_message(MessageRole::Assistant, report);
+        child.finish_active_turn(TurnStatus::Completed);
+        child
+    }
+
+    fn call_for(parent: &AgentSession) -> PendingSubagentCall {
+        PendingSubagentCall {
+            parent: parent.id,
+            parent_turn: None,
+            runtime_id: None,
+            request_id: Some("call".into()),
+            long_report: None,
+        }
+    }
+
+    #[test]
+    fn a_short_report_is_handed_over_at_once() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let mut call = call_for(&parent);
+        assert_eq!(
+            call.settle(&settled_child(&parent, "done")),
+            SettledStep::Ready(SubagentOutcome::Completed, "done".into())
+        );
+        assert!(!call.is_storing());
+    }
+
+    #[test]
+    fn a_long_report_is_stored_once_and_then_handed_over() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let mut call = call_for(&parent);
+        let long = "line\n".repeat(3_000);
+        let mut child = settled_child(&parent, &long);
+        let SettledStep::Store {
+            turn,
+            turn_count,
+            report,
+        } = call.settle(&child)
+        else {
+            panic!("a long report goes to a file");
+        };
+        assert_eq!((turn_count, report.as_str()), (1, long.as_str()));
+
+        // Asking again neither stores it twice nor reads the report, even
+        // when a steer moves the call to the background meanwhile.
+        child.messages.clear();
+        assert!(call.is_storing());
+        assert_eq!(call.settle(&child), SettledStep::Storing);
+        call.request_id = None;
+        assert_eq!(call.settle(&child), SettledStep::Storing);
+
+        // Only the turn being waited for is taken, and only once.
+        assert!(!call.report_stored(Uuid::new_v4(), "other".into()));
+        assert!(call.is_storing());
+        assert!(call.report_stored(turn, "excerpt".into()));
+        assert!(!call.report_stored(turn, "again".into()));
+        assert!(!call.is_storing());
+        assert_eq!(
+            call.settle(&child),
+            SettledStep::Ready(SubagentOutcome::Completed, "excerpt".into())
+        );
+
+        // A later turn's report is its own.
+        child.begin_turn("and now briefly");
+        child.push_message(MessageRole::Assistant, "short");
+        child.finish_active_turn(TurnStatus::Completed);
+        assert_eq!(
+            call.settle(&child),
+            SettledStep::Ready(SubagentOutcome::Completed, "short".into())
+        );
+    }
+
+    #[test]
+    fn a_report_that_could_not_be_stored_is_handed_over_whole() {
+        let long = "line\n".repeat(3_000);
+        let stored = raku_client::WorkspaceResult::SubagentReportStored {
+            path: "/work/.raku/reports/a-1.md".into(),
+        };
+        let excerpt = handed_over_report(long.clone(), Ok(stored));
+        assert!(excerpt.contains("/work/.raku/reports/a-1.md"));
+        assert!(excerpt.len() < long.len() / 2);
+        for failed in [
+            Err(anyhow::anyhow!("disk full")),
+            Ok(raku_client::WorkspaceResult::Ack),
+        ] {
+            assert_eq!(handed_over_report(long.clone(), failed), long);
+        }
     }
 
     #[test]

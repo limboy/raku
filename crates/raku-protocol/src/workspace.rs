@@ -88,6 +88,15 @@ pub enum WorkspaceOperation {
         relative_path: PathBuf,
         content: String,
     },
+    /// Keep a report too long to hand back whole in the task's workspace,
+    /// where its agent can read it. Removing the subagent deletes it.
+    StoreSubagentReport {
+        root: PathBuf,
+        child: Uuid,
+        /// The subagent's turn that wrote it.
+        turn: usize,
+        report: String,
+    },
     ListProjectFiles {
         root: PathBuf,
         cap: usize,
@@ -262,6 +271,9 @@ pub enum WorkspaceResult {
     },
     SessionTitle {
         title: String,
+    },
+    SubagentReportStored {
+        path: PathBuf,
     },
     AgentDescription {
         description: String,

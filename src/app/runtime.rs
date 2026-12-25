@@ -3286,6 +3286,7 @@ impl Raku {
             && !self.response_fork_preparations.contains_key(&session.id)
             && !self.ending_checkpoint_pending(session.id)
             && !self.goal_runtime_starts.contains(&session.id)
+            && !self.subagent_report_is_storing(session.id)
     }
 
     /// Resolve presentation-preserving composer syntax immediately before a
@@ -3481,6 +3482,10 @@ impl Raku {
         {
             return;
         }
+        if self.subagent_report_is_storing(session_id) {
+            self.defer_queue_drain(session_id);
+            return;
+        }
         let Some(message) = self
             .state
             .session_mut(session_id)
@@ -3557,6 +3562,13 @@ impl Raku {
         }
         if session.is_busy() {
             self.enqueue_follow_up_submission(session_id, submission, cx);
+            return None;
+        }
+        // A new turn would take the place of the report being stored, and the
+        // task would be handed the answer to this message instead.
+        if self.subagent_report_is_storing(session_id) {
+            self.enqueue_follow_up_submission(session_id, submission, cx);
+            self.defer_queue_drain(session_id);
             return None;
         }
         let submission = if session.is_group() {

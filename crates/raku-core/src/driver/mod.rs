@@ -83,7 +83,10 @@ pub(crate) const SUBAGENT_INSTRUCTIONS: &str = concat!(
     "questions, so make reasonable assumptions and say which ones you made. Work until the task ",
     "is done, then end with one final message that is your complete report. Only that final ",
     "message is returned, so put everything the other agent needs in it: the answer or what you ",
-    "changed, the file paths and line numbers that matter, and anything you could not do."
+    "changed, the file paths and line numbers that matter, and anything you could not do. ",
+    "Lead with the answer. The report stays in that agent's context for the rest of its work, so ",
+    "keep it under about 400 words unless the task asks for more or for something in full. Point ",
+    "to code by path and line instead of quoting it, and leave out how you got there."
 );
 
 /// [`SUBAGENT_INSTRUCTIONS`] for a subagent under the read-only execution
@@ -96,7 +99,10 @@ pub(crate) const SUBAGENT_READ_ONLY_INSTRUCTIONS: &str = concat!(
     "modify files or run commands; if the task needs a change, report what to change instead. ",
     "Work until the task is done, then end with one final message that is your complete report. ",
     "Only that final message is returned, so put everything the other agent needs in it: the ",
-    "answer, and the file paths and line numbers that matter."
+    "answer, and the file paths and line numbers that matter. ",
+    "Lead with the answer. The report stays in that agent's context for the rest of its work, so ",
+    "keep it under about 400 words unless the task asks for more or for something in full. Point ",
+    "to code by path and line instead of quoting it, and leave out how you got there."
 );
 
 /// System instructions for a member of a group chat that may edit the

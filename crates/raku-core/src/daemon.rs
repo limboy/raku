@@ -162,6 +162,50 @@ impl RakuBackend {
     }
 
     /// Capture and persist one ending checkpoint exactly once per daemon.
+    /// Where `session` works. The list the daemon starts with leaves a
+    /// session's worktree out, so an unloaded one is looked up.
+    fn stored_workspace_path(
+        &self,
+        state: &PersistedState,
+        session: &AgentSession,
+    ) -> Option<PathBuf> {
+        let stored = if session.detail_loaded {
+            None
+        } else {
+            match self.task_store.stored_workspace(session.id) {
+                Ok(stored) => stored,
+                Err(error) => {
+                    eprintln!("could not read a session's workspace: {error}");
+                    None
+                }
+            }
+        };
+        let project = state
+            .projects
+            .iter()
+            .find(|project| project.id == session.project_id)?;
+        let workspace = stored.as_ref().unwrap_or(&session.workspace);
+        Some(workspace.path().unwrap_or(&project.path).to_path_buf())
+    }
+
+    /// Requests run side by side, so the subagent may be removed while its
+    /// report is written. A removal marks the session before it deletes the
+    /// files, so either this sees the mark or that deletion sees the file.
+    fn store_subagent_report(
+        &self,
+        root: &Path,
+        child: Uuid,
+        turn: usize,
+        report: &str,
+    ) -> anyhow::Result<PathBuf> {
+        let path = crate::subagent_report::store(root, child, turn, report)?;
+        if self.removed_session_ids.lock().contains(&child) {
+            crate::subagent_report::remove(root, child)?;
+            bail!("the subagent was removed");
+        }
+        Ok(path)
+    }
+
     /// Desktop and Web may observe the same turn completion concurrently; a
     /// per-turn lock prevents both clients from running the expensive Git
     /// snapshot while leaving unrelated tasks independent.
@@ -650,14 +694,18 @@ impl Backend for RakuBackend {
                 })
             }
             Command::RemoveSession => {
-                {
+                let reports_root = {
                     let mut state = self.task_state.lock();
                     self.removed_session_ids.lock().insert(session_id);
-                    let project_id = state
+                    let session = state
                         .sessions
                         .iter()
-                        .find(|session| session.id == session_id)
-                        .map(|session| session.project_id);
+                        .find(|session| session.id == session_id);
+                    let project_id = session.map(|session| session.project_id);
+                    // Read before the save below deletes the stored session.
+                    let reports_root = session
+                        .filter(|session| session.is_subagent())
+                        .and_then(|session| self.stored_workspace_path(&state, session));
                     state.sessions.retain(|session| session.id != session_id);
                     if let Some(project_id) = project_id {
                         let remove_project = state
@@ -675,10 +723,16 @@ impl Backend for RakuBackend {
                     }
                     self.session_revisions.lock().remove(&session_id);
                     self.task_store.save(&mut state)?;
-                }
+                    reports_root
+                };
                 let removed = self.sessions.lock().remove(&session_id);
                 self.runtime_directories.lock().remove(&session_id);
                 drop(removed);
+                if let Some(root) = reports_root
+                    && let Err(error) = crate::subagent_report::remove(&root, session_id)
+                {
+                    eprintln!("could not remove subagent reports: {error:#}");
+                }
                 Ok(ResponsePayload::Ack)
             }
             Command::HydrateSession { session_id } => {
@@ -933,6 +987,19 @@ impl Backend for RakuBackend {
             } => Ok(ResponsePayload::Workspace {
                 result: WorkspaceResult::Checkpoint {
                     checkpoint: self.capture_turn_checkpoint(cwd, session_id, turn_count)?,
+                },
+            }),
+            Command::Workspace {
+                operation:
+                    WorkspaceOperation::StoreSubagentReport {
+                        root,
+                        child,
+                        turn,
+                        report,
+                    },
+            } => Ok(ResponsePayload::Workspace {
+                result: WorkspaceResult::SubagentReportStored {
+                    path: self.store_subagent_report(&root, child, turn, &report)?,
                 },
             }),
             Command::Workspace { operation } => Ok(ResponsePayload::Workspace {
@@ -2501,6 +2568,110 @@ mod tests {
         assert_eq!(stored.turns.len(), session.turns.len());
         drop(backend);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// A restart leaves the daemon with sessions that do not say they work in
+    /// a worktree, and requests may arrive in either order.
+    #[test]
+    fn removing_a_subagent_deletes_its_reports_wherever_they_are() {
+        let directory = std::env::temp_dir().join(format!("raku-report-gone-{}", Uuid::new_v4()));
+        let (repo, worktree) = (directory.join("repo"), directory.join("worktree"));
+        for path in [&repo, &worktree] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let open = || {
+            RakuBackend::new(
+                DaemonSettingsStore::open(directory.join("settings.json")).unwrap(),
+                StateStore::daemon(directory.join("app.db")),
+            )
+            .unwrap()
+        };
+        let call = |backend: &RakuBackend, session_id: Uuid, command: Command| {
+            backend.handle(
+                Request {
+                    request_id: Uuid::new_v4(),
+                    session_id,
+                    runtime_id: Uuid::nil(),
+                    command,
+                },
+                backend.hub.event_sink(Uuid::nil(), Uuid::nil()),
+            )
+        };
+        let store = |backend: &RakuBackend, root: &Path, child: Uuid| {
+            call(
+                backend,
+                Uuid::nil(),
+                Command::Workspace {
+                    operation: WorkspaceOperation::StoreSubagentReport {
+                        root: root.to_path_buf(),
+                        child,
+                        turn: 1,
+                        report: "report".into(),
+                    },
+                },
+            )
+        };
+        let project = Project::from_path(repo.clone());
+        let parent = AgentSession::new(project.id, ProviderKind::Codex);
+        let child_in = |workspace: SessionWorkspace| {
+            let mut child = AgentSession::new(project.id, ProviderKind::Codex);
+            child.workspace = workspace;
+            child.subagent = Some(crate::model::SubagentOrigin {
+                parent_session_id: parent.id,
+                call_id: None,
+                agent: "explore".into(),
+                description: "Look".into(),
+                read_only: false,
+                background: false,
+                delivered: true,
+            });
+            child.begin_turn("look");
+            child
+        };
+        let local = child_in(SessionWorkspace::Local);
+        let isolated = child_in(SessionWorkspace::Worktree {
+            path: worktree.clone(),
+            branch: "raku/look".into(),
+        });
+
+        let backend = open();
+        call(
+            &backend,
+            Uuid::nil(),
+            Command::SaveTaskState {
+                projects: vec![project.clone()],
+                live_session_ids: vec![local.id, isolated.id],
+                sessions: vec![local.clone(), isolated.clone()],
+                session_deltas: Vec::new(),
+                full_session_revisions: HashMap::new(),
+            },
+        )
+        .unwrap();
+        store(&backend, &repo, local.id).unwrap();
+        store(&backend, &worktree, isolated.id).unwrap();
+        drop(backend);
+
+        let backend = open();
+        assert!(
+            backend
+                .task_state
+                .lock()
+                .sessions
+                .iter()
+                .all(|session| session.workspace == SessionWorkspace::Local),
+            "the restarted daemon has not read the worktree yet"
+        );
+        call(&backend, isolated.id, Command::RemoveSession).unwrap();
+        assert!(!worktree.join(".raku").exists());
+        assert!(repo.join(".raku/reports").exists(), "another subagent's");
+        call(&backend, local.id, Command::RemoveSession).unwrap();
+        assert!(!repo.join(".raku").exists());
+
+        // A report still on its way when its subagent goes leaves nothing.
+        assert!(store(&backend, &worktree, isolated.id).is_err());
+        assert!(!worktree.join(".raku").exists());
+        drop(backend);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     /// An unopened task moved from the sidebar is saved as a skeleton that

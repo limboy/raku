@@ -79,6 +79,9 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
             fs::write(resolve_workspace_path(&root, &relative_path)?, content)?;
             WorkspaceResult::Ack
         }
+        WorkspaceOperation::StoreSubagentReport { .. } => {
+            bail!("subagent reports are stored by the daemon")
+        }
         WorkspaceOperation::ListProjectFiles { root, cap } => WorkspaceResult::ProjectFiles {
             entries: crate::composer_complete::list_project_files(&root, cap),
         },

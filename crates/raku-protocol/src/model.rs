@@ -1531,6 +1531,63 @@ pub fn subagent_result(session_id: Option<Uuid>, outcome: SubagentOutcome, body:
     )
 }
 
+/// The longest report handed to a delegating model whole, in characters. A
+/// tool result is sent again with every later request, so a longer one goes
+/// to a file and only [`subagent_report_excerpt`] is handed over.
+const MAX_INLINE_REPORT_CHARS: usize = 8_000;
+const REPORT_HEAD_CHARS: usize = 2_000;
+const REPORT_TAIL_CHARS: usize = 1_000;
+
+pub fn subagent_report_is_long(report: &str) -> bool {
+    report.trim().chars().nth(MAX_INLINE_REPORT_CHARS).is_some()
+}
+
+/// The start and end of a long report, around a note saying where the rest
+/// is. Conclusions tend to sit at either end.
+pub fn subagent_report_excerpt(report: &str, path: &std::path::Path) -> String {
+    let report = report.trim();
+    let total = report.chars().count();
+    let offset = |chars: usize| {
+        report
+            .char_indices()
+            .nth(chars)
+            .map_or(report.len(), |(offset, _)| offset)
+    };
+    // Cut between lines unless that would lose half of the piece.
+    let head = &report[..offset(REPORT_HEAD_CHARS)];
+    let head = match head.rfind('\n') {
+        Some(end) if end >= head.len() / 2 => &head[..end],
+        _ => head,
+    };
+    let tail = &report[offset(total.saturating_sub(REPORT_TAIL_CHARS)).max(head.len())..];
+    let tail = match tail.find('\n') {
+        Some(start) if start <= tail.len() / 2 => &tail[start + 1..],
+        _ => tail,
+    };
+    // A piece that ends or starts inside a code block must not swallow the
+    // note or what follows it.
+    let splits_code = |piece: &str| {
+        piece
+            .lines()
+            .filter(|line| line.trim_start().starts_with("```"))
+            .count()
+            % 2
+            == 1
+    };
+    let close = if splits_code(head) { "\n```" } else { "" };
+    let open = if splits_code(tail) { "```\n" } else { "" };
+    let omitted = total - head.chars().count() - tail.chars().count();
+    format!(
+        "{}{close}\n\n[Raku left out the middle of this report: {omitted} of {total} characters. \
+         The full text is in {} ({} lines). Read only the parts you need, not the whole file: \
+         what you read stays in your context.]\n\n{open}{}",
+        head.trim_end(),
+        path.display(),
+        report.lines().count(),
+        tail.trim_start_matches('\n'),
+    )
+}
+
 /// A parsed [`subagent_result`] envelope.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedSubagentResult<'a> {
@@ -6808,6 +6865,56 @@ mod tests {
         assert!(legacy_dated.is_projectless());
         assert!(project.is_projectless());
         assert!(!ordinary.is_projectless());
+    }
+
+    #[test]
+    fn a_long_report_keeps_its_ends_and_says_where_the_rest_is() {
+        assert!(!subagent_report_is_long(&"字".repeat(8_000)));
+        assert!(subagent_report_is_long(&"字".repeat(8_001)));
+
+        let path = std::path::Path::new("/work/.raku/reports/a-1.md");
+        let report = (1..=1_000)
+            .map(|line| format!("第 {line} line of the report"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let excerpt = subagent_report_excerpt(&report, path);
+        assert!(excerpt.starts_with("第 1 line of the report\n"));
+        assert!(excerpt.ends_with("\n第 1000 line of the report"));
+        assert!(excerpt.contains("/work/.raku/reports/a-1.md (1000 lines)"));
+        assert!(excerpt.chars().count() < 3_400);
+        // Both cuts fall between lines, and the count accounts for the rest.
+        let (head, rest) = excerpt.split_once("\n\n[Raku").unwrap();
+        let (note, tail) = rest.split_once("]\n\n").unwrap();
+        assert!(
+            head.lines()
+                .chain(tail.lines())
+                .all(|line| { line.starts_with("第 ") && line.ends_with(" line of the report") })
+        );
+        let total = report.chars().count();
+        let omitted = total - head.chars().count() - tail.chars().count();
+        assert!(note.contains(&format!(" {omitted} of {total} characters")));
+
+        // The envelope still parses, so the row and notice show it.
+        let result = subagent_result(None, SubagentOutcome::Completed, &excerpt);
+        assert_eq!(parse_subagent_result(&result).unwrap().body, excerpt);
+    }
+
+    #[test]
+    fn a_report_cut_inside_code_does_not_swallow_the_note() {
+        let path = std::path::Path::new("/r.md");
+        let report = format!("Intro\n```rust\n{}```\nDone.", "let x = 1;\n".repeat(1_500));
+        let excerpt = subagent_report_excerpt(&report, path);
+        let (head, tail) = excerpt.split_once("\n\n[Raku").unwrap();
+        assert!(head.ends_with("\n```"));
+        assert!(
+            tail.split_once("]\n\n")
+                .unwrap()
+                .1
+                .starts_with("```\nlet x")
+        );
+        // One unbroken line is still cut.
+        let excerpt = subagent_report_excerpt(&"字".repeat(9_000), path);
+        assert!(excerpt.contains(" 6000 of 9000 characters"));
     }
 
     #[test]

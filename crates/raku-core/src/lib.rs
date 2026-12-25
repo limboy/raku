@@ -41,6 +41,7 @@ pub mod session_catalog;
 pub mod settings;
 pub mod skills;
 mod slash_command_catalog;
+mod subagent_report;
 pub mod text_generation;
 pub mod theme;
 pub mod usage;
