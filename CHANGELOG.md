@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Prompt Predictions now work with Pi and Antigravity too. Restart Pi sessions that are already open to turn them on
+
 ## [4.2.1] - 2026-12-25
 
 - Fix a crash when a notification or shortcut switched tasks while a menu such as the model picker was open

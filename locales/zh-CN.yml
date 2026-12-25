@@ -1196,7 +1196,7 @@ text_generation.settings_title: 文本生成
 text_generation.off: 关闭
 text_generation.description: "选择「生成标题」时，该模型会为会话生成标题；提交信息留空时由它撰写；它也会在每段思考结束后为其生成简短标题。关闭时，思考行显示思考的第一句话。选择模型之前的思考仍显示第一句话。"
 composer_predictions.settings_title: "输入预测"
-composer_predictions.description: "在回合完成后，于空输入框中显示下一条提示词的幽灵文本建议（仅支持 Claude Code 和 Codex CLI）。按 Tab 或右方向键插入但不发送，按 Escape 忽略。每次预测都会针对会话的提示缓存发起一次额外的后台请求。关闭后会立即隐藏显示；对于 Claude Code，服务端生成将在下次启动会话时停止。"
+composer_predictions.description: "在回合完成后，于空输入框中显示下一条提示词的幽灵文本建议。按 Tab 或右方向键插入但不发送，按 Escape 忽略。每次预测都会向会话所用的模型发起一次额外的后台请求：大多会复用提示缓存，而 Antigravity 会用最近几个回合单独运行一次。开启后，已在运行的 Claude Code 和 Pi 会话将在下次启动时生效。关闭后会立即隐藏显示，但已在运行的 Claude Code 会话仍会继续生成，直到下次启动。"
 composer_predictions.tab_badge: "Tab"
 errors.start_agent_headline: "无法启动 %{provider}"
 errors.provider_stopped_before_response: "%{provider} 在回复前停止了"

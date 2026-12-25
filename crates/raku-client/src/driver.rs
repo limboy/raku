@@ -108,7 +108,7 @@ impl DriverHandle {
         self.inner.context_breakdown(detail);
     }
 
-    /// Ask a demand-driven prediction provider (Codex) to sample the user's
+    /// Ask a demand-driven prediction provider to sample the user's
     /// likely next prompt for `completion_token`.
     pub fn request_prompt_suggestion(&self, completion_token: u64) {
         self.inner.request_prompt_suggestion(completion_token);

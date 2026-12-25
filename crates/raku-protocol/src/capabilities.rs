@@ -30,7 +30,8 @@ pub enum ComposerPredictionSupport {
     None,
     /// Runtime pushes suggestions automatically after settled turns (Claude).
     NativePush,
-    /// Desktop requests a sample after settlement checks complete (Codex).
+    /// Desktop requests a sample after settlement checks complete (Codex, Pi,
+    /// Antigravity).
     NativeSample,
 }
 
@@ -136,7 +137,7 @@ impl ProviderKind {
                     lifecycle: true,
                     summary: true,
                 },
-                composer_prediction: ComposerPredictionSupport::None,
+                composer_prediction: ComposerPredictionSupport::NativeSample,
                 model_discovery: true,
                 goals: false,
                 plan_mode: false,
@@ -156,7 +157,7 @@ impl ProviderKind {
                     lifecycle: false,
                     summary: false,
                 },
-                composer_prediction: ComposerPredictionSupport::None,
+                composer_prediction: ComposerPredictionSupport::NativeSample,
                 model_discovery: true,
                 goals: false,
                 plan_mode: true,
@@ -256,11 +257,11 @@ mod tests {
         );
         assert_eq!(
             ProviderKind::Pi.capabilities().composer_prediction,
-            ComposerPredictionSupport::None
+            ComposerPredictionSupport::NativeSample
         );
         assert_eq!(
             ProviderKind::Antigravity.capabilities().composer_prediction,
-            ComposerPredictionSupport::None
+            ComposerPredictionSupport::NativeSample
         );
         for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Pi] {
             assert!(provider.capabilities().side_chat);

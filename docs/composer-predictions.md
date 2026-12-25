@@ -19,7 +19,8 @@ composer eligibility decisions on its own.
 - Opt-in via `composer_predictions_enabled` (default `false`), with explicit
   Settings copy stating that each prediction issues an extra background request
   against the session's prompt cache.
-- Native support for **Claude Code** and **Codex CLI** only in v1.
+- Native support for **Claude Code** and **Codex CLI**; **Pi** and **Antigravity**
+  are sampled by Raku on the session's own provider and model (§5.3, §5.4).
 - Ghost text appears only in an empty composer after a clean, user-initiated
   turn completes. Pressing `Tab` or `Right` inserts editable text into the
   composer without sending; `Escape` dismisses. `Enter` never accepts or sends
@@ -30,7 +31,7 @@ composer eligibility decisions on its own.
 - **Mid-typing LLM prefix completion.** Keystroke-debounced calls exhaust quota
   and collide with `/`, `@`, and mode-switching hotkeys (see Gemini CLI
   `#19974`).
-- **Cross-provider `text_generation` fallback for Pi / Antigravity.** Raku's
+- **Cross-provider `text_generation` fallback.** Raku's
   `text_generation` target ([text_generation.rs](../src/app/text_generation.rs))
   may point to a different provider chosen for titles and reasoning headlines;
   sending conversation tails and tool outcomes across providers is a separate
@@ -169,7 +170,8 @@ pub enum ComposerPredictionSupport {
     None,
     /// Runtime pushes suggestions automatically after settled turns (Claude).
     NativePush,
-    /// Desktop requests a sample after settlement checks complete (Codex).
+    /// Desktop requests a sample after settlement checks complete (Codex, Pi,
+    /// Antigravity).
     NativeSample,
 }
 ```
@@ -178,8 +180,8 @@ pub enum ComposerPredictionSupport {
 |---|---|
 | Claude | `ComposerPredictionSupport::NativePush` |
 | Codex | `ComposerPredictionSupport::NativeSample` |
-| Pi | `ComposerPredictionSupport::None` |
-| Antigravity | `ComposerPredictionSupport::None` |
+| Pi | `ComposerPredictionSupport::NativeSample` |
+| Antigravity | `ComposerPredictionSupport::NativeSample` |
 
 - **Settings** ([settings.rs](../crates/raku-protocol/src/settings.rs)):
   add `composer_predictions_enabled: bool` (default `false`).
@@ -339,20 +341,53 @@ matched.)*
   RSS) before enabling Codex predictions broadly. Treat unknown MCP
   configurations conservatively if startup leaks outside that path.
 
-### 5.3 Pi & Antigravity (Excluded in v1)
+### 5.3 Pi (`driver/pi.rs`, `resources/pi/prompt-prediction.ts`)
 
-- **Pi** ([driver/pi.rs](../crates/raku-core/src/driver/pi.rs#L1971-L2025)):
-  `fork` switches the active session on disk and requires explicit restoration
-  with failure handling. Do not fork for speculative predictions.
-- **Antigravity** ([driver/agy.rs](../crates/raku-core/src/driver/agy.rs)):
-  ACP history fork has no tool-veto sampling contract, and
-  `capabilities.rs` marks Antigravity `text_generation: false`.
+Verified against `pi 1.11.0`. `fork` switches the active session on disk, so it
+is never used for a prediction. A bundled extension samples beside the session:
+
+- **Exact prefix.** It keeps the last request's messages from
+  `context_with_system` (after every other extension's changes), adds the final
+  reply and the shared prompt, and calls `modelRegistry.streamSimple` with the
+  session's model, session ID, and thinking level. Changing the level would
+  lose the provider's cache. A live two-turn check read 97-98% of the input
+  from cache and answered in 1-4 seconds.
+- **No side effects.** Nothing enters the conversation, and a tool call in the
+  answer is discarded. The spend is recorded with `appendUsage`.
+- **Request.** RPC has no custom requests, so Raku sends the extension command
+  `/raku-predict-next {token, prompt}`; without arguments it cancels. Pi would
+  send an unknown command to the model as a prompt, so the driver issues no
+  completion token until `get_commands` lists it, and hides it from the menu.
+- **Answer.** `setStatus` under the reserved key `raku:prompt_prediction`,
+  consumed before extension statuses are shown. Every request gets one, with a
+  null text on failure, abstention, cancellation, or the 20-second timeout. The
+  driver releases its sampling slot after 25 seconds regardless.
+- **Launch gating.** The extension loads only when the setting is on at launch,
+  because it keeps a copy of each request.
+
+### 5.4 Antigravity (`driver/agy/prediction.rs`)
+
+Verified against `agy 1.6.4`. ACP exposes no prediction request, and a prompt in
+a forked session could call tools. Each prediction is a headless `agy -p` run:
+
+- **Context.** The last four turns seen by this runtime, trimmed (the start of
+  requests, the end of replies). A resumed session has none until a turn ends.
+- **No tools.** `--agent raku-next-prompt` with `excludeDefaultComponents: true`,
+  loaded from a directory of Raku's own, declares no tools and drops agy's
+  prompt: about 35,000 input tokens become 700-6,000, uncached. A run whose
+  `init` event does not name the agent is stopped.
+- **Model.** The session's current model, at `low` effort where it has levels.
+- **Cleanup.** agy saves every headless run. The ID arrives in `init`, before
+  the model is asked, so cancelled runs wait for it. Raku then runs
+  `agy conversations clean --yes <id>` and removes the leftover `brain/<id>`.
+- **Known costs.** A run takes about 7 seconds, 3 of them startup, and starts
+  the user's global MCP servers; agy has no switch for that. Timeout: 30 seconds.
 
 ---
 
 ## 6. Prompting, Filtering & `follow-up` Mutual Exclusion
 
-### 6.1 Shared Prompt (Codex `thread/sample`)
+### 6.1 Shared Prompt (Codex, Pi, Antigravity)
 
 - Instruct the model to predict the human user's literal next message in their
   own language and style, single line, concise (target ≤ 100 characters), no

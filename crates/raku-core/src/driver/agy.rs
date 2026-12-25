@@ -17,8 +17,10 @@ use raku_protocol::capabilities::RuntimeCapabilities;
 use raku_protocol::context_inspection::ContextDetail;
 use serde_json::{Value, json};
 
+mod prediction;
 mod questions;
 
+use self::prediction::{PredictionModel, Predictor};
 use super::agy_mcp::RakuMcpBridge;
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
@@ -182,9 +184,25 @@ struct AgyStreamState {
     /// Loopback MCP server carrying Raku's `subagent` and desktop-hosted
     /// browser/terminal tools, when enabled.
     raku_mcp_bridge: Option<Arc<RakuMcpBridge>>,
+    /// Records turns for next-prompt predictions, in sessions a user types in.
+    predictor: Option<Arc<Predictor>>,
 }
 
 impl AgyStreamState {
+    /// Close the turn for predictions, returning its completion token.
+    fn finish_predicted_turn(&self, success: bool) -> Option<u64> {
+        self.predictor.as_ref()?.finish_turn(success)
+    }
+
+    /// Drop a turn that failed without a usable reply; what it streamed can be
+    /// agy's error text. Call it before reporting the turn finished, because
+    /// the next prompt may start right after.
+    fn abandon_predicted_turn(&self) {
+        if let Some(predictor) = &self.predictor {
+            predictor.abandon_turn();
+        }
+    }
+
     fn open_reasoning(&mut self, events: &impl DriverEventSink) -> String {
         if let Some(id) = &self.active_reasoning_id {
             return id.clone();
@@ -360,6 +378,8 @@ pub struct AgyDriver {
     shutdown: Sender<()>,
     mode: RuntimeMode,
     raku_mcp_bridge: Option<Arc<RakuMcpBridge>>,
+    state: Arc<Mutex<AgyRuntimeState>>,
+    predictor: Option<Arc<Predictor>>,
 }
 
 impl AgyDriver {
@@ -488,6 +508,11 @@ impl AgyDriver {
             .take()
             .ok_or_else(|| anyhow!("Antigravity stderr unavailable"))?;
 
+        let predictor = (!read_only && !subagent.child)
+            .then(|| Arc::new(Predictor::new(binary.clone(), events.clone())));
+        let reader_predictor = predictor.clone();
+        let writer_predictor = predictor.clone();
+
         let (commands, command_rx) = unbounded::<CommandMessage>();
         let (shutdown, shutdown_rx) = bounded::<()>(1);
         // Reader-originated replies (permission auto-answers, method-not-found,
@@ -512,6 +537,7 @@ impl AgyDriver {
             .spawn(move || {
                 let mut stream = AgyStreamState {
                     raku_mcp_bridge: reader_bridge,
+                    predictor: reader_predictor,
                     ..Default::default()
                 };
                 for line in BufReader::new(stdout).lines() {
@@ -633,6 +659,9 @@ impl AgyDriver {
                             next_request_id += 1;
                             let request_id = next_request_id;
                             writer_state.lock().active_prompt_id = Some(request_id);
+                            if let Some(predictor) = &writer_predictor {
+                                predictor.begin_turn(&text);
+                            }
                             let _ = writer_events.send(DriverEvent::TurnStarted);
                             let blocks = build_prompt_blocks(&text, &cwd, agent_caps);
                             let message = json!({
@@ -646,6 +675,9 @@ impl AgyDriver {
                             });
                             if let Err(error) = write_json_line(&mut stdin, &message) {
                                 writer_state.lock().active_prompt_id = None;
+                                if let Some(predictor) = &writer_predictor {
+                                    predictor.abandon_turn();
+                                }
                                 let _ = writer_events.send(DriverEvent::Error(tr!(
                                     "errors.provider_transport_write",
                                     provider = ProviderKind::Antigravity.display_name(),
@@ -889,6 +921,8 @@ impl AgyDriver {
             shutdown,
             mode,
             raku_mcp_bridge,
+            state,
+            predictor,
         })
     }
 }
@@ -897,6 +931,9 @@ impl Drop for AgyDriver {
     fn drop(&mut self) {
         if let Some(bridge) = &self.raku_mcp_bridge {
             bridge.stop();
+        }
+        if let Some(predictor) = &self.predictor {
+            predictor.stop();
         }
         let _ = self.shutdown.try_send(());
         let _ = self.commands.send(CommandMessage::Shutdown);
@@ -948,6 +985,25 @@ impl DriverControl for AgyDriver {
 
     fn context_breakdown(&self, detail: ContextDetail) {
         let _ = self.commands.send(CommandMessage::ContextBreakdown(detail));
+    }
+
+    fn request_prompt_suggestion(&self, completion_token: u64) {
+        if let Some(predictor) = &self.predictor {
+            let model = {
+                let state = self.state.lock();
+                PredictionModel {
+                    model: state.current_model.clone(),
+                    low_effort: state.thought_levels.iter().any(|level| level == "low"),
+                }
+            };
+            predictor.request(completion_token, model);
+        }
+    }
+
+    fn cancel_prompt_suggestion(&self, completion_token: u64) {
+        if let Some(predictor) = &self.predictor {
+            predictor.cancel(completion_token);
+        }
     }
 
     fn apply_options(&self, options: SessionOptions) -> bool {
@@ -1638,6 +1694,7 @@ fn handle_prompt_response(
     stream.reset_turn(events);
 
     if let Some(error) = value.get("error") {
+        stream.abandon_predicted_turn();
         if is_auth_error(error) {
             let _ = events.send(DriverEvent::Error(tr!("errors.agy_auth_required")));
             let _ = commands.send(CommandMessage::Shutdown);
@@ -1677,6 +1734,7 @@ fn handle_prompt_response(
         .and_then(Value::as_str)
         .unwrap_or("");
     if let Some(error) = turn_error {
+        stream.abandon_predicted_turn();
         // agy's model call failed but the prompt still ended normally: report
         // the provider's reason as the turn's failure, not as its reply.
         let provider = ProviderKind::Antigravity.display_name();
@@ -1698,6 +1756,7 @@ fn handle_prompt_response(
     {
         // agy treats a declined tool as the end of its turn, so the turn
         // closes silently right after Read-only access refused one.
+        stream.abandon_predicted_turn();
         let _ = events.send(DriverEvent::TurnFinished {
             success: false,
             summary: Some(tr!(
@@ -1716,7 +1775,7 @@ fn handle_prompt_response(
         let _ = events.send(DriverEvent::TurnFinished {
             success: true,
             summary: None,
-            completion_token: None,
+            completion_token: stream.finish_predicted_turn(true),
         });
     } else {
         let summary = if stop_reason.is_empty() {
@@ -1727,6 +1786,7 @@ fn handle_prompt_response(
         } else {
             tr!("session.agent_stopped_reason", reason = stop_reason)
         };
+        stream.finish_predicted_turn(false);
         let _ = events.send(DriverEvent::TurnFinished {
             success: false,
             summary: Some(summary),
@@ -2207,6 +2267,9 @@ fn handle_session_update(
                     }
                 }
                 stream.saw_text = true;
+                if let Some(predictor) = &stream.predictor {
+                    predictor.append_reply(text);
+                }
                 let _ = events.send(DriverEvent::TextDelta(text.to_owned()));
             }
         }
@@ -3464,7 +3527,11 @@ mod tests {
         let suppress = AtomicBool::new(false);
         let (commands, _cmd_rx) = unbounded();
         let (events, rx) = test_event_channel();
-        let mut stream = AgyStreamState::default();
+        let predictor = Arc::new(Predictor::new("agy".into(), test_event_channel().0));
+        let mut stream = AgyStreamState {
+            predictor: Some(predictor.clone()),
+            ..Default::default()
+        };
         let feed = |value: Value, stream: &mut AgyStreamState, read_only: bool| {
             handle_acp_message(
                 value,
@@ -3479,6 +3546,7 @@ mod tests {
             );
         };
 
+        predictor.begin_turn("first");
         // agy's backend 404 arrives as a chunk, then a normal end_turn.
         let mut error_chunk = fixtures["agent_message_chunk"].clone();
         error_chunk["params"]["update"]["content"]["text"] =
@@ -3504,7 +3572,10 @@ mod tests {
             ] if error.contains("NOT_FOUND (code 404)")
         ));
 
+        assert!(!predictor.has_open_turn(), "a failed turn must be closed");
+
         // A reply under way keeps the error where it was raised.
+        predictor.begin_turn("second");
         state.lock().active_prompt_id = Some(11);
         feed(fixtures["agent_message_chunk"].clone(), &mut stream, false);
         feed(error_chunk, &mut stream, false);
@@ -3524,7 +3595,10 @@ mod tests {
             Some(DriverEvent::TurnFinished { success: false, .. })
         ));
 
+        assert!(!predictor.has_open_turn());
+
         // Read-only declines a command and agy ends the turn without a word.
+        predictor.begin_turn("third");
         state.lock().active_prompt_id = Some(12);
         let mut request = fixtures["request_permission"].clone();
         request["params"]["toolCall"]["title"] = json!("leo --help");
@@ -3541,6 +3615,8 @@ mod tests {
                 ..
             }] if summary.contains("leo --help")
         ));
+
+        assert!(!predictor.has_open_turn());
 
         // The next turn starts clean.
         state.lock().active_prompt_id = Some(13);

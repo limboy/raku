@@ -2443,7 +2443,7 @@ text_generation.description:
 composer_predictions.settings_title:
   en: "Prompt Predictions"
 composer_predictions.description:
-  en: "Shows next-prompt ghost text in an empty composer after a completed turn (Claude Code and Codex CLI only). Press Tab or Right to insert without sending, or Escape to dismiss. Each prediction issues an extra background request against the session's prompt cache. Turning this off hides predictions immediately; for Claude Code, provider-side generation stops on the next session launch."
+  en: "Shows next-prompt ghost text in an empty composer after a completed turn. Press Tab or Right to insert without sending, or Escape to dismiss. Each prediction is an extra background request on the session's model; most reuse its prompt cache, while Antigravity starts a separate run with the last few turns. Turning this on reaches Claude Code and Pi sessions already running the next time they launch. Turning it off hides predictions immediately, but a running Claude Code session keeps generating them until it launches again."
 composer_predictions.tab_badge:
   en: "Tab"
 errors.start_agent_headline:

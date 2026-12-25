@@ -436,6 +436,7 @@ try {
     join(mountedContents, "Resources", "pi", "subagent.ts"),
     join(mountedContents, "Resources", "pi", "host-tools.ts"),
     join(mountedContents, "Resources", "pi", "ask-user-question.ts"),
+    join(mountedContents, "Resources", "pi", "prompt-prediction.ts"),
     join(mountedContents, "Resources", "shell", "zsh", ".zshrc"),
     join(mountedContents, "Resources", "shell", "bash.sh"),
     join(mountedContents, "Resources", "shell", "fish.fish"),

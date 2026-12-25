@@ -1,7 +1,10 @@
 //! Shared prompt and output sanitizer for post-turn empty-composer predictions.
 
-/// Prompt sent to demand-driven prediction providers (Codex `thread/sample`).
-pub(crate) const CODEX_SAMPLE_PROMPT: &str = concat!(
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Prompt sent to every demand-driven prediction provider: Codex
+/// `thread/sample`, Pi's bundled extension, and Antigravity's one-shot run.
+pub(crate) const SAMPLE_PROMPT: &str = concat!(
     "Predict the human user's literal next message in this conversation, in the user's own ",
     "language and style. Output a single concise line (target <= 100 characters), with no ",
     "surrounding quotes, no label prefix, and no tool calls. Never start with `/` and never ",
@@ -9,6 +12,31 @@ pub(crate) const CODEX_SAMPLE_PROMPT: &str = concat!(
     "If no next step is obvious (for example pure Q&A, completed work, an error needing the ",
     "user's diagnosis, or open-ended ambiguity), output exactly: NO_SUGGESTION"
 );
+
+/// Predictions sampled at once across every session and provider.
+const MAX_GLOBAL_SAMPLES: usize = 4;
+
+static GLOBAL_SAMPLES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Holds one of the global sampling slots until dropped.
+pub(crate) struct SampleSlot(());
+
+impl SampleSlot {
+    pub(crate) fn try_acquire() -> Option<Self> {
+        GLOBAL_SAMPLES_IN_FLIGHT
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+                (current < MAX_GLOBAL_SAMPLES).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self(()))
+    }
+}
+
+impl Drop for SampleSlot {
+    fn drop(&mut self) {
+        GLOBAL_SAMPLES_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 const MAX_SUGGESTION_CHARS: usize = 100;
 

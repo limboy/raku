@@ -209,20 +209,25 @@ pub(super) fn appended_context(prompt: &str) -> Option<&str> {
         .filter(|context| context.ends_with(CONTEXT_CLOSE))
 }
 
+/// The request as the user typed it, without the notes Raku appends.
+pub(super) fn visible_prompt(prompt: &str) -> String {
+    let mut visible = prompt.to_owned();
+    loop {
+        let before = visible.clone();
+        if let Some(next) = strip_context(&visible) {
+            visible = next.to_owned();
+        }
+        visible = crate::model::strip_surfaces_context(&visible);
+        if visible == before {
+            return visible;
+        }
+    }
+}
+
 pub(crate) fn hide_title_language_context(history: &mut ProviderSessionHistory) {
     for message in &mut history.messages {
         if message.role == MessageRole::User {
-            let mut stripped = message.visible_content().to_owned();
-            loop {
-                let before = stripped.clone();
-                if let Some(next) = strip_context(&stripped) {
-                    stripped = next.to_owned();
-                }
-                stripped = crate::model::strip_surfaces_context(&stripped);
-                if stripped == before {
-                    break;
-                }
-            }
+            let stripped = visible_prompt(message.visible_content());
             if stripped != message.visible_content() {
                 message.display_content = Some(stripped);
             }

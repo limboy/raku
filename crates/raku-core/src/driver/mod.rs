@@ -338,7 +338,7 @@ impl DriverHandle {
         self.inner.context_breakdown(detail);
     }
 
-    /// Ask a demand-driven prediction provider (Codex) to sample the user's
+    /// Ask a demand-driven prediction provider to sample the user's
     /// likely next prompt for the specified settled completion token.
     pub fn request_prompt_suggestion(&self, completion_token: u64) {
         self.inner.request_prompt_suggestion(completion_token);
@@ -430,8 +430,9 @@ pub struct DriverStartOptions {
     /// The user's system prompt for this provider and model, resolved by the
     /// daemon from its settings. Appended after Raku's own instructions.
     pub custom_instructions: Option<String>,
-    /// Daemon setting resolved at launch for provider-pushed prompt
-    /// suggestions (Claude `--prompt-suggestions`).
+    /// Daemon setting resolved at launch, for providers that prepare for
+    /// predictions when they start (Claude `--prompt-suggestions`, Pi's
+    /// prediction extension).
     pub composer_predictions_enabled: bool,
 }
 

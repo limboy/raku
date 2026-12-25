@@ -33,7 +33,7 @@ pub(super) struct ComposerPredictionState {
     /// card so undo, clearing a draft, or dismissing the card never resurrects
     /// the ghost text.
     pub consumed: bool,
-    /// Ensures a demand-driven Codex sample is issued at most once per token.
+    /// Ensures a demand-driven sample is issued at most once per token.
     pub sample_requested: bool,
 }
 
@@ -95,7 +95,7 @@ impl Raku {
     }
 
     /// Check all desktop-owned eligibility preconditions shared by rendering,
-    /// `AcceptPrediction`, `DismissPrediction`, and demand-driven Codex
+    /// `AcceptPrediction`, `DismissPrediction`, and demand-driven
     /// sampling.
     fn session_eligible_for_prediction(
         &self,
@@ -232,7 +232,7 @@ impl Raku {
 
     /// Permanently consume the selected session's active prediction token
     /// (called on first real edit, submission, rollback, fork, etc.) and cancel
-    /// any in-flight Codex sample for it.
+    /// any in-flight sample for it.
     pub(super) fn invalidate_composer_prediction(
         &mut self,
         session_id: Uuid,
@@ -257,7 +257,7 @@ impl Raku {
     }
 
     /// After the event pump drains completions and queue transitions, trigger
-    /// demand-driven Codex `thread/sample` if the selected foreground session
+    /// a demand-driven sample if the selected foreground session
     /// just settled cleanly and satisfies all eligibility gates.
     pub(super) fn maybe_request_prompt_suggestion(&mut self, session_id: Uuid, cx: &App) {
         if self.composer_autocomplete_is_open() {
@@ -283,7 +283,7 @@ impl Raku {
     }
 
     /// Toggle `composer_predictions_enabled`. Disabling immediately hides any
-    /// displayed ghost text and cancels in-flight Codex samples without
+    /// displayed ghost text and cancels in-flight samples without
     /// restarting running Claude processes.
     pub(super) fn set_composer_predictions_enabled(
         &mut self,

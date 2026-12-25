@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 #[cfg(test)]
 use uuid::Uuid;
 
+use crate::composer_prediction::SampleSlot;
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
@@ -185,47 +186,14 @@ enum PendingBackgroundRpc {
     },
 }
 
-const MAX_GLOBAL_PROMPT_SAMPLES: usize = 4;
 const PROMPT_SAMPLE_TIMEOUT: Duration = Duration::from_secs(15);
-
-static GLOBAL_PROMPT_SAMPLES_IN_FLIGHT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-struct PromptSampleSlotGuard;
-
-impl PromptSampleSlotGuard {
-    fn try_acquire() -> Option<Self> {
-        let mut current =
-            GLOBAL_PROMPT_SAMPLES_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed);
-        loop {
-            if current >= MAX_GLOBAL_PROMPT_SAMPLES {
-                return None;
-            }
-            match GLOBAL_PROMPT_SAMPLES_IN_FLIGHT.compare_exchange_weak(
-                current,
-                current + 1,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(next) => current = next,
-            }
-        }
-    }
-}
-
-impl Drop for PromptSampleSlotGuard {
-    fn drop(&mut self) {
-        GLOBAL_PROMPT_SAMPLES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
 
 struct PendingPromptSample {
     completion_token: u64,
     expected_turn_id: String,
     previous_user_prompt: Option<String>,
     cancelled: bool,
-    _slot: Option<PromptSampleSlotGuard>,
+    _slot: Option<SampleSlot>,
 }
 
 fn cancel_prompt_sample_in_state(state: &mut BackgroundRpcState) -> Option<u64> {
@@ -1338,7 +1306,7 @@ impl CodexDriver {
                                     &prompt_sample_cancel_message(next_request_id, sample_rpc_id),
                                 );
                             }
-                            let Some(slot) = PromptSampleSlotGuard::try_acquire() else {
+                            let Some(slot) = SampleSlot::try_acquire() else {
                                 continue;
                             };
                             next_request_id += 1;
@@ -1374,7 +1342,7 @@ impl CodexDriver {
                                 "params": {
                                     "threadId": thread_id,
                                     "expectedTurnId": expected_turn_id,
-                                    "prompt": crate::composer_prediction::CODEX_SAMPLE_PROMPT,
+                                    "prompt": crate::composer_prediction::SAMPLE_PROMPT,
                                     "turnTrigger": "composer_predictions",
                                     "disableMcp": true,
                                     "effort": "low",

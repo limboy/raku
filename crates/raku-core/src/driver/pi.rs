@@ -21,6 +21,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use super::activity;
+use crate::composer_prediction::SampleSlot;
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
@@ -118,6 +119,10 @@ enum CommandMessage {
     WithdrawQueuedSteers,
     /// Answer the Context inspector from fresh session stats.
     ContextBreakdown,
+    /// Ask the prediction extension for the user's likely next prompt.
+    RequestPromptSuggestion(u64),
+    /// Stop the extension's prediction in flight.
+    CancelPromptSuggestion,
     Prompt(String),
     Steer(String),
     Cancel,
@@ -303,6 +308,123 @@ fn withdrawal_events(waiting: Vec<String>, result: &Result<Value, String>) -> Ve
         .collect()
 }
 
+/// Next-prompt predictions, sampled by the bundled extension.
+///
+/// The extension takes requests as a slash command, which Pi would hand to the
+/// model as an ordinary prompt if the extension did not load, so nothing is
+/// asked until Pi's own command list names it.
+#[derive(Default)]
+struct PiPrediction {
+    available: bool,
+    last_token: u64,
+    /// The run in progress answers a prompt Raku sent, not an extension's.
+    user_turn: bool,
+    last_prompt: Option<String>,
+    /// The settled turn that may still be sampled, once.
+    ready: Option<u64>,
+    in_flight: Option<(u64, SampleSlot)>,
+}
+
+type SharedPrediction = Arc<Mutex<PiPrediction>>;
+
+/// Longer than the extension's own limit, so it decides only for a Pi that
+/// hangs or replaces the session before the answer is out.
+const PI_PREDICTION_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Release the global sampling slot `token` holds if no answer ever comes.
+fn expire_prediction(prediction: &SharedPrediction, token: u64, timeout: Duration) {
+    let prediction = Arc::downgrade(prediction);
+    let _ = thread::Builder::new()
+        .name("raku-pi-predict-timeout".into())
+        .spawn(move || {
+            thread::sleep(timeout);
+            if let Some(prediction) = prediction.upgrade() {
+                prediction.lock().cancel(token);
+            }
+        });
+}
+
+impl PiPrediction {
+    /// The extension drops its own sample when the run starts.
+    fn begin_turn(&mut self, prompt: &str) {
+        self.user_turn = true;
+        self.last_prompt = Some(super::title_language::visible_prompt(prompt));
+        self.ready = None;
+        self.in_flight = None;
+    }
+
+    /// The token a prediction for the settled run may use.
+    fn finish_turn(&mut self, clean: bool) -> Option<u64> {
+        let user_turn = std::mem::take(&mut self.user_turn);
+        self.ready = None;
+        self.in_flight = None;
+        if !self.available || !user_turn || !clean {
+            return None;
+        }
+        self.last_token += 1;
+        self.ready = Some(self.last_token);
+        self.ready
+    }
+
+    /// The command that starts a sample, when `token` is still due one.
+    fn request(&mut self, token: u64) -> Option<String> {
+        if self.ready != Some(token) {
+            return None;
+        }
+        let slot = SampleSlot::try_acquire()?;
+        self.ready = None;
+        self.in_flight = Some((token, slot));
+        let arguments = json!({
+            "token": token,
+            "prompt": crate::composer_prediction::SAMPLE_PROMPT,
+        });
+        Some(format!("/{PI_PREDICTION_COMMAND} {arguments}"))
+    }
+
+    /// Whether a sample was in flight and has to be stopped.
+    fn cancel(&mut self, token: u64) -> bool {
+        if self.ready == Some(token) {
+            self.ready = None;
+        }
+        self.in_flight
+            .take_if(|(in_flight, _)| *in_flight == token)
+            .is_some()
+    }
+
+    fn answer(&mut self, status: &Value) -> Option<DriverEvent> {
+        let answer = serde_json::from_str::<Value>(status.get("statusText")?.as_str()?).ok()?;
+        let token = answer.get("token")?.as_u64()?;
+        self.in_flight
+            .take_if(|(in_flight, _)| *in_flight == token)?;
+        let text = crate::composer_prediction::sanitize(
+            answer.get("text")?.as_str()?,
+            self.last_prompt.as_deref(),
+        )?;
+        Some(DriverEvent::PromptSuggestionUpdated {
+            completion_token: token,
+            text: Some(text),
+        })
+    }
+}
+
+/// An extension command is a `prompt` that starts no run, so its response
+/// needs no handling and the next prompt does not wait for it.
+fn send_prediction_command(
+    stdin: &mut impl Write,
+    next_request_id: &mut u64,
+    command: &str,
+) -> std::io::Result<()> {
+    *next_request_id += 1;
+    write_json_line(
+        stdin,
+        &json!({
+            "id": format!("raku-{next_request_id}"),
+            "type": "prompt",
+            "message": command,
+        }),
+    )
+}
+
 fn interrupt_pending_compactions(pending: &PendingResponses, events: &impl DriverEventSink) {
     for entry in pending.lock().values_mut() {
         if let PendingResponse::Compact(item) = entry
@@ -317,6 +439,7 @@ fn interrupt_pending_compactions(pending: &PendingResponses, events: &impl Drive
 pub struct PiDriver {
     flavor: PiFlavor,
     commands: Sender<CommandMessage>,
+    prediction: SharedPrediction,
 }
 
 /// The extension that gives Pi sessions automatic titles.
@@ -338,6 +461,18 @@ pub(crate) fn pi_command_description_extension_path() -> anyhow::Result<PathBuf>
         "Raku Pi command description extension",
     )
 }
+
+/// The extension that samples the user's likely next prompt.
+fn pi_prediction_extension_path() -> anyhow::Result<PathBuf> {
+    pi_extension_path(
+        "prompt-prediction.ts",
+        "Raku Pi prompt prediction extension",
+    )
+}
+
+// Keep in sync with resources/pi/prompt-prediction.ts.
+const PI_PREDICTION_COMMAND: &str = "raku-predict-next";
+const PI_PREDICTION_STATUS_KEY: &str = "raku:prompt_prediction";
 
 fn pi_extension_path(file: &str, name: &str) -> anyhow::Result<PathBuf> {
     let path = crate::resources::resources_directory(&crate::resources::host_executable_path()?)?
@@ -913,7 +1048,7 @@ impl PiDriver {
             subagent,
             host_tools,
             custom_instructions,
-            composer_predictions_enabled: _,
+            composer_predictions_enabled,
         } = options;
         let enabled_host_tools: Vec<crate::model::HostToolKind> = host_tools
             .enabled_tools
@@ -992,6 +1127,16 @@ impl PiDriver {
         let asks_user = !subagent.child && !read_only;
         if asks_user {
             configure_pi_ask_user_command(&mut command, flavor, pi_ask_user_extension_path);
+            // It keeps a copy of each request, so only a session that wants
+            // predictions loads it.
+            if composer_predictions_enabled {
+                configure_pi_extension(&mut command, pi_prediction_extension_path, || {
+                    format!(
+                        "{} sessions will not get prompt predictions",
+                        flavor.display_name()
+                    )
+                });
+            }
         }
         if !subagent.child {
             configure_pi_title_command(&mut command, flavor, pi_title_extension_path);
@@ -1063,6 +1208,9 @@ impl PiDriver {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let steers = SharedSteerQueue::default();
         let reader_steers = steers.clone();
+        let prediction = SharedPrediction::default();
+        let reader_prediction = prediction.clone();
+        let writer_prediction = prediction.clone();
         let cancel_requested = Arc::new(AtomicBool::new(false));
         let reader_pending = pending.clone();
         let reader_cancel_requested = cancel_requested.clone();
@@ -1082,6 +1230,7 @@ impl PiDriver {
                         asks_user,
                         enabled_host_tools: reader_host_tools,
                         steers: reader_steers,
+                        prediction: reader_prediction,
                         ..PiStreamState::default()
                     };
                     for line in BufReader::new(stdout).lines() {
@@ -1284,10 +1433,11 @@ impl PiDriver {
                         json!({"type": "get_commands"}),
                     )
                 {
-                    publish_commands(
-                        crate::slash_command_catalog::parse_pi_commands(&catalog),
-                        &writer_events,
-                    );
+                    let mut commands = crate::slash_command_catalog::parse_pi_commands(&catalog);
+                    let listed = commands.len();
+                    commands.retain(|command| command.name != PI_PREDICTION_COMMAND);
+                    writer_prediction.lock().available = commands.len() < listed;
+                    publish_commands(commands, &writer_events);
                 }
 
                 // Images travel natively only to a model that reads them; a
@@ -1364,6 +1514,36 @@ impl PiDriver {
                             };
                             let _ = writer_events.send(event);
                         }
+                        CommandMessage::RequestPromptSuggestion(token) => {
+                            let command = writer_prediction.lock().request(token);
+                            if let Some(command) = command {
+                                expire_prediction(
+                                    &writer_prediction,
+                                    token,
+                                    PI_PREDICTION_TIMEOUT,
+                                );
+                                if send_prediction_command(
+                                    &mut stdin,
+                                    &mut next_request_id,
+                                    &command,
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        CommandMessage::CancelPromptSuggestion => {
+                            if send_prediction_command(
+                                &mut stdin,
+                                &mut next_request_id,
+                                &format!("/{PI_PREDICTION_COMMAND}"),
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
                         CommandMessage::Compact(request) => {
                             next_request_id += 1;
                             let rpc_id = format!("raku-{}", next_request_id);
@@ -1392,6 +1572,7 @@ impl PiDriver {
                                 &writer_events,
                             );
                             writer_cancel_requested.store(false, Ordering::SeqCst);
+                            writer_prediction.lock().begin_turn(&prompt);
                             let images =
                                 pi_prompt_images(&prompt, &writer_cwd, model_accepts_images);
                             let result = send_prompt(
@@ -1402,6 +1583,7 @@ impl PiDriver {
                                 images,
                             );
                             if let Err(error) = result {
+                                writer_prediction.lock().finish_turn(false);
                                 let _ = writer_events.send(DriverEvent::Error(tr!(
                                     "errors.provider_rejected_prompt_detail",
                                     provider = flavor.display_name(),
@@ -1697,7 +1879,11 @@ impl PiDriver {
                 let _ = events.send(DriverEvent::ProcessExited);
             })?;
 
-        Ok(Self { flavor, commands })
+        Ok(Self {
+            flavor,
+            commands,
+            prediction,
+        })
     }
 }
 
@@ -1716,6 +1902,18 @@ impl DriverControl for PiDriver {
 
     fn context_breakdown(&self, _detail: ContextDetail) {
         let _ = self.commands.send(CommandMessage::ContextBreakdown);
+    }
+
+    fn request_prompt_suggestion(&self, completion_token: u64) {
+        let _ = self
+            .commands
+            .send(CommandMessage::RequestPromptSuggestion(completion_token));
+    }
+
+    fn cancel_prompt_suggestion(&self, completion_token: u64) {
+        if self.prediction.lock().cancel(completion_token) {
+            let _ = self.commands.send(CommandMessage::CancelPromptSuggestion);
+        }
     }
 
     fn capabilities(&self) -> RuntimeCapabilities {
@@ -2145,6 +2343,7 @@ struct PiStreamState {
     asks_user: bool,
     enabled_host_tools: Vec<crate::model::HostToolKind>,
     steers: SharedSteerQueue,
+    prediction: SharedPrediction,
     tools: HashMap<String, PiTrackedTool>,
 }
 
@@ -2154,11 +2353,13 @@ impl PiStreamState {
         let asks_user = self.asks_user;
         let enabled_host_tools = self.enabled_host_tools.clone();
         let steers = self.steers.clone();
+        let prediction = self.prediction.clone();
         *self = Self::default();
         self.cancel_requested = cancel_requested;
         self.asks_user = asks_user;
         self.enabled_host_tools = enabled_host_tools;
         self.steers = steers;
+        self.prediction = prediction;
     }
 
     fn reasoning_block(
@@ -2291,6 +2492,8 @@ fn handle_pi_message(
             if !state.run_started {
                 let _ = events.send(DriverEvent::TurnStarted);
             }
+            // Handled without a run, so none will settle for this prompt.
+            state.prediction.lock().finish_turn(false);
             let error = (!success).then(|| {
                 value
                     .get("error")
@@ -2379,6 +2582,7 @@ fn handle_pi_message(
                 let _ = events.send(DriverEvent::Error(error));
             }
             let success = !state.failed;
+            let completion_token = state.prediction.lock().finish_turn(success && !cancelled);
             let _ = events.send(DriverEvent::TurnFinished {
                 success,
                 summary: (!success).then(|| {
@@ -2387,7 +2591,7 @@ fn handle_pi_message(
                         provider = flavor.display_name()
                     )
                 }),
-                completion_token: None,
+                completion_token,
             });
         }
         state.reset_turn();
@@ -2764,6 +2968,12 @@ fn handle_pi_message(
             }
         }
         "extension_ui_request" => {
+            if value.get("statusKey").and_then(Value::as_str) == Some(PI_PREDICTION_STATUS_KEY) {
+                if let Some(event) = state.prediction.lock().answer(&value) {
+                    let _ = events.send(event);
+                }
+                return;
+            }
             // Fire-and-forget methods expect no response. A notice or status
             // line is only for a session someone is watching.
             match pi_extension_notice(&value) {
@@ -3437,6 +3647,206 @@ mod tests {
             CompactionStatus::Interrupted
         );
         assert!(command_rx.is_empty());
+    }
+
+    #[test]
+    fn a_settled_user_turn_is_predicted_once_through_the_extension() {
+        let (pending, commands, _command_rx, mut state) = harness();
+        let (events, event_rx) = unbounded();
+        let prediction = state.prediction.clone();
+        prediction.lock().available = true;
+        let mut feed = |frame: Value| {
+            handle_pi_message(
+                PiFlavor::Pi,
+                frame,
+                &pending,
+                &commands,
+                &events,
+                &mut state,
+            );
+            event_rx.try_iter().collect::<Vec<_>>()
+        };
+        let token = |events: Vec<DriverEvent>| {
+            events.into_iter().find_map(|event| match event {
+                DriverEvent::TurnFinished {
+                    completion_token, ..
+                } => Some(completion_token),
+                _ => None,
+            })
+        };
+        let status = |token: u64, text: Value| {
+            json!({
+                "type": "extension_ui_request",
+                "id": "ui-1",
+                "method": "setStatus",
+                "statusKey": PI_PREDICTION_STATUS_KEY,
+                "statusText": json!({"token": token, "text": text}).to_string(),
+            })
+        };
+
+        // A run an extension started has no prompt of the user's to follow.
+        feed(json!({"type": "agent_start"}));
+        assert_eq!(token(feed(json!({"type": "agent_settled"}))), Some(None));
+
+        prediction.lock().begin_turn("add slugify");
+        feed(json!({"type": "agent_start"}));
+        let settled = token(feed(json!({"type": "agent_settled"})))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.lock().request(settled + 1), None);
+        let command = prediction.lock().request(settled).unwrap();
+        assert!(command.starts_with("/raku-predict-next {"));
+        assert_eq!(prediction.lock().request(settled), None);
+
+        // The answer becomes a prediction, never a status line.
+        assert!(matches!(
+            feed(status(settled, json!("Add unit tests"))).as_slice(),
+            [DriverEvent::PromptSuggestionUpdated { completion_token, text: Some(text) }]
+                if *completion_token == settled && text == "Add unit tests"
+        ));
+        assert!(feed(status(settled, json!("Add unit tests"))).is_empty());
+
+        // Stopped, cancelled, and abstaining turns show nothing.
+        prediction.lock().begin_turn("more");
+        feed(json!({"type": "agent_start"}));
+        assert_eq!(
+            token(feed(json!({"type": "agent_settled", "aborted": true}))),
+            Some(None)
+        );
+        prediction.lock().begin_turn("more");
+        feed(json!({"type": "agent_start"}));
+        let settled = token(feed(json!({"type": "agent_settled"})))
+            .unwrap()
+            .unwrap();
+        prediction.lock().request(settled).unwrap();
+        assert!(prediction.lock().cancel(settled));
+        assert!(feed(status(settled, json!("too late"))).is_empty());
+        assert!(!prediction.lock().cancel(settled));
+    }
+
+    /// Runs the installed Pi on the signed-in account:
+    /// `cargo test -p raku-core live_pi_prediction -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a signed-in Pi and spends quota"]
+    fn live_pi_prediction() {
+        let host = std::env::temp_dir().join("raku-prediction-probe/MacOS/raku");
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/pi");
+        for directory in ["Resources/pi", "resources/pi"] {
+            let directory = host.parent().unwrap().parent().unwrap().join(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            for file in std::fs::read_dir(&bundled).unwrap().flatten() {
+                std::fs::copy(file.path(), directory.join(file.file_name())).unwrap();
+            }
+        }
+        // SAFETY: tests that read this variable are ignored by default and
+        // run one at a time when asked for.
+        unsafe { std::env::set_var(crate::APP_EXECUTABLE_ENV, &host) };
+
+        let (events, event_rx) = crate::driver::test_event_channel();
+        let driver = PiDriver::start(
+            DriverStartOptions {
+                binary: crate::command_env::find_executable("pi").expect("Pi is installed"),
+                cwd: std::env::temp_dir(),
+                mode: crate::model::RuntimeMode::FullAccess,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: false,
+                subagent: Default::default(),
+                host_tools: Default::default(),
+                custom_instructions: None,
+                composer_predictions_enabled: true,
+            },
+            events,
+        )
+        .unwrap();
+        driver.prompt(
+            "Without using tools, name the two steps to add a tested slugify helper, \
+             then offer to do step one."
+                .into(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(50);
+        let mut settled = None;
+        let mut session_file = None;
+        while std::time::Instant::now() < deadline {
+            match event_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(DriverEvent::Connected {
+                    provider_cursor: Some(cursor),
+                }) => session_file = PiFlavor::Pi.session_file_from_cursor(&cursor).cloned(),
+                Ok(DriverEvent::AvailableCommands(commands)) => {
+                    assert!(
+                        commands
+                            .iter()
+                            .all(|command| command.name != PI_PREDICTION_COMMAND)
+                    );
+                }
+                Ok(DriverEvent::TurnFinished {
+                    completion_token, ..
+                }) => {
+                    settled = completion_token;
+                    driver.request_prompt_suggestion(completion_token.expect("a token"));
+                }
+                Ok(DriverEvent::PromptSuggestionUpdated { text, .. }) => {
+                    println!("{text:?}");
+                    break;
+                }
+                Ok(DriverEvent::Error(error)) => panic!("{error}"),
+                _ => {}
+            }
+            // A model may abstain; the answer still has to release the slot.
+            if settled.is_some()
+                && driver.prediction.lock().ready.is_none()
+                && driver.prediction.lock().in_flight.is_none()
+                && event_rx.is_empty()
+            {
+                println!("abstained");
+                break;
+            }
+        }
+        assert!(settled.is_some());
+        assert!(driver.prediction.lock().in_flight.is_none());
+        drop(driver);
+        if let Some(session_file) = session_file {
+            let _ = std::fs::remove_file(session_file);
+        }
+    }
+
+    #[test]
+    fn an_unanswered_prediction_releases_its_slot() {
+        let prediction = SharedPrediction::default();
+        let token = {
+            let mut prediction = prediction.lock();
+            prediction.available = true;
+            prediction.begin_turn("add slugify");
+            let token = prediction.finish_turn(true).unwrap();
+            prediction.request(token).unwrap();
+            assert!(prediction.in_flight.is_some());
+            token
+        };
+        // A timer left over from an earlier turn must not touch this one.
+        expire_prediction(&prediction, token - 1, Duration::ZERO);
+        thread::sleep(Duration::from_millis(50));
+        assert!(prediction.lock().in_flight.is_some());
+
+        expire_prediction(&prediction, token, Duration::ZERO);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while prediction.lock().in_flight.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn nothing_is_asked_when_the_prediction_extension_did_not_load() {
+        let mut prediction = PiPrediction::default();
+        prediction.begin_turn("add slugify");
+        assert_eq!(prediction.finish_turn(true), None);
+        assert_eq!(prediction.request(1), None);
     }
 
     #[test]
@@ -4227,6 +4637,7 @@ mod tests {
         let driver = PiDriver {
             flavor: PiFlavor::Pi,
             commands,
+            prediction: Default::default(),
         };
         let options = |mode| SessionOptions {
             mode,
@@ -4427,6 +4838,74 @@ done
                 .unwrap_or_else(|| panic!("{kind} was never sent:\n{sent}"))
         };
         assert!(position("clear_queue") < position("abort"), "{sent}");
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_pi_rejects_leaves_no_turn_to_predict() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("raku-pi-reject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-pi");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"fake","sessionFile":"/tmp/fake.jsonl","model":{"input":["text"]}}}\n' "$id" ;;
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"no"}\n' "$id" ;;
+    *)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let (events, event_rx) = crate::driver::test_event_channel();
+        let driver = PiDriver::start(
+            DriverStartOptions {
+                binary: script,
+                cwd: dir.clone(),
+                mode: crate::model::RuntimeMode::FullAccess,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: false,
+                subagent: Default::default(),
+                host_tools: Default::default(),
+                custom_instructions: None,
+                composer_predictions_enabled: false,
+            },
+            events,
+        )
+        .unwrap();
+        driver.prompt("go".into());
+        loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(DriverEvent::TurnFinished { success, .. }) => {
+                    assert!(!success);
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("fake Pi went quiet: {error}"),
+            }
+        }
+        assert!(!driver.prediction.lock().user_turn);
         drop(driver);
         let _ = std::fs::remove_dir_all(&dir);
     }
