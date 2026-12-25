@@ -108,12 +108,16 @@ fn subagent_tool_permission() -> String {
 fn claude_raku_allowed_tools(
     delegates: bool,
     host_tools: &[crate::model::HostToolKind],
+    daemon_tools: &[crate::model::DaemonToolKind],
 ) -> Vec<String> {
     let mut allowed = Vec::new();
     if delegates {
         allowed.push(subagent_tool_permission());
     }
     for tool in host_tools {
+        allowed.push(tool.claude_allowed_tool_name());
+    }
+    for tool in daemon_tools {
         allowed.push(tool.claude_allowed_tool_name());
     }
     allowed
@@ -237,6 +241,16 @@ fn handle_raku_mcp_message(
                     "annotations": {"readOnlyHint": def.read_only},
                 }));
             }
+            for &tool in &state.enabled_daemon_tools {
+                let def = crate::model::daemon_tool_definition(tool);
+                tools_list.push(json!({
+                    "name": def.name,
+                    "description": def.description,
+                    "inputSchema": def.input_schema,
+                    "_meta": {"anthropic/alwaysLoad": true},
+                    "annotations": {"readOnlyHint": def.read_only},
+                }));
+            }
             let tools = Value::Array(tools_list);
             reply(json!({"tools": tools}));
             let record = super::context_inspection::raku_tool_context(
@@ -281,6 +295,22 @@ fn handle_raku_mcp_message(
                         request_id.to_owned(),
                         call_id,
                         host_tool,
+                        arguments,
+                    ),
+                ));
+            } else if let Some(daemon_tool) =
+                tool_name.and_then(crate::model::DaemonToolKind::from_tool_name)
+                && state.enabled_daemon_tools.contains(&daemon_tool)
+            {
+                state
+                    .host_tool_calls
+                    .lock()
+                    .insert(request_id.to_owned(), rpc_id.clone().unwrap_or(json!(0)));
+                let _ = events.send(DriverEvent::DaemonToolRequested(
+                    crate::model::daemon_tool_request_from_arguments(
+                        request_id.to_owned(),
+                        call_id,
+                        daemon_tool,
                         arguments,
                     ),
                 ));
@@ -780,16 +810,17 @@ fn configure_read_only_command(
     command: &mut Command,
     instructions: &str,
     host_tools: &[crate::model::HostToolKind],
+    daemon_tools: &[crate::model::DaemonToolKind],
 ) {
-    let allowed = if host_tools.is_empty() {
+    let extra = host_tools
+        .iter()
+        .map(|tool| tool.claude_allowed_tool_name())
+        .chain(daemon_tools.iter().map(|tool| tool.claude_allowed_tool_name()))
+        .collect::<Vec<_>>();
+    let allowed = if extra.is_empty() {
         READ_ONLY_TOOLS.to_owned()
     } else {
-        let raku_tools = host_tools
-            .iter()
-            .map(|tool| tool.claude_allowed_tool_name())
-            .collect::<Vec<_>>()
-            .join(",");
-        format!("{READ_ONLY_TOOLS},{raku_tools}")
+        format!("{READ_ONLY_TOOLS},{}", extra.join(","))
     };
     command.args([
         "-p",
@@ -816,7 +847,7 @@ fn configure_read_only_command(
         "--append-system-prompt",
         instructions,
     ]);
-    if !host_tools.is_empty() {
+    if !extra.is_empty() {
         command.arg("--mcp-config").arg(raku_mcp_config());
     }
 }
@@ -893,6 +924,7 @@ impl ClaudeDriver {
             read_only,
             subagent,
             host_tools,
+            daemon_tools,
             custom_instructions,
             composer_predictions_enabled,
         } = options;
@@ -900,6 +932,10 @@ impl ClaudeDriver {
             .enabled_tools
             .iter()
             .copied()
+            .filter(|tool| !read_only || tool.is_read_only())
+            .collect();
+        let enabled_daemon_tools: Vec<crate::model::DaemonToolKind> = daemon_tools
+            .into_iter()
             .filter(|tool| !read_only || tool.is_read_only())
             .collect();
         let instructions = super::system_instructions(
@@ -913,7 +949,8 @@ impl ClaudeDriver {
         // A subagent cannot delegate further, and a read-only launch has no
         // tools beyond reading.
         let delegates = !read_only && !subagent.child && !subagent.agents.is_empty();
-        let has_raku_mcp = delegates || !enabled_host_tools.is_empty();
+        let has_raku_mcp =
+            delegates || !enabled_host_tools.is_empty() || !enabled_daemon_tools.is_empty();
         let human_prompts = !subagent.child;
         let (resume_session_id, resume_at) = match provider_cursor {
             Some(ProviderResumeCursor::Claude {
@@ -939,7 +976,12 @@ impl ClaudeDriver {
         let mut command = crate::command_env::command(&binary);
         command.current_dir(&cwd);
         if read_only {
-            configure_read_only_command(&mut command, &instructions, &enabled_host_tools);
+            configure_read_only_command(
+                &mut command,
+                &instructions,
+                &enabled_host_tools,
+                &enabled_daemon_tools,
+            );
         } else {
             configure_stream_command(&mut command, mode, plan_mode, &instructions);
         }
@@ -974,7 +1016,8 @@ impl ClaudeDriver {
             command.args(["--session-id", &session_id]);
         }
         if !read_only && has_raku_mcp {
-            let allowed = claude_raku_allowed_tools(delegates, &enabled_host_tools);
+            let allowed =
+                claude_raku_allowed_tools(delegates, &enabled_host_tools, &enabled_daemon_tools);
             command
                 .arg("--mcp-config")
                 .arg(raku_mcp_config())
@@ -987,6 +1030,9 @@ impl ClaudeDriver {
             raku_tool_names.push(crate::model::SUBAGENT_TOOL.to_owned());
         }
         for tool in &enabled_host_tools {
+            raku_tool_names.push(tool.tool_name().to_owned());
+        }
+        for tool in &enabled_daemon_tools {
             raku_tool_names.push(tool.tool_name().to_owned());
         }
         let manifest = super::context_inspection::launch_manifest(
@@ -1085,6 +1131,7 @@ impl ClaudeDriver {
             Vec::new()
         };
         let reader_host_tools = enabled_host_tools;
+        let reader_daemon_tools = enabled_daemon_tools;
         let reader_thread = thread::Builder::new()
             .name("raku-claude-reader".into())
             .spawn(move || {
@@ -1095,6 +1142,7 @@ impl ClaudeDriver {
                     subagent_agents: reader_subagent_agents,
                     subagent_calls: reader_subagent_calls,
                     enabled_host_tools: reader_host_tools,
+                    enabled_daemon_tools: reader_daemon_tools,
                     host_tool_calls: reader_host_tool_calls,
                     pending_permissions: reader_pending_permissions,
                     supports_flag_settings: reader_flag_settings,
@@ -1775,6 +1823,7 @@ struct ClaudeStreamState {
     subagent_agents: Vec<crate::model::SubagentToolAgent>,
     subagent_calls: Arc<Mutex<HashMap<String, Value>>>,
     enabled_host_tools: Vec<crate::model::HostToolKind>,
+    enabled_daemon_tools: Vec<crate::model::DaemonToolKind>,
     host_tool_calls: Arc<Mutex<HashMap<String, Value>>>,
     /// `ExitPlanMode` tool uses. The plan reaches the transcript as text and
     /// the approval as a plan prompt, so the raw tool call and its result
@@ -3935,7 +3984,7 @@ mod tests {
     #[test]
     fn a_read_only_side_chat_has_only_pre_approved_read_tools() {
         let mut command = Command::new("/usr/bin/true");
-        configure_read_only_command(&mut command, super::super::SIDE_CHAT_INSTRUCTIONS, &[]);
+        configure_read_only_command(&mut command, super::super::SIDE_CHAT_INSTRUCTIONS, &[], &[]);
         let arguments = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -3968,6 +4017,7 @@ mod tests {
                 crate::model::HostToolKind::BrowserInspect,
                 crate::model::HostToolKind::TerminalRead,
             ],
+            &[],
         );
         let with_host_args = with_host
             .get_args()
@@ -4068,6 +4118,7 @@ mod tests {
                     read_only: false,
                     subagent: Default::default(),
                     host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                     custom_instructions: None,
                     composer_predictions_enabled: false,
                 },
@@ -4447,6 +4498,54 @@ mod tests {
             Some(&json!(9))
         );
 
+        // Daemon tool `history` is listed read-only and dispatches `DaemonToolRequested`.
+        let daemon_only = ClaudeStreamState {
+            enabled_daemon_tools: vec![crate::model::DaemonToolKind::History],
+            ..ClaudeStreamState::default()
+        };
+        assert!(handle_raku_mcp_message(
+            &mcp(
+                "list-daemon",
+                json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+            ),
+            &events,
+            &commands,
+            &daemon_only,
+        ));
+        let Ok(CommandMessage::Raw(daemon_reply)) = command_rx.try_recv() else {
+            panic!("tools/list for daemon tools answered");
+        };
+        let daemon_defs = daemon_reply["response"]["response"]["mcp_response"]["result"]["tools"]
+            .as_array()
+            .unwrap();
+        assert_eq!(daemon_defs.len(), 1);
+        assert_eq!(daemon_defs[0]["name"], "history");
+        assert_eq!(daemon_defs[0]["annotations"]["readOnlyHint"], true);
+        let _ = received.try_recv();
+
+        assert!(handle_raku_mcp_message(
+            &mcp(
+                "call-daemon-1",
+                json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {
+                "name": "history",
+                "arguments": {"action": "overview"},
+                "_meta": {"claudecode/toolUseId": "toolu_hist_1"}}})
+            ),
+            &events,
+            &commands,
+            &daemon_only,
+        ));
+        let Ok(DriverEvent::DaemonToolRequested(dt_req)) = received.try_recv() else {
+            panic!("expected DaemonToolRequested");
+        };
+        assert_eq!(dt_req.request_id, "call-daemon-1");
+        assert_eq!(dt_req.call_id.as_deref(), Some("toolu_hist_1"));
+        assert_eq!(dt_req.tool, crate::model::DaemonToolKind::History);
+        assert_eq!(
+            daemon_only.host_tool_calls.lock().get("call-daemon-1"),
+            Some(&json!(11))
+        );
+
         // Another server's messages are not Raku's.
         assert!(!handle_raku_mcp_message(
             &json!({"type": "control_request", "request_id": "x", "request": {
@@ -4489,6 +4588,7 @@ mod tests {
                     ..Default::default()
                 },
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4584,6 +4684,7 @@ mod tests {
                     ..Default::default()
                 },
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4651,6 +4752,7 @@ mod tests {
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4724,6 +4826,7 @@ mod tests {
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -6479,6 +6582,7 @@ mod permission_policy_tests {
                             crate::model::HostToolKind::TerminalRead,
                         ],
                     },
+                    daemon_tools: Vec::new(),
                     custom_instructions: None,
                     composer_predictions_enabled: false,
                 },

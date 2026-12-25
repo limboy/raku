@@ -1,0 +1,1 @@
+CREATE INDEX `messages_by_streaming_role_created_at` ON `messages` (`streaming`,`role`,`created_at`,`session_id`);

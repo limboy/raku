@@ -16,8 +16,9 @@ use uuid::Uuid;
 use crate::attachments::AttachmentStore;
 use crate::driver::{self, DriverHandle, DriverStartOptions, SessionOptions};
 use crate::model::{
-    AgentSession, Checkpoint, CheckpointStatus, DriverEvent, Project, ProviderKind,
-    ProviderResumeCursor, SessionStatus, SessionWorkspace,
+    AgentSession, Checkpoint, CheckpointStatus, DaemonToolKind, DaemonToolRequest, DriverEvent,
+    Project, ProviderKind, ProviderResumeCursor, SessionStatus, SessionWorkspace,
+    host_tool_error_response,
 };
 use crate::persistence::{ComposerDraftStore, PersistedState, SessionDeltaHint, StateStore};
 use crate::settings::DaemonSettingsStore;
@@ -60,6 +61,126 @@ impl Drop for CheckpointCaptureLockGuard<'_> {
     }
 }
 
+const MAX_CONCURRENT_HISTORY_QUERIES: usize = 4;
+
+struct InFlightPermit<'a> {
+    executor: &'a DaemonHistoryExecutor,
+}
+
+impl Drop for InFlightPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .executor
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        drop(active);
+        self.executor.in_flight_cv.notify_one();
+    }
+}
+
+/// Runs read-only `history` tool queries inside `raku-daemon` on background
+/// threads with bounded concurrency, without prompting or touching GUI state.
+struct DaemonHistoryExecutor {
+    in_flight: std::sync::Mutex<usize>,
+    in_flight_cv: std::sync::Condvar,
+}
+
+impl Default for DaemonHistoryExecutor {
+    fn default() -> Self {
+        Self {
+            in_flight: std::sync::Mutex::new(0),
+            in_flight_cv: std::sync::Condvar::new(),
+        }
+    }
+}
+
+impl DaemonHistoryExecutor {
+    fn acquire_permit(&self) -> InFlightPermit<'_> {
+        let mut active = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CONCURRENT_HISTORY_QUERIES {
+            active = self
+                .in_flight_cv
+                .wait(active)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        drop(active);
+        InFlightPermit { executor: self }
+    }
+
+    fn execute_blocking(
+        &self,
+        db_path: &Path,
+        caller_session_id: Uuid,
+        caller_project_id: Option<Uuid>,
+        driver: &DriverHandle,
+        request: DaemonToolRequest,
+    ) {
+        let request_id = request.request_id;
+        let query = match crate::history::parse_history_query(&request.arguments) {
+            Ok(query) => query,
+            Err(err) => {
+                driver.respond_daemon_tool(request_id, err.into_response());
+                return;
+            }
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _permit = self.acquire_permit();
+            crate::history::execute_history_query(
+                db_path,
+                caller_session_id,
+                caller_project_id,
+                &query,
+            )
+        }));
+        let response = match result {
+            Ok(resp) => resp,
+            Err(_) => host_tool_error_response(
+                "internal_error",
+                "History query worker panicked unexpectedly.",
+                None,
+            ),
+        };
+        driver.respond_daemon_tool(request_id, response);
+    }
+
+    fn dispatch(
+        self: &Arc<Self>,
+        db_path: PathBuf,
+        caller_session_id: Uuid,
+        caller_project_id: Option<Uuid>,
+        driver: DriverHandle,
+        request: DaemonToolRequest,
+    ) {
+        let executor = Arc::clone(self);
+        let fallback_driver = driver.clone();
+        let fallback_request_id = request.request_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("raku-history-query".into())
+            .spawn(move || {
+                executor.execute_blocking(
+                    &db_path,
+                    caller_session_id,
+                    caller_project_id,
+                    &driver,
+                    request,
+                );
+            });
+        if let Err(err) = spawned {
+            fallback_driver.respond_daemon_tool(
+                fallback_request_id,
+                host_tool_error_response(
+                    "internal_error",
+                    format!("Could not spawn history query worker: {err}"),
+                    None,
+                ),
+            );
+        }
+    }
+}
+
 pub struct RakuBackend {
     sessions: Arc<Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>>,
     /// The runtime each session last started and the directory it runs in.
@@ -68,7 +189,7 @@ pub struct RakuBackend {
     settings: Arc<DaemonSettingsStore>,
     backup_lock: Mutex<()>,
     task_store: StateStore,
-    task_state: Mutex<PersistedState>,
+    task_state: Arc<Mutex<PersistedState>>,
     /// Optimistic revision token per session for incremental saves.
     /// Lock ordering: only lock `session_revisions` while holding `task_state`.
     session_revisions: Mutex<HashMap<Uuid, Uuid>>,
@@ -78,6 +199,7 @@ pub struct RakuBackend {
     checkpoint_capture_locks: Mutex<HashMap<(PathBuf, Uuid, usize), Arc<Mutex<()>>>>,
     default_cwd: std::path::PathBuf,
     hub: Arc<crate::server::Hub>,
+    history: Arc<DaemonHistoryExecutor>,
 }
 
 impl RakuBackend {
@@ -146,7 +268,7 @@ impl RakuBackend {
             settings,
             backup_lock: Mutex::new(()),
             task_store,
-            task_state: Mutex::new(task_state),
+            task_state: Arc::new(Mutex::new(task_state)),
             session_revisions: Mutex::new(HashMap::new()),
             removed_session_ids: Mutex::new(HashSet::new()),
             composer_drafts,
@@ -154,6 +276,7 @@ impl RakuBackend {
             checkpoint_capture_locks: Mutex::new(HashMap::new()),
             default_cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             hub,
+            history: Arc::new(DaemonHistoryExecutor::default()),
         })
     }
 
@@ -1027,6 +1150,13 @@ impl Backend for RakuBackend {
                 let custom_instructions =
                     daemon_settings.custom_instructions(provider, options.model.as_deref());
                 let composer_predictions_enabled = daemon_settings.composer_predictions_enabled;
+                let is_side_chat =
+                    options.read_only && !options.subagent.child && !options.subagent.group_member;
+                let daemon_tools = if is_side_chat {
+                    Vec::new()
+                } else {
+                    vec![DaemonToolKind::History]
+                };
                 let options = DriverStartOptions {
                     binary: options.binary,
                     cwd: options.cwd,
@@ -1045,6 +1175,7 @@ impl Backend for RakuBackend {
                     read_only: options.read_only,
                     subagent: options.subagent,
                     host_tools: options.host_tools,
+                    daemon_tools,
                     custom_instructions,
                     composer_predictions_enabled,
                 };
@@ -1054,6 +1185,10 @@ impl Backend for RakuBackend {
                 let handle = driver::start_local(provider, options, event_sender)?;
                 let capabilities = handle.capabilities();
                 let blobs = self.task_store.blobs();
+                let db_path = self.task_store.path().to_path_buf();
+                let history_driver = handle.clone();
+                let history_controller = Arc::clone(&self.history);
+                let task_state_for_events = Arc::clone(&self.task_state);
                 {
                     let mut sessions = self.sessions.lock();
                     self.runtime_directories
@@ -1080,6 +1215,26 @@ impl Backend for RakuBackend {
                             drop(removed);
                         };
                         while let Ok(mut event) = event_receiver.recv() {
+                            if let DriverEvent::DaemonToolRequested(request) = event {
+                                match request.tool {
+                                    DaemonToolKind::History => {
+                                        let caller_project_id = task_state_for_events
+                                            .lock()
+                                            .sessions
+                                            .iter()
+                                            .find(|s| s.id == session_id)
+                                            .map(|s| s.project_id);
+                                        history_controller.dispatch(
+                                            db_path.clone(),
+                                            session_id,
+                                            caller_project_id,
+                                            history_driver.clone(),
+                                            request,
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
                             if let DriverEvent::RichActivity(activity) = &mut event {
                                 crate::image_generation::externalize(activity, &blobs);
                             }
@@ -1746,6 +1901,7 @@ impl RakuBackend {
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: self
                     .settings
                     .get()
@@ -1836,6 +1992,7 @@ impl RakuBackend {
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: self
                     .settings
                     .get()
@@ -3866,5 +4023,131 @@ mod tests {
         assert_eq!(restored_healthy.messages.len(), 2);
         assert_eq!(restored_healthy.messages[1].content, "healthy delta");
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn daemon_history_executor_runs_cross_project_without_prompts() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct RecordingControl {
+            tx: crossbeam_channel::Sender<(String, crate::model::HostToolResponse)>,
+        }
+
+        impl crate::driver::DriverControl for RecordingControl {
+            fn provider(&self) -> ProviderKind {
+                ProviderKind::Claude
+            }
+            fn prompt(&self, _prompt: String) {}
+            fn capabilities(&self) -> raku_protocol::capabilities::RuntimeCapabilities {
+                Default::default()
+            }
+            fn cancel(&self) {}
+            fn respond(&self, _request_id: String, _option_id: String) {}
+            fn respond_host_tool(
+                &self,
+                request_id: String,
+                response: crate::model::HostToolResponse,
+            ) {
+                let _ = self.tx.send((request_id, response));
+            }
+            fn context_breakdown(
+                &self,
+                _detail: raku_protocol::context_inspection::ContextDetail,
+            ) {
+            }
+            fn rollback(&self, _turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
+                Ok(None)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("raku-daemon-history-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("app.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        crate::persistence::apply_migrations(&conn).unwrap();
+        let proj_a = Uuid::new_v4();
+        let proj_b = Uuid::new_v4();
+        conn.execute(
+            "INSERT INTO projects(id, name, path, position, created_at) VALUES(?1, 'Alpha', ?2, 0, 100)",
+            rusqlite::params![proj_a.to_string(), dir.to_str().unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects(id, name, path, position, created_at) VALUES(?1, 'Beta', ?2, 1, 100)",
+            rusqlite::params![proj_b.to_string(), dir.to_str().unwrap()],
+        )
+        .unwrap();
+        let root_id = Uuid::new_v4();
+        let child_id = Uuid::new_v4();
+        let hist_b = Uuid::new_v4();
+        conn.execute(
+            "INSERT INTO sessions(id, project_id, title, provider, status, created_at, updated_at) VALUES(?1, ?2, 'Beta work', 'claude', 'idle', 100, 200)",
+            rusqlite::params![hist_b.to_string(), proj_b.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(id, session_id, position, role, content, attachments, tokens, created_at, streaming) VALUES(?1, ?2, 0, 'user', 'secret beta', '[]', '[]', 150, 0)",
+            rusqlite::params![Uuid::new_v4().to_string(), hist_b.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (resp_tx, resp_rx) = crossbeam_channel::unbounded();
+        let driver = DriverHandle::from_control(Arc::new(RecordingControl { tx: resp_tx }));
+        let executor = Arc::new(DaemonHistoryExecutor::default());
+
+        // Cross-project overview and cross-project read execute directly without
+        // emitting any permission prompt, even when no owner client is connected.
+        executor.dispatch(
+            db_path.clone(),
+            root_id,
+            Some(proj_a),
+            driver.clone(),
+            DaemonToolRequest {
+                request_id: "r-all-overview".into(),
+                call_id: None,
+                tool: DaemonToolKind::History,
+                arguments: serde_json::json!({ "action": "overview", "project": "all" }),
+            },
+        );
+        executor.dispatch(
+            db_path.clone(),
+            root_id,
+            Some(proj_a),
+            driver.clone(),
+            DaemonToolRequest {
+                request_id: "r-cross-read".into(),
+                call_id: None,
+                tool: DaemonToolKind::History,
+                arguments: serde_json::json!({ "action": "read", "session_id": hist_b.to_string() }),
+            },
+        );
+        // Unpersisted caller (`caller_project_id: None`) can still query `project: "all"`.
+        executor.dispatch(
+            db_path.clone(),
+            child_id,
+            None,
+            driver,
+            DaemonToolRequest {
+                request_id: "r-unpersisted-all".into(),
+                call_id: None,
+                tool: DaemonToolKind::History,
+                arguments: serde_json::json!({ "action": "overview", "project": "all" }),
+            },
+        );
+
+        let mut ok_ids = Vec::new();
+        for _ in 0..3 {
+            let (id, resp) = resp_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(!resp.is_error, "unexpected error for {id}: {:?}", resp.content);
+            ok_ids.push(id);
+        }
+        ok_ids.sort();
+        assert_eq!(ok_ids, vec!["r-all-overview", "r-cross-read", "r-unpersisted-all"]);
+        assert_eq!(*executor.in_flight.lock().unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

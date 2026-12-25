@@ -3152,6 +3152,8 @@ activity.action_terminal:
   en: "Terminal"
 activity.action_simulator:
   en: "iOS Simulator"
+activity.action_history:
+  en: "History"
 activity.status_timed_out:
   en: "Timed out"
 permission.allow_origin_for_task:

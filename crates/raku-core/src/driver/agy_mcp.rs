@@ -28,8 +28,9 @@ use subtle::ConstantTimeEq as _;
 
 use crate::driver::DriverEventSink;
 use crate::model::{
-    DriverEvent, HostToolContent, HostToolKind, HostToolResponse, RAKU_MCP_SERVER, SUBAGENT_TOOL,
-    SubagentToolAgent, host_tool_definition, host_tool_request_from_arguments,
+    DaemonToolKind, DriverEvent, HostToolContent, HostToolKind, HostToolResponse, RAKU_MCP_SERVER,
+    SUBAGENT_TOOL, SubagentToolAgent, daemon_tool_definition, daemon_tool_request_from_arguments,
+    host_tool_definition, host_tool_request_from_arguments,
 };
 
 const MCP_PATH: &str = "/mcp";
@@ -65,6 +66,7 @@ struct Shared {
     token: String,
     agents: Vec<SubagentToolAgent>,
     host_tools: Vec<HostToolKind>,
+    daemon_tools: Vec<DaemonToolKind>,
     events: EventSink,
     stopped: AtomicBool,
     /// Calls waiting for the app's answer, by request id.
@@ -89,6 +91,7 @@ impl RakuMcpBridge {
     pub(super) fn start(
         agents: Vec<SubagentToolAgent>,
         host_tools: Vec<HostToolKind>,
+        daemon_tools: Vec<DaemonToolKind>,
         events: impl DriverEventSink + Send + Sync + 'static,
     ) -> io::Result<Arc<Self>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -101,6 +104,7 @@ impl RakuMcpBridge {
             ),
             agents,
             host_tools,
+            daemon_tools,
             events: Arc::new(events),
             stopped: AtomicBool::new(false),
             pending: Mutex::new(HashMap::new()),
@@ -129,8 +133,13 @@ impl RakuMcpBridge {
         if tool_name == SUBAGENT_TOOL && !self.shared.agents.is_empty() {
             return true;
         }
-        HostToolKind::from_tool_name(tool_name)
+        if HostToolKind::from_tool_name(tool_name)
             .is_some_and(|kind| self.shared.host_tools.contains(&kind))
+        {
+            return true;
+        }
+        DaemonToolKind::from_tool_name(tool_name)
+            .is_some_and(|kind| self.shared.daemon_tools.contains(&kind))
     }
 
     /// The `mcpServers` entry that points agy at this endpoint.
@@ -278,6 +287,16 @@ impl Shared {
                 "_meta": {"antigravity/alwaysLoad": true},
             }));
         }
+        for &tool in &self.daemon_tools {
+            let def = daemon_tool_definition(tool);
+            defs.push(json!({
+                "name": def.name,
+                "description": def.description,
+                "inputSchema": def.input_schema,
+                "annotations": {"readOnlyHint": def.read_only},
+                "_meta": {"antigravity/alwaysLoad": true},
+            }));
+        }
         Value::Array(defs)
     }
 
@@ -358,6 +377,16 @@ impl Shared {
                             "Raku stopped before the host tool completed.".into(),
                         ),
                     }
+                } else if let Some(daemon_tool) = DaemonToolKind::from_tool_name(tool_name)
+                    && self.daemon_tools.contains(&daemon_tool)
+                {
+                    match self.call_daemon_tool(id.clone(), daemon_tool, &arguments) {
+                        Some(response) => reply(encode_mcp_host_tool_response(response)),
+                        None => error(
+                            -32000,
+                            "Raku stopped before the tool completed.".into(),
+                        ),
+                    }
                 } else {
                     error(-32602, "Unknown tool.".into())
                 }
@@ -416,6 +445,37 @@ impl Shared {
         }
         let _ = self.events.send(DriverEvent::HostToolRequested(
             host_tool_request_from_arguments(request_id.clone(), call_id, tool, arguments.clone()),
+        ));
+        let answer = receiver.recv().ok();
+        self.pending.lock().remove(&request_id);
+        match answer {
+            Some(PendingAnswer::HostTool(response)) => Some(response),
+            _ => None,
+        }
+    }
+
+    /// Hand a daemon tool call to `raku-daemon` and wait for its answer.
+    fn call_daemon_tool(
+        &self,
+        rpc_id: Value,
+        tool: DaemonToolKind,
+        arguments: &Value,
+    ) -> Option<HostToolResponse> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let call_id = self.claim(tool.tool_name(), arguments);
+        let request_id = format!("agy-daemon-{}", uuid::Uuid::new_v4());
+        let (sender, receiver) = bounded(1);
+        self.pending
+            .lock()
+            .insert(request_id.clone(), PendingCall { rpc_id, sender });
+        if self.stopped.load(Ordering::Acquire) {
+            self.pending.lock().remove(&request_id);
+            return None;
+        }
+        let _ = self.events.send(DriverEvent::DaemonToolRequested(
+            daemon_tool_request_from_arguments(request_id.clone(), call_id, tool, arguments.clone()),
         ));
         let answer = receiver.recv().ok();
         self.pending.lock().remove(&request_id);
@@ -727,7 +787,7 @@ mod tests {
     #[test]
     fn auth_paths_methods_and_handshake_work_over_http() {
         let (tx, rx) = unbounded();
-        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), tx).unwrap();
+        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), Vec::new(), tx).unwrap();
         let entry = bridge.mcp_server_entry();
         assert_eq!(entry["type"], "http");
         assert_eq!(entry["name"], RAKU_MCP_SERVER);
@@ -830,7 +890,7 @@ mod tests {
     #[test]
     fn tools_call_claims_announced_id_blocks_until_respond_and_maps_error_state() {
         let (tx, rx) = unbounded();
-        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), tx).unwrap();
+        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), Vec::new(), tx).unwrap();
         let auth = bridge.mcp_server_entry()["headers"][0]["value"]
             .as_str()
             .unwrap()
@@ -912,7 +972,7 @@ mod tests {
     #[test]
     fn cancelled_notification_and_stop_unblock_pending_calls() {
         let (tx, rx) = unbounded();
-        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), tx).unwrap();
+        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), Vec::new(), tx).unwrap();
         let auth = bridge.mcp_server_entry()["headers"][0]["value"]
             .as_str()
             .unwrap()
@@ -961,7 +1021,7 @@ mod tests {
     #[test]
     fn claim_ignores_agy_tool_summary_metadata_for_parallel_calls() {
         let (tx, _rx) = unbounded();
-        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), tx).unwrap();
+        let bridge = RakuMcpBridge::start(sample_agents(), Vec::new(), Vec::new(), tx).unwrap();
         bridge.announce(
             "call_1",
             SUBAGENT_TOOL,
@@ -1011,6 +1071,7 @@ mod tests {
         let bridge = RakuMcpBridge::start(
             Vec::new(),
             vec![HostToolKind::BrowserInspect, HostToolKind::TerminalRead],
+            Vec::new(),
             tx,
         )
         .unwrap();
@@ -1117,6 +1178,74 @@ mod tests {
         assert_eq!(reply["result"]["content"][0]["type"], "image");
         assert_eq!(reply["result"]["content"][0]["data"], "AAAA");
         assert_eq!(reply["result"]["content"][0]["mimeType"], "image/png");
+        bridge.stop();
+    }
+
+    #[test]
+    fn daemon_history_tool_lists_and_dispatches_daemon_tool_requested() {
+        let (tx, rx) = unbounded();
+        let bridge =
+            RakuMcpBridge::start(Vec::new(), Vec::new(), vec![DaemonToolKind::History], tx)
+                .unwrap();
+        assert!(bridge.hosts_tool("history"));
+        assert!(bridge.hosts_tool("mcp__raku__history"));
+        let auth = bridge.mcp_server_entry()["headers"][0]["value"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let addr = bridge.addr;
+
+        let list_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+        }))
+        .unwrap();
+        let (status, body) = send_http(addr, "POST", MCP_PATH, Some(&auth), Some(&list_body));
+        assert_eq!(status, 200);
+        let list_reply: Value = serde_json::from_slice(&body).unwrap();
+        let tools = list_reply["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "history");
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        // Drain the `RakuToolsUpdated` event emitted by `tools/list`.
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(DriverEvent::RakuToolsUpdated(_))
+        ));
+
+        let call_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "history",
+                "arguments": { "action": "overview" },
+            },
+        }))
+        .unwrap();
+        let handle =
+            thread::spawn(move || send_http(addr, "POST", MCP_PATH, Some(&auth), Some(&call_body)));
+        let Ok(DriverEvent::DaemonToolRequested(req)) = rx.recv_timeout(Duration::from_secs(4))
+        else {
+            panic!("expected DaemonToolRequested");
+        };
+        assert_eq!(req.tool, DaemonToolKind::History);
+        assert_eq!(req.arguments["action"], "overview");
+        bridge.respond_host_tool(
+            &req.request_id,
+            HostToolResponse {
+                content: vec![HostToolContent::Text {
+                    text: r#"{"action":"overview"}"#.into(),
+                }],
+                is_error: false,
+            },
+        );
+        let (status, body) = handle.join().unwrap();
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        assert_eq!(reply["result"]["content"][0]["text"], r#"{"action":"overview"}"#);
         bridge.stop();
     }
 }

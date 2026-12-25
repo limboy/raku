@@ -94,7 +94,15 @@ export const messages = sqliteTable(
     /** JSON MessageReply for a group message answering a member; null otherwise. */
     replyTo: text("reply_to"),
   },
-  (table) => [index("messages_by_session").on(table.sessionId, table.position)],
+  (table) => [
+    index("messages_by_session").on(table.sessionId, table.position),
+    index("messages_by_streaming_role_created_at").on(
+      table.streaming,
+      table.role,
+      table.createdAt,
+      table.sessionId,
+    ),
+  ],
 );
 
 /**

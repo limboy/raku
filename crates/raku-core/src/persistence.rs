@@ -801,7 +801,7 @@ const SESSION_SEARCH_SNIPPET_CHARS: usize = 240;
 const SESSION_SEARCH_CONTEXT_BEFORE_COLUMNS: usize = 28;
 const SESSION_SEARCH_MAX_TERMS: usize = 16;
 
-fn session_search_terms(query: &str) -> Vec<String> {
+pub(crate) fn session_search_terms(query: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
     for term in query.split_whitespace() {
@@ -853,7 +853,7 @@ fn find_snippet_match_byte(normalized: &str, query: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn build_session_search_snippet(text: &str, query: &str) -> String {
+pub(crate) fn build_session_search_snippet(text: &str, query: &str) -> String {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars = normalized.chars().collect::<Vec<_>>();
     let char_count = chars.len();
@@ -924,7 +924,7 @@ fn text_matches_phrase(text: &str, lowered_phrase: &str) -> bool {
     !lowered_phrase.is_empty() && text.to_lowercase().contains(lowered_phrase)
 }
 
-fn select_session_search_snippet_source(
+pub(crate) fn select_session_search_snippet_source(
     content: &str,
     display_content: Option<&str>,
     attachments_json: &str,

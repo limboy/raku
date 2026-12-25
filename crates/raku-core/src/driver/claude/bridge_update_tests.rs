@@ -490,6 +490,7 @@ fn live_options_reach_the_same_process_before_its_next_prompt() {
             read_only: false,
             subagent: Default::default(),
             host_tools: Default::default(),
+            daemon_tools: Vec::new(),
             custom_instructions: None,
             composer_predictions_enabled: false,
         },

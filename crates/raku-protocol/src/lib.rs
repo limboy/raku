@@ -71,9 +71,10 @@ mod protocol;
 
 pub use driver_wire::{decode_enum, encode_enum, event_from_wire, event_to_wire};
 pub use model::{
-    HostToolContent, HostToolDefinition, HostToolKind, HostToolLaunch, HostToolRequest,
-    HostToolResponse, OwnerCapabilities, OwnerRequest, RAKU_MCP_SERVER, SURFACES_NOTE_END,
-    SURFACES_NOTE_START, host_tool_definition, host_tool_error_response,
+    DaemonToolKind, DaemonToolRequest, HostToolContent, HostToolDefinition, HostToolKind,
+    HostToolLaunch, HostToolRequest, HostToolResponse, OwnerCapabilities, OwnerRequest,
+    RAKU_MCP_SERVER, SURFACES_NOTE_END, SURFACES_NOTE_START, daemon_tool_definition,
+    daemon_tool_request_from_arguments, host_tool_definition, host_tool_error_response,
     host_tool_request_from_arguments, parse_command_exit_status, strip_ansi,
     strip_surfaces_context,
 };

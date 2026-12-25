@@ -278,14 +278,24 @@ fn agy_subagent_instructions(agents: &[SubagentToolAgent]) -> String {
     )
 }
 
-fn agy_host_tools_instructions(enabled: &[HostToolKind]) -> String {
-    let mut lines = Vec::with_capacity(enabled.len() + 1);
+fn agy_host_tools_instructions(
+    enabled: &[HostToolKind],
+    daemon_tools: &[crate::model::DaemonToolKind],
+) -> String {
+    let mut lines = Vec::with_capacity(enabled.len() + daemon_tools.len() + 1);
     lines.push(format!(
         "Raku also exposes host tools on the `{RAKU_MCP_SERVER}` MCP server \
          (`call_mcp_tool` with `ServerName: \"{RAKU_MCP_SERVER}\"`):"
     ));
     for kind in enabled {
         let def = crate::model::host_tool_definition(*kind);
+        lines.push(format!(
+            "- `{}`: {} Input schema: {}",
+            def.name, def.description, def.input_schema
+        ));
+    }
+    for kind in daemon_tools {
+        let def = crate::model::daemon_tool_definition(*kind);
         lines.push(format!(
             "- `{}`: {} Input schema: {}",
             def.name, def.description, def.input_schema
@@ -337,7 +347,9 @@ fn parse_eager_raku_mcp_tool(name: &str) -> Option<&str> {
 }
 
 fn is_known_raku_tool_name(tool: &str) -> bool {
-    tool == SUBAGENT_TOOL || HostToolKind::from_tool_name(tool).is_some()
+    tool == SUBAGENT_TOOL
+        || HostToolKind::from_tool_name(tool).is_some()
+        || crate::model::DaemonToolKind::from_tool_name(tool).is_some()
 }
 
 /// Returns `(tool_name, arguments)` when an ACP tool call invokes one of
@@ -405,6 +417,7 @@ impl AgyDriver {
             read_only,
             subagent,
             host_tools,
+            daemon_tools,
             custom_instructions,
             composer_predictions_enabled: _,
         } = options;
@@ -443,7 +456,12 @@ impl AgyDriver {
             .copied()
             .filter(|tool| !read_only || tool.is_read_only())
             .collect();
-        let has_raku_mcp = delegates || !enabled_host_tools.is_empty();
+        let enabled_daemon_tools: Vec<crate::model::DaemonToolKind> = daemon_tools
+            .into_iter()
+            .filter(|tool| !read_only || tool.is_read_only())
+            .collect();
+        let has_raku_mcp =
+            delegates || !enabled_host_tools.is_empty() || !enabled_daemon_tools.is_empty();
 
         let subagent_agents = if delegates {
             subagent.agents.clone()
@@ -455,6 +473,7 @@ impl AgyDriver {
                 RakuMcpBridge::start(
                     subagent_agents.clone(),
                     enabled_host_tools.clone(),
+                    enabled_daemon_tools.clone(),
                     events.clone(),
                 )
                 .context("failed to start Antigravity Raku MCP bridge")
@@ -480,7 +499,12 @@ impl AgyDriver {
         raku_tools.extend(
             enabled_host_tools
                 .iter()
-                .map(|tool| tool.tool_name().to_owned()),
+                .map(|tool| tool.tool_name().to_owned())
+                .chain(
+                    enabled_daemon_tools
+                        .iter()
+                        .map(|tool| tool.tool_name().to_owned()),
+                ),
         );
         let mut command = crate::command_env::command(&binary);
         command.arg("acp");
@@ -622,6 +646,7 @@ impl AgyDriver {
                     &instructions_owned,
                     &subagent_agents,
                     &enabled_host_tools,
+                    &enabled_daemon_tools,
                     &mcp_servers,
                     resume_session_id.as_deref(),
                     model.as_deref(),
@@ -1140,6 +1165,7 @@ fn run_handshake(
     base_instructions: &str,
     subagent_agents: &[SubagentToolAgent],
     host_tools_enabled: &[HostToolKind],
+    daemon_tools_enabled: &[crate::model::DaemonToolKind],
     mcp_servers: &[Value],
     resume_session_id: Option<&str>,
     requested_model: Option<&str>,
@@ -1200,9 +1226,12 @@ fn run_handshake(
         append_instructions.push_str("\n\n");
         append_instructions.push_str(&agy_subagent_instructions(subagent_agents));
     }
-    if !host_tools_enabled.is_empty() && !agent_caps.mcp_http {
+    if (!host_tools_enabled.is_empty() || !daemon_tools_enabled.is_empty()) && !agent_caps.mcp_http {
         append_instructions.push_str("\n\n");
-        append_instructions.push_str(&agy_host_tools_instructions(host_tools_enabled));
+        append_instructions.push_str(&agy_host_tools_instructions(
+            host_tools_enabled,
+            daemon_tools_enabled,
+        ));
     }
     let mut antigravity_meta = json!({
         "systemPrompt": {
@@ -3984,6 +4013,7 @@ done
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4123,6 +4153,7 @@ done
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4206,6 +4237,7 @@ done
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4291,6 +4323,7 @@ done
                     ..Default::default()
                 },
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4366,6 +4399,7 @@ done
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4442,6 +4476,7 @@ done
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4513,6 +4548,7 @@ done
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4574,6 +4610,7 @@ done
                 name: "reviewer".into(),
                 description: "Reviews diffs.".into(),
             }],
+            Vec::new(),
             Vec::new(),
             tx.clone(),
         )
@@ -4865,6 +4902,7 @@ for line in sys.stdin:
                     group_member: false,
                 },
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4973,6 +5011,7 @@ for line in sys.stdin:
                     group_member: false,
                 },
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -5087,6 +5126,7 @@ for line in sys.stdin:
                 name: "reviewer".into(),
                 description: "Reviews changes.".into(),
             }],
+            Vec::new(),
             Vec::new(),
             tx.clone(),
         )
@@ -5376,6 +5416,7 @@ for line in sys.stdin:
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -5426,6 +5467,7 @@ for line in sys.stdin:
                     group_member: false,
                 },
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -5623,6 +5665,7 @@ for line in sys.stdin:
                         HostToolKind::TerminalWrite,
                     ],
                 },
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -5726,6 +5769,7 @@ for line in sys.stdin:
                 host_tools: crate::model::HostToolLaunch {
                     enabled_tools: vec![HostToolKind::BrowserInspect, HostToolKind::TerminalRead],
                 },
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },

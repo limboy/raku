@@ -332,6 +332,10 @@ impl DriverHandle {
         self.inner.respond_host_tool(request_id, response);
     }
 
+    pub fn respond_daemon_tool(&self, request_id: String, response: crate::model::HostToolResponse) {
+        self.inner.respond_daemon_tool(request_id, response);
+    }
+
     /// Read or mutate the provider-persisted thread goal. Outcomes arrive
     /// asynchronously as `DriverEvent::GoalUpdated` or `DriverEvent::Error`.
     pub fn goal(&self, operation: GoalOperation) {
@@ -391,6 +395,11 @@ pub trait DriverControl: Send + Sync {
     /// Answer a `HostToolRequested` event. Only transports that expose Raku's
     /// browser or terminal tools implement this.
     fn respond_host_tool(&self, _request_id: String, _response: crate::model::HostToolResponse) {}
+    /// Answer a `DaemonToolRequested` event. Defaults to `respond_host_tool`
+    /// so transports sharing the same pending-call map need no duplicate path.
+    fn respond_daemon_tool(&self, request_id: String, response: crate::model::HostToolResponse) {
+        self.respond_host_tool(request_id, response);
+    }
     /// Providers without persisted goals ignore the request; the UI only
     /// offers goal controls where the provider reports one.
     fn goal(&self, _operation: GoalOperation) {}
@@ -433,6 +442,10 @@ pub struct DriverStartOptions {
     pub subagent: crate::model::SubagentLaunch,
     /// Host tools enabled for this runtime on launch.
     pub host_tools: crate::model::HostToolLaunch,
+    /// Daemon-hosted read-only data tools (such as `history`) enabled for this
+    /// runtime on launch. Injected through the same provider tool channel, but
+    /// executed directly inside `raku-daemon`.
+    pub daemon_tools: Vec<crate::model::DaemonToolKind>,
     /// The user's system prompt for this provider and model, resolved by the
     /// daemon from its settings. Appended after Raku's own instructions.
     pub custom_instructions: Option<String>,
@@ -630,6 +643,7 @@ mod tests {
                     read_only: false,
                     subagent: Default::default(),
                     host_tools: Default::default(),
+                    daemon_tools: Vec::new(),
                     custom_instructions: None,
                     composer_predictions_enabled: false,
                 },

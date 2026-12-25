@@ -685,6 +685,7 @@ impl Raku {
                 }
             }
             DriverEvent::HostToolRequested(_) => {}
+            DriverEvent::DaemonToolRequested(_) => {}
             DriverEvent::PlanProposed { request_id } => {
                 if self.accepts_turn_output(session_id) {
                     let blocking = request_id.is_some();

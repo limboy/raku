@@ -160,6 +160,7 @@ struct BackgroundRpcState {
     pending_approvals: HashMap<String, PendingCodexApproval>,
     pending_elicitations: HashMap<String, Value>,
     enabled_host_tools: Vec<crate::model::HostToolKind>,
+    enabled_daemon_tools: Vec<crate::model::DaemonToolKind>,
 }
 
 struct ContextToolsRequest {
@@ -308,6 +309,7 @@ impl CodexDriver {
             read_only,
             subagent,
             host_tools,
+            daemon_tools,
             custom_instructions,
             composer_predictions_enabled: _,
         } = options;
@@ -319,6 +321,10 @@ impl CodexDriver {
         // state, with Desktop enforcing Read-only/Plan mode structurally.
         let delegates = !read_only && !subagent.child && subagent.delegates;
         let enabled_host_tools = host_tools.enabled_tools;
+        let enabled_daemon_tools: Vec<crate::model::DaemonToolKind> = daemon_tools
+            .into_iter()
+            .filter(|tool| !read_only || tool.is_read_only())
+            .collect();
         let host_tools_for_instructions = crate::model::HostToolLaunch {
             enabled_tools: enabled_host_tools.clone(),
         };
@@ -343,6 +349,9 @@ impl CodexDriver {
             raku_tool_names.push(crate::model::SUBAGENT_TOOL.to_owned());
         }
         for tool in &enabled_host_tools {
+            raku_tool_names.push(tool.codex_tool_name().to_owned());
+        }
+        for tool in &enabled_daemon_tools {
             raku_tool_names.push(tool.codex_tool_name().to_owned());
         }
         let manifest = super::context_inspection::launch_manifest(
@@ -391,6 +400,7 @@ impl CodexDriver {
         let background_rpcs = Arc::new(Mutex::new(BackgroundRpcState {
             cwd: cwd.clone(),
             enabled_host_tools: enabled_host_tools.clone(),
+            enabled_daemon_tools: enabled_daemon_tools.clone(),
             ..Default::default()
         }));
         let goal_rpcs = Arc::new(Mutex::new(GoalRpcState::default()));
@@ -534,6 +544,15 @@ impl CodexDriver {
                     }
                     for tool in &enabled_host_tools {
                         let def = crate::model::host_tool_definition(*tool);
+                        dynamic_tools.push(json!({
+                            "type": "function",
+                            "name": tool.codex_tool_name(),
+                            "description": def.description,
+                            "inputSchema": def.input_schema,
+                        }));
+                    }
+                    for tool in &enabled_daemon_tools {
+                        let def = crate::model::daemon_tool_definition(*tool);
                         dynamic_tools.push(json!({
                             "type": "function",
                             "name": tool.codex_tool_name(),
@@ -3846,6 +3865,21 @@ fn handle_codex_message(
                         rpc_id, call_id, host_tool, arguments,
                     ),
                 ));
+            } else if let Some(daemon_tool) =
+                crate::model::DaemonToolKind::from_tool_name(tool_name)
+                && background_rpcs
+                    .lock()
+                    .enabled_daemon_tools
+                    .contains(&daemon_tool)
+            {
+                let _ = events.send(DriverEvent::DaemonToolRequested(
+                    crate::model::daemon_tool_request_from_arguments(
+                        rpc_id,
+                        call_id,
+                        daemon_tool,
+                        arguments,
+                    ),
+                ));
             } else {
                 let _ = commands.send(CommandMessage::Raw(json!({
                     "id": parse_rpc_id(&rpc_id),
@@ -5306,6 +5340,7 @@ mod tests {
                         ..Default::default()
                     },
                     host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                     custom_instructions: None,
                     composer_predictions_enabled: false,
                 },
@@ -5408,6 +5443,7 @@ mod tests {
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -5481,6 +5517,7 @@ mod tests {
                     read_only: false,
                     subagent: Default::default(),
                     host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                     custom_instructions: None,
                     composer_predictions_enabled: false,
                 },
@@ -5575,6 +5612,7 @@ mod tests {
                     read_only: false,
                     subagent: Default::default(),
                     host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                     custom_instructions: None,
                     composer_predictions_enabled: false,
                 },
@@ -6027,6 +6065,7 @@ mod tests {
                         ..Default::default()
                     },
                     host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                     custom_instructions: None,
                     composer_predictions_enabled: false,
                 },
@@ -6133,6 +6172,7 @@ mod tests {
                     ..Default::default()
                 },
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -8006,6 +8046,49 @@ mod tests {
     }
 
     #[test]
+    fn codex_dynamic_tool_call_routes_raku_history_to_daemon_tool_requested() {
+        let harness = GoalHarness::new();
+        let mut stream = CodexStreamState::default();
+        *harness.thread_id.lock() = Some("thread-active".into());
+        harness
+            .background
+            .lock()
+            .enabled_daemon_tools
+            .push(crate::model::DaemonToolKind::History);
+
+        handle_codex_message(
+            json!({
+                "method": "item/tool/call",
+                "id": 42,
+                "params": {
+                    "threadId": "thread-active",
+                    "callId": "call_hist_1",
+                    "tool": "raku_history",
+                    "arguments": { "action": "overview" }
+                }
+            }),
+            &harness.thread_id,
+            &harness.turn_id,
+            &harness.turn_ids,
+            &harness.rollbacks,
+            &harness.steers,
+            &harness.background,
+            &harness.goals,
+            &harness.commands,
+            &harness.events,
+            &mut stream,
+        );
+
+        let Ok(DriverEvent::DaemonToolRequested(req)) = harness.received.try_recv() else {
+            panic!("expected DaemonToolRequested");
+        };
+        assert_eq!(req.request_id, "42");
+        assert_eq!(req.call_id.as_deref(), Some("call_hist_1"));
+        assert_eq!(req.tool, crate::model::DaemonToolKind::History);
+        assert_eq!(req.arguments["action"], "overview");
+    }
+
+    #[test]
     fn thread_resume_fallbacks_recover_turns_and_retry_legacy_resume() {
         // (a) Empty turns without initialTurnsPage -> FetchInitialTurns -> ReadThreadTurns
         let harness = GoalHarness::new();
@@ -8231,6 +8314,7 @@ mod tests {
                         crate::model::HostToolKind::TerminalRead,
                     ],
                 },
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },

@@ -2591,7 +2591,10 @@ pub(super) fn activity_action_label(activity: &ActivityItem) -> String {
         ActivityKind::Tool if activity.is_subagent() => tr!("subagent.badge"),
         ActivityKind::Tool => match activity.host_tool_kind() {
             Some(kind) => super::host_tools::activity_host_tool_action_label(kind),
-            None => tr!("activity.tool"),
+            None => match activity.daemon_tool_kind() {
+                Some(crate::model::DaemonToolKind::History) => tr!("activity.action_history"),
+                None => tr!("activity.tool"),
+            },
         },
         ActivityKind::Compaction => tr!("activity.tool"),
     }
@@ -2645,6 +2648,22 @@ pub(super) fn activity_row_detail(activity: &ActivityItem, reasoning_live: bool)
         ActivityKind::Tool | ActivityKind::Compaction => {
             if let Some(detail) = super::host_tools::activity_host_tool_detail(activity) {
                 detail
+            } else if activity.daemon_tool_kind() == Some(crate::model::DaemonToolKind::History) {
+                activity
+                    .arguments
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|v| {
+                        let action = v.get("action").and_then(serde_json::Value::as_str)?;
+                        let project = v.get("project").and_then(serde_json::Value::as_str);
+                        Some(match project {
+                            Some(p) if !p.is_empty() && !p.eq_ignore_ascii_case("current") => {
+                                format!("{action} · {p}")
+                            }
+                            _ => action.to_owned(),
+                        })
+                    })
+                    .unwrap_or_default()
             } else {
                 let has_name = activity
                     .display_target

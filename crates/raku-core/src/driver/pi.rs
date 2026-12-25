@@ -536,16 +536,17 @@ fn configure_pi_read_only_command(
     command: &mut std::process::Command,
     instructions: &str,
     host_tools: &[crate::model::HostToolKind],
+    daemon_tools: &[crate::model::DaemonToolKind],
 ) {
-    let tools_arg = if host_tools.is_empty() {
+    let extra = host_tools
+        .iter()
+        .map(|tool| tool.tool_name())
+        .chain(daemon_tools.iter().map(|tool| tool.tool_name()))
+        .collect::<Vec<_>>();
+    let tools_arg = if extra.is_empty() {
         PI_READ_ONLY_TOOLS.to_owned()
     } else {
-        let extra = host_tools
-            .iter()
-            .map(|tool| tool.tool_name())
-            .collect::<Vec<_>>()
-            .join(",");
-        format!("{PI_READ_ONLY_TOOLS},{extra}")
+        format!("{PI_READ_ONLY_TOOLS},{}", extra.join(","))
     };
     command.args([
         "--tools",
@@ -708,15 +709,26 @@ pub(crate) fn pi_host_tools_extension_path() -> anyhow::Result<PathBuf> {
 const PI_HOST_TOOL_REQUEST_TITLE: &str = "raku:host_tool";
 const PI_HOST_TOOLS_ENV: &str = "RAKU_HOST_TOOLS";
 
+enum PiRakuToolRequest {
+    Host(crate::model::HostToolRequest),
+    Daemon(crate::model::DaemonToolRequest),
+}
+
 fn configure_pi_host_tools_command(
     command: &mut std::process::Command,
     flavor: PiFlavor,
     tools: &[crate::model::HostToolKind],
+    daemon_tools: &[crate::model::DaemonToolKind],
     extension: impl FnOnce() -> anyhow::Result<PathBuf>,
 ) {
     let definitions = tools
         .iter()
         .map(|&tool| crate::model::host_tool_definition(tool))
+        .chain(
+            daemon_tools
+                .iter()
+                .map(|&tool| crate::model::daemon_tool_definition(tool)),
+        )
         .collect::<Vec<_>>();
     let Ok(serialized) = serde_json::to_string(&definitions) else {
         return;
@@ -733,7 +745,8 @@ fn configure_pi_host_tools_command(
 fn pi_host_tool_request(
     value: &Value,
     enabled: &[crate::model::HostToolKind],
-) -> Option<Result<crate::model::HostToolRequest, String>> {
+    enabled_daemon: &[crate::model::DaemonToolKind],
+) -> Option<Result<PiRakuToolRequest, String>> {
     if value.get("method").and_then(Value::as_str) != Some("input")
         || value.get("title").and_then(Value::as_str) != Some(PI_HOST_TOOL_REQUEST_TITLE)
     {
@@ -752,11 +765,6 @@ fn pi_host_tool_request(
     let Some(tool_name) = call.get("tool").and_then(Value::as_str) else {
         return Some(Err(request_id));
     };
-    let Some(tool) =
-        crate::model::HostToolKind::from_tool_name(tool_name).filter(|kind| enabled.contains(kind))
-    else {
-        return Some(Err(request_id));
-    };
     let call_id = call
         .get("callId")
         .and_then(Value::as_str)
@@ -764,9 +772,23 @@ fn pi_host_tool_request(
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
     let arguments = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
-    Some(Ok(crate::model::host_tool_request_from_arguments(
-        request_id, call_id, tool, arguments,
-    )))
+    if let Some(tool) =
+        crate::model::HostToolKind::from_tool_name(tool_name).filter(|kind| enabled.contains(kind))
+    {
+        return Some(Ok(PiRakuToolRequest::Host(
+            crate::model::host_tool_request_from_arguments(request_id, call_id, tool, arguments),
+        )));
+    }
+    if let Some(tool) = crate::model::DaemonToolKind::from_tool_name(tool_name)
+        .filter(|kind| enabled_daemon.contains(kind))
+    {
+        return Some(Ok(PiRakuToolRequest::Daemon(
+            crate::model::daemon_tool_request_from_arguments(
+                request_id, call_id, tool, arguments,
+            ),
+        )));
+    }
+    Some(Err(request_id))
 }
 
 /// The extension that gives Pi the `ask_user_question` tool, shaped like
@@ -1047,6 +1069,7 @@ impl PiDriver {
             read_only,
             subagent,
             host_tools,
+            daemon_tools,
             custom_instructions,
             composer_predictions_enabled,
         } = options;
@@ -1054,6 +1077,10 @@ impl PiDriver {
             .enabled_tools
             .iter()
             .copied()
+            .filter(|tool| !read_only || tool.is_read_only())
+            .collect();
+        let enabled_daemon_tools: Vec<crate::model::DaemonToolKind> = daemon_tools
+            .into_iter()
             .filter(|tool| !read_only || tool.is_read_only())
             .collect();
         let instructions = super::system_instructions(
@@ -1100,7 +1127,12 @@ impl PiDriver {
         let mut command = crate::command_env::command(&binary);
         command.args(["--mode", "rpc", flavor.full_access_arg()]);
         if read_only {
-            configure_pi_read_only_command(&mut command, &instructions, &enabled_host_tools);
+            configure_pi_read_only_command(
+                &mut command,
+                &instructions,
+                &enabled_host_tools,
+                &enabled_daemon_tools,
+            );
         } else {
             command.args(["--append-system-prompt", instructions.as_str()]);
             if resume_session_file
@@ -1149,11 +1181,12 @@ impl PiDriver {
                 );
             }
         }
-        if !enabled_host_tools.is_empty() {
+        if !enabled_host_tools.is_empty() || !enabled_daemon_tools.is_empty() {
             configure_pi_host_tools_command(
                 &mut command,
                 flavor,
                 &enabled_host_tools,
+                &enabled_daemon_tools,
                 pi_host_tools_extension_path,
             );
         }
@@ -1169,6 +1202,11 @@ impl PiDriver {
                 )
                 .chain(
                     enabled_host_tools
+                        .iter()
+                        .map(|tool| tool.tool_name().to_owned()),
+                )
+                .chain(
+                    enabled_daemon_tools
                         .iter()
                         .map(|tool| tool.tool_name().to_owned()),
                 )
@@ -1221,6 +1259,7 @@ impl PiDriver {
         let last_usage = Arc::new(Mutex::new(None::<Value>));
         let reader_last_usage = last_usage.clone();
         let reader_host_tools = enabled_host_tools;
+        let reader_daemon_tools = enabled_daemon_tools;
         let reader_thread =
             thread::Builder::new()
                 .name("raku-pi-reader".into())
@@ -1229,6 +1268,7 @@ impl PiDriver {
                         cancel_requested: reader_cancel_requested,
                         asks_user,
                         enabled_host_tools: reader_host_tools,
+                        enabled_daemon_tools: reader_daemon_tools,
                         steers: reader_steers,
                         prediction: reader_prediction,
                         ..PiStreamState::default()
@@ -2342,6 +2382,7 @@ struct PiStreamState {
     cancel_requested: Arc<AtomicBool>,
     asks_user: bool,
     enabled_host_tools: Vec<crate::model::HostToolKind>,
+    enabled_daemon_tools: Vec<crate::model::DaemonToolKind>,
     steers: SharedSteerQueue,
     prediction: SharedPrediction,
     tools: HashMap<String, PiTrackedTool>,
@@ -2352,12 +2393,14 @@ impl PiStreamState {
         let cancel_requested = self.cancel_requested.clone();
         let asks_user = self.asks_user;
         let enabled_host_tools = self.enabled_host_tools.clone();
+        let enabled_daemon_tools = self.enabled_daemon_tools.clone();
         let steers = self.steers.clone();
         let prediction = self.prediction.clone();
         *self = Self::default();
         self.cancel_requested = cancel_requested;
         self.asks_user = asks_user;
         self.enabled_host_tools = enabled_host_tools;
+        self.enabled_daemon_tools = enabled_daemon_tools;
         self.steers = steers;
         self.prediction = prediction;
     }
@@ -2990,10 +3033,17 @@ fn handle_pi_message(
                 let _ = events.send(DriverEvent::SubagentRequested(request));
                 return;
             }
-            if let Some(result) = pi_host_tool_request(&value, &state.enabled_host_tools) {
+            if let Some(result) = pi_host_tool_request(
+                &value,
+                &state.enabled_host_tools,
+                &state.enabled_daemon_tools,
+            ) {
                 match result {
-                    Ok(request) => {
+                    Ok(PiRakuToolRequest::Host(request)) => {
                         let _ = events.send(DriverEvent::HostToolRequested(request));
+                    }
+                    Ok(PiRakuToolRequest::Daemon(request)) => {
+                        let _ = events.send(DriverEvent::DaemonToolRequested(request));
                     }
                     Err(request_id) => {
                         if !request_id.is_empty() {
@@ -3401,7 +3451,7 @@ mod tests {
     #[test]
     fn a_read_only_side_chat_allows_only_reading_tools() {
         let mut command = std::process::Command::new("/usr/bin/true");
-        configure_pi_read_only_command(&mut command, super::super::SIDE_CHAT_INSTRUCTIONS, &[]);
+        configure_pi_read_only_command(&mut command, super::super::SIDE_CHAT_INSTRUCTIONS, &[], &[]);
         let arguments = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -3411,6 +3461,45 @@ mod tests {
         ));
         assert!(arguments.contains(&"--no-mcp".to_owned()));
         assert!(arguments.contains(&"--no-skills".to_owned()));
+
+        let mut with_history = std::process::Command::new("/usr/bin/true");
+        configure_pi_read_only_command(
+            &mut with_history,
+            super::super::SIDE_CHAT_INSTRUCTIONS,
+            &[],
+            &[crate::model::DaemonToolKind::History],
+        );
+        let with_history_args = with_history
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            with_history_args
+                .windows(2)
+                .any(|pair| pair[0] == "--tools" && pair[1].ends_with(",history"))
+        );
+
+        let payload = json!({
+            "method": "input",
+            "id": "pi-req-1",
+            "title": PI_HOST_TOOL_REQUEST_TITLE,
+            "placeholder": serde_json::to_string(&json!({
+                "callId": "pi-call-1",
+                "tool": "history",
+                "arguments": { "action": "overview" },
+            })).unwrap(),
+        });
+        let Some(Ok(PiRakuToolRequest::Daemon(req))) = pi_host_tool_request(
+            &payload,
+            &[],
+            &[crate::model::DaemonToolKind::History],
+        ) else {
+            panic!("expected PiRakuToolRequest::Daemon");
+        };
+        assert_eq!(req.request_id, "pi-req-1");
+        assert_eq!(req.call_id.as_deref(), Some("pi-call-1"));
+        assert_eq!(req.tool, crate::model::DaemonToolKind::History);
+        assert_eq!(req.arguments["action"], "overview");
     }
 
     #[test]
@@ -3759,6 +3848,7 @@ mod tests {
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: true,
             },
@@ -4004,6 +4094,7 @@ mod tests {
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4483,6 +4574,7 @@ mod tests {
                     ..Default::default()
                 },
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4578,6 +4670,7 @@ mod tests {
                     ..Default::default()
                 },
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4804,6 +4897,7 @@ done
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -4888,6 +4982,7 @@ done
                 read_only: false,
                 subagent: Default::default(),
                 host_tools: Default::default(),
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },
@@ -6056,6 +6151,7 @@ mod launch_tests {
                         crate::model::HostToolKind::TerminalRead,
                     ],
                 },
+                daemon_tools: Vec::new(),
                 custom_instructions: None,
                 composer_predictions_enabled: false,
             },

@@ -101,6 +101,9 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::HostToolRequested(request) => {
             ("hostToolRequested", serde_json::to_value(request)?)
         }
+        DriverEvent::DaemonToolRequested(_) => {
+            anyhow::bail!("daemon tool requests are handled locally and never serialized")
+        }
         DriverEvent::PlanProposed { request_id } => {
             ("planProposed", json!({ "requestId": request_id }))
         }
