@@ -3759,16 +3759,26 @@ impl Raku {
         let selected = self.state.selected_session == Some(session_id);
         let prepared = match prepared {
             Ok(prepared) => prepared,
+            // The composer now belongs to another task, so the prompt cannot
+            // go back there. Keep it in this one as a turn that failed.
+            Err(error) if !selected => {
+                self.submission_preparations.remove(&session_id);
+                if let Some(session) = self
+                    .state
+                    .session_mut(session_id)
+                    .filter(|session| session.status == SessionStatus::Connecting)
+                {
+                    worktrees::record_worktree_failure(session, &error);
+                    self.finish_active_turn(session_id, TurnStatus::Failed);
+                }
+                self.save();
+                cx.notify();
+                return;
+            }
             Err(error) => {
                 self.submission_preparations.remove(&session_id);
-                if selected {
-                    self.sync_transcript_rows();
-                }
-                let previous_kinds = if selected {
-                    self.transcript_row_kinds.borrow().clone()
-                } else {
-                    Vec::new()
-                };
+                self.sync_transcript_rows();
+                let previous_kinds = self.transcript_row_kinds.borrow().clone();
                 if let Some(session) = self.state.session_mut(session_id)
                     && session.status == SessionStatus::Connecting
                 {
@@ -3780,19 +3790,17 @@ impl Raku {
                     }
                     session.status = SessionStatus::Idle;
                 }
-                if selected {
-                    if self
-                        .transcript_anchor
-                        .get()
-                        .is_some_and(|anchor| anchor.session_id == session_id)
-                    {
-                        self.transcript_anchor.set(None);
-                        self.transcript_anchor_following.set(false);
-                    }
-                    self.splice_transcript_rows_after_visibility_change(&previous_kinds);
-                    self.restore_composer_submission(submission, cx);
-                    self.show_toast(tr!("errors.create_worktree", error = error));
+                if self
+                    .transcript_anchor
+                    .get()
+                    .is_some_and(|anchor| anchor.session_id == session_id)
+                {
+                    self.transcript_anchor.set(None);
+                    self.transcript_anchor_following.set(false);
                 }
+                self.splice_transcript_rows_after_visibility_change(&previous_kinds);
+                self.restore_composer_submission(submission, cx);
+                self.show_toast(tr!("errors.create_worktree", error = error));
                 cx.notify();
                 return;
             }

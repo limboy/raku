@@ -706,6 +706,11 @@ branches.checked_out_elsewhere: 別のワークツリーでチェックアウト
 
 workspace.workspace: ワークスペース
 workspace.worktree: ワークツリー
+workspace.work_in: 作業場所
+workspace.local: ローカル
+workspace.new_worktree: 新しいワークツリー
+workspace.existing_worktrees: 既存のワークツリー
+workspace.unsaved_files: 作業場所を変更する前に、このセッションで編集中のファイルを保存するか閉じてください。
 
 terminal.starting: ターミナルを起動中…
 
@@ -779,6 +784,7 @@ errors.rewind_task: "タスクを巻き戻せませんでした：%{error}"
 errors.project_not_found: プロジェクトが見つかりません
 errors.prepare_task_project_not_found: タスクを準備できませんでした：プロジェクトが見つかりません
 errors.store_pasted_image: "ペーストした画像を添付できませんでした：%{error}"
+errors.create_worktree_headline: ワークツリーを作成できませんでした
 errors.create_worktree: "ワークツリーを作成できませんでした：%{error}"
 errors.prepared_runtime_unavailable: 準備したエージェントランタイムは利用できません
 errors.start_agent: "エージェントを起動できませんでした：%{error}"
@@ -928,6 +934,7 @@ files.no_project_is_open: 開いているプロジェクトはありません
 files.unable_to_edit: "このファイルを編集できません：%{error}"
 files.could_not_save_opening: "%{path} を保存できませんでした：まだ開いています"
 files.could_not_save_read_only: "%{path} を保存できませんでした：このファイルは編集できません"
+files.saved_in_other_checkout: "%{path} を編集元の %{folder} に保存しました"
 files.could_not_save: "%{path} を保存できませんでした：%{error}"
 files.actions: ファイル操作
 files.attach_as_context: コンテキストとして添付

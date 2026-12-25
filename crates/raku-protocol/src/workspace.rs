@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::composer::{FileEntry, SlashCommand};
-use crate::git::{AgentInvocation, BranchSnapshot, CommitSnapshot, CreatedWorktree};
+use crate::git::{AgentInvocation, BranchSnapshot, CommitSnapshot, CreatedWorktree, WorktreeEntry};
 use crate::model::{Checkpoint, ProviderKind};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -88,6 +88,10 @@ pub enum WorkspaceOperation {
         cwd: PathBuf,
         branch: String,
         create: bool,
+    },
+    /// The other checkouts of the project's repository.
+    ListWorktrees {
+        project_path: PathBuf,
     },
     CreateWorktree {
         project_path: PathBuf,
@@ -210,6 +214,10 @@ pub enum WorkspaceResult {
     },
     BranchChanged {
         snapshot: BranchSnapshot,
+    },
+    /// `None` means the project is not in a Git repository.
+    Worktrees {
+        worktrees: Option<Vec<WorktreeEntry>>,
     },
     WorktreeCreated {
         worktree: CreatedWorktree,

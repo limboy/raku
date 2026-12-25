@@ -117,6 +117,9 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
                 crate::git_branch::checkout(&cwd, &branch)?
             },
         },
+        WorkspaceOperation::ListWorktrees { project_path } => WorkspaceResult::Worktrees {
+            worktrees: crate::worktree::list(&project_path)?,
+        },
         WorkspaceOperation::CreateWorktree {
             project_path,
             project_id,

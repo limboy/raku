@@ -34,5 +34,5 @@ pub mod git_commit {
 }
 
 pub mod worktree {
-    pub use raku_protocol::git::CreatedWorktree;
+    pub use raku_protocol::git::{CreatedWorktree, WorktreeEntry};
 }

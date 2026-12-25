@@ -291,6 +291,7 @@ impl Raku {
             // finished while another session was selected could otherwise
             // retain the clean snapshot captured before its agent made edits.
             self.refresh_selected_branch_snapshot(cx);
+            self.invalidate_selected_worktrees();
         }
         self.refresh_composer_sources(cx);
         self.reset_transcript_rows(self.transcript_row_count());
@@ -320,6 +321,7 @@ impl Raku {
             return;
         };
         self.branch_snapshots.invalidate(&workspace_path);
+        self.invalidate_selected_worktrees();
         self.refresh_workspace_surfaces(cx);
         self.invalidate_composer_sources(cx);
     }
@@ -343,6 +345,7 @@ impl Raku {
             new_task_runtime_mode(self.selected_session(), self.state.last_runtime_mode);
         let mut session = self.state.new_session(project_id);
         session.runtime_mode = runtime_mode;
+        session.workspace = self.state.new_task_workspace(project_id);
         let id = session.id;
         self.state.push_session(session);
         self.select_session(id, cx);

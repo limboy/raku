@@ -678,6 +678,11 @@ branches.choose: 选择分支
 branches.checked_out_elsewhere: 已在另一个工作树中检出
 workspace.workspace: 工作区
 workspace.worktree: 工作树
+workspace.work_in: 工作位置
+workspace.local: 本地
+workspace.new_worktree: 新建工作树
+workspace.existing_worktrees: 现有工作树
+workspace.unsaved_files: 更改工作位置前，请先保存或关闭此会话中已编辑的文件。
 terminal.starting: 正在启动终端…
 project.add_project: 添加项目
 session.stopped: 已停止
@@ -747,6 +752,7 @@ errors.rewind_task: "无法回退任务：%{error}"
 errors.project_not_found: 找不到项目
 errors.prepare_task_project_not_found: 无法准备任务：找不到项目
 errors.store_pasted_image: "无法添加粘贴的图片：%{error}"
+errors.create_worktree_headline: 无法创建工作树
 errors.create_worktree: "无法创建工作树：%{error}"
 errors.prepared_runtime_unavailable: 已准备的智能体运行环境不可用
 errors.start_agent: "无法启动智能体：%{error}"
@@ -890,6 +896,7 @@ files.no_project_is_open: 尚未打开项目
 files.unable_to_edit: "无法编辑此文件：%{error}"
 files.could_not_save_opening: "无法保存 %{path}：文件仍在打开"
 files.could_not_save_read_only: "无法保存 %{path}：文件不可编辑"
+files.saved_in_other_checkout: "已将 %{path} 保存到编辑时所在的 %{folder}"
 files.could_not_save: "无法保存 %{path}：%{error}"
 files.actions: 文件操作
 files.attach_as_context: 添加为上下文

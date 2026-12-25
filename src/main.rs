@@ -15,6 +15,7 @@ use raku_browser::{
 use raku_client::{
     checkpoint, composer_complete, driver, git_branch, git_commit, i18n, identity, model,
     model_catalog, persistence, projectless, query, session_export, session_link, skills, usage,
+    worktree,
 };
 use raku_input as input;
 use raku_md as md;

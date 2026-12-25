@@ -236,6 +236,10 @@ pub(super) struct RightPanelFileEditor {
     pub(super) state: Entity<TextInput>,
     /// Uploaded files retain their daemon reference and are always read-only.
     pub(super) attachment: Option<AttachmentFile>,
+    /// The checkout `disk_content` was read from. A task can move into a new
+    /// worktree while this file has unsaved edits, and those still belong to
+    /// the file they were made in.
+    pub(super) root: Option<PathBuf>,
     pub(super) disk_content: String,
     /// Workspace file path confirmed on a background worker for direct local
     /// WebView loads (relative `<script>`/`<link>`/images resolve against it).

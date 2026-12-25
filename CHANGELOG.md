@@ -16,6 +16,7 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Run a new task in its own Git worktree, or in one the project already has, from the new chip below the composer. Each project remembers whether its new tasks start in a new worktree. If a worktree can't be created after you switch to another session, your prompt stays in its session
 - Update Claude Code, Codex, Pi, and Antigravity from Settings → Providers when a newer version is out. The page now looks for installed agents whenever you open it, so the Refresh button is gone
 - Prompt Predictions now work with Pi and Antigravity too. Restart Pi sessions that are already open to turn them on
 - Name the work in transcript summaries, such as "Read theme.rs · Edited mod.rs", instead of counting it. Groups of more than three actions still show counts

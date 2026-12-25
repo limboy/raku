@@ -1313,6 +1313,13 @@ pub struct Raku {
     /// Git subprocess results per concrete workspace path. Render only reads
     /// this in-memory cache; misses are fulfilled on the background executor.
     branch_snapshots: QueryCache<PathBuf, Result<Option<BranchSnapshot>, String>>,
+    /// Each project's other checkouts, `None` outside a Git repository. Filled
+    /// on the background executor like `branch_snapshots`.
+    #[allow(clippy::type_complexity)]
+    worktree_lists:
+        QueryCache<PathBuf, Result<Option<Rc<[crate::worktree::WorktreeEntry]>>, String>>,
+    /// The selected project's last listing, drawn while a new one loads.
+    visible_worktrees: Option<(PathBuf, Rc<[crate::worktree::WorktreeEntry]>)>,
     /// Stale-while-revalidate value for the selected path, avoiding label
     /// flicker when app activation invalidates the query.
     visible_branch_snapshot: Option<(PathBuf, BranchSnapshot)>,
@@ -1773,6 +1780,7 @@ mod transcript;
 mod transcript_search;
 mod transcript_view;
 mod usage_meter;
+mod worktrees;
 
 pub use autocomplete::init as init_composer_autocomplete;
 pub use automation_dialog::init as init_automation_dialog_keys;
@@ -2894,6 +2902,8 @@ impl Raku {
                 finished_project_ids: HashSet::new(),
                 finished_session_ids: HashSet::new(),
                 branch_snapshots: QueryCache::new(MAX_CACHED_WORKSPACES),
+                worktree_lists: QueryCache::new(MAX_CACHED_WORKSPACES),
+                visible_worktrees: None,
                 visible_branch_snapshot: None,
                 branch_operation_pending: false,
                 commit_dialog: None,

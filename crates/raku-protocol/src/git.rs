@@ -59,3 +59,17 @@ pub struct CreatedWorktree {
     pub path: PathBuf,
     pub branch: String,
 }
+
+/// Another checkout of a project's repository that a task can work in.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorktreeEntry {
+    /// The project's directory inside this checkout, which is not its root
+    /// when the project is a subdirectory of the repository.
+    pub path: PathBuf,
+    /// The checked-out branch, or the short commit of a detached checkout.
+    pub branch: String,
+    /// What tells this checkout apart in a list. A branch is checked out in
+    /// one place only; a detached checkout also names its folder, because
+    /// several can be on the same commit.
+    pub label: String,
+}

@@ -1384,6 +1384,16 @@ workspace.workspace:
   en: workspace
 workspace.worktree:
   en: Worktree
+workspace.work_in:
+  en: Work in
+workspace.local:
+  en: Local
+workspace.new_worktree:
+  en: New worktree
+workspace.existing_worktrees:
+  en: Existing worktrees
+workspace.unsaved_files:
+  en: Save or close this session’s edited files before changing where it runs.
 
 terminal.starting:
   en: Starting terminal…
@@ -1526,6 +1536,8 @@ errors.prepare_task_project_not_found:
   en: "Could not prepare the task: project not found"
 errors.store_pasted_image:
   en: "Could not attach the pasted image: %{error}"
+errors.create_worktree_headline:
+  en: Could not create the worktree
 errors.create_worktree:
   en: "Could not create the worktree: %{error}"
 errors.prepared_runtime_unavailable:
@@ -1818,6 +1830,8 @@ files.could_not_save_opening:
   en: "Could not save %{path}: still opening"
 files.could_not_save_read_only:
   en: "Could not save %{path}: file is not editable"
+files.saved_in_other_checkout:
+  en: "Saved %{path} in %{folder}, where you edited it"
 files.could_not_save:
   en: "Could not save %{path}: %{error}"
 files.actions:

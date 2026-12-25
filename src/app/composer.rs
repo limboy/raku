@@ -3388,19 +3388,8 @@ impl Raku {
         let branch_enabled = !session.is_busy() && !self.branch_operation_pending;
         let planned_worktree = matches!(workspace, SessionWorkspace::NewWorktree { .. });
         let snapshot = self.branch_snapshot_for_workspace(&workspace_path, cx)?;
-        let selected_branch = match &workspace {
-            SessionWorkspace::Local => snapshot.display_branch().map(str::to_owned),
-            SessionWorkspace::NewWorktree { base_branch } => base_branch
-                .clone()
-                .or_else(|| snapshot.default_branch.clone())
-                .or_else(|| snapshot.display_branch().map(str::to_owned)),
-            SessionWorkspace::Worktree { branch, .. } => snapshot
-                .current
-                .clone()
-                .or_else(|| Some(branch.clone()))
-                .or_else(|| snapshot.detached_head.clone()),
-        }
-        .unwrap_or_else(|| tr!("branches.detached_head"));
+        let selected_branch = worktrees::workspace_branch_label(&workspace, &snapshot)
+            .unwrap_or_else(|| tr!("branches.detached_head"));
 
         let weak = cx.entity().downgrade();
         let search = self.branch_search.clone();
@@ -3739,11 +3728,14 @@ impl Raku {
                         .children(usage_meter),
                 );
         }
-        // Where the task runs. A task in a worktree shows the fork so it
-        // never reads as the ordinary checkout.
-        let location_icon = if self
-            .selected_session()
-            .is_some_and(|session| session.workspace.is_worktree())
+        // Where the task runs. Once that is settled its chip goes away, and a
+        // task in a worktree shows the fork here so it never reads as the
+        // ordinary checkout.
+        let workspace_selector = self.render_workspace_selector(cx);
+        let location_icon = if workspace_selector.is_none()
+            && self
+                .selected_session()
+                .is_some_and(|session| session.workspace.is_worktree())
         {
             "icons/fork.svg"
         } else if self.selected_project().is_some_and(Project::is_projectless) {
@@ -3789,6 +3781,7 @@ impl Raku {
                     .text_size(sp(SMALL_UI_FONT_SIZE))
                     .line_height(sp(14.0))
                     .child(project_selector)
+                    .children(workspace_selector)
                     .children(branch_selector)
                     .child(div().flex_1())
                     .children(usage_meter),

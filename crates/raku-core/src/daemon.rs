@@ -1276,12 +1276,15 @@ fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSess
 /// Ending checkpoints are produced and stored by the daemon. A second client
 /// may still save a projection created just before capture completed; never
 /// let that stale projection erase the canonical Git snapshot.
+///
+/// A retried or edited turn takes the number of the one it replaces, whose
+/// snapshot says nothing about it, so the turn itself has to match.
 fn preserve_daemon_checkpoints(existing: &AgentSession, incoming: &mut AgentSession) {
     for turn in &mut incoming.turns {
         let Some(checkpoint) = existing
             .turns
             .iter()
-            .find(|candidate| candidate.turn_count == turn.turn_count)
+            .find(|candidate| candidate.id == turn.id && candidate.turn_count == turn.turn_count)
             .and_then(|candidate| candidate.checkpoint.as_ref())
             .filter(|checkpoint| {
                 matches!(
@@ -2825,6 +2828,30 @@ mod tests {
         preserve_daemon_checkpoints(&existing, &mut incoming);
 
         assert_eq!(incoming.turns[0].checkpoint.as_ref(), Some(&checkpoint));
+    }
+
+    #[test]
+    fn a_retried_turn_does_not_inherit_the_checkpoint_it_replaces() {
+        let mut existing = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        existing.begin_turn("change it");
+        existing.finish_active_turn(crate::model::TurnStatus::Failed);
+        existing.turns[0].checkpoint = Some(Checkpoint {
+            turn_count: 1,
+            git_ref: "refs/waku/never-ran".into(),
+            status: CheckpointStatus::Unavailable,
+            files: Vec::new(),
+            additions: 0,
+            deletions: 0,
+            created_at: 1,
+        });
+
+        let mut retried = existing.clone();
+        retried.truncate_after_turn(0);
+        retried.begin_turn("change it");
+        preserve_daemon_checkpoints(&existing, &mut retried);
+
+        assert_eq!(retried.turns[0].turn_count, 1);
+        assert!(retried.turns[0].checkpoint.is_none());
     }
 
     #[test]

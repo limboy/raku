@@ -1043,6 +1043,7 @@ impl RightPanel {
             RightPanelFileEditor {
                 state: state.clone(),
                 attachment,
+                root: None,
                 disk_content: String::new(),
                 local_path: None,
                 image: None,
@@ -1220,6 +1221,7 @@ impl RightPanel {
                     if editor.dirty {
                         return;
                     }
+                    editor.root = project_path;
                     if deleted {
                         let effects = panel.close_deleted_right_panel_file(&relative_path, cx);
                         panel.emit_effects(effects, cx);
@@ -2762,12 +2764,16 @@ impl RightPanel {
         let Some(relative_path) = self.visible_file_path() else {
             return effects;
         };
-        let Some(project_path) = host.workspace_path.clone() else {
+        let Some(workspace_path) = host.workspace_path.clone() else {
             return effects;
         };
         let Some(editor) = self.file_editors.get(&relative_path) else {
             return effects;
         };
+        let root = editor
+            .root
+            .clone()
+            .unwrap_or_else(|| workspace_path.clone());
         if !editor.writable {
             effects.toast = Some(if editor.reading {
                 tr!("files.could_not_save_opening", path = relative_path)
@@ -2794,12 +2800,12 @@ impl RightPanel {
             let result = cx
                 .background_executor()
                 .spawn({
-                    let project_path = project_path.clone();
+                    let root = root.clone();
                     let relative_path = relative_path.clone();
                     let content = content.clone();
                     async move {
                         match workspace.request(raku_client::WorkspaceOperation::WriteTextFile {
-                            root: project_path,
+                            root,
                             relative_path: PathBuf::from(relative_path),
                             content,
                         })? {
@@ -2817,7 +2823,7 @@ impl RightPanel {
                     || host
                         .workspace_path
                         .as_deref()
-                        .is_none_or(|path| path != project_path)
+                        .is_none_or(|path| path != workspace_path)
                 {
                     return;
                 }
@@ -2829,6 +2835,22 @@ impl RightPanel {
                             let current = editor.state.read(cx).content();
                             editor.disk_content = content.clone();
                             editor.dirty = current != content;
+                        }
+                        // The edit is safe in the checkout it was made in. The
+                        // panel shows the task's own checkout from here on.
+                        if root != workspace_path {
+                            panel.reload_file_if_clean(&relative_path, &host, cx);
+                            panel.emit_effects(
+                                RightPanelEffects {
+                                    toast: Some(tr!(
+                                        "files.saved_in_other_checkout",
+                                        path = relative_path,
+                                        folder = root.display()
+                                    )),
+                                    ..Default::default()
+                                },
+                                cx,
+                            );
                         }
                     }
                     Err(error) => {

@@ -15,7 +15,120 @@ const DEFAULT_SLUG: &str = "new-worktree";
 const MAX_SLUG_BYTES: usize = 48;
 const MAX_CANDIDATES: usize = 100;
 
-pub use raku_protocol::git::CreatedWorktree;
+pub use raku_protocol::git::{CreatedWorktree, WorktreeEntry};
+
+/// The other checkouts of the project's repository, in Git's order: the main
+/// one first. `Ok(None)` means the project is not in a Git repository.
+///
+/// Checkouts whose directory is gone, or whose branch does not contain the
+/// project's subdirectory, are left out because no task can run in them.
+pub fn list(project_path: &Path) -> anyhow::Result<Option<Vec<WorktreeEntry>>> {
+    let project_path = fs::canonicalize(project_path)
+        .with_context(|| format!("could not open project {}", project_path.display()))?;
+    let toplevel = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(&project_path)
+        .output()
+        .context("failed to execute git")?;
+    if !toplevel.status.success() {
+        return Ok(None);
+    }
+    let repository = fs::canonicalize(String::from_utf8_lossy(&toplevel.stdout).trim())
+        .context("could not resolve the Git repository root")?;
+    let project_relative = project_path
+        .strip_prefix(&repository)
+        .context("the project is outside its Git repository root")?;
+    let listing = git_stdout(&repository, &["worktree", "list", "--porcelain"])?;
+    let checkouts = parse_worktree_list(&listing);
+    let labels = checkout_labels(&checkouts);
+    Ok(Some(
+        checkouts
+            .into_iter()
+            .zip(labels)
+            .filter_map(|(Checkout { root, branch, .. }, label)| {
+                let root = fs::canonicalize(root).ok()?;
+                // Joining an empty path would add a trailing separator.
+                let path = if project_relative.as_os_str().is_empty() {
+                    root.clone()
+                } else {
+                    root.join(project_relative)
+                };
+                (root != repository && path.is_dir()).then_some(WorktreeEntry {
+                    path,
+                    branch,
+                    label,
+                })
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Checkout {
+    root: PathBuf,
+    /// The branch, or the short commit when detached.
+    branch: String,
+    detached: bool,
+}
+
+/// One label per checkout, all different: the branch, or the commit with the
+/// folder it is checked out in. Folders of the same name show their full path.
+fn checkout_labels(checkouts: &[Checkout]) -> Vec<String> {
+    let with_folder = |checkout: &Checkout| {
+        let folder = checkout
+            .root
+            .file_name()
+            .unwrap_or(checkout.root.as_os_str());
+        format!("{} · {}", checkout.branch, folder.to_string_lossy())
+    };
+    checkouts
+        .iter()
+        .map(|checkout| {
+            if !checkout.detached {
+                return checkout.branch.clone();
+            }
+            let label = with_folder(checkout);
+            let shared = checkouts
+                .iter()
+                .filter(|other| other.detached && with_folder(other) == label)
+                .count()
+                > 1;
+            if shared {
+                format!("{} · {}", checkout.branch, checkout.root.display())
+            } else {
+                label
+            }
+        })
+        .collect()
+}
+
+/// A bare repository has no files to work on and is skipped.
+fn parse_worktree_list(listing: &str) -> Vec<Checkout> {
+    listing
+        .split("\n\n")
+        .filter_map(|record| {
+            let field = |name: &str| {
+                record
+                    .lines()
+                    .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            };
+            let root = PathBuf::from(field("worktree")?);
+            let branch = field("branch");
+            let name = match branch {
+                Some(branch) => branch.strip_prefix("refs/heads/").unwrap_or(branch),
+                None => {
+                    let head = field("HEAD")?;
+                    head.get(..7).unwrap_or(head)
+                }
+            };
+            Some(Checkout {
+                root,
+                branch: name.to_owned(),
+                detached: branch.is_none(),
+            })
+        })
+        .collect()
+}
 
 pub fn create(
     project_path: &Path,
@@ -350,6 +463,131 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn lists_the_other_checkouts_at_the_projects_subdirectory() {
+        let root = std::env::temp_dir().join(format!("raku-worktree-list-{}", Uuid::new_v4()));
+        let repository = root.join("repository");
+        let project = repository.join("packages/app");
+        fs::create_dir_all(&project).unwrap();
+        assert_eq!(list(&project).unwrap(), None);
+
+        run_git(&repository, &["init", "-b", "main"]);
+        run_git(
+            &repository,
+            &[
+                "-c",
+                "user.name=Raku Tests",
+                "-c",
+                "user.email=raku@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "empty",
+            ],
+        );
+        run_git(&repository, &["branch", "without-project"]);
+        fs::write(project.join("README.md"), "main\n").unwrap();
+        run_git(&repository, &["add", "."]);
+        run_git(
+            &repository,
+            &[
+                "-c",
+                "user.name=Raku Tests",
+                "-c",
+                "user.email=raku@example.com",
+                "commit",
+                "-m",
+                "project",
+            ],
+        );
+        assert_eq!(list(&project).unwrap(), Some(Vec::new()));
+
+        let add = |name: &str, args: &[&str]| {
+            let path = root.join(name);
+            let mut command = vec!["worktree", "add"];
+            command.extend(args);
+            command.insert(command.len() - 1, path.to_str().unwrap());
+            run_git(&repository, &command);
+            path
+        };
+        let topic = add("topic tree", &["-b", "feature/topic", "main"]);
+        let detached = add("detached", &["--detach", "main"]);
+        add("without-project", &["without-project"]);
+        let deleted = add("deleted", &["-b", "deleted", "main"]);
+        fs::remove_dir_all(&deleted).unwrap();
+
+        let head = git_stdout(&repository, &["rev-parse", "HEAD"]).unwrap();
+        let mut worktrees = list(&project).unwrap().unwrap();
+        worktrees.sort_by(|left, right| left.path.cmp(&right.path));
+        assert_eq!(
+            worktrees,
+            vec![
+                WorktreeEntry {
+                    path: fs::canonicalize(&detached).unwrap().join("packages/app"),
+                    branch: head[..7].to_owned(),
+                    label: format!("{} · detached", &head[..7]),
+                },
+                WorktreeEntry {
+                    path: fs::canonicalize(&topic).unwrap().join("packages/app"),
+                    branch: "feature/topic".to_owned(),
+                    label: "feature/topic".to_owned(),
+                },
+            ]
+        );
+
+        // Seen from a linked checkout, the main one is another place to work.
+        let from_topic = list(&topic.join("packages/app")).unwrap().unwrap();
+        assert_eq!(from_topic[0].branch, "main");
+        assert!(
+            from_topic
+                .iter()
+                .all(|entry| entry.branch != "feature/topic")
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_bare_repository_is_not_a_place_to_work() {
+        assert_eq!(
+            parse_worktree_list(
+                "worktree /srv/app.git\nbare\n\nworktree /srv/app\nHEAD 0123456789\nbranch refs/heads/main\nlocked"
+            ),
+            vec![Checkout {
+                root: "/srv/app".into(),
+                branch: "main".to_owned(),
+                detached: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn detached_checkouts_of_one_commit_have_different_labels() {
+        let detached = |root: &str| Checkout {
+            root: root.into(),
+            branch: "00a973d".to_owned(),
+            detached: true,
+        };
+        assert_eq!(
+            checkout_labels(&[
+                Checkout {
+                    root: "/srv/app".into(),
+                    branch: "main".to_owned(),
+                    detached: false,
+                },
+                detached("/srv/wt-a"),
+                detached("/srv/one/wt"),
+                detached("/srv/two/wt"),
+            ]),
+            [
+                "main",
+                "00a973d · wt-a",
+                "00a973d · /srv/one/wt",
+                "00a973d · /srv/two/wt",
+            ]
+        );
     }
 
     #[test]

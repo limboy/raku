@@ -20,8 +20,8 @@ use crate::{
 use raku_protocol::i18n::AppLanguage;
 use raku_protocol::model::{
     AgentSession, FavoriteModel, Project, ProviderKind, ProviderResumeCursor,
-    ProviderSessionHistory, ProviderSessionSummary, RuntimeMode, SubagentDefinition,
-    message_fingerprint, transcript_block_fingerprint,
+    ProviderSessionHistory, ProviderSessionSummary, RuntimeMode, SessionWorkspace,
+    SubagentDefinition, message_fingerprint, transcript_block_fingerprint,
 };
 use raku_protocol::persistence::{from_persisted_json, migrate_retired_provider_references};
 use raku_protocol::theme::ThemePreference;
@@ -486,6 +486,8 @@ pub(crate) struct AppState {
     /// The nil UUID groups all daemon-created No Project workspaces together.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     project_model_selections: HashMap<Uuid, ProjectModelSelection>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    worktree_project_ids: HashSet<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     remembered_model_traits: Vec<RememberedModelTraits>,
     #[serde(default = "default_sidebar_visibility")]
@@ -549,6 +551,10 @@ pub struct PersistedState {
     /// Explicit selections update this map instead of the `last_*` fields.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     project_model_selections: HashMap<Uuid, ProjectModelSelection>,
+    /// Projects whose new tasks start in a worktree of their own, because that
+    /// was the last choice made there.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    worktree_project_ids: HashSet<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remembered_model_traits: Vec<RememberedModelTraits>,
     #[serde(default)]
@@ -665,6 +671,7 @@ impl PersistedState {
             last_service_tier: None,
             last_context_window: None,
             project_model_selections: HashMap::new(),
+            worktree_project_ids: HashSet::new(),
             remembered_model_traits: Vec::new(),
             favorite_models: Vec::new(),
             model_picker_favorites_only: false,
@@ -796,6 +803,30 @@ impl PersistedState {
             session.context_window.clone_from(&self.last_context_window);
         }
         session
+    }
+
+    /// Where a task the user opens in this project starts out. Tasks from the
+    /// command line always use the project's own checkout.
+    pub fn new_task_workspace(&self, project_id: Uuid) -> SessionWorkspace {
+        if self.worktree_project_ids.contains(&project_id) {
+            SessionWorkspace::NewWorktree { base_branch: None }
+        } else {
+            SessionWorkspace::Local
+        }
+    }
+
+    /// Joining one existing worktree is about that task, so it leaves the
+    /// project's remembered choice alone.
+    pub fn remember_workspace_choice(&mut self, project_id: Uuid, workspace: &SessionWorkspace) {
+        match workspace {
+            SessionWorkspace::Local => {
+                self.worktree_project_ids.remove(&project_id);
+            }
+            SessionWorkspace::NewWorktree { .. } => {
+                self.worktree_project_ids.insert(project_id);
+            }
+            SessionWorkspace::Worktree { .. } => {}
+        }
     }
 
     /// Only an explicit model/options edit changes the next task's selection.
@@ -982,6 +1013,7 @@ impl PersistedState {
             last_service_tier: self.last_service_tier.clone(),
             last_context_window: self.last_context_window.clone(),
             project_model_selections: self.project_model_selections.clone(),
+            worktree_project_ids: self.worktree_project_ids.clone(),
             remembered_model_traits: self.remembered_model_traits.clone(),
             sidebar_visible: self.sidebar_visible,
             projects_visible: self.projects_visible,
@@ -1045,6 +1077,7 @@ impl PersistedState {
         self.last_service_tier = app_state.last_service_tier;
         self.last_context_window = app_state.last_context_window;
         self.project_model_selections = app_state.project_model_selections;
+        self.worktree_project_ids = app_state.worktree_project_ids;
         self.remembered_model_traits = app_state.remembered_model_traits;
         // Older layouts could hide the session list. It is now permanent.
         self.sidebar_visible = true;
@@ -1082,7 +1115,8 @@ impl PersistedState {
         else {
             return;
         };
-        let session = self.new_session(project_id);
+        let mut session = self.new_session(project_id);
+        session.workspace = self.new_task_workspace(project_id);
         self.selected_session = Some(session.id);
         self.sessions.push(session);
     }
@@ -3000,6 +3034,51 @@ mod tests {
             assert_eq!(next.model.as_deref(), Some("model-3"));
             assert_eq!(next.reasoning_effort.as_deref(), Some("medium"));
         }
+    }
+
+    #[test]
+    fn projects_remember_whether_new_tasks_get_a_worktree() {
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let project_id = state.projects[0].id;
+        let new_worktree = SessionWorkspace::NewWorktree { base_branch: None };
+        state.remember_workspace_choice(
+            project_id,
+            &SessionWorkspace::NewWorktree {
+                base_branch: Some("feature".into()),
+            },
+        );
+        state.remember_workspace_choice(
+            project_id,
+            &SessionWorkspace::Worktree {
+                path: "/tmp/worktree".into(),
+                branch: "topic".into(),
+            },
+        );
+
+        let encoded = serde_json::to_vec(&state.app_state()).unwrap();
+        let mut restored = PersistedState::fresh(PathBuf::from("/tmp/other"));
+        let other_id = restored.projects[0].id;
+        restored.apply_app_state(from_persisted_json(&encoded).unwrap());
+        assert_eq!(restored.new_task_workspace(project_id), new_worktree);
+        assert_eq!(
+            restored.new_task_workspace(other_id),
+            SessionWorkspace::Local
+        );
+        assert!(restored.new_session(project_id).workspace.is_local());
+
+        // Launching without a task to reopen starts a new one in the project.
+        restored.projects[0].id = project_id;
+        restored.selected_project = Some(project_id);
+        restored.selected_session = None;
+        restored.sessions.clear();
+        restored.ensure_runtime_session();
+        assert_eq!(restored.sessions[0].workspace, new_worktree);
+
+        restored.remember_workspace_choice(project_id, &SessionWorkspace::Local);
+        assert_eq!(
+            restored.new_task_workspace(project_id),
+            SessionWorkspace::Local
+        );
     }
 
     #[test]

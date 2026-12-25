@@ -83,7 +83,7 @@ impl Raku {
                             match result {
                                 Ok(Some(snapshot)) => {
                                     let mut persisted_branch_changed = false;
-                                    if let Some(current) = snapshot.current.as_deref()
+                                    if let Some(current) = snapshot.display_branch()
                                         && let Some(session) = raku.selected_session_mut()
                                         && let SessionWorkspace::Worktree { branch, .. } =
                                             &mut session.workspace

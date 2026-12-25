@@ -527,6 +527,20 @@ mod tests {
     }
 
     #[test]
+    fn a_task_runs_in_the_projects_own_checkout() {
+        let mut state = PersistedState::empty();
+        let project_id = Uuid::new_v4();
+        state.remember_workspace_choice(
+            project_id,
+            &crate::model::SessionWorkspace::NewWorktree { base_branch: None },
+        );
+        assert!(!state.new_task_workspace(project_id).is_local());
+        let request = send_request(None, None, RuntimeMode::FullAccess);
+        let session = new_cli_session(&state, project_id, &request, |_| true);
+        assert!(session.workspace.is_local());
+    }
+
+    #[test]
     fn overrides_do_not_carry_over_another_models_options() {
         let mut state = PersistedState::empty();
         let project_id = Uuid::new_v4();
