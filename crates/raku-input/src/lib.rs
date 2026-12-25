@@ -3384,6 +3384,25 @@ fn follow_caret(
     }
 }
 
+/// Center the painted caret over the line's shaped glyph box (`ascent +
+/// descent`) instead of stretching it across the full row leading, matching
+/// GPUI's `paint_line` vertical centering. Clamps to `line_height` when a
+/// fallback font exceeds it or no line metrics are available.
+fn caret_vertical_bounds(
+    row_origin: Point<Pixels>,
+    line_height: Pixels,
+    text_height: Option<Pixels>,
+) -> (Point<Pixels>, Pixels) {
+    let Some(text_height) = text_height else {
+        return (row_origin, line_height);
+    };
+    if text_height <= Pixels::ZERO || text_height >= line_height {
+        return (row_origin, line_height);
+    }
+    let padding_top = (line_height - text_height) / 2.0;
+    (point(row_origin.x, row_origin.y + padding_top), text_height)
+}
+
 struct InputElement {
     input: Entity<TextInput>,
 }
@@ -3874,6 +3893,7 @@ impl Element for InputElement {
             // The caret's position feeds both its painted quad and the capped
             // viewport's follow below, so resolve it regardless of blink
             // phase or selection.
+            let display_cursor = input.content_offset_to_display(cursor);
             let cursor_position = input
                 .vertical_navigation
                 .filter(|navigation| {
@@ -3886,7 +3906,7 @@ impl Element for InputElement {
                         layout.bounds().top() + layout.line_height() * navigation.visual_row as f32,
                     )
                 })
-                .or_else(|| layout.position_for_index(input.content_offset_to_display(cursor)));
+                .or_else(|| layout.position_for_index(display_cursor));
             let caret_color = if input.code_editor {
                 raku_md::code_theme::CodeTheme::from_theme(&theme).caret()
             } else {
@@ -3896,8 +3916,16 @@ impl Element for InputElement {
                 .then_some(cursor_position)
                 .flatten()
                 .map(|cursor_position| {
+                    let (caret_origin, caret_height) = if input.code_editor {
+                        (cursor_position, layout.line_height())
+                    } else {
+                        let text_height = layout
+                            .line_layout_for_index(display_cursor)
+                            .map(|line| line.ascent() + line.descent());
+                        caret_vertical_bounds(cursor_position, layout.line_height(), text_height)
+                    };
                     fill(
-                        Bounds::new(cursor_position, size(px(1.5), layout.line_height())),
+                        Bounds::new(caret_origin, size(px(1.5), caret_height)),
                         caret_color,
                     )
                 });
@@ -4696,8 +4724,8 @@ mod tests {
     use super::{
         ComposerEvent, ComposerInput, ComposerSessionLinkPaste, ComposerTextSnippetPaste,
         DeleteToLineEnd, DeleteToLineStart, DeleteToParagraphEnd, EditHistory, FieldMode,
-        SearchPaint, TextInput, UNDO_GROUP_INTERVAL, UNDO_HISTORY_CAP, cursor_should_be_visible,
-        input_text_runs, is_pasted_text_snippet, media_paste_entries, next_word_boundary,
+        SearchPaint, TextInput, UNDO_GROUP_INTERVAL, UNDO_HISTORY_CAP, caret_vertical_bounds,
+        cursor_should_be_visible, input_text_runs, is_pasted_text_snippet, media_paste_entries, next_word_boundary,
         pasted_text_for_mode, pasted_text_title, previous_word_boundary, single_line_scroll,
         trimmed_splice, visual_row_count, word_range_at,
     };
@@ -5936,6 +5964,32 @@ mod tests {
         assert_eq!(
             single_line_scroll(px(900.), px(200.), px(8.), px(400.), caret(0.), false),
             px(0.)
+        );
+    }
+
+    #[test]
+    fn caret_vertical_bounds_matches_line_metrics() {
+        use gpui::{point, px};
+        let row_origin = point(px(12.0), px(20.0));
+
+        // Generous line leading: center the caret on ascent + descent.
+        assert_eq!(
+            caret_vertical_bounds(row_origin, px(24.0), Some(px(18.0))),
+            (point(px(12.0), px(23.0)), px(18.0))
+        );
+        // Taller fallback metrics clamp to the row height.
+        assert_eq!(
+            caret_vertical_bounds(row_origin, px(20.0), Some(px(22.4))),
+            (row_origin, px(20.0))
+        );
+        // Missing or zero metrics fall back to the row height.
+        assert_eq!(
+            caret_vertical_bounds(row_origin, px(24.0), None),
+            (row_origin, px(24.0))
+        );
+        assert_eq!(
+            caret_vertical_bounds(row_origin, px(24.0), Some(px(0.0))),
+            (row_origin, px(24.0))
         );
     }
 
