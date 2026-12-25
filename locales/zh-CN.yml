@@ -863,6 +863,7 @@ background.stop: 停止
 background.stop_named: 停止 %{name}
 background.stop_all: 全部停止
 background.stop_not_running: 该进程已不再运行。
+background.stop_ambiguous: 无法确定对应的进程，因此没有停止任何进程。停止本轮对话可停止全部进程。
 background.output: 输出
 background.no_output: 暂无输出
 background.command: 命令

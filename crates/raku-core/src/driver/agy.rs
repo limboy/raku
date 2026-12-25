@@ -18,18 +18,20 @@ use raku_protocol::context_inspection::ContextDetail;
 use serde_json::{Value, json};
 
 mod prediction;
+mod processes;
 mod questions;
 
 use self::prediction::{PredictionModel, Predictor};
+use self::processes::{RunningCommand, StopError};
 use super::agy_mcp::RakuMcpBridge;
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
 use crate::model::{
-    ActivityItem, ActivityKind, DriverEvent, HostToolKind, HostToolResponse, PermissionOption,
-    PlanStep, PlanStepStatus, ProviderKind, ProviderResumeCursor, RAKU_MCP_SERVER, ReportedCommand,
-    RuntimeMode, SUBAGENT_MCP_SERVER, SUBAGENT_TOOL, SubagentToolAgent, UserInputAnswer,
-    UserInputDelivery, unix_time_millis,
+    ActivityItem, ActivityKind, BackgroundWorkEvent, BackgroundWorkKey, DriverEvent, HostToolKind,
+    HostToolResponse, PermissionOption, PlanStep, PlanStepStatus, ProviderKind,
+    ProviderResumeCursor, RAKU_MCP_SERVER, ReportedCommand, RuntimeMode, SUBAGENT_MCP_SERVER,
+    SUBAGENT_TOOL, SubagentToolAgent, UserInputAnswer, UserInputDelivery, unix_time_millis,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -162,6 +164,9 @@ struct AgyRuntimeState {
     pending_questions: HashMap<String, (Value, Value)>,
     last_usage: Option<(u64, u64)>,
     last_turn_usage: Option<Value>,
+    /// `run_command` calls still running, by tool call id, so the user can stop
+    /// one of them.
+    running_commands: HashMap<String, RunningCommand>,
 }
 
 #[derive(Default)]
@@ -380,6 +385,8 @@ pub struct AgyDriver {
     raku_mcp_bridge: Option<Arc<RakuMcpBridge>>,
     state: Arc<Mutex<AgyRuntimeState>>,
     predictor: Option<Arc<Predictor>>,
+    agent_pid: u32,
+    events: DriverEventSender,
 }
 
 impl AgyDriver {
@@ -493,6 +500,7 @@ impl AgyDriver {
             .stderr(Stdio::piped());
         let mut child = crate::command_env::spawn(command)
             .with_context(|| format!("failed to start `{}` acp", binary.display()))?;
+        let agent_pid = child.id();
         let _ = events.send(DriverEvent::LaunchManifest(Box::new(manifest)));
 
         let stdin = child
@@ -578,7 +586,11 @@ impl AgyDriver {
                 // Drop every pending RPC sender so an in-flight handshake or
                 // config call wakes immediately on stdout EOF instead of
                 // sleeping out its timeout after the child has exited.
-                reader_state.lock().pending_rpc.clear();
+                {
+                    let mut state = reader_state.lock();
+                    state.pending_rpc.clear();
+                    state.running_commands.clear();
+                }
                 stream.reset_turn(&reader_events);
             })?;
 
@@ -885,6 +897,7 @@ impl AgyDriver {
                 }
             })?;
 
+        let driver_events = events.clone();
         thread::Builder::new()
             .name("raku-agy-process".into())
             .spawn(move || {
@@ -923,6 +936,8 @@ impl AgyDriver {
             raku_mcp_bridge,
             state,
             predictor,
+            agent_pid,
+            events: driver_events,
         })
     }
 }
@@ -955,6 +970,35 @@ impl DriverControl for AgyDriver {
 
     fn cancel(&self) {
         let _ = self.commands.send(CommandMessage::Cancel);
+    }
+
+    /// Stops one running command. A successful stop needs no event of its own:
+    /// agy settles the tool call as soon as its process is gone.
+    fn stop_background_work(&self, key: BackgroundWorkKey, control_id: String) {
+        let calls = self.state.lock().running_commands.clone();
+        let agent_pid = self.agent_pid;
+        let events = self.events.clone();
+        let failed_key = key.clone();
+        let spawned = thread::Builder::new()
+            .name("raku-agy-stop".into())
+            .spawn(move || {
+                let message = match processes::stop_command(agent_pid, &calls, &control_id) {
+                    Ok(()) => return,
+                    Err(StopError::NotRunning) => tr!("background.stop_not_running"),
+                    Err(StopError::Ambiguous) => tr!("background.stop_ambiguous"),
+                };
+                let _ = events.send(DriverEvent::BackgroundWork(
+                    BackgroundWorkEvent::StopFailed { key, message },
+                ));
+            });
+        if let Err(error) = spawned {
+            let _ = self.events.send(DriverEvent::BackgroundWork(
+                BackgroundWorkEvent::StopFailed {
+                    key: failed_key,
+                    message: error.to_string(),
+                },
+            ));
+        }
     }
 
     fn respond(&self, request_id: String, option_id: String) {
@@ -1685,6 +1729,7 @@ fn handle_prompt_response(
         let mut guard = state.lock();
         // agy closes its open forms with the prompt that raised them.
         guard.pending_questions.clear();
+        guard.running_commands.clear();
         (guard.plan_mode, guard.read_only)
     };
     let saw_plan = stream.saw_plan_artifact;
@@ -2357,6 +2402,7 @@ fn handle_session_update(
                     bridge.announce(&entry.tool_call_id, raku_tool, inner_args.clone());
                 }
             }
+            track_running_command(entry, &mut state.lock().running_commands);
             let item = normalize_tool_call(entry);
             let _ = events.send(DriverEvent::RichActivity(item));
         }
@@ -2367,6 +2413,32 @@ fn handle_session_update(
             }
         }
         _ => {}
+    }
+}
+
+/// Keeps `running` in step with one tool call. A call waiting on permission is
+/// `pending` and has no process, so its launch counts from when it returns to
+/// `in_progress`.
+fn track_running_command(call: &AcpToolCallState, running: &mut HashMap<String, RunningCommand>) {
+    let command = call
+        .raw_input
+        .as_ref()
+        .or(call.args.as_ref())
+        .and_then(|input| input.get("CommandLine"))
+        .and_then(Value::as_str);
+    match (call.status.as_deref(), command) {
+        (Some("in_progress"), Some(command)) => {
+            running
+                .entry(call.tool_call_id.clone())
+                .or_insert_with(|| RunningCommand {
+                    command: command.to_owned(),
+                    launched_at_ms: unix_time_millis(),
+                });
+        }
+        (Some("in_progress"), None) => {}
+        _ => {
+            running.remove(&call.tool_call_id);
+        }
     }
 }
 
@@ -3094,6 +3166,39 @@ mod tests {
             item.output.as_deref(),
             Some("10\tfn a() {}\n11\t\n12\tfn b() {}")
         );
+    }
+
+    #[test]
+    fn running_commands_follow_tool_call_status() {
+        let mut running = HashMap::new();
+        let mut call = AcpToolCallState {
+            tool_call_id: "call".into(),
+            raw_input: Some(json!({"CommandLine": "npm run dev"})),
+            ..Default::default()
+        };
+        for (status, expected) in [
+            ("in_progress", true),
+            ("pending", false),
+            ("in_progress", true),
+            ("failed", false),
+        ] {
+            call.status = Some(status.into());
+            track_running_command(&call, &mut running);
+            assert_eq!(running.contains_key("call"), expected, "{status}");
+        }
+
+        // Later progress keeps the launch time the process is matched by.
+        call.status = Some("in_progress".into());
+        track_running_command(&call, &mut running);
+        running.get_mut("call").unwrap().launched_at_ms = 7;
+        track_running_command(&call, &mut running);
+        assert_eq!(running["call"].launched_at_ms, 7);
+
+        // Tools without a command line have no process to stop.
+        call.tool_call_id = "read".into();
+        call.raw_input = Some(json!({"Path": "a.rs"}));
+        track_running_command(&call, &mut running);
+        assert!(!running.contains_key("read"));
     }
 
     #[test]
@@ -4382,6 +4487,83 @@ done
         assert!(!text.trim().is_empty(), "expected non-empty reply");
         drop(driver);
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// Stopping one background command settles its call and lets agy end the
+    /// turn by itself.
+    #[test]
+    #[ignore = "requires an installed, authenticated agy"]
+    fn live_agy_stops_one_command() {
+        let binary = which_agy().unwrap_or_else(|| "agy".into());
+        let cwd = std::env::temp_dir().join(format!("raku-agy-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (events, rx) = test_event_channel();
+        let driver = AgyDriver::start(
+            DriverStartOptions {
+                binary,
+                cwd: cwd.clone(),
+                mode: RuntimeMode::FullAccess,
+                plan_mode: false,
+                model: None,
+                reasoning_effort: Some("low".into()),
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                provider_cursor: None,
+                read_only: false,
+                subagent: Default::default(),
+                host_tools: Default::default(),
+                custom_instructions: None,
+                composer_predictions_enabled: false,
+            },
+            events,
+        )
+        .unwrap();
+        driver.prompt(
+            "Run exactly `cd /tmp && sleep 300` once with run_command and WaitMsBeforeAsync 1000. \
+             When it finishes or is stopped, reply DONE. Run nothing else and do not stop it."
+                .into(),
+        );
+
+        let mut stop_at: Option<(String, Instant)> = None;
+        let mut stopped = false;
+        let mut settled = false;
+        let mut finished = None;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while finished.is_none() && Instant::now() < deadline {
+            if let Some((id, at)) = &stop_at
+                && !stopped
+                && Instant::now() >= *at
+            {
+                driver.stop_background_work(
+                    BackgroundWorkKey::new(crate::model::BackgroundWorkKind::Process, id.clone()),
+                    id.clone(),
+                );
+                stopped = true;
+            }
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(DriverEvent::RichActivity(item)) if item.kind == ActivityKind::Command => {
+                    if item.complete {
+                        assert!(stopped, "the command ended before it was stopped");
+                        assert!(item.failed);
+                        settled = true;
+                    } else if stop_at.is_none() {
+                        // Past WaitMsBeforeAsync, so it is a background task.
+                        stop_at = item
+                            .source_id
+                            .map(|id| (id, Instant::now() + Duration::from_secs(4)));
+                    }
+                }
+                Ok(DriverEvent::TurnFinished { success, .. }) => finished = Some(success),
+                Ok(DriverEvent::BackgroundWork(event)) => panic!("stop failed: {event:?}"),
+                Ok(DriverEvent::Error(error)) => panic!("unexpected error: {error}"),
+                _ => {}
+            }
+        }
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&cwd);
+        assert!(settled, "the stopped command never settled");
+        assert_eq!(finished, Some(true));
     }
 
     #[test]

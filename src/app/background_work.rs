@@ -758,6 +758,39 @@ fn work_elapsed(item: &BackgroundWorkItem) -> String {
     }
 }
 
+/// The work item for a command whose provider reports it only as a transcript
+/// activity.
+fn foreground_command_item(provider: ProviderKind, activity: &ActivityItem) -> BackgroundWorkItem {
+    let provider_id = activity
+        .source_id
+        .clone()
+        .unwrap_or_else(|| activity.id.to_string());
+    let status = if !activity.complete {
+        BackgroundWorkStatus::Running
+    } else if activity.failed {
+        BackgroundWorkStatus::Failed
+    } else {
+        BackgroundWorkStatus::Completed
+    };
+    let mut item = BackgroundWorkItem::new(
+        BackgroundWorkKind::Process,
+        provider_id.clone(),
+        activity.title.clone(),
+        status,
+    );
+    item.command = activity.display_target.clone();
+    item.detail = activity.detail.clone();
+    item.output = activity.output.clone();
+    // Antigravity's driver stops one command by its tool call id. Pi can only
+    // stop the whole turn.
+    if provider == ProviderKind::Antigravity && !activity.complete && activity.source_id.is_some() {
+        item.can_stop = true;
+        item.control_id = Some(provider_id.clone());
+    }
+    item.origin_activity_id = Some(provider_id);
+    item
+}
+
 impl Raku {
     pub(super) fn background_output_refresh_delay(&self) -> Option<Duration> {
         self.background_work
@@ -771,39 +804,20 @@ impl Raku {
         session_id: Uuid,
         activity: &ActivityItem,
     ) {
-        if activity.kind != crate::model::ActivityKind::Command
-            || self
-                .state
-                .sessions
-                .iter()
-                .find(|session| session.id == session_id)
-                .is_some_and(|session| {
-                    matches!(session.provider, ProviderKind::Codex | ProviderKind::Claude)
-                })
-        {
+        if activity.kind != crate::model::ActivityKind::Command {
             return;
         }
-        let provider_id = activity
-            .source_id
-            .clone()
-            .unwrap_or_else(|| activity.id.to_string());
-        let status = if !activity.complete {
-            BackgroundWorkStatus::Running
-        } else if activity.failed {
-            BackgroundWorkStatus::Failed
-        } else {
-            BackgroundWorkStatus::Completed
+        let Some(provider) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .map(|session| session.provider)
+            .filter(|provider| !matches!(provider, ProviderKind::Codex | ProviderKind::Claude))
+        else {
+            return;
         };
-        let mut item = BackgroundWorkItem::new(
-            BackgroundWorkKind::Process,
-            provider_id.clone(),
-            activity.title.clone(),
-            status,
-        );
-        item.command = activity.display_target.clone();
-        item.detail = activity.detail.clone();
-        item.output = activity.output.clone();
-        item.origin_activity_id = Some(provider_id);
+        let item = foreground_command_item(provider, activity);
         self.handle_background_work_event(session_id, BackgroundWorkEvent::Upsert(item));
     }
 
@@ -2562,6 +2576,36 @@ mod tests {
         );
         item.background = background;
         item
+    }
+
+    #[test]
+    fn running_antigravity_commands_can_be_stopped() {
+        let mut activity = ActivityItem::new(
+            Some("call-1".into()),
+            crate::model::ActivityKind::Command,
+            "npm run dev",
+            None,
+            false,
+        );
+        let running = foreground_command_item(ProviderKind::Antigravity, &activity);
+        assert!(running.can_stop);
+        assert_eq!(running.control_id.as_deref(), Some("call-1"));
+        assert!(!foreground_command_item(ProviderKind::Pi, &activity).can_stop);
+
+        let mut registry = BackgroundWorkRegistry::default();
+        let key = running.key.clone();
+        registry.apply(BackgroundWorkEvent::Upsert(running.clone()));
+        registry.apply(BackgroundWorkEvent::StopRequested(key.clone()));
+        // Progress that crosses the stop request must not revive the row.
+        registry.apply(BackgroundWorkEvent::Upsert(running));
+        assert_eq!(registry.items[&key].status, BackgroundWorkStatus::Stopping);
+
+        activity.complete = true;
+        activity.failed = true;
+        let settled = foreground_command_item(ProviderKind::Antigravity, &activity);
+        assert!(!settled.can_stop);
+        registry.apply(BackgroundWorkEvent::Upsert(settled));
+        assert!(!registry.items.contains_key(&key));
     }
 
     #[test]

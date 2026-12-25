@@ -1763,6 +1763,8 @@ background.stop_all:
   en: Stop all
 background.stop_not_running:
   en: The process is no longer running.
+background.stop_ambiguous:
+  en: Raku couldn't tell which process this is, so nothing was stopped. Stop the turn to stop them all.
 background.output:
   en: Output
 background.no_output:

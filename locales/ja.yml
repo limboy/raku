@@ -900,6 +900,7 @@ background.stop: 停止
 background.stop_named: "%{name} を停止"
 background.stop_all: すべて停止
 background.stop_not_running: プロセスはすでに停止しています。
+background.stop_ambiguous: 対象のプロセスを特定できないため、何も停止しませんでした。すべて停止するにはターンを停止してください。
 background.output: 出力
 background.no_output: まだ出力はありません
 background.command: コマンド
