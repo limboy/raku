@@ -1195,7 +1195,7 @@ impl Raku {
         let subagent_header = header_origin.map(|(agent_name, read_only, agent_icon)| {
             // Status pairs its color with an icon and a word.
             let (status_icon, status_color, status) = if busy {
-                (None, theme.accent, tr!("activity.status_running"))
+                (None, theme.working(), tr!("activity.status_running"))
             } else {
                 match session.turns.last().map(|turn| turn.status) {
                     // A group member exists before anyone addresses it; a
@@ -1582,7 +1582,7 @@ impl Raku {
                             .child(if activity.complete {
                                 icon(status_icon, 10.0, status_color).into_any_element()
                             } else {
-                                pulse_dot(5.0, theme.accent).into_any_element()
+                                pulse_dot(5.0, theme.working()).into_any_element()
                             }),
                     )
                     .child(
@@ -1611,7 +1611,7 @@ impl Raku {
                     .gap(px(8.0))
                     .text_size(sp(SMALL_UI_FONT_SIZE))
                     .text_color(theme.text_tertiary)
-                    .child(pulse_dot(6.0, theme.accent))
+                    .child(pulse_dot(6.0, theme.working()))
                     .child(
                         div()
                             .min_w_0()

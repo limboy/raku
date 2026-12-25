@@ -2580,7 +2580,10 @@ impl Raku {
 pub(super) fn render_member_round_status(status: MemberRoundStatus, cx: &mut App) -> AnyElement {
     let theme = Theme::current(cx);
     let (status_icon, word) = match status {
-        MemberRoundStatus::Replying => (pulse_dot(6.0, theme.accent), tr!("group.status_replying")),
+        MemberRoundStatus::Replying => (
+            pulse_dot(6.0, theme.working()),
+            tr!("group.status_replying"),
+        ),
         MemberRoundStatus::Waiting => (
             icon("icons/hourglass-bold.svg", 10.0, theme.text_tertiary).into_any_element(),
             tr!("group.status_waiting"),

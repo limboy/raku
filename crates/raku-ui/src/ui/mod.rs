@@ -201,7 +201,7 @@ pub fn provider_mark(provider: ProviderKind, size: f32, color: Hsla) -> Div {
 pub fn status_color(theme: &Theme, status: SessionStatus) -> Hsla {
     match status {
         SessionStatus::Idle => theme.text_ghost,
-        SessionStatus::Connecting | SessionStatus::Working => theme.accent,
+        SessionStatus::Connecting | SessionStatus::Working => theme.working(),
         SessionStatus::Background => theme.text_secondary,
         SessionStatus::Waiting => theme.warning,
         SessionStatus::Failed => theme.danger,

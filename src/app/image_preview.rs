@@ -595,7 +595,7 @@ impl Raku {
                     ))
                     .child(activity_display_title(activity))
                     .when(!activity.complete, |row| {
-                        row.child(pulse_dot(5.0, theme.accent))
+                        row.child(pulse_dot(5.0, theme.working()))
                     }),
             );
         if let Some(detail) = activity.detail.as_ref() {

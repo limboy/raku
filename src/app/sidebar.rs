@@ -951,7 +951,7 @@ impl Raku {
                         .absolute()
                         .top(px(4.0))
                         .right(px(4.0))
-                        .child(pulse_dot(5.0, theme.accent)),
+                        .child(pulse_dot(5.0, theme.working())),
                 )
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1980,7 +1980,7 @@ impl Raku {
                                     .child(motion::spin_slow(icon(
                                         "icons/loader-circle-bold.svg",
                                         12.0,
-                                        theme.accent,
+                                        theme.working(),
                                     ))),
                             )
                         } else if auto_paused {
@@ -2399,7 +2399,7 @@ impl Raku {
                 ));
             }
             let (status_glyph, status_color) = if running {
-                ("icons/loader-circle-bold.svg", theme.accent)
+                ("icons/loader-circle-bold.svg", theme.working())
             } else if auto_paused {
                 ("icons/ant/clock-alert.svg", theme.danger)
             } else if !automation.enabled {

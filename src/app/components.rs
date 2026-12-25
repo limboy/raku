@@ -2049,6 +2049,97 @@ pub(super) fn activity_summary(activities: &[ActivityItem]) -> String {
     )
 }
 
+/// The most actions a group's summary names before it counts them instead.
+const MAX_NAMED_ACTIVITIES: usize = 3;
+
+/// The most characters one action keeps when a summary names several, so a
+/// long command cannot push the others off the row.
+const NAMED_ACTIVITY_MAX_CHARS: usize = 48;
+
+/// A small group's summary as the actions themselves. `None` when there are
+/// too many to read at a glance, or when any has nothing to be named by.
+fn name_activities<'a>(
+    activities: impl Iterator<Item = &'a ActivityItem>,
+    running: bool,
+) -> Option<String> {
+    let mut names: Vec<String> = Vec::with_capacity(MAX_NAMED_ACTIVITIES);
+    for (index, activity) in activities.enumerate() {
+        if index == MAX_NAMED_ACTIVITIES {
+            return None;
+        }
+        let name = activity_summary_name(activity, running)?;
+        if names.last() == Some(&name) {
+            // A second edit to one file adds nothing, but calls to one tool
+            // are separate work, and their number says more than its name.
+            if activity.kind == crate::model::ActivityKind::Tool {
+                return None;
+            }
+            continue;
+        }
+        names.push(name);
+    }
+    if names.len() > 1 {
+        for name in &mut names {
+            if let Some((end, _)) = name.char_indices().nth(NAMED_ACTIVITY_MAX_CHARS) {
+                name.truncate(end);
+                name.truncate(name.trim_end().len());
+                name.push('…');
+            }
+        }
+    }
+    (!names.is_empty()).then(|| names.join(" · "))
+}
+
+/// One action as a group's summary names it, or `None` when the provider said
+/// nothing more specific than its kind.
+fn activity_summary_name(activity: &ActivityItem, group_running: bool) -> Option<String> {
+    use crate::model::ActivityKind;
+
+    let titled = !crate::model::is_generic_activity_title(activity.kind, &activity.title);
+    match activity.kind {
+        ActivityKind::Command
+            if activity.complete && !activity.failed && activity.display_description.is_some() =>
+        {
+            // The description already says what was done.
+            activity.display_description.clone()
+        }
+        ActivityKind::Command => {
+            (titled || activity.display_description.is_some() || activity.display_target.is_some())
+                .then(|| activity_display_title(activity))
+        }
+        ActivityKind::FileChange => {
+            (titled || !activity.file_changes.is_empty()).then(|| activity_display_title(activity))
+        }
+        ActivityKind::FileRead
+        | ActivityKind::FileSearch
+        | ActivityKind::FileList
+        | ActivityKind::Search => {
+            (titled || activity.display_target.is_some()).then(|| activity_display_title(activity))
+        }
+        ActivityKind::Plan => Some(activity_display_title(activity)),
+        ActivityKind::Tool => {
+            let subagent = activity.is_subagent();
+            let named = if subagent {
+                activity.display_target.is_some() || activity.display_description.is_some()
+            } else {
+                titled || activity.display_target.is_some()
+            };
+            let name = named.then(|| activity_tool_display_name(activity))?;
+            // A tool's name carries no tense, so say when it is still going.
+            // A subagent's call can finish before the subagent does.
+            Some(if !activity.complete || (group_running && subagent) {
+                tr!("activity.running", activities = name)
+            } else {
+                name
+            })
+        }
+        ActivityKind::ImageGeneration
+        | ActivityKind::Compaction
+        | ActivityKind::Reasoning
+        | ActivityKind::Notice => None,
+    }
+}
+
 fn summarize_activities<'a>(
     activities: impl Iterator<Item = &'a ActivityItem>,
     running: bool,
@@ -2178,14 +2269,16 @@ pub(super) fn activity_header_title(
         );
     }
 
-    // A settled group reads as what it did — "Ran 5 commands · 2 file
-    // reads". Thinking only rides along with the work, so it is named only
-    // when a group holds nothing else.
+    // A settled group reads as what it did — "Read theme.rs · Edited mod.rs",
+    // or "Ran 5 commands · 2 file reads" once there is too much to name.
+    // Thinking only rides along with the work, so it is named only when a
+    // group holds nothing else.
     let work = activities
         .iter()
         .filter(|activity| activity.kind != crate::model::ActivityKind::Reasoning);
     if work.clone().next().is_some() {
-        return summarize_activities(work, group_running);
+        return name_activities(work.clone(), group_running)
+            .unwrap_or_else(|| summarize_activities(work, group_running));
     }
     if let [activity] = activities
         && let Some(reasoning) = activity.reasoning.as_ref()
@@ -3621,7 +3714,7 @@ mod message_time_tests {
         assert!(!activity_group_is_live(true, true, 1, 2));
         assert_eq!(
             activity_header_title(&activities, false, None, false),
-            "Ran 1 command"
+            "Ran git log --oneline -15"
         );
         assert_eq!(activity_summary(&activities), "Ran 1 thought · 1 command");
         assert_eq!(
@@ -3645,6 +3738,85 @@ mod message_time_tests {
             activity_row_detail(&activities[1], false),
             "git log --oneline -15"
         );
+    }
+
+    #[test]
+    fn a_small_group_is_named_and_a_large_one_counted() {
+        use crate::model::ActivityKind;
+
+        let activity = |kind, title: &str, arguments: serde_json::Value| {
+            ActivityItem::new(None, kind, title, None, true)
+                .with_arguments(Some(arguments.to_string()))
+        };
+        let read = |path: &str| {
+            activity(
+                ActivityKind::FileRead,
+                "Read",
+                serde_json::json!({ "file_path": path }),
+            )
+        };
+        let command = |command: &str, description: &str| {
+            activity(
+                ActivityKind::Command,
+                "Bash",
+                serde_json::json!({ "command": command, "description": description }),
+            )
+        };
+        let title =
+            |activities: &[ActivityItem]| activity_header_title(activities, false, None, false);
+
+        assert_eq!(
+            title(&[
+                read("/repo/src/theme.rs"),
+                command("cargo test", "Run the tests")
+            ]),
+            "Read theme.rs · Run the tests"
+        );
+        // Reading one file twice is named once.
+        assert_eq!(
+            title(&[read("/repo/a.rs"), read("/repo/a.rs")]),
+            "Read a.rs"
+        );
+        // Past three actions, or with one that has no name, it counts.
+        assert_eq!(
+            title(&[read("a.rs"), read("b.rs"), read("c.rs"), read("d.rs")]),
+            "Ran 4 file reads"
+        );
+        assert_eq!(
+            title(&[
+                read("a.rs"),
+                ActivityItem::new(None, ActivityKind::FileRead, "Read", None, true)
+            ]),
+            "Ran 2 file reads"
+        );
+        // A failure keeps saying so.
+        assert_eq!(
+            title(&[command("cargo test", "Run the tests").with_failed(true)]),
+            "Command failed: Run the tests"
+        );
+        // One long name cannot push the others off the row.
+        let long = title(&[command("x", &"é".repeat(200)), read("a.rs")]);
+        assert_eq!(
+            long,
+            format!("{}… · Read a.rs", "é".repeat(NAMED_ACTIVITY_MAX_CHARS))
+        );
+
+        // A subagent outlives its call, and its name alone has no tense.
+        let subagent = activity(
+            ActivityKind::Tool,
+            "subagent",
+            serde_json::json!({ "agent": "reviewer", "description": "Audit the parser" }),
+        )
+        .with_tool_name(Some("subagent"));
+        assert_eq!(
+            activity_header_title(std::slice::from_ref(&subagent), false, None, true),
+            "Running reviewer · Audit the parser"
+        );
+        assert_eq!(
+            title(std::slice::from_ref(&subagent)),
+            "reviewer · Audit the parser"
+        );
+        assert_eq!(title(&[subagent.clone(), subagent]), "Ran 2 subagents");
     }
 
     #[test]

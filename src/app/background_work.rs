@@ -725,7 +725,7 @@ pub(super) fn work_status_color(status: BackgroundWorkStatus, theme: Theme) -> H
     match status {
         BackgroundWorkStatus::Starting
         | BackgroundWorkStatus::Running
-        | BackgroundWorkStatus::Monitoring => theme.accent,
+        | BackgroundWorkStatus::Monitoring => theme.working(),
         BackgroundWorkStatus::Completed => theme.success,
         BackgroundWorkStatus::Failed | BackgroundWorkStatus::Lost => theme.danger,
         BackgroundWorkStatus::Stopping | BackgroundWorkStatus::Stopped => theme.text_tertiary,
@@ -1287,7 +1287,7 @@ impl Raku {
                         .absolute()
                         .top(px(4.0))
                         .right(px(4.0))
-                        .child(pulse_dot(5.0, theme.accent)),
+                        .child(pulse_dot(5.0, theme.working())),
                 )
             });
         let weak = cx.entity().downgrade();
@@ -2145,7 +2145,7 @@ fn render_automation_schedule_row(
     });
     let key_open = open.clone();
     let indicator = if schedule.running {
-        motion::spin_slow(icon("icons/loader-circle-bold.svg", 14.0, theme.accent))
+        motion::spin_slow(icon("icons/loader-circle-bold.svg", 14.0, theme.working()))
     } else if schedule.auto_paused {
         icon("icons/ant/clock-alert.svg", 14.0, theme.danger).into_any_element()
     } else if !schedule.enabled {
@@ -2279,7 +2279,7 @@ fn render_automation_create_output_row(
             .child(motion::spin_slow(icon(
                 "icons/loader-circle-bold.svg",
                 14.0,
-                theme.accent,
+                theme.working(),
             )))
             .child(tr!("automation.header_running"));
     }

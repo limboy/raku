@@ -3335,7 +3335,7 @@ impl Raku {
                         .when(!live_group && group_running, |header| {
                             // The label already says "Running …"; the dot
                             // only adds motion to it.
-                            header.child(pulse_dot(5.0, theme.accent))
+                            header.child(pulse_dot(5.0, theme.working()))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_activities(block_index, expanded, cx);
@@ -3664,7 +3664,7 @@ impl Raku {
                                     .items_center()
                                     .gap(px(4.0))
                                     .text_color(theme.text_secondary)
-                                    .child(pulse_dot(5.0, theme.accent))
+                                    .child(pulse_dot(5.0, theme.working()))
                                     .child(tr!("activity.status_running")),
                             )
                         },

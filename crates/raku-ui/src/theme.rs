@@ -242,7 +242,8 @@ pub struct Theme {
     pub text_tertiary: Hsla,
     pub text_ghost: Hsla,
 
-    /// Brand coral. Logo, caret, live-activity pulses — nothing structural.
+    /// Brand coral. Logo, caret, focus — never a running indicator, which
+    /// takes [`Theme::working`].
     pub accent: Hsla,
     /// Meter fills in the usage panel. Quota-meter blue by convention;
     /// warning/danger take over as a lane fills.
@@ -273,6 +274,13 @@ impl Theme {
         } else {
             Self::dark()
         }
+    }
+
+    /// Work in progress: spinners, pulses, and "Running" labels. Running work
+    /// asks nothing of the user, so it stays neutral and leaves strong color
+    /// to the states that do.
+    pub fn working(&self) -> Hsla {
+        self.text_secondary
     }
 
     /// Grouped settings rows sit on a white canvas in light mode.

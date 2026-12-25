@@ -100,7 +100,7 @@ impl ProjectRow {
                 glyph,
                 15.,
                 if selected == filter {
-                    theme.accent
+                    theme.text
                 } else {
                     theme.text_secondary
                 },

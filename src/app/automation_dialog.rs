@@ -525,7 +525,7 @@ impl Raku {
                 }
             })
             .child(if running {
-                motion::spin_slow(icon("icons/loader-circle-bold.svg", 15.0, theme.accent))
+                motion::spin_slow(icon("icons/loader-circle-bold.svg", 15.0, theme.working()))
             } else {
                 icon("icons/ant/play.svg", 18.0, theme.text).into_any_element()
             });
@@ -622,7 +622,7 @@ impl Raku {
 
         let status_pill = current.as_ref().map(|automation| {
             if running {
-                (tr!("automation.status_running"), theme.accent)
+                (tr!("automation.status_running"), theme.working())
             } else if !automation.enabled
                 && automation.consecutive_failures >= AUTOMATION_MAX_CONSECUTIVE_FAILURES
             {
