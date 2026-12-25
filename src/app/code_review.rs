@@ -837,7 +837,7 @@ impl Raku {
                     .when(fix, |b| b.bg(theme.overlay))
                     .hover(|b| b.bg(theme.overlay_strong))
                     .active(|b| b.opacity(0.8))
-                    .focus_visible(|b| b.border_color(theme.accent))
+                    .focus_ring(theme)
                     .child(label)
                     .on_activation(cx, run),
             );

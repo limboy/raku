@@ -717,7 +717,7 @@ impl RightPanel {
             .items_center()
             .justify_center()
             .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .hover(|style| style.bg(theme.overlay))
             .child(refresh_icon)
             .tooltip(|window, cx| Tooltip::new(tr!("diff.refresh")).build(window, cx))
@@ -1019,7 +1019,7 @@ impl RightPanel {
                         label
                             .tab_index(0)
                             .cursor_default()
-                            .focus_visible(|style| style.border_1().border_color(theme.accent))
+                            .focus_ring(theme)
                             .hover(|style| {
                                 style
                                     .bg(theme.overlay_strong)
@@ -1176,7 +1176,7 @@ impl RightPanel {
             .when(border_bottom, |button| {
                 button.border_b_1().border_color(theme.border)
             })
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .hover(|style| style.bg(theme.overlay_strong))
             .active(|style| style.bg(theme.overlay))
             .tooltip(Tooltip::text(tooltip))
@@ -1281,7 +1281,7 @@ impl RightPanel {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_ring(theme)
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         this.right_panel_diff_tree_key_down(event, window, cx)
                     }))
@@ -2001,7 +2001,7 @@ impl RightPanel {
                     .border_color(gpui::transparent_black())
                     .track_focus(&focus)
                     .tab_index(0)
-                    .focus_visible(|s| s.border_color(theme.accent))
+                    .focus_ring(theme)
                     .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                     .on_activation(cx, move |this, _, cx| this.step_review(step, cx))
                     .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {

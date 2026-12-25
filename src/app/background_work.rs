@@ -1275,7 +1275,7 @@ impl Raku {
             .items_center()
             .justify_center()
             .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .when(!info_selected, |style| {
                 style.hover(|style| style.bg(theme.overlay))
             })
@@ -1395,7 +1395,7 @@ impl Raku {
                     .text_color(theme.text_secondary)
                     .hover(|style| style.bg(theme.danger.opacity(0.10)))
                     .active(|style| style.bg(theme.danger.opacity(0.16)))
-                    .focus_visible(|style| style.border_color(theme.accent))
+                    .focus_ring(theme)
                     .tooltip(Tooltip::text(tr!("background.stop")))
                     .child(icon("icons/stop-filled.svg", 11.0, theme.danger))
                     .child(tr!("background.stop"))
@@ -2097,7 +2097,7 @@ fn render_context_summary_row(
         .items_center()
         .gap(px(10.0))
         .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .hover(|style| style.bg(theme.overlay_strong))
         .child(icon("icons/eye.svg", 14.0, theme.text_secondary))
         .child(
@@ -2165,7 +2165,7 @@ fn render_automation_schedule_row(
         .items_center()
         .gap(px(10.0))
         .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .hover(|style| style.bg(theme.overlay_strong))
         .tooltip(Tooltip::text(schedule.tooltip))
         .child(indicator)
@@ -2227,7 +2227,7 @@ fn render_automation_output_row(
         .items_center()
         .gap(px(10.0))
         .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .hover(|style| style.bg(theme.overlay_strong))
         .child(icon("icons/ant/file-text.svg", 14.0, theme.text_secondary))
         .child(
@@ -2304,7 +2304,7 @@ fn render_automation_create_output_row(
         .cursor_default()
         .text_size(sp(13.5))
         .text_color(theme.text_tertiary)
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .hover(|style| {
             style
                 .bg(theme.overlay_strong)
@@ -2364,7 +2364,7 @@ fn render_environment_action_row(
         .items_center()
         .gap(px(10.0))
         .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .when(enabled, |row| {
             row.hover(|style| style.bg(theme.overlay_strong))
         })
@@ -2454,8 +2454,7 @@ fn render_background_summary_row(
                 style
                     .opacity(1.0)
                     .bg(theme.raised)
-                    .border_1()
-                    .border_color(theme.accent)
+                    .focus_outline(theme.focus_ring())
             })
             .tooltip(Tooltip::text(tr!("background.stop")))
             .child(icon("icons/stop-filled.svg", 12.0, theme.text_tertiary))
@@ -2503,7 +2502,7 @@ fn render_background_summary_row(
         .items_center()
         .gap(px(9.0))
         .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .hover(|style| style.bg(theme.overlay_strong))
         .tooltip(Tooltip::text(entry.tooltip))
         .child(icon(work_kind_icon(entry.kind), 14.0, theme.text_secondary))

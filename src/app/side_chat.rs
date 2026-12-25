@@ -1388,7 +1388,7 @@ impl Raku {
                 .justify_center()
                 .bg(theme.inverse)
                 .cursor_pointer()
-                .focus_visible(|style| style.border_2().border_color(theme.accent))
+                .focus_visible(|style| style.border_2().border_color(theme.focus_ring()))
                 .tooltip(Tooltip::text(tr!("side_chat.stop")))
                 .child(icon("icons/stop-filled.svg", 11.0, theme.on_inverse))
                 .on_click(cx.listener(move |this, _, _, cx| this.cancel_session_turn(id, cx)))
@@ -1433,7 +1433,7 @@ impl Raku {
                         )
                         .tab_index(0)
                         .cursor_pointer()
-                        .focus_visible(|style| style.border_2().border_color(theme.accent))
+                        .focus_visible(|style| style.border_2().border_color(theme.focus_ring()))
                         .tooltip(Tooltip::text(tr!("side_chat.send")))
                         .on_click(cx.listener(|this, _, _, cx| this.submit_side_chat_composer(cx)))
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {

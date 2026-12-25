@@ -739,7 +739,7 @@ impl RightPanel {
                         .tab_index(0)
                         .cursor_pointer()
                         .hover(|style| style.bg(theme.overlay))
-                        .focus_visible(|style| style.border_color(theme.accent))
+                        .focus_ring(theme)
                         .tooltip(Tooltip::text(crate::platform::reveal_label()))
                         .on_click(cx.listener(move |_, _, _, cx| {
                             crate::platform::reveal_in_file_manager(&folder, cx);
@@ -875,7 +875,7 @@ impl RightPanel {
             .cursor_default()
             .hover(|style| style.bg(theme.overlay))
             .active(|style| style.bg(theme.overlay_strong))
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
     }
 
     pub(super) fn render_file_tree_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1097,7 +1097,7 @@ impl RightPanel {
             let keyboard_path = absolute_path.clone();
             row.track_focus(&focus)
                 .tab_index(0)
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_directory(&absolute_path, cx);
                 }))
@@ -1119,7 +1119,7 @@ impl RightPanel {
             let row = row
                 .track_focus(menu.trigger_focus_handle())
                 .tab_index(0)
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(host) = this.host_context(cx) {
                         let effects = this.open_right_panel_file(relative_path.clone(), &host, cx);

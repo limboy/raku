@@ -35,8 +35,8 @@ use raku_ui::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
 
 use raku_client::persistence::DEFAULT_RIGHT_PANEL_WIDTH;
 use raku_ui::theme::{SMALL_UI_FONT_SIZE, Theme, default_font, sp};
-use raku_ui::ui::icon;
 use raku_ui::ui::scrollbar::{self, ScrollbarState};
+use raku_ui::ui::{FocusRing as _, icon};
 
 /// Fallback advance width, used only until the font has been measured.
 const TERMINAL_CELL_WIDTH: f32 = 7.8;
@@ -1701,7 +1701,7 @@ impl Render for TerminalView {
                 .id("terminal-failed-attach")
                 .track_focus(&self.failed_attach_focus)
                 .tab_index(0)
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .px(px(8.0))
                 .py(px(2.0))
                 .rounded(px(4.0))
@@ -1733,7 +1733,7 @@ impl Render for TerminalView {
                 .id("terminal-failed-dismiss")
                 .track_focus(&self.failed_dismiss_focus)
                 .tab_index(0)
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .px(px(6.0))
                 .py(px(2.0))
                 .rounded(px(4.0))

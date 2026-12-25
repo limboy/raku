@@ -764,7 +764,7 @@ impl Raku {
                 .gap(px(8.0))
                 .cursor_default()
                 .text_size(sp(SMALL_UI_FONT_SIZE))
-                .focus_visible(|style| style.border_color(theme.accent))
+                .focus_ring(theme)
                 .when(primary, |button| {
                     button
                         .border_color(theme.inverse)

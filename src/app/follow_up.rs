@@ -244,7 +244,7 @@ impl Raku {
                             .hover(|button| button.bg(theme.overlay_strong))
                     })
                     .active(|button| button.opacity(0.8))
-                    .focus_visible(|button| button.border_color(theme.accent))
+                    .focus_ring(theme)
                     .child(SharedString::from(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.answer_follow_up(message_id, click_label.clone(), cx);
@@ -275,7 +275,7 @@ impl Raku {
             .cursor_default()
             .hover(|button| button.bg(theme.overlay))
             .active(|button| button.opacity(0.8))
-            .focus_visible(|button| button.border_color(theme.accent))
+            .focus_ring(theme)
             .child(icon("icons/x.svg", 12.0, theme.text_tertiary))
             .tooltip(Tooltip::text(tr!("user_input.dismiss")))
             .on_click(cx.listener(move |this, _, _, cx| this.dismiss_follow_up(message_id, cx)))

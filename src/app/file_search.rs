@@ -935,7 +935,7 @@ impl RightPanel {
         if writable {
             toggle_replace = toggle_replace
                 .tab_index(0)
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .hover(|element| element.bg(theme.overlay))
                 .tooltip(|window, cx| Tooltip::new(tr!("find.toggle_replace")).build(window, cx))
                 .on_activation(cx, |this, _, cx| {
@@ -1004,7 +1004,7 @@ impl RightPanel {
             .border_color(if invalid {
                 theme.danger
             } else if focused {
-                theme.accent
+                theme.focus_ring()
             } else {
                 theme.border_strong
             })
@@ -1215,7 +1215,7 @@ fn find_toggle(
         } else {
             gpui::transparent_black()
         })
-        .focus_visible(|style| style.border_color(theme.accent))
+        .focus_ring(theme)
         .when(active, |element| element.bg(theme.accent.opacity(0.22)))
         .when(!active, |element| {
             element.hover(|element| element.bg(theme.overlay_strong))
@@ -1253,7 +1253,7 @@ fn find_bar_button(
         .items_center()
         .justify_center()
         .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .child(icon(
             icon_path,
             12.0,

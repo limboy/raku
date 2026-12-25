@@ -531,7 +531,7 @@ impl Raku {
             .items_center()
             .justify_center()
             .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
             .when(open, |element| element.bg(theme.overlay_strong))
@@ -603,7 +603,7 @@ impl Raku {
                         .items_center()
                         .justify_center()
                         .cursor_default()
-                        .focus_visible(|style| style.border_1().border_color(theme.accent))
+                        .focus_ring(theme)
                         .hover(|element| element.bg(theme.overlay_strong))
                         .tooltip(Tooltip::text(tr!("activity_calendar.clear")))
                         .child(icon("icons/ant/x.svg", 13.0, theme.text_secondary))
@@ -667,7 +667,7 @@ impl Raku {
                 .when(enabled, |button| {
                     button
                         .tab_index(0)
-                        .focus_visible(|style| style.border_1().border_color(theme.accent))
+                        .focus_ring(theme)
                         .hover(|style| style.bg(theme.overlay))
                         .tooltip(Tooltip::text(label))
                         .on_activation(cx, move |this, _, cx| {
@@ -730,7 +730,7 @@ impl Raku {
                     chip.bg(theme.overlay_strong)
                         .font_weight(FontWeight::SEMIBOLD)
                 })
-                .focus_visible(|style| style.border_color(theme.accent))
+                .focus_ring(theme)
                 .hover(|style| style.bg(theme.overlay))
                 .child(label)
         };
@@ -912,7 +912,7 @@ impl Raku {
             .rounded(px(6.0))
             .border_1()
             .border_color(gpui::transparent_black())
-            .focus_visible(|style| style.border_color(theme.accent))
+            .focus_ring(theme)
             .on_key_down(cx.listener(Self::activity_grid_key))
             .child(div().pl(px(WEEKDAY_WIDTH)).child(months))
             .child(

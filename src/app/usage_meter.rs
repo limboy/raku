@@ -681,7 +681,7 @@ fn usage_panel(
                 .id("plan-usage-link")
                 .tab_index(0)
                 .rounded(px(4.0))
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .cursor_default()
                 .hover(|element| element.opacity(0.8))
                 .tooltip(Tooltip::text(tr!("usage.open_account_settings")))

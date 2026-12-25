@@ -242,8 +242,8 @@ pub struct Theme {
     pub text_tertiary: Hsla,
     pub text_ghost: Hsla,
 
-    /// Brand coral. Logo, caret, focus — never a running indicator, which
-    /// takes [`Theme::working`].
+    /// Brand coral. Logo and caret. Focus outlines take
+    /// [`Theme::focus_ring`] and running indicators [`Theme::working`].
     pub accent: Hsla,
     /// Meter fills in the usage panel. Quota-meter blue by convention;
     /// warning/danger take over as a lane fills.
@@ -274,6 +274,12 @@ impl Theme {
         } else {
             Self::dark()
         }
+    }
+
+    /// The outline of whatever the keyboard is on. Every focus outline reads
+    /// it from here, most of them through [`crate::ui::FocusRing`].
+    pub fn focus_ring(&self) -> Hsla {
+        self.accent
     }
 
     /// Work in progress: spinners, pulses, and "Running" labels. Running work

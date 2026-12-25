@@ -67,6 +67,30 @@ fn nested_scroll_consumed_delta(offset: Pixels, max_offset: Pixels) -> bool {
     max_offset > px(0.5) && offset >= -max_offset && offset <= px(0.0)
 }
 
+/// The outline itself, for a style that adds to it or a control that tracks
+/// its own focus. Everything else wants [`FocusRing::focus_ring`].
+pub trait FocusOutline: Styled + Sized {
+    fn focus_outline(self, color: Hsla) -> Self {
+        self.border_1().border_color(color)
+    }
+}
+
+impl<T: Styled> FocusOutline for T {}
+
+/// The shared outline for an element focused from the keyboard.
+///
+/// It is a border, so it takes a pixel from each side of an element that has
+/// none of its own. One that is not a fixed size should carry a transparent
+/// `border_1` to keep from shifting as focus arrives.
+pub trait FocusRing: InteractiveElement + Sized {
+    fn focus_ring(self, theme: impl std::borrow::Borrow<Theme>) -> Self {
+        let color = theme.borrow().focus_ring();
+        self.focus_visible(|style| style.focus_outline(color))
+    }
+}
+
+impl<T: InteractiveElement> FocusRing for T {}
+
 /// Add conventional mouse and keyboard activation to a focusable element.
 pub trait ActivationExt: Sized {
     fn on_activation<E>(
@@ -127,7 +151,7 @@ where
     let base = div()
         .id(id)
         .tab_index(0)
-        .focus_visible(|style| style.border_color(theme.accent))
+        .focus_ring(theme)
         .w(px(36.0))
         .h(px(20.0))
         .p(px(2.0))
@@ -351,7 +375,7 @@ impl RenderOnce for MenuChip {
             .text_size(sp(13.0))
             .line_height(sp(16.0))
             .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .when(self.outlined, |element| {
                 element
                     .border_1()

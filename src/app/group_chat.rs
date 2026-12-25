@@ -2180,7 +2180,7 @@ impl Raku {
             .justify_center()
             .cursor_default()
             .hover(|element| element.bg(theme.overlay_strong))
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .child(icon("icons/x.svg", 10.0, theme.text_tertiary))
             .tooltip(Tooltip::text(tr!("group.cancel_reply")))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2466,7 +2466,7 @@ impl Raku {
                 .cursor_default()
                 .hover(|style| style.bg(theme.overlay))
                 .active(|style| style.bg(theme.overlay_strong))
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .child(icon("icons/pencil.svg", 14.0, theme.text_secondary))
                 .tooltip(Tooltip::text(tr!("group.edit_button")))
                 // The title sits in a window drag region.
@@ -2501,7 +2501,7 @@ impl Raku {
             .items_center()
             .justify_center()
             .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .when(!open, |style| style.hover(|style| style.bg(theme.overlay)))
             .when(open, |style| style.bg(theme.overlay_strong))
             .child(icon("icons/ant/users.svg", 20.0, theme.text))

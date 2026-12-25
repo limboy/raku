@@ -507,7 +507,7 @@ impl Raku {
             .items_center()
             .justify_center()
             .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .when(!running, |button| {
                 button
                     .hover(|style| style.bg(theme.overlay))
@@ -552,7 +552,7 @@ impl Raku {
             .cursor_default()
             .hover(|style| style.bg(theme.overlay))
             .active(|style| style.bg(theme.overlay_strong))
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .tooltip(Tooltip::text(toggle_label))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_activation(cx, move |raku, _, cx| {
@@ -959,7 +959,7 @@ impl Raku {
                 .justify_center()
                 .track_focus(focus)
                 .tab_index(0)
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .tooltip(Tooltip::text(description.clone()))
                 .child(icon(
                     if warning {
@@ -1140,7 +1140,7 @@ impl Raku {
             icon_button("automation-dialog-delete", "icons/trash.svg", theme)
                 .track_focus(&dialog.delete_focus)
                 .tab_index(0)
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .tooltip(Tooltip::text(tr!("automation.delete")))
                 .on_activation(cx, |raku, window, cx| {
                     raku.delete_from_automation_dialog(window, cx);
@@ -1160,7 +1160,7 @@ impl Raku {
                 .text_size(sp(12.5))
                 .text_color(theme.text_secondary)
                 .hover(|style| style.bg(theme.overlay).text_color(theme.text))
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .on_activation(cx, |raku, window, cx| {
                     raku.close_automation_dialog(window, cx);
                 })
@@ -1188,7 +1188,7 @@ impl Raku {
                 } else {
                     theme.text_ghost
                 })
-                .focus_visible(|style| style.border_color(theme.accent))
+                .focus_ring(theme)
                 .when(can_save, |button| {
                     button
                         .hover(|style| style.bg(theme.overlay))
@@ -1237,7 +1237,7 @@ impl Raku {
             } else {
                 theme.text_ghost
             })
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .child(SharedString::from(save_label))
             .child(div().text_size(sp(11.0)).opacity(0.6).child("⌘↩"))
             .when(can_save, |button| {

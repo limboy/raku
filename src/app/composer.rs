@@ -115,7 +115,7 @@ impl Raku {
                             .track_focus(&focus)
                             .tab_index(0)
                             .tab_stop(true)
-                            .focus_visible(|style| style.border_color(theme.accent))
+                            .focus_ring(theme)
                             .h(px(28.0))
                             .px(px(13.0))
                             .rounded(px(7.0))
@@ -205,7 +205,7 @@ impl Raku {
                             .track_focus(&focus)
                             .tab_index(0)
                             .tab_stop(true)
-                            .focus_visible(|style| style.border_color(theme.accent))
+                            .focus_ring(theme)
                             .h(px(28.0))
                             .px(px(13.0))
                             .rounded(px(7.0))
@@ -360,7 +360,7 @@ impl Raku {
             .text_color(theme.on_inverse)
             .hover(|button| button.opacity(0.9))
             .active(|button| button.opacity(0.8))
-            .focus_visible(|button| button.border_color(theme.accent))
+            .focus_ring(theme)
             .child(tr!("plan.implement"))
             .on_click(cx.listener(|this, _, _, cx| this.implement_plan(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -475,7 +475,7 @@ impl Raku {
                     .items_center()
                     .gap(px(8.0))
                     .cursor_default()
-                    .focus_visible(|style| style.border_color(theme.accent))
+                    .focus_ring(theme)
                     .when(!is_selected, |row| {
                         row.hover(|style| style.border_color(theme.border).bg(theme.overlay_strong))
                     })
@@ -541,7 +541,7 @@ impl Raku {
                 .text_size(sp(SMALL_UI_FONT_SIZE))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_tertiary)
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .hover(|style| style.bg(theme.overlay).text_color(theme.text_secondary))
                 .active(|style| style.opacity(0.8))
                 .child(tr!("user_input.back"))
@@ -575,7 +575,7 @@ impl Raku {
                 .text_size(sp(SMALL_UI_FONT_SIZE))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_tertiary)
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .hover(|style| style.bg(theme.overlay).text_color(theme.text_secondary))
                 .active(|style| style.opacity(0.8))
                 .child(tr!("user_input.dismiss"))
@@ -614,7 +614,7 @@ impl Raku {
             })
             .when(can_continue, |button| {
                 button
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_ring(theme)
                     .hover(|style| style.opacity(0.9))
                     .active(|style| style.opacity(0.8))
                     .on_click(cx.listener(|this, _, _, cx| this.advance_user_input(cx)))
@@ -728,7 +728,7 @@ impl Raku {
                         .rounded(px(5.0))
                         .border_1()
                         .border_color(gpui::transparent_black())
-                        .focus_visible(|style| style.border_color(theme.accent))
+                        .focus_ring(theme)
                         .flex()
                         .items_center()
                         .gap(px(6.0))
@@ -1102,7 +1102,7 @@ impl Raku {
                 .child(icon("icons/list.svg", 10.5, theme.accent))
                 .child(tr!("mode.plan"))
                 .hover(|chip| chip.bg(theme.overlay))
-                .focus_visible(|chip| chip.border_color(theme.accent))
+                .focus_ring(theme)
                 .tooltip(Tooltip::text(tr!("mode.plan_on_tooltip")))
                 .on_click(move |_, _, cx| {
                     let _ = weak.update(cx, |this, cx| this.set_plan_mode(false, cx));
@@ -2127,7 +2127,7 @@ impl Raku {
                     .justify_center()
                     .cursor_default()
                     .hover(|element| element.bg(theme.overlay_strong))
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_ring(theme)
                     .child(icon("icons/x.svg", 9.0, theme.text_tertiary))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -2156,7 +2156,7 @@ impl Raku {
                 .pr(px(4.0))
                 .track_focus(menu.trigger_focus_handle())
                 .tab_index(0)
-                .focus_visible(|style| style.border_color(theme.accent))
+                .focus_ring(theme)
                 .tooltip(Tooltip::text(if session_id.is_some() {
                     tr!("session.open", name = title)
                 } else {
@@ -2256,7 +2256,7 @@ impl Raku {
                 .bg(theme.inset)
                 .track_focus(menu.trigger_focus_handle())
                 .tab_index(0)
-                .focus_visible(|style| style.border_color(theme.accent));
+                .focus_ring(theme);
             let attachment_image = attachment.client_preview_image.clone().or_else(|| {
                 attachment
                     .is_image
@@ -2400,7 +2400,7 @@ impl Raku {
                     .justify_center()
                     .cursor_default()
                     .bg(theme.canvas.opacity(0.8))
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_ring(theme)
                     .hover(|element| element.bg(theme.canvas.opacity(0.95)))
                     .active(|element| element.opacity(0.8))
                     .child(icon("icons/x.svg", 9.0, theme.text_secondary))
@@ -2805,7 +2805,7 @@ impl Raku {
                     .gap(px(5.0))
                     .cursor_default()
                     .tab_index(0)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_ring(theme)
                     .hover(|element| element.bg(theme.overlay_strong))
                     .active(|element| element.opacity(0.8))
                     .text_size(sp(SMALL_UI_FONT_SIZE))
@@ -2839,7 +2839,7 @@ impl Raku {
                     .items_center()
                     .justify_center()
                     .cursor_default()
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_ring(theme)
                     .when(menu_open, |element| element.bg(theme.overlay_strong))
                     .hover(|element| element.bg(theme.overlay_strong))
                     .active(|element| element.opacity(0.8))
@@ -2885,7 +2885,7 @@ impl Raku {
                     .gap(px(9.0))
                     .cursor_default()
                     .tab_index(0)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_ring(theme)
                     .hover(|element| element.bg(theme.overlay))
                     .tooltip(Tooltip::text(tr!("composer.edit_in_composer")))
                     .child(icon("icons/queue.svg", 12.0, theme.text_tertiary))
@@ -2938,9 +2938,7 @@ impl Raku {
                                     .justify_center()
                                     .cursor_default()
                                     .tab_index(0)
-                                    .focus_visible(|style| {
-                                        style.border_1().border_color(theme.accent)
-                                    })
+                                    .focus_ring(theme)
                                     .hover(|element| element.bg(theme.overlay_strong))
                                     .active(|element| element.opacity(0.8))
                                     .child(icon("icons/trash.svg", 12.0, theme.text_secondary))
@@ -3709,7 +3707,7 @@ impl Raku {
                 .text_color(theme.text_tertiary)
                 .hover(|style| style.bg(theme.overlay).text_color(theme.text_secondary))
                 .active(|style| style.bg(theme.overlay_strong))
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .on_activation(cx, move |raku, window, cx| {
                     raku.open_edit_automation_dialog(session_id, window, cx);
                 })

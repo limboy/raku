@@ -848,7 +848,7 @@ fn header_button(
         .items_center()
         .justify_center()
         .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .tooltip(Tooltip::text(label))
         .child(icon(icon_path, 14.0, color));
     if enabled {
@@ -1273,7 +1273,7 @@ fn toggle_row(
         .cursor_default()
         .text_color(theme.text_secondary)
         .hover(move |style| style.bg(hover))
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .child(icon(
             if expanded {
                 "icons/chevron-down.svg"
@@ -1464,7 +1464,7 @@ fn context_tool_list(
         .border_color(theme.border)
         .rounded(px(8.0))
         .relative()
-        .focus_visible(|style| style.border_color(theme.accent))
+        .focus_ring(theme)
         // The list processes the gesture first. Keep it from also scrolling
         // the inspector, including at either edge of a scrollable catalog.
         .on_scroll_wheel(move |_, _, cx| {

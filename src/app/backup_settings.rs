@@ -613,7 +613,7 @@ fn backup_button(
         .cursor_default()
         .text_size(sp(SMALL_UI_FONT_SIZE))
         .text_color(theme.text_secondary)
-        .focus_visible(|style| style.border_color(theme.accent))
+        .focus_ring(theme)
         .when(disabled, |style| style.opacity(0.45))
         .when(!disabled, |style| {
             style

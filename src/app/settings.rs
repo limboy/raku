@@ -338,7 +338,7 @@ impl Raku {
                     } else {
                         theme.text.opacity(0.82)
                     })
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_ring(theme)
                     .when(selected, |style| style.bg(theme.sidebar_item_background))
                     .when(!selected, |style| {
                         style.hover(|style| style.bg(theme.sidebar_item_hover))
@@ -992,7 +992,7 @@ impl Raku {
         let refresh = div()
             .id("refresh-providers")
             .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent))
+            .focus_ring(theme)
             .h(px(28.0))
             .px(px(11.0))
             .rounded(px(7.0))
@@ -1091,7 +1091,7 @@ impl Raku {
                 theme,
             )
             .tab_index(0)
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .on_activation(cx, move |this, window, cx| {
                 this.toggle_provider_expanded(kind, window, cx);
             });
@@ -1268,7 +1268,7 @@ impl Raku {
                 kind.id()
             )))
             .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent))
+            .focus_ring(theme)
             .h(px(29.0))
             .px(px(10.0))
             .rounded(px(7.0))

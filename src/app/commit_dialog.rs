@@ -583,7 +583,7 @@ impl Raku {
                 .items_center()
                 .gap(px(10.0))
                 .cursor_default()
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_ring(theme)
                 .when(include_enabled, |row| {
                     row.hover(|style| style.bg(theme.overlay))
                 })
@@ -854,7 +854,7 @@ fn render_commit_action_row(
         .cursor_default()
         .text_size(sp(14.0))
         .text_color(foreground)
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .when(enabled, |row| {
             row.hover(|style| style.bg(theme.overlay_strong))
         })

@@ -47,6 +47,7 @@ use super::selection::{
 };
 use super::veil::{RowVeil, apply_veil};
 use raku_ui::theme::{DEFAULT_FONT_WEIGHT, SMALL_UI_FONT_SIZE, Theme, sp};
+use raku_ui::ui::FocusOutline as _;
 use raku_ui::ui::menu::{ContextMenuHandle, context_menu};
 use raku_ui::ui::tooltip::Tooltip;
 
@@ -537,6 +538,7 @@ pub struct Palette {
     pub search_match: Hsla,
     pub active_search_match: Hsla,
     pub accent: Hsla,
+    pub focus_ring: Hsla,
     pub added: Hsla,
     pub removed: Hsla,
     pub code: crate::code_theme::CodeTheme,
@@ -573,6 +575,7 @@ impl Palette {
                 0.70
             }),
             accent: theme.accent,
+            focus_ring: theme.focus_ring(),
             added: theme.success,
             removed: theme.danger,
             code: crate::code_theme::CodeTheme::from_theme(theme),
@@ -3133,7 +3136,7 @@ impl gpui::RenderOnce for MermaidPreviewButton {
             .items_center()
             .justify_center()
             .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(self.palette.accent))
+            .focus_visible(|style| style.focus_outline(self.palette.focus_ring))
             .hover(|style| style.bg(self.palette.overlay))
             .child(raku_ui::ui::icon(
                 "icons/eye-bold.svg",
@@ -3222,7 +3225,7 @@ fn render_code_block(language: Option<&str>, code: &str, runnable: bool, ctx: &C
         .items_center()
         .justify_center()
         .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(ctx.palette.accent))
+        .focus_visible(|style| style.focus_outline(ctx.palette.focus_ring))
         .hover(|style| style.bg(ctx.palette.overlay))
         .child(raku_ui::ui::icon(
             if copied {
@@ -3364,7 +3367,7 @@ fn render_code_run_button(
         .items_center()
         .justify_center()
         .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(palette.accent));
+        .focus_visible(|style| style.focus_outline(palette.focus_ring));
     if running {
         return button
             .child(raku_ui::ui::motion::spin_slow(raku_ui::ui::icon(

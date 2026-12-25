@@ -2074,7 +2074,7 @@ impl RightPanel {
                     .gap(px(6.0))
                     .cursor_default()
                     .hover(|style| style.bg(theme.overlay_strong))
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_ring(theme)
                     .tooltip(Tooltip::text(tr!(
                         "files.sort_column",
                         column = label.clone()
@@ -2526,7 +2526,7 @@ impl RightPanel {
                 .items_center()
                 .when(numeric, |el| el.justify_end())
                 .when(cursor_col == Some(col_index), |el| {
-                    el.border_1().border_color(theme.accent)
+                    el.focus_outline(theme.focus_ring())
                 })
                 .cursor_default()
                 .on_mouse_down(MouseButton::Right, move |_, _, _| {

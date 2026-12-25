@@ -1098,7 +1098,7 @@ fn render_sent_message_attachments(
             )))
             .track_focus(menu.trigger_focus_handle())
             .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent))
+            .focus_ring(theme)
             .tooltip(Tooltip::text(if session_id.is_some() {
                 tr!("session.open", name = name)
             } else {
@@ -1192,7 +1192,7 @@ fn render_sent_message_attachments(
             .bg(theme.inset)
             .track_focus(menu.trigger_focus_handle())
             .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent));
+            .focus_ring(theme);
         if attachment.is_image {
             tile = tile.flex_none().h(px(SENT_ATTACHMENT_TILE_WIDTH));
             let key_menu = menu.clone();
@@ -1422,7 +1422,7 @@ pub(super) fn render_error_reply(
         .text_size(sp(12.0))
         .text_color(theme.text_tertiary)
         .hover(|style| style.bg(theme.overlay).text_color(theme.text_secondary))
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_ring(theme)
         .child(icon(
             if expanded {
                 "icons/chevron-down.svg"
@@ -1593,7 +1593,7 @@ pub(super) fn render_message(
                                         .text_size(sp(SMALL_UI_FONT_SIZE))
                                         .text_color(theme.text_secondary)
                                         .cursor_default()
-                                        .focus_visible(|element| element.border_color(theme.accent))
+                                        .focus_ring(theme)
                                         .hover(|element| element.bg(theme.overlay_strong))
                                         .child(tr_cow!("common.cancel"))
                                         .on_click(move |_, window, cx| {
@@ -1645,7 +1645,7 @@ pub(super) fn render_message(
                                         } else {
                                             theme.text_ghost
                                         })
-                                        .focus_visible(|element| element.border_color(theme.accent))
+                                        .focus_ring(theme)
                                         .when(can_submit, |element| {
                                             element
                                                 .cursor_default()
@@ -1750,7 +1750,7 @@ pub(super) fn render_message(
                                     .track_focus(menu.trigger_focus_handle())
                                     .tab_group()
                                     .tab_index(0)
-                                    .focus_visible(|style| style.border_color(theme.accent))
+                                    .focus_ring(theme)
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default();
                                     })

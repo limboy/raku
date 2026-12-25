@@ -66,8 +66,8 @@ use crate::theme::{
 };
 use crate::ui::text_field::TextField;
 use crate::ui::{
-    MenuChip, activity_noun, contain_scroll, file_icon, icon, icon_button, motion, provider_color,
-    provider_mark, status_color, toggle_switch,
+    FocusOutline as _, FocusRing as _, MenuChip, activity_noun, contain_scroll, file_icon, icon,
+    icon_button, motion, provider_color, provider_mark, status_color, toggle_switch,
 };
 use crate::{
     CancelTaskSwitch, CancelTurn, CloseFind, CloseWindow, ConfirmTaskSwitch, CopySelection,

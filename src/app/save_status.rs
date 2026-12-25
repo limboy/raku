@@ -271,7 +271,7 @@ impl Raku {
             .text_size(sp(12.0))
             .text_color(theme.text)
             .cursor_default()
-            .focus_visible(|style| style.border_color(theme.accent))
+            .focus_ring(theme)
             .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(tr!("save_failure.retry_tooltip")))

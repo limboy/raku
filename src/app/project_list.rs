@@ -94,7 +94,7 @@ impl ProjectRow {
                     })
             })
             .when(focused_row == Some(filter), |el| {
-                el.border_color(theme.accent)
+                el.border_color(theme.focus_ring())
             })
             .child(icon(
                 glyph,
@@ -1009,9 +1009,7 @@ impl Raku {
                                                     .items_center()
                                                     .justify_center()
                                                     .cursor_default()
-                                                    .focus_visible(|style| {
-                                                        style.border_1().border_color(theme.accent)
-                                                    })
+                                                    .focus_ring(theme)
                                                     .when(sort_open, |el| {
                                                         el.bg(theme.sidebar_item_hover)
                                                     })
@@ -1113,7 +1111,7 @@ impl Raku {
             .text_size(sp(13.))
             .text_color(theme.text_secondary)
             .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .hover(|style| style.bg(theme.sidebar_item_hover))
             .child(icon(glyph, 16., theme.text_secondary))
             .child(div().flex_1().min_w_0().truncate().child(title))

@@ -23,7 +23,7 @@ use raku_ui::ui::menu::{
     ContextMenuHandle, MenuAlign, MenuItem, dropdown_menu, scrollable_dropdown_menu,
 };
 use raku_ui::ui::tooltip::Tooltip;
-use raku_ui::ui::{MenuChip, icon, motion};
+use raku_ui::ui::{FocusRing as _, MenuChip, icon, motion};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::chrome::{self, DevicePlacement, PlacedButton, RasterizedChrome, ZoomMode};
@@ -2123,7 +2123,7 @@ impl SimulatorView {
             .cursor_default()
             .border_1()
             .border_color(theme.accent.opacity(0.0))
-            .focus_visible(|style| style.border_color(theme.accent));
+            .focus_ring(theme);
         if !enabled {
             return base.child(icon(icon_path, 15.0, theme.text_ghost));
         }
@@ -2490,7 +2490,7 @@ impl SimulatorView {
                     .cursor_default()
                     .border_1()
                     .border_color(theme.accent.opacity(0.0))
-                    .focus_visible(|style| style.border_color(theme.accent))
+                    .focus_ring(theme)
                     .when(self.location_menu.is_open(), |style| {
                         style.bg(theme.overlay_strong)
                     })
@@ -2716,7 +2716,7 @@ impl SimulatorView {
                         .text_color(theme.on_inverse)
                         .border_1()
                         .border_color(theme.accent.opacity(0.0))
-                        .focus_visible(|style| style.border_color(theme.accent))
+                        .focus_ring(theme)
                         .hover(|style| style.opacity(0.9))
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| run(this, cx)))

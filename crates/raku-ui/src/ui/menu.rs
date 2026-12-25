@@ -84,7 +84,7 @@ pub fn init(cx: &mut App) {
 }
 
 use crate::theme::{DEFAULT_FONT_WEIGHT, Fonts, SMALL_UI_FONT_SIZE, Theme, sp};
-use crate::ui::icon;
+use crate::ui::{FocusRing as _, icon};
 
 /// One row of a menu.
 #[derive(Clone)]
@@ -1096,7 +1096,7 @@ impl RenderOnce for FontMenuCard {
             .border_color(theme.border_strong)
             .bg(theme.menu)
             .shadow_lg()
-            .focus_visible(|style| style.border_color(theme.accent))
+            .focus_ring(theme)
             .on_action({
                 let handle = self.handle.clone();
                 move |_: &DismissMenu, window, cx| {

@@ -487,7 +487,7 @@ pub(super) fn element(
                 })
                 .focus_visible(|style| {
                     if has_links {
-                        style.border_color(ctx.palette.accent)
+                        style.border_color(ctx.palette.focus_ring)
                     } else {
                         style.bg(ctx.palette.overlay)
                     }

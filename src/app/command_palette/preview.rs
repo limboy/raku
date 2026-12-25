@@ -483,7 +483,7 @@ impl Raku {
                             .tab_stop(true)
                             .border_1()
                             .border_color(gpui::transparent_black())
-                            .focus_visible(|s| s.border_color(theme.accent))
+                            .focus_ring(theme)
                             .on_activation(cx, |this, window, cx| {
                                 let input = &this.command_palette.search;
                                 window.focus(&input.read(cx).focus(), cx);
@@ -625,7 +625,7 @@ fn chip(
         })
         .hover(|s| s.bg(theme.overlay).border_color(theme.border_strong))
         .cursor_default()
-        .focus_visible(|s| s.border_color(theme.accent))
+        .focus_ring(theme)
         .text_color(color)
         .text_size(sp(12.))
         .font_weight(FontWeight::MEDIUM)
@@ -748,7 +748,7 @@ impl Raku {
             .tab_stop(true)
             .border_1()
             .border_color(gpui::transparent_black())
-            .focus_visible(|s| s.border_color(theme.accent))
+            .focus_ring(theme)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.modifiers.modified() {
                     return;

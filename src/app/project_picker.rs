@@ -264,8 +264,7 @@ impl Raku {
                                             style
                                                 .opacity(1.0)
                                                 .bg(theme.raised)
-                                                .border_1()
-                                                .border_color(theme.accent)
+                                                .focus_outline(theme.focus_ring())
                                         })
                                         .when(highlight == Some(remove_index), |element| {
                                             element.opacity(1.0).bg(theme.overlay_strong)

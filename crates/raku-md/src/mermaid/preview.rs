@@ -10,8 +10,8 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions, actions, div, img, point, prelude::*, px, size,
 };
 
-use raku_ui::ui::ActivationExt;
 use raku_ui::ui::tooltip::Tooltip;
+use raku_ui::ui::{ActivationExt, FocusRing as _};
 
 actions!(mermaid_preview, [ClosePreview, ZoomIn, ZoomOut, FitDiagram]);
 
@@ -273,7 +273,7 @@ impl Preview {
             .cursor_default()
             .border_1()
             .border_color(gpui::transparent_black())
-            .focus_visible(|style| style.border_color(theme.accent))
+            .focus_ring(theme)
             .hover(|style| style.bg(theme.overlay))
             .child(label)
             .on_activation(cx, action)

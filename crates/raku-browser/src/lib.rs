@@ -44,8 +44,8 @@ use serde::{Deserialize, Serialize};
 use raku_input::text_field::TextField;
 use raku_input::{InputEvent, TextInput};
 use raku_ui::theme::{SMALL_UI_FONT_SIZE, Theme, sp};
-use raku_ui::ui::icon;
 use raku_ui::ui::tooltip::Tooltip;
+use raku_ui::ui::{FocusRing as _, icon};
 
 mod host;
 
@@ -2814,7 +2814,7 @@ try {
             .items_center()
             .justify_center()
             .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent));
+            .focus_ring(theme);
         if !enabled {
             return base.child(icon(icon_path, 14.0, theme.text_ghost));
         }
@@ -2864,7 +2864,7 @@ try {
             .bg(theme.danger.opacity(0.12))
             .border_1()
             .border_color(theme.danger.opacity(0.35))
-            .focus_visible(|style| style.border_color(theme.accent))
+            .focus_ring(theme)
             .hover(|style| style.bg(theme.overlay))
             .active(|style| style.bg(theme.overlay_strong))
             .child(icon("icons/ant/alert-circle.svg", 12.0, theme.danger))
@@ -3104,7 +3104,7 @@ try {
             .text_size(sp(SMALL_UI_FONT_SIZE))
             .text_color(theme.text)
             .cursor_default()
-            .focus_visible(|style| style.border_color(theme.accent))
+            .focus_ring(theme)
             .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(tr!("browser.retry_tooltip", shortcut = "⌘R")))

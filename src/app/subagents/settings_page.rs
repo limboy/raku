@@ -647,7 +647,7 @@ impl Raku {
                     // as it moves rather than staying at its old position.
                     .id(SharedString::from(format!("subagent-grip-{}", agent.name)))
                     .tab_index(0)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_ring(theme)
                     .size(px(22.0))
                     .flex_none()
                     .rounded(px(5.0))
@@ -703,7 +703,7 @@ impl Raku {
                 theme,
             )
             .tab_index(0)
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .focus_ring(theme)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_subagent_editor(index, window, cx);
             }))
@@ -849,7 +849,7 @@ impl Raku {
         let add = div()
             .id("subagent-add")
             .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent))
+            .focus_ring(theme)
             .h(px(29.0))
             .px(px(10.0))
             .rounded(px(7.0))
@@ -1165,7 +1165,7 @@ impl Raku {
             div()
                 .id(id)
                 .tab_index(0)
-                .focus_visible(|style| style.border_color(theme.accent))
+                .focus_ring(theme)
                 .h(px(27.0))
                 .px(px(9.0))
                 .rounded(px(7.0))

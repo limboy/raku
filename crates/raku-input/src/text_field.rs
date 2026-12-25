@@ -8,7 +8,7 @@ use raku_ui::theme::{SMALL_UI_FONT_SIZE, Theme, sp};
 use raku_ui::ui::icon;
 
 /// The one-line text box shell: a fixed-height bordered field around a
-/// [`TextInput`], with an optional leading icon and an accent border
+/// [`TextInput`], with an optional leading icon and a focus-ring border
 /// while focused. Children are trailing controls, drawn after the input.
 ///
 /// The embedded input must stay single-line (the default mode) — that is
@@ -71,7 +71,7 @@ impl RenderOnce for TextField {
             .border_1()
             .bg(theme.field)
             .border_color(if focused {
-                theme.accent
+                theme.focus_ring()
             } else {
                 theme.border_strong
             })
