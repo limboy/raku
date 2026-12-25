@@ -195,6 +195,7 @@ mod tests {
             background: true,
             delivered: false,
             worked_seconds: None,
+            resumed_calls: Vec::new(),
         });
         subagent.status = SessionStatus::Working;
 

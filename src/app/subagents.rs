@@ -9,8 +9,8 @@
 
 use super::*;
 use crate::model::{
-    SubagentDefinition, SubagentLaunch, SubagentOrigin, SubagentOutcome, SubagentRequest,
-    SubagentToolAgent, subagent_result,
+    SubagentCall, SubagentDefinition, SubagentLaunch, SubagentOrigin, SubagentOutcome,
+    SubagentRequest, SubagentToolAgent, subagent_result,
 };
 
 /// Live subagents one task may have at once. A further call is rejected with
@@ -66,6 +66,7 @@ fn last_turn_seconds(child: &AgentSession, now: u64) -> Option<u64> {
 
 fn subagent_row_status(
     child: &AgentSession,
+    call_id: &str,
     working: bool,
     needs_approval: bool,
     now: u64,
@@ -75,7 +76,7 @@ fn subagent_row_status(
             child
                 .subagent
                 .as_ref()
-                .and_then(|origin| origin.worked_seconds),
+                .and_then(|origin| origin.worked_seconds_for(call_id)),
         );
     }
     let action = if needs_approval {
@@ -109,6 +110,10 @@ struct PendingSubagentCall {
     /// is: a background launch, `/agent`, or a call promoted by a steer. Its
     /// result is then delivered to the parent as a message.
     request_id: Option<String>,
+    /// The tool calls this run answers: the one that started it, and any that
+    /// steered it since. Their rows in the task show it at work; the rows of
+    /// the child's earlier runs do not.
+    call_ids: Vec<String>,
     /// The child settled with a report too long to hand over whole. The call
     /// stays pending, and its turn open, until the report is in a file.
     long_report: Option<LongReport>,
@@ -352,7 +357,8 @@ impl SessionRuntime {
 struct SubagentIndex {
     /// Parent task → its subagents, oldest first.
     by_parent: HashMap<Uuid, Vec<Uuid>>,
-    /// (parent task, tool call id) → the subagent that call launched.
+    /// (parent task, tool call id) → the subagent that call launched or
+    /// continued.
     by_call: HashMap<(Uuid, String), Uuid>,
     /// Every subagent session, for the per-frame "is this tab a subagent".
     children: HashSet<Uuid>,
@@ -480,10 +486,10 @@ fn build_subagent_index(sessions: &[AgentSession]) -> SubagentIndex {
             .entry(origin.parent_session_id)
             .or_default()
             .push(session.id);
-        if let Some(call_id) = &origin.call_id {
+        for call_id in origin.call_ids() {
             index
                 .by_call
-                .insert((origin.parent_session_id, call_id.clone()), session.id);
+                .insert((origin.parent_session_id, call_id.to_owned()), session.id);
         }
     }
     index
@@ -513,6 +519,25 @@ fn parse_agent_command(prompt: &str) -> Option<(&str, &str)> {
     (SubagentDefinition::is_valid_name(name) && !task.is_empty()).then_some((name, task))
 }
 
+/// Everything a stopped child wrote in `turn`. No message of it is the
+/// answer yet, so none is preferred: findings may sit in any of them.
+fn written_so_far(session: &AgentSession, turn: Uuid) -> String {
+    // What Raku itself puts in a stopped turn that has no reply.
+    let placeholder = tr!("session.stopped");
+    session
+        .messages
+        .iter()
+        .filter(|message| {
+            message.turn_id == Some(turn)
+                && message.role == MessageRole::Assistant
+                && message.error.is_none()
+        })
+        .map(|message| message.visible_content().trim())
+        .filter(|text| !text.is_empty() && *text != placeholder)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// How a settled child's last turn ended, and the text to report for it.
 fn subagent_report(session: &AgentSession) -> (SubagentOutcome, String) {
     let Some(turn) = session.turns.last() else {
@@ -540,10 +565,18 @@ fn subagent_report(session: &AgentSession) -> (SubagentOutcome, String) {
                 "The subagent finished without a report.".to_owned(),
             ),
         },
-        TurnStatus::Interrupted | TurnStatus::Running => (
-            SubagentOutcome::Cancelled,
-            "The subagent was stopped before it finished.".to_owned(),
-        ),
+        TurnStatus::Interrupted | TurnStatus::Running => {
+            let written = written_so_far(session, turn.id);
+            let report = if written.is_empty() {
+                "The subagent was stopped before it finished.".to_owned()
+            } else {
+                format!(
+                    "The subagent was stopped before it finished, so this is incomplete. \
+                     What it had written:\n\n{written}"
+                )
+            };
+            (SubagentOutcome::Cancelled, report)
+        }
         TurnStatus::Failed => {
             let mut report = last_reply
                 .map(|message| message.visible_content().to_owned())
@@ -690,14 +723,22 @@ impl Raku {
 
     /// Whether `child` is still working for its task. One map lookup, safe
     /// on a frame.
-    pub(super) fn subagent_is_working(&self, child: Uuid) -> bool {
-        self.subagents.pending.contains_key(&child)
+    /// Whether `child` is working for this tool call, not a later one.
+    pub(super) fn subagent_call_is_working(&self, child: Uuid, call_id: &str) -> bool {
+        self.subagents
+            .pending
+            .get(&child)
+            .is_some_and(|call| call.call_ids.iter().any(|id| id == call_id))
     }
 
     /// Read on every frame a tool row is visible, from sessions already in
     /// memory. A working child already repaints the transcript: its events at
     /// the stream cadence, its elapsed time once a second.
-    pub(super) fn subagent_row_status(&self, child: Uuid) -> Option<SubagentRowStatus> {
+    pub(super) fn subagent_row_status(
+        &self,
+        child: Uuid,
+        call_id: &str,
+    ) -> Option<SubagentRowStatus> {
         let session = self
             .state
             .sessions
@@ -705,7 +746,8 @@ impl Raku {
             .find(|session| session.id == child)?;
         Some(subagent_row_status(
             session,
-            self.subagent_is_working(child),
+            call_id,
+            self.subagent_call_is_working(child, call_id),
             self.awaits_approval(child),
             unix_time(),
         ))
@@ -781,6 +823,29 @@ impl Raku {
             agents,
             child: false,
             group_member: false,
+        }
+    }
+
+    /// Tie the tool call that continued `child` to it, so the call's row
+    /// opens the child and shows this run.
+    fn link_resumed_call(&mut self, child: Uuid, call_id: Option<String>) {
+        let Some((origin, call_id)) = self
+            .state
+            .session_mut(child)
+            .and_then(|session| session.subagent.as_mut())
+            .zip(call_id)
+        else {
+            return;
+        };
+        let parent = origin.parent_session_id;
+        origin.resumed_calls.push(SubagentCall {
+            call_id,
+            worked_seconds: None,
+        });
+        self.invalidate_subagent_index();
+        // The tool row gains its link to the child.
+        if self.state.selected_session == Some(parent) {
+            self.remeasure_transcript_tail();
         }
     }
 
@@ -880,13 +945,14 @@ impl Raku {
         session.set_title(&description);
         session.subagent = Some(SubagentOrigin {
             parent_session_id: parent_id,
-            call_id,
+            call_id: call_id.clone(),
             agent: agent.name.clone(),
             description,
             read_only,
             background: call.is_none(),
             delivered: false,
             worked_seconds: None,
+            resumed_calls: Vec::new(),
         });
         let child_id = session.id;
         let blocking_request_id = call.clone();
@@ -899,6 +965,7 @@ impl Raku {
                 parent_turn,
                 runtime_id,
                 request_id: call,
+                call_ids: call_id.into_iter().collect(),
                 long_report: None,
             },
         );
@@ -1095,7 +1162,9 @@ impl Raku {
                     call.parent = parent_id;
                     call.parent_turn = parent_turn;
                     call.runtime_id = runtime_id;
+                    call.call_ids.extend(request.call_id.clone());
                 }
+                self.link_resumed_call(child, request.call_id);
                 if let Some(runtime) = self.runtimes.get_mut(&child) {
                     runtime.driver.steer(request.prompt.clone());
                     runtime
@@ -1108,6 +1177,8 @@ impl Raku {
                     request.request_id,
                     Self::running_result(child),
                 );
+                self.save();
+                cx.notify();
             } else {
                 self.reject_subagent_call(
                     parent_id,
@@ -1132,8 +1203,8 @@ impl Raku {
         {
             origin.background = background;
             origin.delivered = false;
-            origin.worked_seconds = None;
         }
+        self.link_resumed_call(child, request.call_id.clone());
         let parent_turn = self
             .state
             .sessions
@@ -1147,6 +1218,7 @@ impl Raku {
                 parent_turn,
                 runtime_id,
                 request_id: (!background).then(|| request.request_id.clone()),
+                call_ids: request.call_id.into_iter().collect(),
                 long_report: None,
             },
         );
@@ -1611,7 +1683,9 @@ impl Raku {
                 let worked_seconds = last_turn_seconds(child, unix_time());
                 if let Some(origin) = child.subagent.as_mut() {
                     origin.delivered = true;
-                    origin.worked_seconds = worked_seconds;
+                    for call_id in &call.call_ids {
+                        origin.set_worked_seconds_for(call_id, worked_seconds);
+                    }
                 }
             }
         }
@@ -1658,6 +1732,7 @@ mod tests {
                 parent_turn: Some(turn),
                 runtime_id: None,
                 request_id: Some("foreground".into()),
+                call_ids: vec!["call".into()],
                 long_report: None,
             };
             assert!(!call.holds_turn(&session));
@@ -1770,6 +1845,7 @@ mod tests {
             parent_turn: None,
             runtime_id: None,
             request_id: None,
+            call_ids: Vec::new(),
             long_report: None,
         };
         assert!(!call.holds_turn(&session), "independent /agent command");
@@ -1882,6 +1958,7 @@ mod tests {
             background: false,
             delivered: false,
             worked_seconds: None,
+            resumed_calls: Vec::new(),
         });
         child
     }
@@ -1959,6 +2036,7 @@ mod tests {
             parent_turn: None,
             runtime_id: None,
             request_id: Some("call".into()),
+            call_ids: vec!["call-1".into()],
             long_report: None,
         }
     }
@@ -1989,30 +2067,30 @@ mod tests {
             seconds,
         };
         assert_eq!(
-            subagent_row_status(&child, true, false, 1_012),
+            subagent_row_status(&child, "call-1", true, false, 1_012),
             working("Reading theme.rs", 12)
         );
         assert_eq!(
-            subagent_row_status(&child, true, true, 1_012),
+            subagent_row_status(&child, "call-1", true, true, 1_012),
             working("Needs approval", 12)
         );
         // Between two actions the last one stays, so the row does not flicker.
         child.transcript_blocks[0].activities[0].complete = true;
         assert_eq!(
-            subagent_row_status(&child, true, false, 1_013),
+            subagent_row_status(&child, "call-1", true, false, 1_013),
             working("Read theme.rs", 13)
         );
         // Writing its answer: nothing to name.
         child.push_message(MessageRole::Assistant, "The theme");
         assert_eq!(
-            subagent_row_status(&child, true, false, 1_014),
+            subagent_row_status(&child, "call-1", true, false, 1_014),
             working("Running", 14)
         );
         // Its report is still being stored: the time stands still.
         child.finish_active_turn(TurnStatus::Completed);
         child.turns[0].completed_at = Some(1_020);
         assert_eq!(
-            subagent_row_status(&child, true, false, 1_090),
+            subagent_row_status(&child, "call-1", true, false, 1_090),
             working("Running", 20)
         );
         assert_eq!(last_turn_seconds(&child, 1_090), Some(20));
@@ -2021,14 +2099,69 @@ mod tests {
         child.turns.clear();
         child.detail_loaded = false;
         assert_eq!(
-            subagent_row_status(&child, false, false, 2_000),
+            subagent_row_status(&child, "call-1", false, false, 2_000),
             SubagentRowStatus::Settled(None)
         );
         child.subagent.as_mut().unwrap().worked_seconds = Some(20);
         assert_eq!(
-            subagent_row_status(&child, false, false, 2_000),
+            subagent_row_status(&child, "call-1", false, false, 2_000),
             SubagentRowStatus::Settled(Some(20))
         );
+    }
+
+    #[test]
+    fn each_call_of_a_resumed_subagent_has_its_own_row_state() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let mut child = child_of(&parent, "call-1");
+        let origin = child.subagent.as_mut().unwrap();
+        origin.set_worked_seconds_for("call-1", Some(20));
+        origin.resumed_calls.push(SubagentCall {
+            call_id: "call-2".into(),
+            worked_seconds: None,
+        });
+
+        // Both rows open the child, but only for its own task.
+        let index = build_subagent_index(std::slice::from_ref(&child));
+        for call in ["call-1", "call-2"] {
+            assert_eq!(
+                index.by_call.get(&(parent.id, call.to_owned())),
+                Some(&child.id)
+            );
+        }
+        assert!(
+            !index
+                .by_call
+                .contains_key(&(Uuid::new_v4(), "call-2".to_owned()))
+        );
+        assert_eq!(index.by_parent[&parent.id], [child.id]);
+
+        // The second run works; the first keeps the time it took.
+        child.begin_turn("and the tests?");
+        child.status = SessionStatus::Working;
+        child.turns[0].started_at = 1_000;
+        assert_eq!(
+            subagent_row_status(&child, "call-1", false, false, 1_007),
+            SubagentRowStatus::Settled(Some(20))
+        );
+        assert_eq!(
+            subagent_row_status(&child, "call-2", true, false, 1_007),
+            SubagentRowStatus::Working {
+                action: "Running".into(),
+                seconds: 7
+            }
+        );
+
+        child
+            .subagent
+            .as_mut()
+            .unwrap()
+            .set_worked_seconds_for("call-2", Some(9));
+        for (call, seconds) in [("call-1", Some(20)), ("call-2", Some(9)), ("other", None)] {
+            assert_eq!(
+                subagent_row_status(&child, call, false, false, 2_000),
+                SubagentRowStatus::Settled(seconds)
+            );
+        }
     }
 
     #[test]
@@ -2089,7 +2222,13 @@ mod tests {
             let started = Instant::now();
             for now in 0..rounds {
                 let child = sessions.iter().find(|session| session.id == id).unwrap();
-                std::hint::black_box(subagent_row_status(child, true, false, 1_000 + now));
+                std::hint::black_box(subagent_row_status(
+                    child,
+                    "call-1",
+                    true,
+                    false,
+                    1_000 + now,
+                ));
             }
             println!(
                 "{bytes}-byte command, 2,001 sessions: {:?} per row",
@@ -2169,6 +2308,50 @@ mod tests {
         ] {
             assert_eq!(handed_over_report(long.clone(), failed), long);
         }
+    }
+
+    #[test]
+    fn a_stopped_subagent_hands_over_what_it_had_written() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let mut child = settled_child(&parent, "the first run's report");
+        let stop = |child: &mut AgentSession| {
+            child.finish_active_turn(TurnStatus::Interrupted);
+            subagent_report(child)
+        };
+
+        // Nothing written: neither the earlier run nor Raku's own
+        // placeholder passes for this run's work.
+        child.begin_turn("look again");
+        child.push_message(MessageRole::Assistant, tr!("session.stopped"));
+        assert_eq!(
+            stop(&mut child),
+            (
+                SubagentOutcome::Cancelled,
+                "The subagent was stopped before it finished.".into()
+            )
+        );
+
+        child.begin_turn("once more");
+        child.push_message(MessageRole::Assistant, "The bug is in `a.rs`.\n");
+        child.push_message(MessageRole::User, "check b.rs too");
+        child.push_message(MessageRole::Assistant, "  ");
+        child.push_message(MessageRole::Assistant, "And in `b.rs` the lo");
+        child.push_message(MessageRole::Assistant, tr!("session.stopped"));
+        let (outcome, report) = stop(&mut child);
+        assert_eq!(outcome, SubagentOutcome::Cancelled);
+        let (note, written) = report.split_once("\n\n").unwrap();
+        assert!(note.contains("incomplete"));
+        assert_eq!(written, "The bug is in `a.rs`.\n\nAnd in `b.rs` the lo");
+
+        // A long one goes to a file like any report, and keeps the note.
+        child.begin_turn("everything");
+        child.push_message(MessageRole::Assistant, "line\n".repeat(3_000));
+        stop(&mut child);
+        let SettledStep::Store { report, .. } = call_for(&parent).settle(&child) else {
+            panic!("a long report goes to a file");
+        };
+        let excerpt = crate::model::subagent_report_excerpt(&report, Path::new("/repo/report.md"));
+        assert!(excerpt.starts_with("The subagent was stopped before it finished"));
     }
 
     #[test]

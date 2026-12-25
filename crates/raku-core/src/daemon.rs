@@ -2625,6 +2625,7 @@ mod tests {
                 background: false,
                 delivered: true,
                 worked_seconds: None,
+                resumed_calls: Vec::new(),
             });
             child.begin_turn("look");
             child

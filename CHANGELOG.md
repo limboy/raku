@@ -16,7 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
-- See what each subagent is doing, such as "Reading theme.rs", and for how long, right on its row in the task. A finished one shows how long it took
+- Stopping a subagent no longer throws away its work. The task gets everything it had written so far, marked as incomplete
+- See what each subagent is doing, such as "Reading theme.rs", and for how long, right on its row in the task. A finished one shows how long it took. When a task goes back to a subagent, that row can open it too
 - Subagents now write shorter reports, so they take up less of the task's context. A very long one is saved to a file in the project that Git ignores, and the task gets its start, its end, and the path to the rest
 - Write a subagent's description with AI from the button in its field in Settings → Subagents. It works from a few rough words or none, plus the agent's settings, past tasks, and public info about its model, and one press undoes it. Agents without a description are now marked in the list
 - Run a new task in its own Git worktree, or in one the project already has, from the new chip below the composer. Each project remembers whether its new tasks start in a new worktree. If a worktree can't be created after you switch to another session, your prompt stays in its session

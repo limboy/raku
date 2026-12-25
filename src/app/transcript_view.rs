@@ -3267,7 +3267,11 @@ impl Raku {
             let running = |activity: &ActivityItem| {
                 !activity.complete
                     || (!activity.failed
-                        && child_for(activity).is_some_and(|child| self.subagent_is_working(child)))
+                        && child_for(activity)
+                            .zip(activity.source_id.as_deref())
+                            .is_some_and(|(child, call)| {
+                                self.subagent_call_is_working(child, call)
+                            }))
             };
             let group_running = activities.iter().any(running);
             // The title names the work, so a thought not yet marked complete
@@ -3477,8 +3481,9 @@ impl Raku {
             // A background call returns at once, but its subagent works on:
             // the row says so until the report is delivered.
             let (subagent_working, subagent_worked) = match subagent
+                .zip(activity.source_id.as_deref())
                 .filter(|_| !activity.failed && !has_background_badge)
-                .and_then(|subagent| self.subagent_row_status(subagent))
+                .and_then(|(subagent, call)| self.subagent_row_status(subagent, call))
             {
                 Some(subagents::SubagentRowStatus::Working { action, seconds }) => {
                     (Some((action, seconds)), None)

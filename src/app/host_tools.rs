@@ -7504,6 +7504,7 @@ mod tests {
             background: false,
             delivered: false,
             worked_seconds: None,
+            resumed_calls: Vec::new(),
         });
         let sessions = vec![parent.clone(), side_chat.clone(), subagent.clone()];
 

@@ -1324,10 +1324,55 @@ pub struct SubagentOrigin {
     /// delivery after a relaunch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivered: bool,
-    /// How long its last delegated run took. Kept here, not read from its
-    /// turns, because an unopened session has none loaded.
+    /// How long the run `call_id` asked for took. Kept here, not read from
+    /// its turns, because an unopened session has none loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worked_seconds: Option<u64>,
+    /// Later tool calls of the task that continued this session, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_calls: Vec<SubagentCall>,
+}
+
+/// A tool call that continued a subagent, as [`SubagentOrigin`] keeps the one
+/// that launched it.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct SubagentCall {
+    pub call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked_seconds: Option<u64>,
+}
+
+impl SubagentOrigin {
+    /// Every tool call this session worked for.
+    pub fn call_ids(&self) -> impl Iterator<Item = &str> {
+        self.call_id
+            .as_deref()
+            .into_iter()
+            .chain(self.resumed_calls.iter().map(|call| call.call_id.as_str()))
+    }
+
+    /// How long the run `call_id` asked for took, when known.
+    pub fn worked_seconds_for(&self, call_id: &str) -> Option<u64> {
+        if self.call_id.as_deref() == Some(call_id) {
+            return self.worked_seconds;
+        }
+        self.resumed_calls
+            .iter()
+            .find(|call| call.call_id == call_id)?
+            .worked_seconds
+    }
+
+    pub fn set_worked_seconds_for(&mut self, call_id: &str, seconds: Option<u64>) {
+        if self.call_id.as_deref() == Some(call_id) {
+            self.worked_seconds = seconds;
+        } else if let Some(call) = self
+            .resumed_calls
+            .iter_mut()
+            .find(|call| call.call_id == call_id)
+        {
+            call.worked_seconds = seconds;
+        }
+    }
 }
 
 /// An agent the user can delegate to, edited in Settings → Subagents.
@@ -6869,6 +6914,29 @@ mod tests {
         assert!(legacy_dated.is_projectless());
         assert!(project.is_projectless());
         assert!(!ordinary.is_projectless());
+    }
+
+    #[test]
+    fn a_subagent_saved_before_it_could_be_resumed_still_loads() {
+        let saved = serde_json::json!({
+            "parent_session_id": Uuid::new_v4(),
+            "call_id": "call-1",
+            "agent": "explore",
+            "description": "Look",
+        });
+        let mut origin: SubagentOrigin = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(origin.call_ids().collect::<Vec<_>>(), ["call-1"]);
+        assert_eq!(serde_json::to_value(&origin).unwrap(), saved);
+
+        origin.resumed_calls.push(SubagentCall {
+            call_id: "call-2".into(),
+            worked_seconds: Some(3),
+        });
+        let origin: SubagentOrigin =
+            serde_json::from_value(serde_json::to_value(&origin).unwrap()).unwrap();
+        assert_eq!(origin.call_ids().collect::<Vec<_>>(), ["call-1", "call-2"]);
+        assert_eq!(origin.worked_seconds_for("call-1"), None);
+        assert_eq!(origin.worked_seconds_for("call-2"), Some(3));
     }
 
     #[test]

@@ -312,7 +312,10 @@ a task moves to another project.
   fork count the extra native prompts in that turn.
 - **Stop.** A background child can keep running after its task stops. Its
   report remains in the child panel and cannot restart a stopped or failed
-  turn. The work menu can stop the child directly.
+  turn. The work menu and the child's panel can stop the child directly. Its
+  task then gets `cancelled` with everything the child had written in that
+  run, marked as incomplete; [Report length](#report-length) applies to it
+  too.
 - **Direct commands.** An independent `/agent` command does not hold a task
   open. Its report steers into a running turn or wakes a waiting one like
   user input. If that steer is rejected, the report joins the follow-up
@@ -336,16 +339,19 @@ a task moves to another project.
   child is active, even after the provider's tool call returns. In place of
   the word Running, the row names the child's current action ("Reading
   theme.rs", "Needs approval") when there is one, and always shows the time
-  its turn has taken. Once settled it shows how long the last delegated run
-  took, kept in `SubagentOrigin::worked_seconds` because an unopened child has
-  no turns loaded after a relaunch. Background
+  its turn has taken. Once settled it shows how long the run took, kept in
+  `SubagentOrigin` because an unopened child has no turns loaded after a
+  relaunch. Every call that continues a child gets a row like this too
+  (`SubagentOrigin::resumed_calls`): each opens the child, but shows only its
+  own run. A call that steers a running child shares that run. Background
   reports appear as compact notices. Within the delegating turn, each
   notice folds with the interim commentary and stays out of navigation and
   the copied answer.
 - **Result.** Once the child settles, the row gains a disclosure that expands
   the child's final report in place, rendered as Markdown and collapsed by
   default. It is the same text the parent's model received. Space toggles it;
-  a failed or interrupted child shows its error there instead. A background
+  a failed child shows its error there instead, and a stopped one what it had
+  written. A background
   report is read from its notice's open button.
 - **Right panel.** The open button shows the child in the side chat's surface
   (`RightPanelSurface::SideChat`, with a bot tab icon), reusing its

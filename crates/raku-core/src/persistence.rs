@@ -4935,6 +4935,7 @@ mod tests {
             background: false,
             delivered: true,
             worked_seconds: None,
+            resumed_calls: Vec::new(),
         });
         subagent.begin_turn("Subagent needle");
         subagent.finish_active_turn(crate::model::TurnStatus::Completed);
