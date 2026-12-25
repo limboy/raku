@@ -1285,6 +1285,12 @@ impl Raku {
             busy,
             self.session_can_steer(session),
         );
+        // What the send button does, as `submit_side_chat` decides it.
+        let send_label = match placeholder {
+            _ if !busy => tr!("side_chat.send"),
+            SideChatPlaceholder::SubagentSteer => tr!("composer.steer"),
+            _ => tr!("composer.queue_followup"),
+        };
         let (rows, tail_len) = Self::side_chat_rows(session, busy);
         let empty = rows.is_empty();
         if !loaded {
@@ -1375,75 +1381,60 @@ impl Raku {
                 .into_any_element()
         };
 
-        let stop_button = |cx: &mut Context<Self>| {
-            div()
-                .id(SharedString::from(format!("side-chat-stop-{id}")))
-                .track_focus(&self.transcript_control_focus(format!("side-chat-stop-{id}"), cx))
-                .tab_index(0)
-                .size(px(28.0))
-                .flex_none()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.inverse)
-                .cursor_pointer()
-                .focus_visible(|style| style.border_2().border_color(theme.focus_ring()))
-                .tooltip(Tooltip::text(tr!("side_chat.stop")))
-                .child(icon("icons/stop-filled.svg", 11.0, theme.on_inverse))
-                .on_click(cx.listener(move |this, _, _, cx| this.cancel_session_turn(id, cx)))
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.cancel_session_turn(id, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-        };
-        let member_stop = stop_button(cx);
-        let action = if busy {
-            stop_button(cx)
+        // Preparation cannot be stopped; the task composer spins then too.
+        let preparing = self.submission_preparations.contains(&id);
+        let stop_action = busy.then(|| {
+            if preparing {
+                return composer::composer_preparing_action(
+                    SharedString::from(format!("side-chat-stop-{id}")),
+                    &theme,
+                );
+            }
+            composer::composer_stop_action(
+                SharedString::from(format!("side-chat-stop-{id}")),
+                false,
+                &theme,
+            )
+            .track_focus(&self.transcript_control_focus(format!("side-chat-stop-{id}"), cx))
+            .tab_index(0)
+            .focus_ring(&theme)
+            .tooltip(Tooltip::text(tr!("side_chat.stop")))
+            .on_click(cx.listener(move |this, _, _, cx| this.cancel_session_turn(id, cx)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.cancel_session_turn(id, cx);
+                    cx.stop_propagation();
+                }
+            }))
+        });
+        // A group member has no composer to hold its Stop button.
+        let (stop_action, member_stop) = if member {
+            (None, stop_action)
         } else {
-            div()
-                .id(SharedString::from(format!("side-chat-send-{id}")))
-                .size(px(28.0))
-                .flex_none()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(if can_send {
-                    theme.inverse
-                } else {
-                    theme.overlay_strong
-                })
-                .cursor_default()
-                .child(icon(
-                    "icons/arrow-up.svg",
-                    14.0,
-                    if can_send {
-                        theme.on_inverse
-                    } else {
-                        theme.text_ghost
-                    },
-                ))
-                .when(can_send, |button| {
-                    button
-                        .track_focus(
-                            &self.transcript_control_focus(format!("side-chat-send-{id}"), cx),
-                        )
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .focus_visible(|style| style.border_2().border_color(theme.focus_ring()))
-                        .tooltip(Tooltip::text(tr!("side_chat.send")))
-                        .on_click(cx.listener(|this, _, _, cx| this.submit_side_chat_composer(cx)))
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.submit_side_chat_composer(cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                })
+            (stop_action, None)
         };
+        // While it works, sending appears beside Stop once there is a draft.
+        let send_action = (!member && (can_send || !busy)).then(|| {
+            composer::composer_send_action(
+                SharedString::from(format!("side-chat-send-{id}")),
+                can_send,
+                &theme,
+            )
+            .when(can_send, |button| {
+                button
+                    .track_focus(&self.transcript_control_focus(format!("side-chat-send-{id}"), cx))
+                    .tab_index(0)
+                    .focus_ring(&theme)
+                    .tooltip(Tooltip::text(send_label))
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_side_chat_composer(cx)))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.submit_side_chat_composer(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+            })
+        });
 
         let queued_card = self.render_side_chat_queued_messages(id, cx);
         let composer_focus = self.side_chat.composer.read(cx).focus();
@@ -1454,9 +1445,9 @@ impl Raku {
             .pt(if queued_card.is_some() {
                 px(6.0)
             } else {
-                px(10.0)
+                px(8.0)
             })
-            .pb(px(10.0))
+            .pb(px(8.0))
             .flex()
             .flex_col()
             .children(queued_card)
@@ -1470,9 +1461,8 @@ impl Raku {
                     .border_1()
                     .border_color(theme.border_strong)
                     .bg(theme.composer)
-                    .pt(px(6.0))
-                    .pb(px(6.0))
-                    .pr(px(6.0))
+                    .py(px(4.0))
+                    .pr(px(4.0))
                     .when_some(pending_quote, |card, (quote, source_path)| {
                         card.child(div().px(px(10.0)).pt(px(4.0)).pb(px(2.0)).flex().child(
                             side_chat_quote_chip(
@@ -1493,16 +1483,17 @@ impl Raku {
                                 div()
                                     .min_w_0()
                                     .flex_1()
-                                    // Center a short field beside the 28px action;
+                                    // Center a short field beside the 26px action;
                                     // wrapped prompts keep the action at the bottom.
-                                    .min_h(px(28.0))
+                                    .min_h(px(26.0))
                                     .max_h(px(180.0))
                                     .flex()
                                     .flex_col()
                                     .justify_center()
                                     .child(self.side_chat.composer.clone()),
                             )
-                            .child(action),
+                            .children(stop_action)
+                            .children(send_action),
                     ),
             );
 
@@ -1517,7 +1508,7 @@ impl Raku {
             .children(subagent_header)
             .child(body)
             .when(!member, |surface| surface.child(composer))
-            .when(member && busy, |surface| {
+            .when_some(member_stop, |surface, member_stop| {
                 surface.child(
                     div()
                         .flex_none()

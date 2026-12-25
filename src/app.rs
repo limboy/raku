@@ -2048,7 +2048,7 @@ impl Raku {
         let subagents = subagents::SubagentsState::new(cx);
         let provider_prompts = provider_prompts::ProviderPromptEditor::new(cx);
         let side_chat_composer = cx.new(|cx| {
-            let mut composer = ComposerInput::new(window, cx).padding_x(px(12.0), cx);
+            let mut composer = ComposerInput::new(window, cx).padding_x(px(10.0), cx);
             composer.set_text_size(transcript_text_size, cx);
             composer.set_placeholder(tr!("side_chat.placeholder"), cx);
             composer

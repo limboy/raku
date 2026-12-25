@@ -48,6 +48,85 @@ pub(super) fn composer_card(focus: FocusHandle, transcript: &FocusHandle) -> Div
         })
 }
 
+/// The round shell of a composer's actions. The task composer and the panel
+/// one for side chats and subagents share these, so they stay the same.
+fn composer_action(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(26.0))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_default()
+}
+
+/// The turn is being prepared and cannot be stopped yet.
+pub(super) fn composer_preparing_action(
+    id: impl Into<gpui::ElementId>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    composer_action(id)
+        .bg(theme.overlay_strong)
+        .child(motion::spin(icon(
+            "icons/loader-circle.svg",
+            15.0,
+            theme.text_secondary,
+        )))
+        .tooltip(Tooltip::text(tr!("composer.preparing_task")))
+}
+
+/// Stops the turn. `escape_armed` asks for the second Escape that would.
+pub(super) fn composer_stop_action(
+    id: impl Into<gpui::ElementId>,
+    escape_armed: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hover = theme.danger_soft;
+    composer_action(id)
+        .bg(theme.overlay_strong)
+        .hover(move |element| element.bg(hover))
+        .active(|element| element.opacity(0.8))
+        .child(if escape_armed {
+            div()
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child("Esc")
+                .into_any_element()
+        } else {
+            icon("icons/stop.svg", 18.0, theme.text).into_any_element()
+        })
+}
+
+pub(super) fn composer_send_action(
+    id: impl Into<gpui::ElementId>,
+    enabled: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    composer_action(id)
+        .bg(if enabled {
+            theme.inverse
+        } else {
+            theme.overlay_strong
+        })
+        .when(enabled, |element| {
+            element
+                .hover(|element| element.opacity(0.9))
+                .active(|element| element.opacity(0.8))
+        })
+        .child(icon(
+            "icons/arrow-up.svg",
+            16.0,
+            if enabled {
+                theme.on_inverse
+            } else {
+                theme.text_ghost
+            },
+        ))
+}
+
 impl Raku {
     // ── Permission ─────────────────────────────────────────────────────────
 
@@ -3243,75 +3322,23 @@ impl Raku {
                         })
                         .child(div().flex_1())
                         .child(match submit_action {
-                            ComposerSubmitAction::Preparing => div()
-                                .id("send-or-stop")
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_default()
-                                .bg(theme.overlay_strong)
-                                .child(motion::spin(icon(
-                                    "icons/loader-circle.svg",
-                                    15.0,
-                                    theme.text_secondary,
-                                )))
-                                .tooltip(Tooltip::text(tr!("composer.preparing_task"))),
+                            ComposerSubmitAction::Preparing => {
+                                composer_preparing_action("send-or-stop", &theme)
+                            }
                             ComposerSubmitAction::Stop => div()
                                 .id("working-actions")
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
-                                    div()
-                                        .id("send-or-stop")
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_default()
-                                        .bg(theme.overlay_strong)
-                                        .hover(|element| element.bg(theme.danger_soft))
-                                        .active(|element| element.opacity(0.8))
-                                        .when(escape_stop_armed, |element| {
-                                            element.child(
-                                                div()
-                                                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.text)
-                                                    .child("Esc"),
-                                            )
-                                        })
-                                        .when(!escape_stop_armed, |element| {
-                                            element.child(icon("icons/stop.svg", 18.0, theme.text))
-                                        })
+                                    composer_stop_action("send-or-stop", escape_stop_armed, &theme)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.cancel_turn(cx);
                                         })),
                                 )
                                 .when(can_send, |element| {
                                     element.child(
-                                        div()
-                                            .id("queue-follow-up")
-                                            .w(px(26.0))
-                                            .h(px(26.0))
-                                            .rounded_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_default()
-                                            .bg(theme.inverse)
-                                            .hover(|element| element.opacity(0.9))
-                                            .active(|element| element.opacity(0.8))
-                                            .child(icon(
-                                                "icons/arrow-up.svg",
-                                                16.0,
-                                                theme.on_inverse,
-                                            ))
+                                        composer_send_action("queue-follow-up", true, &theme)
                                             .tooltip(Tooltip::text(tr!("composer.queue_followup")))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let prompt =
@@ -3330,49 +3357,24 @@ impl Raku {
                                             })),
                                     )
                                 }),
-                            ComposerSubmitAction::Send => div()
-                                .id("send-or-stop")
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(if can_send {
-                                    theme.inverse
-                                } else {
-                                    theme.overlay_strong
-                                })
-                                .when(can_send, |element| {
-                                    element
-                                        .cursor_default()
-                                        .hover(|element| element.opacity(0.9))
-                                        .active(|element| element.opacity(0.8))
-                                })
-                                .child(icon(
-                                    "icons/arrow-up.svg",
-                                    16.0,
-                                    if can_send {
-                                        theme.on_inverse
-                                    } else {
-                                        theme.text_ghost
-                                    },
-                                ))
-                                // Says why the button is dead, for the case
-                                // the draft is ready and the machine is not.
-                                .when(no_providers, |element| {
-                                    element.tooltip(Tooltip::text(tr!("composer.no_providers")))
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let prompt = this.composer.read(cx).content(cx).to_owned();
-                                    let tokens = this.composer.read(cx).atoms(cx).to_vec();
-                                    if let Some(submission) =
-                                        this.submission_with_attachments(&prompt, &tokens, cx)
-                                    {
-                                        this.composer.update(cx, |input, cx| input.clear(cx));
-                                        this.submit_composer_submission(submission, cx);
-                                    }
-                                })),
+                            ComposerSubmitAction::Send => {
+                                composer_send_action("send-or-stop", can_send, &theme)
+                                    // Says why the button is dead, for the case
+                                    // the draft is ready and the machine is not.
+                                    .when(no_providers, |element| {
+                                        element.tooltip(Tooltip::text(tr!("composer.no_providers")))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let prompt = this.composer.read(cx).content(cx).to_owned();
+                                        let tokens = this.composer.read(cx).atoms(cx).to_vec();
+                                        if let Some(submission) =
+                                            this.submission_with_attachments(&prompt, &tokens, cx)
+                                        {
+                                            this.composer.update(cx, |input, cx| input.clear(cx));
+                                            this.submit_composer_submission(submission, cx);
+                                        }
+                                    }))
+                            }
                         }),
                 ),
         )
