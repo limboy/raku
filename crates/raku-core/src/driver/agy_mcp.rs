@@ -1187,8 +1187,8 @@ mod tests {
         let bridge =
             RakuMcpBridge::start(Vec::new(), Vec::new(), vec![DaemonToolKind::History], tx)
                 .unwrap();
-        assert!(bridge.hosts_tool("history"));
-        assert!(bridge.hosts_tool("mcp__raku__history"));
+        assert!(bridge.hosts_tool("session_history"));
+        assert!(bridge.hosts_tool("mcp__raku__session_history"));
         let auth = bridge.mcp_server_entry()["headers"][0]["value"]
             .as_str()
             .unwrap()
@@ -1206,7 +1206,7 @@ mod tests {
         let list_reply: Value = serde_json::from_slice(&body).unwrap();
         let tools = list_reply["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], "history");
+        assert_eq!(tools[0]["name"], "session_history");
         assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
         // Drain the `RakuToolsUpdated` event emitted by `tools/list`.
         assert!(matches!(
@@ -1219,7 +1219,7 @@ mod tests {
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "history",
+                "name": "session_history",
                 "arguments": { "action": "overview" },
             },
         }))

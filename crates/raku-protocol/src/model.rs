@@ -1799,13 +1799,13 @@ impl DaemonToolKind {
 
     pub const fn tool_name(self) -> &'static str {
         match self {
-            Self::History => "history",
+            Self::History => "session_history",
         }
     }
 
     pub const fn codex_tool_name(self) -> &'static str {
         match self {
-            Self::History => "raku_history",
+            Self::History => "raku_session_history",
         }
     }
 
@@ -1819,7 +1819,7 @@ impl DaemonToolKind {
             .unwrap_or(name);
         let canonical = stripped.strip_prefix("raku_").unwrap_or(stripped);
         match canonical {
-            "history" => Some(Self::History),
+            "session_history" => Some(Self::History),
             _ => None,
         }
     }
@@ -8149,8 +8149,8 @@ mod tests {
             );
             assert_eq!(daemon_tool_definition(kind).read_only, kind.is_read_only());
         }
-        let mut hist_act = ActivityItem::new(None, ActivityKind::Tool, "history", None, true);
-        hist_act.tool_name = Some("mcp__raku__history".into());
+        let mut hist_act = ActivityItem::new(None, ActivityKind::Tool, "session_history", None, true);
+        hist_act.tool_name = Some("mcp__raku__session_history".into());
         assert_eq!(hist_act.daemon_tool_kind(), Some(DaemonToolKind::History));
         hist_act.mcp_server = Some("other".into());
         assert_eq!(hist_act.daemon_tool_kind(), None);

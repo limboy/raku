@@ -3476,7 +3476,7 @@ mod tests {
         assert!(
             with_history_args
                 .windows(2)
-                .any(|pair| pair[0] == "--tools" && pair[1].ends_with(",history"))
+                .any(|pair| pair[0] == "--tools" && pair[1].ends_with(",session_history"))
         );
 
         let payload = json!({
@@ -3485,7 +3485,7 @@ mod tests {
             "title": PI_HOST_TOOL_REQUEST_TITLE,
             "placeholder": serde_json::to_string(&json!({
                 "callId": "pi-call-1",
-                "tool": "history",
+                "tool": "session_history",
                 "arguments": { "action": "overview" },
             })).unwrap(),
         });

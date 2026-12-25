@@ -8063,7 +8063,7 @@ mod tests {
                 "params": {
                     "threadId": "thread-active",
                     "callId": "call_hist_1",
-                    "tool": "raku_history",
+                    "tool": "raku_session_history",
                     "arguments": { "action": "overview" }
                 }
             }),

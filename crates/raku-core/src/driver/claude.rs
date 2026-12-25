@@ -4519,7 +4519,7 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(daemon_defs.len(), 1);
-        assert_eq!(daemon_defs[0]["name"], "history");
+        assert_eq!(daemon_defs[0]["name"], "session_history");
         assert_eq!(daemon_defs[0]["annotations"]["readOnlyHint"], true);
         let _ = received.try_recv();
 
@@ -4527,7 +4527,7 @@ mod tests {
             &mcp(
                 "call-daemon-1",
                 json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {
-                "name": "history",
+                "name": "session_history",
                 "arguments": {"action": "overview"},
                 "_meta": {"claudecode/toolUseId": "toolu_hist_1"}}})
             ),
