@@ -197,6 +197,20 @@ fn inline_history_actions(message: &Message, has_turn_footer: bool, bookmarked: 
     }
 }
 
+/// The time a running turn has taken, ticking beside what it is doing.
+fn elapsed_label(seconds: u64, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .text_color(theme.text_tertiary)
+        // Tabular figures keep each digit the same width, so the ticking
+        // seconds do not jitter the row.
+        .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
+            "tnum".into(),
+            1,
+        )])))
+        .child(SharedString::from(format_working_elapsed(seconds)))
+}
+
 impl Raku {
     // ── Transcript ─────────────────────────────────────────────────────────
 
@@ -2707,15 +2721,7 @@ impl Raku {
                                 theme.text,
                                 theme.canvas,
                             ))
-                            .child(
-                                div()
-                                    .text_color(theme.text_tertiary)
-                                    .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
-                                        "tnum".into(),
-                                        1,
-                                    )])))
-                                    .child(SharedString::from(format_working_elapsed(elapsed))),
-                            ),
+                            .child(elapsed_label(elapsed, theme)),
                     );
                 }
             }
@@ -2769,19 +2775,7 @@ impl Raku {
                 theme.text,
                 theme.canvas,
             ))
-            .when(!parked, |row| {
-                row.child(
-                    div()
-                        .text_color(theme.text_tertiary)
-                        // Tabular figures keep each digit the same width, so
-                        // the ticking seconds do not jitter the row.
-                        .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
-                            "tnum".into(),
-                            1,
-                        )])))
-                        .child(SharedString::from(format_working_elapsed(elapsed))),
-                )
-            });
+            .when(!parked, |row| row.child(elapsed_label(elapsed, theme)));
         // The agent's task list sits right above the row that says what it
         // is doing; both exist exactly while the turn runs.
         let task_list = self.render_task_list(cx);
@@ -3439,7 +3433,7 @@ impl Raku {
             };
             let action_label = activity_action_label(activity);
             let mut row_detail = activity_row_detail(activity, reasoning_live);
-            let reasoning_duration = reasoning_row_duration(activity, reasoning_live)
+            let row_duration = reasoning_row_duration(activity, reasoning_live)
                 .or_else(|| command_row_duration(activity));
             if row_detail.trim().is_empty() {
                 row_detail = preview;
@@ -3482,9 +3476,20 @@ impl Raku {
             let subagent = child_for(activity);
             // A background call returns at once, but its subagent works on:
             // the row says so until the report is delivered.
-            let subagent_working = activity.complete
-                && !activity.failed
-                && subagent.is_some_and(|subagent| self.subagent_is_working(subagent));
+            let (subagent_working, subagent_worked) = match subagent
+                .filter(|_| !activity.failed && !has_background_badge)
+                .and_then(|subagent| self.subagent_row_status(subagent))
+            {
+                Some(subagents::SubagentRowStatus::Working { action, seconds }) => {
+                    (Some((action, seconds)), None)
+                }
+                Some(subagents::SubagentRowStatus::Settled(seconds)) => {
+                    (None, seconds.filter(|_| activity.complete))
+                }
+                None => (None, None),
+            };
+            let row_duration = row_duration
+                .or_else(|| subagent_worked.map(|seconds| format_worked_duration(seconds.max(1))));
             let open_subagent_button = subagent.map(|subagent| {
                 self.render_activity_open_subagent_button(
                     format!("activity-open-subagent-{id}"),
@@ -3618,7 +3623,7 @@ impl Raku {
                             )
                         })
                     })
-                    .when_some(reasoning_duration, |row, duration| {
+                    .when_some(row_duration, |row, duration| {
                         row.child(
                             div()
                                 .flex_none()
@@ -3653,9 +3658,8 @@ impl Raku {
                     .when(
                         !activity.failed
                             && !has_background_badge
-                            && (subagent_working
-                                || reasoning_live
-                                || (reasoning.is_none() && !activity.complete)),
+                            && subagent_working.is_none()
+                            && (reasoning_live || (reasoning.is_none() && !activity.complete)),
                         |row| {
                             row.child(
                                 div()
@@ -3669,6 +3673,23 @@ impl Raku {
                             )
                         },
                     )
+                    .when_some(subagent_working, |row, (action, seconds)| {
+                        // Half the row at most, so the name keeps the rest.
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .max_w(gpui::relative(0.5))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_color(theme.text_secondary)
+                                .child(pulse_dot(5.0, theme.working()))
+                                .child(
+                                    div().min_w_0().truncate().child(SharedString::from(action)),
+                                ),
+                        )
+                        .child(elapsed_label(seconds, theme))
+                    })
                     .children(background_badge)
                     .children(open_file_button)
                     .children(open_subagent_button)

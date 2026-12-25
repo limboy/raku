@@ -333,7 +333,12 @@ a task moves to another project.
 - **Transcript row.** The `subagent` tool row reads `agent · description` and
   carries an open button (panel icon, Tab-focusable, Enter/Space) once the
   child exists. The row and group heading both show Running while the
-  child is active, even after the provider's tool call returns. Background
+  child is active, even after the provider's tool call returns. In place of
+  the word Running, the row names the child's current action ("Reading
+  theme.rs", "Needs approval") when there is one, and always shows the time
+  its turn has taken. Once settled it shows how long the last delegated run
+  took, kept in `SubagentOrigin::worked_seconds` because an unopened child has
+  no turns loaded after a relaunch. Background
   reports appear as compact notices. Within the delegating turn, each
   notice folds with the interim commentary and stays out of navigation and
   the copied answer.
@@ -361,6 +366,10 @@ a task moves to another project.
 
 Everything the row, notice and header draw comes from sessions already in
 memory; the notice's prefix check rejects every other message before parsing.
+The row's action and time cause no frames of their own: the child's events
+already repaint at the stream cadence, and the one-second wake for running
+turns covers the time. The row keeps its fixed height, so nothing is
+remeasured. `subagent_row_cost` measures what a row costs a frame.
 See [performance.md](performance.md).
 
 ## Phases

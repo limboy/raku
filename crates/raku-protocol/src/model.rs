@@ -1324,6 +1324,10 @@ pub struct SubagentOrigin {
     /// delivery after a relaunch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivered: bool,
+    /// How long its last delegated run took. Kept here, not read from its
+    /// turns, because an unopened session has none loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked_seconds: Option<u64>,
 }
 
 /// An agent the user can delegate to, edited in Settings → Subagents.

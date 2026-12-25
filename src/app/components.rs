@@ -2079,15 +2079,18 @@ fn name_activities<'a>(
         names.push(name);
     }
     if names.len() > 1 {
-        for name in &mut names {
-            if let Some((end, _)) = name.char_indices().nth(NAMED_ACTIVITY_MAX_CHARS) {
-                name.truncate(end);
-                name.truncate(name.trim_end().len());
-                name.push('…');
-            }
-        }
+        names = names.into_iter().map(shorten_activity_name).collect();
     }
     (!names.is_empty()).then(|| names.join(" · "))
+}
+
+fn shorten_activity_name(mut name: String) -> String {
+    if let Some((end, _)) = name.char_indices().nth(NAMED_ACTIVITY_MAX_CHARS) {
+        name.truncate(end);
+        name.truncate(name.trim_end().len());
+        name.push('…');
+    }
+    name
 }
 
 /// One action as a group's summary names it, or `None` when the provider said
@@ -2183,21 +2186,7 @@ fn summarize_activities<'a>(
 /// means the turn has no work at its tail (it has not started, or it is
 /// writing text after its last activity).
 pub(super) fn live_activity_label(session: &AgentSession) -> Option<String> {
-    let turn_id = session.active_turn_id()?;
-    let block = session.transcript_blocks.last()?;
-    if block.turn_id != Some(turn_id) || block.after_message != session.messages.len() {
-        return None;
-    }
-    let labeled = |activity: &&ActivityItem| {
-        !matches!(activity.kind, ActivityKind::Plan | ActivityKind::Notice)
-    };
-    let activity = block
-        .activities
-        .iter()
-        .rev()
-        .filter(labeled)
-        .find(|activity| !activity.complete)
-        .or_else(|| block.activities.iter().rev().find(labeled))?;
+    let (block, activity) = live_activity(session)?;
     Some(match activity.kind {
         ActivityKind::Reasoning => tr!("transcript.thinking"),
         ActivityKind::Command => tr!("transcript.live_command"),
@@ -2224,6 +2213,43 @@ pub(super) fn live_activity_label(session: &AgentSession) -> Option<String> {
         ActivityKind::Compaction => tr!("activity.compacting_context"),
         ActivityKind::Plan | ActivityKind::Notice => return None,
     })
+}
+
+/// The activity [`live_activity_label`] speaks of, with its block.
+fn live_activity(session: &AgentSession) -> Option<(&TranscriptBlock, &ActivityItem)> {
+    let turn_id = session.active_turn_id()?;
+    let block = session.transcript_blocks.last()?;
+    if block.turn_id != Some(turn_id) || block.after_message != session.messages.len() {
+        return None;
+    }
+    let labeled = |activity: &&ActivityItem| {
+        !matches!(activity.kind, ActivityKind::Plan | ActivityKind::Notice)
+    };
+    let activity = block
+        .activities
+        .iter()
+        .rev()
+        .filter(labeled)
+        .find(|activity| !activity.complete)
+        .or_else(|| block.activities.iter().rev().find(labeled))?;
+    Some((block, activity))
+}
+
+/// What a subagent is doing, for its row in the task that launched it:
+/// "Reading theme.rs". More specific than [`live_activity_label`], as nothing
+/// else in that transcript says which file or command it is.
+pub(super) fn live_activity_name(session: &AgentSession) -> Option<String> {
+    let (_, activity) = live_activity(session)?;
+    if activity.kind == ActivityKind::Reasoning {
+        return Some(tr!("transcript.thinking"));
+    }
+    let title = activity_display_title(activity);
+    let line = title.lines().next().unwrap_or_default().trim();
+    let mut name = shorten_activity_name(line.to_owned());
+    if line.len() < title.trim().len() && !name.ends_with('…') {
+        name.push('…');
+    }
+    (!name.is_empty()).then_some(name)
 }
 
 /// The live turn's activity group at the transcript tail, if any. It renders

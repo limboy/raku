@@ -194,6 +194,7 @@ mod tests {
             read_only: true,
             background: true,
             delivered: false,
+            worked_seconds: None,
         });
         subagent.status = SessionStatus::Working;
 

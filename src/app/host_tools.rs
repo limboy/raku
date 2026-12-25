@@ -7503,6 +7503,7 @@ mod tests {
             read_only: true,
             background: false,
             delivered: false,
+            worked_seconds: None,
         });
         let sessions = vec![parent.clone(), side_chat.clone(), subagent.clone()];
 

@@ -2624,6 +2624,7 @@ mod tests {
                 read_only: false,
                 background: false,
                 delivered: true,
+                worked_seconds: None,
             });
             child.begin_turn("look");
             child

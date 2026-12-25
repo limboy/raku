@@ -43,6 +43,52 @@ struct NewSubagent<'a> {
     runtime_id: Option<Uuid>,
 }
 
+/// What a `subagent` tool row says about its child beside its name.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum SubagentRowStatus {
+    Working {
+        action: String,
+        seconds: u64,
+    },
+    /// How long the run took, when known.
+    Settled(Option<u64>),
+}
+
+/// How long the last turn of `child` has run by `now`, or took.
+fn last_turn_seconds(child: &AgentSession, now: u64) -> Option<u64> {
+    let turn = child.turns.last()?;
+    let end = match turn.status {
+        TurnStatus::Running => now,
+        _ => turn.completed_at?,
+    };
+    Some(end.saturating_sub(turn.started_at))
+}
+
+fn subagent_row_status(
+    child: &AgentSession,
+    working: bool,
+    needs_approval: bool,
+    now: u64,
+) -> SubagentRowStatus {
+    if !working {
+        return SubagentRowStatus::Settled(
+            child
+                .subagent
+                .as_ref()
+                .and_then(|origin| origin.worked_seconds),
+        );
+    }
+    let action = if needs_approval {
+        tr!("group.status_needs_approval")
+    } else {
+        components::live_activity_name(child).unwrap_or_else(|| tr!("activity.status_running"))
+    };
+    SubagentRowStatus::Working {
+        action,
+        seconds: last_turn_seconds(child, now).unwrap_or(0),
+    }
+}
+
 /// What [`Raku::settled_subagent_report`] found.
 enum SettledReport {
     Ready(SubagentOutcome, String),
@@ -648,6 +694,23 @@ impl Raku {
         self.subagents.pending.contains_key(&child)
     }
 
+    /// Read on every frame a tool row is visible, from sessions already in
+    /// memory. A working child already repaints the transcript: its events at
+    /// the stream cadence, its elapsed time once a second.
+    pub(super) fn subagent_row_status(&self, child: Uuid) -> Option<SubagentRowStatus> {
+        let session = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == child)?;
+        Some(subagent_row_status(
+            session,
+            self.subagent_is_working(child),
+            self.awaits_approval(child),
+            unix_time(),
+        ))
+    }
+
     pub(super) fn is_subagent_session(&self, id: Uuid) -> bool {
         self.subagent_index().children.contains(&id)
     }
@@ -823,6 +886,7 @@ impl Raku {
             read_only,
             background: call.is_none(),
             delivered: false,
+            worked_seconds: None,
         });
         let child_id = session.id;
         let blocking_request_id = call.clone();
@@ -1068,6 +1132,7 @@ impl Raku {
         {
             origin.background = background;
             origin.delivered = false;
+            origin.worked_seconds = None;
         }
         let parent_turn = self
             .state
@@ -1542,12 +1607,12 @@ impl Raku {
                 }
                 (None, None) => {}
             }
-            if let Some(origin) = self
-                .state
-                .session_mut(child_id)
-                .and_then(|session| session.subagent.as_mut())
-            {
-                origin.delivered = true;
+            if let Some(child) = self.state.session_mut(child_id) {
+                let worked_seconds = last_turn_seconds(child, unix_time());
+                if let Some(origin) = child.subagent.as_mut() {
+                    origin.delivered = true;
+                    origin.worked_seconds = worked_seconds;
+                }
             }
         }
         self.subagents.reconciling = false;
@@ -1816,6 +1881,7 @@ mod tests {
             read_only: true,
             background: false,
             delivered: false,
+            worked_seconds: None,
         });
         child
     }
@@ -1894,6 +1960,141 @@ mod tests {
             runtime_id: None,
             request_id: Some("call".into()),
             long_report: None,
+        }
+    }
+
+    fn working_child(parent: &AgentSession, activity: ActivityItem) -> AgentSession {
+        let mut child = child_of(parent, "call-1");
+        child.begin_turn("look");
+        child.status = SessionStatus::Working;
+        child.turns[0].started_at = 1_000;
+        push_transcript_activity(&mut child, activity, false);
+        child
+    }
+
+    #[test]
+    fn a_tool_row_says_what_its_subagent_does_and_for_how_long() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let mut read = ActivityItem::new(
+            Some("read".into()),
+            ActivityKind::FileRead,
+            "Read",
+            None,
+            false,
+        );
+        read.display_target = Some("/repo/src/theme.rs".into());
+        let mut child = working_child(&parent, read);
+        let working = |action: &str, seconds| SubagentRowStatus::Working {
+            action: action.into(),
+            seconds,
+        };
+        assert_eq!(
+            subagent_row_status(&child, true, false, 1_012),
+            working("Reading theme.rs", 12)
+        );
+        assert_eq!(
+            subagent_row_status(&child, true, true, 1_012),
+            working("Needs approval", 12)
+        );
+        // Between two actions the last one stays, so the row does not flicker.
+        child.transcript_blocks[0].activities[0].complete = true;
+        assert_eq!(
+            subagent_row_status(&child, true, false, 1_013),
+            working("Read theme.rs", 13)
+        );
+        // Writing its answer: nothing to name.
+        child.push_message(MessageRole::Assistant, "The theme");
+        assert_eq!(
+            subagent_row_status(&child, true, false, 1_014),
+            working("Running", 14)
+        );
+        // Its report is still being stored: the time stands still.
+        child.finish_active_turn(TurnStatus::Completed);
+        child.turns[0].completed_at = Some(1_020);
+        assert_eq!(
+            subagent_row_status(&child, true, false, 1_090),
+            working("Running", 20)
+        );
+        assert_eq!(last_turn_seconds(&child, 1_090), Some(20));
+
+        // Settled: from the origin, as an unopened session has no turns.
+        child.turns.clear();
+        child.detail_loaded = false;
+        assert_eq!(
+            subagent_row_status(&child, false, false, 2_000),
+            SubagentRowStatus::Settled(None)
+        );
+        child.subagent.as_mut().unwrap().worked_seconds = Some(20);
+        assert_eq!(
+            subagent_row_status(&child, false, false, 2_000),
+            SubagentRowStatus::Settled(Some(20))
+        );
+    }
+
+    #[test]
+    fn a_long_command_is_cut_to_one_short_line() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let action = |command: &str| {
+            let mut run = ActivityItem::new(
+                Some("run".into()),
+                ActivityKind::Command,
+                "Command",
+                None,
+                false,
+            );
+            run.display_target = Some(command.into());
+            components::live_activity_name(&working_child(&parent, run)).unwrap()
+        };
+        assert_eq!(action("cargo test"), "Running cargo test");
+        assert_eq!(action("cat <<'E'\nline\nE"), "Running cat <<'E'…");
+        let long = action(&"字".repeat(500));
+        assert_eq!(long.chars().count(), 49);
+        assert!(long.ends_with('…'));
+    }
+
+    /// What one visible row costs a frame:
+    /// `cargo test -p raku --release subagent_row_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn subagent_row_cost() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        for bytes in [40, 10_000] {
+            let mut sessions = (0..2_000)
+                .map(|_| AgentSession::new(parent.project_id, ProviderKind::Claude))
+                .collect::<Vec<_>>();
+            let mut run = ActivityItem::new(
+                Some("run".into()),
+                ActivityKind::Command,
+                "Command",
+                None,
+                false,
+            );
+            run.display_target = Some("x".repeat(bytes));
+            let mut child = working_child(&parent, run);
+            // A long run: the lookup must not depend on what came before.
+            for index in 0..500 {
+                let mut done = ActivityItem::new(
+                    Some(format!("done-{index}")),
+                    ActivityKind::FileRead,
+                    "Read",
+                    None,
+                    true,
+                );
+                done.display_target = Some("/repo/src/theme.rs".into());
+                child.transcript_blocks[0].activities.insert(0, done);
+            }
+            let id = child.id;
+            sessions.push(child);
+            let rounds = 5_000;
+            let started = Instant::now();
+            for now in 0..rounds {
+                let child = sessions.iter().find(|session| session.id == id).unwrap();
+                std::hint::black_box(subagent_row_status(child, true, false, 1_000 + now));
+            }
+            println!(
+                "{bytes}-byte command, 2,001 sessions: {:?} per row",
+                started.elapsed() / rounds as u32
+            );
         }
     }
 
