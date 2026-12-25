@@ -144,6 +144,10 @@ impl SettingsWindow {
                     if raku.settings_page == SettingsPage::Skills {
                         raku.ensure_skills_catalog(true, cx);
                     }
+                    // Catches a CLI installed or signed in to elsewhere.
+                    if raku.settings_page == SettingsPage::Providers {
+                        raku.refresh_provider_detection(None);
+                    }
                 } else {
                     raku.commit_settings_edits(cx);
                 }
@@ -270,6 +274,10 @@ impl Raku {
         self.settings_scroll.set_offset(gpui::Point::default());
         if page == SettingsPage::Skills {
             self.ensure_skills_catalog(false, cx);
+        }
+        if page == SettingsPage::Providers {
+            self.refresh_provider_detection(None);
+            self.check_provider_updates(cx);
         }
         if page == SettingsPage::Backups {
             self.refresh_backups(cx);
@@ -983,40 +991,6 @@ impl Raku {
 
     fn render_providers_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
-        let checking = self.provider_detection_remaining > 0;
-        let checked_label = self
-            .provider_detection_checked_at
-            .filter(|_| !checking)
-            .map(|checked_at| detection_checked_label(checked_at.elapsed()));
-
-        let refresh = div()
-            .id("refresh-providers")
-            .tab_index(0)
-            .focus_ring(theme)
-            .h(px(28.0))
-            .px(px(11.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .cursor_default()
-            .text_size(sp(SMALL_UI_FONT_SIZE))
-            .text_color(theme.text_secondary)
-            .opacity(if checking { 0.6 } else { 1.0 })
-            .hover(|element| element.bg(theme.overlay))
-            .child(icon("icons/rotate-cw.svg", 11.0, theme.text_tertiary))
-            .child(if checking {
-                tr!("common.checking")
-            } else {
-                tr!("common.refresh")
-            })
-            .on_activation(cx, |this, _, cx| {
-                this.refresh_provider_detection(None);
-                cx.notify();
-            });
-
         let mut rows = div().mt(px(4.0)).flex().flex_col();
         let provider_count = ProviderKind::ALL.len();
         for (index, kind) in ProviderKind::ALL.into_iter().enumerate() {
@@ -1167,6 +1141,7 @@ impl Raku {
                                 .child(detail),
                         ),
                 )
+                .children(self.render_provider_update(kind, theme, cx))
                 .child(expand_button)
                 .when(installed, |element| element.child(toggle));
 
@@ -1194,49 +1169,71 @@ impl Raku {
             .bg(theme.settings_card())
             .child(
                 div()
-                    .flex()
-                    .items_start()
-                    .gap(px(20.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(sp(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(tr!("providers.coding_agents")),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(5.0))
-                                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                                    .line_height(sp(18.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(tr!("providers.description")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap(px(6.0))
-                            .child(refresh)
-                            .when_some(checked_label, |element, label| {
-                                element.child(
-                                    div()
-                                        .text_size(sp(SMALL_UI_FONT_SIZE))
-                                        .text_color(theme.text_ghost)
-                                        .child(SharedString::from(label)),
-                                )
-                            }),
-                    ),
+                    .text_size(sp(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(tr!("providers.coding_agents")),
+            )
+            .child(
+                div()
+                    .mt(px(5.0))
+                    .text_size(sp(SMALL_UI_FONT_SIZE))
+                    .line_height(sp(18.0))
+                    .text_color(theme.text_secondary)
+                    .child(tr!("providers.description")),
             )
             .child(rows)
             .into_any_element()
+    }
+
+    /// The row's update button, shown while a newer CLI release is available
+    /// or being installed.
+    fn render_provider_update(
+        &self,
+        kind: ProviderKind,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let updating = self.provider_updating(kind);
+        let label = if updating {
+            tr!("updater.updating")
+        } else {
+            tr!(
+                "providers.update_to",
+                version = self.available_provider_update(kind)?
+            )
+        };
+        Some(
+            div()
+                .id(SharedString::from(format!("provider-update-{}", kind.id())))
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
+                // Stays in the tab order while updating so focus holds still.
+                .tab_index(0)
+                .focus_ring(theme)
+                .h(px(28.0))
+                .px(px(11.0))
+                .flex_none()
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(theme.border_strong)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_default()
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .text_color(theme.text_secondary)
+                .when(!updating, |button| {
+                    button.hover(|style| style.bg(theme.overlay))
+                })
+                .child(if updating {
+                    motion::spin_slow(icon("icons/loader-circle.svg", 11.0, theme.text_tertiary))
+                } else {
+                    icon("icons/download.svg", 11.0, theme.accent).into_any_element()
+                })
+                .child(label)
+                .on_activation(cx, move |this, _, cx| this.update_provider(kind, cx)),
+        )
     }
 
     /// The expanded row's settings body: the binary override for this
@@ -1558,19 +1555,6 @@ fn code_font_size_label(pixels: f32) -> String {
         .map(font_size_label)
         // Older settings can hold sizes outside the three presets.
         .unwrap_or_else(|| format!("{pixels} px"))
-}
-
-/// "Checked …" caption for the Providers page. Recomputed whenever the page
-/// redraws; precision beyond the minute is noise here.
-fn detection_checked_label(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    if seconds < 90 {
-        tr!("providers.checked_just_now")
-    } else if seconds < 3600 {
-        tr!("providers.checked_minutes_ago", count = seconds / 60)
-    } else {
-        tr!("providers.checked_hours_ago", count = seconds / 3600)
-    }
 }
 
 /// Keep the full binary path, abbreviating only the user's home directory.

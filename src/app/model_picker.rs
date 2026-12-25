@@ -401,7 +401,7 @@ impl Raku {
             let label = if !self.model_search.read(cx).content().trim().is_empty() {
                 tr!("models.none_found")
             } else if !self.provider_model_discoveries_pending.is_empty()
-                || self.provider_detection_checked_at.is_none()
+                || !self.provider_detection_completed
             {
                 tr!("models.loading")
             } else {

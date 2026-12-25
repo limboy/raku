@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -85,6 +85,35 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     spawn(command)?.wait_with_output()
+}
+
+/// Run `command` in its own process group, killing the group after `timeout`,
+/// and return its interleaved stdout and stderr.
+///
+/// Output goes to an unlinked file rather than a pipe, because a background
+/// process the command leaves behind would hold a pipe open forever.
+pub(crate) fn output_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<(ExitStatus, String)> {
+    let path = std::env::temp_dir().join(format!("raku-output-{}", uuid::Uuid::new_v4()));
+    let mut log = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    fs::remove_file(&path)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
+        .process_group(0);
+    let status = wait_for_child(&mut spawn(command)?, timeout)?;
+    let mut output = Vec::new();
+    log.seek(SeekFrom::Start(0))?;
+    log.read_to_end(&mut output)?;
+    Ok((status, String::from_utf8_lossy(&output).into_owned()))
 }
 
 /// Normalize a Raku-owned provider thread before a dependency spawns the child
@@ -469,6 +498,31 @@ mod tests {
             .and_then(|(_, value)| value)
             .expect("a provider command sets PATH for its child");
         std::env::split_paths(path).collect()
+    }
+
+    #[test]
+    fn output_with_timeout_ignores_processes_left_behind() {
+        let started_at = Instant::now();
+        let (status, output) = output_with_timeout(
+            Command::new("/bin/sh").args(["-c", "sleep 5 & echo out; echo err >&2; exit 3"]),
+            Duration::from_secs(4),
+        )
+        .unwrap();
+
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(output, "out\nerr\n");
+        assert!(started_at.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn output_with_timeout_stops_a_stuck_command() {
+        let error = output_with_timeout(
+            Command::new("/bin/sleep").arg("30"),
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     /// A CLI resolved from a directory the desktop `PATH` never had must run

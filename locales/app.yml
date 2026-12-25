@@ -361,10 +361,6 @@ input.find:
 input.replace:
   en: Replace
 
-common.checking:
-  en: Checking…
-common.refresh:
-  en: Refresh
 common.recheck:
   en: Recheck
 common.reset:
@@ -388,7 +384,7 @@ settings.automatic_updates_description:
 providers.coding_agents:
   en: Coding agents
 providers.description:
-  en: Raku drives agent CLIs installed on this computer. Install or sign in with each agent's own CLI, then refresh
+  en: Raku drives agent CLIs installed on this computer. Install or sign in with each agent's own CLI; Raku looks for them again whenever you open this page
 providers.check_failed:
   en: "Could not check %{command}: %{error}"
 providers.show_settings:
@@ -421,12 +417,14 @@ providers.binary_path:
   en: Binary path
 providers.binary_path_description:
   en: The executable Raku launches for %{provider}. Press Return to apply; leave empty to detect from PATH
-providers.checked_just_now:
-  en: Checked just now
-providers.checked_minutes_ago:
-  en: Checked %{count}m ago
-providers.checked_hours_ago:
-  en: Checked %{count}h ago
+providers.update_to:
+  en: Update to v%{version}
+providers.updated:
+  en: "%{provider} updated to v%{version}"
+providers.update_unchanged:
+  en: "%{provider} is still v%{version}. Its updater found nothing newer to install"
+providers.update_failed:
+  en: "Could not update %{provider}: %{error}"
 providers.system_prompt:
   en: System prompt
 providers.system_prompt_description:

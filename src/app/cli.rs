@@ -121,9 +121,7 @@ async fn send(
     // started now would only report that its provider is missing.
     let deadline = Instant::now() + PROVIDER_DETECTION_TIMEOUT;
     while !window
-        .update(cx, |raku, _, _| {
-            raku.provider_detection_checked_at.is_some()
-        })
+        .update(cx, |raku, _, _| raku.provider_detection_completed)
         .map_err(quitting)?
     {
         if Instant::now() >= deadline {

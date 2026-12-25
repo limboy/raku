@@ -333,12 +333,14 @@ impl DaemonClient {
         runtime_id: Uuid,
         command: Command,
     ) -> anyhow::Result<PendingResponse> {
-        // Copying a large local snapshot can outlive an ordinary RPC. Keep
-        // the UI asynchronous without reporting a timeout while the daemon
-        // is still publishing a valid backup or restore handoff.
+        // Copying a large local snapshot or downloading a CLI update can
+        // outlive an ordinary RPC. Keep the UI asynchronous without reporting
+        // a timeout while the daemon is still working on it.
         let timeout = if matches!(
             &command,
-            Command::CreateBackup { .. } | Command::StageRestore { .. }
+            Command::CreateBackup { .. }
+                | Command::StageRestore { .. }
+                | Command::UpdateProvider { .. }
         ) {
             Duration::from_secs(30 * 60)
         } else {

@@ -177,8 +177,6 @@ input.detected_automatically: 自动检测
 input.search_or_enter_address: 搜索或输入网址
 input.find: 查找
 input.replace: 替换
-common.checking: 正在检查…
-common.refresh: 刷新
 common.recheck: 重新检查
 common.reset: 重置
 common.revoke: 撤销授权
@@ -189,7 +187,7 @@ settings.local_by_default_description: 项目、对话和设置均存储在这�
 settings.automatic_updates: 自动更新
 settings.automatic_updates_description: 在后台检查新版本，并在发现更新时提示安装
 providers.coding_agents: 编程智能体
-providers.description: Raku 调用安装在这台电脑上的智能体命令行工具。请先安装相应工具或完成登录，然后刷新
+providers.description: Raku 调用安装在这台电脑上的智能体命令行工具。请先安装相应工具或完成登录；每次打开此页面时，Raku 都会重新检测
 providers.check_failed: "无法检查 %{command}：%{error}"
 providers.show_settings: 显示 %{provider} 设置
 providers.hide_settings: 隐藏 %{provider} 设置
@@ -206,9 +204,10 @@ providers.detected_as: 已检测到 %{command}
 providers.searches_path: Raku 未在 PATH 中找到 %{command}
 providers.binary_path: 可执行文件路径
 providers.binary_path_description: Raku 用于启动 %{provider} 的可执行文件。按 Return 应用；留空则从 PATH 自动检测
-providers.checked_just_now: 刚刚检查过
-providers.checked_minutes_ago: "%{count} 分钟前检查过"
-providers.checked_hours_ago: "%{count} 小时前检查过"
+providers.update_to: 更新到 v%{version}
+providers.updated: "%{provider} 已更新到 v%{version}"
+providers.update_unchanged: "%{provider} 仍为 v%{version}，其更新程序未找到更新的版本"
+providers.update_failed: "无法更新 %{provider}：%{error}"
 providers.system_prompt: 系统提示词
 providers.system_prompt_description: 在每个 %{provider} 会话（包括侧边对话和子智能体）中追加在 Raku 自身指令之后。空闲会话会在下一条消息时应用修改
 providers.system_prompt_placeholder: "适用于所有 %{provider} 模型的可选指令…"

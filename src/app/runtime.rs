@@ -1435,8 +1435,8 @@ impl Raku {
         changed
     }
 
-    /// Re-detect provider CLIs off-thread — every provider for the Providers
-    /// page's refresh, or one whose binary override just changed. Also re-runs
+    /// Re-detect provider CLIs off-thread — every provider when the Providers
+    /// page opens, or one whose binary override just changed. Also re-runs
     /// model discovery and version probes for whatever the detection finds
     /// installed.
     pub(super) fn refresh_provider_detection(&mut self, scope: Option<ProviderKind>) {
@@ -1503,7 +1503,7 @@ impl Raku {
             let installed = probe.installed;
             self.provider_detection_remaining = self.provider_detection_remaining.saturating_sub(1);
             if self.provider_detection_remaining == 0 {
-                self.provider_detection_checked_at = Some(Instant::now());
+                self.provider_detection_completed = true;
             }
             if let Some(existing) = self
                 .probes
@@ -1561,7 +1561,7 @@ impl Raku {
             &self.probes,
             &self.state.disabled_providers,
             locked_provider,
-            self.provider_detection_checked_at.is_some(),
+            self.provider_detection_completed,
         )
     }
 
@@ -4246,7 +4246,7 @@ mod response_fork_title_tests {
 
 #[cfg(test)]
 mod version_tests {
-    use crate::model::parse_cli_version;
+    use crate::model::{cli_version_is_newer, parse_cli_version};
 
     #[test]
     fn parses_common_cli_version_banners() {
@@ -4278,5 +4278,15 @@ mod version_tests {
             parse_cli_version("custom-agent 2025.09.12-4f8d8e2"),
             Some("2025.09.12-4f8d8e2".to_owned())
         );
+    }
+
+    #[test]
+    fn newer_versions_compare_numerically() {
+        assert!(cli_version_is_newer("2.1.100", "2.1.99"));
+        assert!(cli_version_is_newer("1.0.0", "1.0.0-beta.2"));
+        assert!(!cli_version_is_newer("1.0.0", "1.0.0"));
+        assert!(!cli_version_is_newer("1.0", "1.0.0"));
+        assert!(!cli_version_is_newer("2.1.352", "2.1.354"));
+        assert!(!cli_version_is_newer("1.0.0-beta.2", "1.0.0"));
     }
 }

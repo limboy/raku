@@ -372,6 +372,24 @@ impl Backend for RakuBackend {
                 }
                 Ok(ResponsePayload::ProviderProbe { probe, version })
             }
+            Command::FetchProviderLatestVersion {
+                provider,
+                binary_override,
+            } => {
+                let binary = installed_provider_binary(provider, binary_override.as_deref())?;
+                Ok(ResponsePayload::ProviderVersion {
+                    version: crate::provider_update::latest_version(provider, &binary)?,
+                })
+            }
+            Command::UpdateProvider {
+                provider,
+                binary_override,
+            } => {
+                let binary = installed_provider_binary(provider, binary_override.as_deref())?;
+                Ok(ResponsePayload::ProviderVersion {
+                    version: crate::provider_update::update(provider, &binary)?,
+                })
+            }
             Command::FetchPlanUsage {
                 provider,
                 binary_override: _,
@@ -1760,16 +1778,23 @@ impl RakuBackend {
     }
 
     fn provider_binary(&self, provider: ProviderKind) -> anyhow::Result<PathBuf> {
-        ensure_shell_environment();
         let settings = self.settings.get();
         let binary_override = settings
             .provider_binary_overrides
             .get(&provider)
             .map(String::as_str);
-        crate::model::provider_probe(provider, binary_override)
-            .path
-            .ok_or_else(|| anyhow!("{} is not installed on the daemon", provider.display_name()))
+        installed_provider_binary(provider, binary_override)
     }
+}
+
+fn installed_provider_binary(
+    provider: ProviderKind,
+    binary_override: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    ensure_shell_environment();
+    crate::model::provider_probe(provider, binary_override)
+        .path
+        .ok_or_else(|| anyhow!("{} is not installed on the daemon", provider.display_name()))
 }
 
 fn validate_message_rewind(source: &AgentSession, turn_count: usize) -> anyhow::Result<()> {
@@ -2015,6 +2040,8 @@ fn handle_driver_command(
         | Command::CreateBackup { .. }
         | Command::StageRestore { .. }
         | Command::ProbeProvider { .. }
+        | Command::FetchProviderLatestVersion { .. }
+        | Command::UpdateProvider { .. }
         | Command::FetchPlanUsage { .. }
         | Command::LoadSkills { .. }
         | Command::SetSkillsEnabled { .. }

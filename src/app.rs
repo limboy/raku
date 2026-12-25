@@ -1144,16 +1144,9 @@ impl SessionNavigation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SessionActivationTransition {
     Visit,
-    Message {
-        message_id: Uuid,
-        query: String,
-    },
-    Back {
-        from: Uuid,
-    },
-    Forward {
-        from: Uuid,
-    },
+    Message { message_id: Uuid, query: String },
+    Back { from: Uuid },
+    Forward { from: Uuid },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1258,14 +1251,15 @@ pub struct Raku {
     /// Providers the running re-detection has not answered for yet; empty
     /// means no re-detection is in flight.
     provider_detection_remaining: usize,
-    /// When provider detection last completed, for the page's "Checked" label.
-    provider_detection_checked_at: Option<Instant>,
+    /// Whether provider detection has completed since launch.
+    provider_detection_completed: bool,
     /// The provider row expanded on the Providers page, if any. The binary
     /// override input below edits this provider's entry.
     expanded_provider_settings: Option<ProviderKind>,
     provider_path_input: Entity<TextInput>,
     /// The expanded provider's custom system prompt editor.
     provider_prompts: provider_prompts::ProviderPromptEditor,
+    provider_updates: provider_updates::ProviderUpdates,
     /// Account rate-limit meters per provider, fetched off-thread (Claude and
     /// Codex over HTTPS) and refreshed live by Codex's own stream.
     /// Frames read only this snapshot.
@@ -1755,6 +1749,7 @@ mod model_picker;
 mod project_list;
 mod project_picker;
 mod provider_prompts;
+mod provider_updates;
 mod quit;
 mod render;
 mod right_panel;
@@ -2871,10 +2866,11 @@ impl Raku {
                 provider_detection_tx,
                 provider_detection_events,
                 provider_detection_remaining: 0,
-                provider_detection_checked_at: None,
+                provider_detection_completed: false,
                 expanded_provider_settings: None,
                 provider_path_input,
                 provider_prompts,
+                provider_updates: provider_updates::ProviderUpdates::default(),
                 plan_usage: HashMap::new(),
                 plan_usage_error: HashMap::new(),
                 plan_usage_tx,

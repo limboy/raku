@@ -183,8 +183,6 @@ input.search_or_enter_address: 検索またはアドレスを入力
 input.find: 検索
 input.replace: 置換
 
-common.checking: 確認中…
-common.refresh: 更新
 common.recheck: 再確認
 common.reset: リセット
 common.revoke: 許可を解除
@@ -197,7 +195,7 @@ settings.automatic_updates: 自動アップデート
 settings.automatic_updates_description: バックグラウンドで新しいバージョンを確認し、インストールを案内します
 
 providers.coding_agents: コーディングエージェント
-providers.description: Raku はこのコンピュータにインストールされたエージェントの CLI を使用します。各エージェントの CLI をインストールするかログインしてから、更新してください
+providers.description: Raku はこのコンピュータにインストールされたエージェントの CLI を使用します。各エージェントの CLI をインストールするかログインしてください。このページを開くたびに Raku が再検出します
 providers.check_failed: "%{command} を確認できませんでした：%{error}"
 providers.show_settings: "%{provider} の設定を表示"
 providers.hide_settings: "%{provider} の設定を隠す"
@@ -214,9 +212,10 @@ providers.detected_as: "%{command} として検出されました"
 providers.searches_path: Raku は PATH で %{command} を検出できませんでした
 providers.binary_path: 実行ファイルのパス
 providers.binary_path_description: Raku が %{provider} の起動に使用する実行ファイルです。Return キーで適用します。空欄にすると PATH から自動検出します
-providers.checked_just_now: たった今確認済み
-providers.checked_minutes_ago: "%{count} 分前に確認済み"
-providers.checked_hours_ago: "%{count} 時間前に確認済み"
+providers.update_to: v%{version} にアップデート
+providers.updated: "%{provider} を v%{version} にアップデートしました"
+providers.update_unchanged: "%{provider} は v%{version} のままです。新しいバージョンは見つかりませんでした"
+providers.update_failed: "%{provider} をアップデートできませんでした：%{error}"
 providers.system_prompt: システムプロンプト
 providers.system_prompt_description: すべての %{provider} セッション（サイドチャットとサブエージェントを含む）で Raku 自身の指示の後に追加されます。待機中のセッションは次のメッセージから変更を反映します
 providers.system_prompt_placeholder: "すべての %{provider} モデルへの任意の指示…"

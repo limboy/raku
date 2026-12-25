@@ -34,6 +34,7 @@ pub mod model_catalog;
 pub mod persistence;
 pub mod pi_session;
 pub mod projectless;
+mod provider_update;
 mod resources;
 pub mod session_catalog;
 pub mod settings;

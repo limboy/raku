@@ -22,8 +22,8 @@ use crate::skills::SkillsCatalog;
 use crate::usage::PlanUsage;
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-// v31 adds the simulator host tools.
-pub const PROTOCOL_VERSION: u32 = 31;
+// v32 adds provider CLI updates.
+pub const PROTOCOL_VERSION: u32 = 32;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 /// Limit on messages before the daemon has authenticated the client,
 /// including the hello and its replay cursors.
@@ -213,6 +213,16 @@ pub enum Command {
         binary_override: Option<String>,
         discover_models: bool,
         probe_version: bool,
+    },
+    /// Looks up the newest release of an installed provider CLI.
+    FetchProviderLatestVersion {
+        provider: ProviderKind,
+        binary_override: Option<String>,
+    },
+    /// Runs an installed provider CLI's own updater.
+    UpdateProvider {
+        provider: ProviderKind,
+        binary_override: Option<String>,
     },
     FetchPlanUsage {
         provider: ProviderKind,
@@ -480,6 +490,10 @@ pub enum ResponsePayload {
     ProviderProbe {
         probe: ProviderProbe,
         version: Option<String>,
+    },
+    /// The latest published version, or the installed one after an update.
+    ProviderVersion {
+        version: String,
     },
     PlanUsage {
         usage: Option<PlanUsage>,

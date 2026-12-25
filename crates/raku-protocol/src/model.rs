@@ -383,6 +383,29 @@ pub fn parse_cli_version(output: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether `latest` is a newer release than `current`, both as returned by
+/// [`parse_cli_version`]. A pre-release is older than its final release;
+/// pre-releases of the same version are not ordered.
+pub fn cli_version_is_newer(latest: &str, current: &str) -> bool {
+    fn split(version: &str) -> (Vec<u64>, bool) {
+        let (release, prerelease) = match version.split_once('-') {
+            Some((release, _)) => (release, true),
+            None => (version, false),
+        };
+        let mut numbers = release
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect::<Vec<_>>();
+        while numbers.last() == Some(&0) {
+            numbers.pop();
+        }
+        (numbers, prerelease)
+    }
+    let (latest, latest_prerelease) = split(latest);
+    let (current, current_prerelease) = split(current);
+    latest > current || (latest == current && current_prerelease && !latest_prerelease)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Project {
     pub id: Uuid,

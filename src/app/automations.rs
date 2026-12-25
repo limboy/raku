@@ -1191,9 +1191,7 @@ impl Raku {
             if manual {
                 self.show_toast(error);
                 cx.notify();
-            } else if self.provider_detection_remaining == 0
-                && self.provider_detection_checked_at.is_some()
-            {
+            } else if self.provider_detection_remaining == 0 && self.provider_detection_completed {
                 self.record_automation_failure(session_id, 0, error, false, cx);
             }
             return false;
