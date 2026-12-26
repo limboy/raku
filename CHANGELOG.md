@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Transcript summaries are short and consistent again: every group shows counts, such as "Ran 3 commands · 2 file edits". Expand one to see the details
+
 ## [4.3.1] - 2026-12-26
 
 - Add a read-only `session_history` tool so agents can check conversation overviews, list sessions, search messages, and read excerpts in the current project or across all projects (unavailable in side chats)

@@ -3274,7 +3274,7 @@ impl Raku {
                             }))
             };
             let group_running = activities.iter().any(running);
-            // The title names the work, so a thought not yet marked complete
+            // The title counts the work, so a thought not yet marked complete
             // must not turn "Ran 2 commands" into "Running 2 commands".
             let work_running = activities
                 .iter()
