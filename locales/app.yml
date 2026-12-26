@@ -3344,3 +3344,21 @@ simulator.annotate_cancel:
   en: Cancel annotation
 simulator.annotate_send:
   en: Send annotated screenshot
+quick_entry.title:
+  en: Quick Entry
+quick_entry.placeholder:
+  en: Ask anything…
+quick_entry.send:
+  en: Send
+quick_entry.settings_title:
+  en: Quick Entry shortcut
+quick_entry.settings_description:
+  en: Global shortcut to open the floating prompt box from any app.
+quick_entry.shortcut_off:
+  en: Off
+quick_entry.shortcut_failed:
+  en: Could not register the global Quick Entry shortcut. Another app may be using it.
+quick_entry.no_provider:
+  en: No enabled agent provider is available.
+quick_entry.default_model:
+  en: Default model

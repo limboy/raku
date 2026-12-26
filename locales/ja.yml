@@ -1696,3 +1696,12 @@ simulator.annotate_undo: 取り消す
 simulator.annotate_clear: 注釈を消去
 simulator.annotate_cancel: 注釈をキャンセル
 simulator.annotate_send: 注釈付きスクリーンショットを送信
+quick_entry.title: クイック入力
+quick_entry.placeholder: 何でも入力…
+quick_entry.send: 送信
+quick_entry.settings_title: クイック入力のショートカット
+quick_entry.settings_description: どのアプリからでもフローティング入力欄を開くグローバルショートカット。
+quick_entry.shortcut_off: オフ
+quick_entry.shortcut_failed: クイック入力のグローバルショートカットを登録できませんでした。他のアプリが使用している可能性があります。
+quick_entry.no_provider: 利用可能な有効エージェントがありません。
+quick_entry.default_model: デフォルトモデル

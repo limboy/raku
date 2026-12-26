@@ -320,6 +320,7 @@ pub struct AppSettings {
     /// applied.
     pub code_font_size: f32,
     pub render_math: bool,
+    pub quick_entry_shortcut: QuickEntryShortcut,
     pub backup_directory: Option<PathBuf>,
     /// Provider and model for read-only side chats. Pi defaults to a
     /// discovered DeepSeek model; an unset legacy provider is treated as Pi.
@@ -384,6 +385,7 @@ impl Default for AppSettings {
             transcript_font_size: TranscriptFontSize::default(),
             code_font_size: DEFAULT_CODE_FONT_SIZE,
             render_math: true,
+            quick_entry_shortcut: QuickEntryShortcut::default(),
             backup_directory: None,
             side_chat_provider: Some(ProviderKind::Pi),
             side_chat_model: None,
@@ -404,6 +406,59 @@ impl AppSettings {
         self.side_chat_reasoning_effort
             .get_or_insert_with(|| "low".into());
         normalize_subagents(&mut self.subagents);
+    }
+}
+
+/// Global macOS hotkey that toggles the floating Quick Entry prompt panel.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickEntryShortcut {
+    #[default]
+    AltSpace,
+    ShiftAltSpace,
+    CtrlShiftSpace,
+    ShiftCmdSpace,
+    CtrlAltSpace,
+    Disabled,
+}
+
+impl QuickEntryShortcut {
+    pub const ALL: [Self; 6] = [
+        Self::AltSpace,
+        Self::ShiftAltSpace,
+        Self::CtrlShiftSpace,
+        Self::ShiftCmdSpace,
+        Self::CtrlAltSpace,
+        Self::Disabled,
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            Self::AltSpace => "⌥Space".to_owned(),
+            Self::ShiftAltSpace => "⇧⌥Space".to_owned(),
+            Self::CtrlShiftSpace => "⌃⇧Space".to_owned(),
+            Self::ShiftCmdSpace => "⇧⌘Space".to_owned(),
+            Self::CtrlAltSpace => "⌃⌥Space".to_owned(),
+            Self::Disabled => raku_protocol::tr!("quick_entry.shortcut_off"),
+        }
+    }
+
+    /// Carbon `(virtual_key_code, modifier_flags)` for `RegisterEventHotKey`.
+    pub fn carbon_hotkey(self) -> Option<(u32, u32)> {
+        const KEY_SPACE: u32 = 49;
+        const CMD_KEY: u32 = 0x0100;
+        const SHIFT_KEY: u32 = 0x0200;
+        const OPTION_KEY: u32 = 0x0800;
+        const CONTROL_KEY: u32 = 0x1000;
+
+        match self {
+            Self::AltSpace => Some((KEY_SPACE, OPTION_KEY)),
+            Self::ShiftAltSpace => Some((KEY_SPACE, SHIFT_KEY | OPTION_KEY)),
+            Self::CtrlShiftSpace => Some((KEY_SPACE, CONTROL_KEY | SHIFT_KEY)),
+            Self::ShiftCmdSpace => Some((KEY_SPACE, SHIFT_KEY | CMD_KEY)),
+            Self::CtrlAltSpace => Some((KEY_SPACE, CONTROL_KEY | OPTION_KEY)),
+            Self::Disabled => None,
+        }
     }
 }
 
@@ -579,6 +634,8 @@ pub struct PersistedState {
     pub code_font_size: f32,
     #[serde(default = "default_render_math")]
     pub render_math: bool,
+    #[serde(default)]
+    pub quick_entry_shortcut: QuickEntryShortcut,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -684,6 +741,7 @@ impl PersistedState {
             transcript_font_size: TranscriptFontSize::default(),
             code_font_size: DEFAULT_CODE_FONT_SIZE,
             render_math: true,
+            quick_entry_shortcut: QuickEntryShortcut::default(),
             backup_directory: None,
             side_chat_provider: Some(ProviderKind::Pi),
             side_chat_model: None,
@@ -984,6 +1042,7 @@ impl PersistedState {
             transcript_font_size: self.transcript_font_size,
             code_font_size: self.code_font_size,
             render_math: self.render_math,
+            quick_entry_shortcut: self.quick_entry_shortcut,
             backup_directory: self.backup_directory.clone(),
             side_chat_provider: self.side_chat_provider,
             side_chat_model: self.side_chat_model.clone(),
@@ -1042,6 +1101,7 @@ impl PersistedState {
         self.transcript_font_size = settings.transcript_font_size;
         self.code_font_size = sanitized_code_font_size(settings.code_font_size);
         self.render_math = settings.render_math;
+        self.quick_entry_shortcut = settings.quick_entry_shortcut;
         self.backup_directory = settings.backup_directory;
         self.side_chat_provider = settings.side_chat_provider;
         self.side_chat_model = settings.side_chat_model;
@@ -3259,6 +3319,34 @@ mod tests {
         assert_eq!(p4.session_deltas.len(), 1);
         assert_eq!(p4.session_deltas[0].message_count, 2);
         assert!(p4.session_deltas[0].message_upserts.is_empty());
+    }
+
+    #[test]
+    fn quick_entry_shortcut_defaults_when_missing_and_round_trips() {
+        let missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.quick_entry_shortcut, QuickEntryShortcut::AltSpace);
+
+        let mut state = PersistedState::empty();
+        assert_eq!(state.quick_entry_shortcut, QuickEntryShortcut::AltSpace);
+
+        state.quick_entry_shortcut = QuickEntryShortcut::ShiftAltSpace;
+        let encoded = serde_json::to_string(&state.app_settings()).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.quick_entry_shortcut,
+            QuickEntryShortcut::ShiftAltSpace
+        );
+
+        let mut restored = PersistedState::empty();
+        restored.apply_app_settings(decoded);
+        assert_eq!(
+            restored.quick_entry_shortcut,
+            QuickEntryShortcut::ShiftAltSpace
+        );
+
+        let disabled: AppSettings =
+            serde_json::from_str(r#"{"quick_entry_shortcut":"disabled"}"#).unwrap();
+        assert_eq!(disabled.quick_entry_shortcut, QuickEntryShortcut::Disabled);
     }
 }
 

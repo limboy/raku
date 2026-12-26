@@ -727,6 +727,9 @@ pub struct TextInput {
     /// A plain click landed while the field was unfocused; unless it grows
     /// into a drag-selection first, the release selects everything.
     focus_click_select_all: bool,
+    /// Optional keyboard Tab index so hosts like dialogs and Quick Entry can
+    /// include the field in Tab/Shift-Tab traversal.
+    tab_index: Option<isize>,
     /// Language for paint-only syntax colouring, in code mode.
     language: Option<Lang>,
     /// Paint code-editor chrome: GitHub foreground/caret/selection, active-line
@@ -866,6 +869,7 @@ impl TextInput {
             keep_focus_on_outside_click: false,
             select_all_on_focus_click: false,
             focus_click_select_all: false,
+            tab_index: None,
             language: None,
             code_editor: false,
             line_starts: vec![0],
@@ -1048,6 +1052,13 @@ impl TextInput {
             self.trailing_hint = hint;
             cx.notify();
         }
+    }
+
+    /// Participate in keyboard Tab focus traversal at the given tab index.
+    pub fn tab_index(mut self, index: isize) -> Self {
+        self.focus_handle = self.focus_handle.tab_index(index).tab_stop(true);
+        self.tab_index = Some(index);
+        self
     }
 
     /// Let the text wrap onto multiple lines: Enter inserts a newline unless
@@ -4103,6 +4114,9 @@ impl Render for TextInput {
             .key_context("TextInput")
             .id("composer-field")
             .track_focus(&self.focus_handle(cx))
+            .when_some(self.tab_index, |field, index| {
+                field.tab_index(index).tab_stop(true)
+            })
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
@@ -4725,9 +4739,9 @@ mod tests {
         ComposerEvent, ComposerInput, ComposerSessionLinkPaste, ComposerTextSnippetPaste,
         DeleteToLineEnd, DeleteToLineStart, DeleteToParagraphEnd, EditHistory, FieldMode,
         SearchPaint, TextInput, UNDO_GROUP_INTERVAL, UNDO_HISTORY_CAP, caret_vertical_bounds,
-        cursor_should_be_visible, input_text_runs, is_pasted_text_snippet, media_paste_entries, next_word_boundary,
-        pasted_text_for_mode, pasted_text_title, previous_word_boundary, single_line_scroll,
-        trimmed_splice, visual_row_count, word_range_at,
+        cursor_should_be_visible, input_text_runs, is_pasted_text_snippet, media_paste_entries,
+        next_word_boundary, pasted_text_for_mode, pasted_text_title, previous_word_boundary,
+        single_line_scroll, trimmed_splice, visual_row_count, word_range_at,
     };
 
     struct InputHarness {

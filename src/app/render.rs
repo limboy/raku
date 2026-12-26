@@ -328,6 +328,7 @@ impl Render for Raku {
             .on_action(cx.listener(Self::toggle_right_panel_action))
             .on_action(cx.listener(Self::toggle_side_chat_action))
             .on_action(cx.listener(Self::toggle_command_palette_action))
+            .on_action(cx.listener(Self::toggle_quick_entry_action))
             .on_action(cx.listener(Self::open_resume_picker_action))
             .on_action(cx.listener(Self::toggle_fps_counter_action))
             .on_action(cx.listener(Self::navigate_back_action))

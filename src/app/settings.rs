@@ -499,6 +499,7 @@ impl Raku {
         let theme = Theme::current(cx);
         let selected_theme = self.state.theme;
         let selected_language = self.state.language;
+        let selected_quick_entry_shortcut = self.state.quick_entry_shortcut;
         let interface_font_selector = self.render_font_selector(FontTarget::Interface, cx);
         let transcript_font_selector = self.render_font_selector(FontTarget::Transcript, cx);
         let code_font_selector = self.render_font_selector(FontTarget::Code, cx);
@@ -570,6 +571,29 @@ impl Raku {
                             });
                         })
                         .selected(pixels == selected_code_font_size)
+                    })
+                    .collect()
+            },
+        );
+
+        let weak = cx.entity().downgrade();
+        let quick_entry_handle = self.settings_menu_handle("quick-entry-shortcut-selector", cx);
+        let quick_entry_selector = dropdown(
+            MenuChip::new("quick-entry-shortcut-selector")
+                .label(selected_quick_entry_shortcut.label()),
+            "quick-entry-shortcut-selector-menu",
+            &quick_entry_handle,
+            move |_| {
+                crate::persistence::QuickEntryShortcut::ALL
+                    .into_iter()
+                    .map(|shortcut| {
+                        let weak = weak.clone();
+                        MenuItem::new(shortcut.label(), move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.set_quick_entry_shortcut(shortcut, cx);
+                            });
+                        })
+                        .selected(shortcut == selected_quick_entry_shortcut)
                     })
                     .collect()
             },
@@ -760,6 +784,13 @@ impl Raku {
                     )
                     .child(code_font_size_selector),
             )
+            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
+            .child(self.render_font_setting_row(
+                tr!("quick_entry.settings_title"),
+                tr!("quick_entry.settings_description"),
+                quick_entry_selector,
+                theme,
+            ))
             .into_any_element()
     }
 
@@ -1438,6 +1469,25 @@ impl Raku {
             }
         }
         self.refresh_open_model_picker(cx);
+        self.save();
+        cx.notify();
+    }
+
+    fn set_quick_entry_shortcut(
+        &mut self,
+        shortcut: crate::persistence::QuickEntryShortcut,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.quick_entry_shortcut == shortcut {
+            return;
+        }
+        let registered = crate::platform::register_quick_entry_hotkey(shortcut.carbon_hotkey());
+        if shortcut.carbon_hotkey().is_some() && !registered {
+            self.show_toast(tr!("quick_entry.shortcut_failed"));
+            cx.notify();
+            return;
+        }
+        self.state.quick_entry_shortcut = shortcut;
         self.save();
         cx.notify();
     }

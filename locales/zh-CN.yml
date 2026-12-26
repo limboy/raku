@@ -1648,3 +1648,12 @@ simulator.annotate_undo: 撤销笔画
 simulator.annotate_clear: 清空标注
 simulator.annotate_cancel: 取消标注
 simulator.annotate_send: 发送标注截图
+quick_entry.title: 快速输入
+quick_entry.placeholder: 输入任何内容…
+quick_entry.send: 发送
+quick_entry.settings_title: 快速输入快捷键
+quick_entry.settings_description: 在任意应用中打开悬浮提示词输入框的全局快捷键。
+quick_entry.shortcut_off: 关闭
+quick_entry.shortcut_failed: 无法注册快速输入全局快捷键，可能已被其他应用占用。
+quick_entry.no_provider: 没有可用的已启用 Agent 提供商。
+quick_entry.default_model: 默认模型

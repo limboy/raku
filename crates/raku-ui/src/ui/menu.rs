@@ -294,7 +294,7 @@ impl ContextMenuHandle {
     pub fn new(cx: &mut App) -> Self {
         Self {
             state: Rc::new(RefCell::new(MenuState::default())),
-            trigger_focus: cx.focus_handle(),
+            trigger_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             focus: cx.focus_handle(),
             trigger_bounds: Rc::new(Cell::new(None)),
             submenu_bounds: Rc::new(Cell::new(None)),
@@ -1305,6 +1305,7 @@ where
         .relative()
         .track_focus(&handle.trigger_focus)
         .tab_index(0)
+        .tab_stop(true)
         .child(trigger_bounds_probe(handle))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             press_handle.trigger_pressed.set(true);

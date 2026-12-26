@@ -75,8 +75,8 @@ use crate::{
     NewProject, NewSession, OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings,
     ReplaceAllMatches, SaveFile, SelectFirstTask, SelectLastTask, SwitchTaskBackward,
     SwitchTaskForward, ToggleCommandPalette, ToggleFindCaseSensitive, ToggleFindRegex,
-    ToggleFindWholeWord, ToggleFpsCounter, ToggleModelPicker, ToggleProjects, ToggleRightPanel,
-    ToggleUsagePanel,
+    ToggleFindWholeWord, ToggleFpsCounter, ToggleModelPicker, ToggleProjects, ToggleQuickEntry,
+    ToggleRightPanel, ToggleUsagePanel,
 };
 
 const TRAFFIC_LIGHT_CLEARANCE: f32 = 86.0;
@@ -1757,6 +1757,7 @@ mod project_list;
 mod project_picker;
 mod provider_prompts;
 mod provider_updates;
+mod quick_entry;
 mod quit;
 mod render;
 mod right_panel;
@@ -1796,6 +1797,7 @@ pub use composer_prediction::init as init_composer_prediction;
 pub use goal_dialog::init as init_goal_dialog_keys;
 pub use group_chat::dialog::init as init_group_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
+pub use quick_entry::init_quick_entry_keys;
 use right_panel::{RightPanel, RightPanelEvent, RightPanelSurface};
 pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;

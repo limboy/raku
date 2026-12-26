@@ -66,6 +66,7 @@ actions!(
         ToggleRightPanel,
         ToggleSideChat,
         ToggleCommandPalette,
+        ToggleQuickEntry,
         OpenResumePicker,
         ToggleFpsCounter,
         NavigateBack,
@@ -240,6 +241,7 @@ fn run() {
             crate::app::init_automation_dialog_keys(cx);
             crate::app::init_group_dialog_keys(cx);
             crate::app::init_image_preview_keys(cx);
+            crate::app::init_quick_entry_keys(cx);
             crate::app::init_sidebar_keys(cx);
             crate::app::init_skills_keys(cx);
             crate::theme::init(cx);
@@ -409,6 +411,42 @@ fn run() {
                 });
             });
 
+            // Quick Entry can be triggered from the menu or the global hotkey
+            // even while the main window is hidden.
+            cx.on_action(move |_: &ToggleQuickEntry, cx| {
+                cx.defer(move |cx| {
+                    window
+                        .update(cx, |raku, _, cx| {
+                            raku.toggle_quick_entry(cx);
+                        })
+                        .ok();
+                });
+            });
+            let (quick_entry_tx, quick_entry_rx) = smol::channel::unbounded();
+            crate::platform::set_quick_entry_hotkey_handler(move || {
+                let _ = quick_entry_tx.try_send(());
+            });
+            let initial_hotkey = window
+                .read_with(cx, |raku, _| raku.quick_entry_hotkey())
+                .ok()
+                .flatten();
+            if initial_hotkey.is_some()
+                && !crate::platform::register_quick_entry_hotkey(initial_hotkey)
+            {
+                let _ = window.update(cx, |raku, _, cx| {
+                    raku.show_toast(tr!("quick_entry.shortcut_failed"));
+                    cx.notify();
+                });
+            }
+            cx.spawn(async move |cx| {
+                while quick_entry_rx.recv().await.is_ok() {
+                    let _ = window.update(cx, |raku, _, cx| {
+                        raku.toggle_quick_entry(cx);
+                    });
+                }
+            })
+            .detach();
+
             cx.on_system_notification_response({
                 let window = window;
                 move |response, cx| {
@@ -469,6 +507,7 @@ pub(crate) fn set_app_menus(cx: &mut App, updater_available: bool) {
             disabled: false,
             items: vec![
                 MenuItem::action(tr!("menu.new_task"), NewSession),
+                MenuItem::action(tr!("quick_entry.title"), ToggleQuickEntry),
                 MenuItem::action(tr!("menu.new_group_chat"), NewGroupChat),
                 MenuItem::action(tr!("menu.new_project"), NewProject),
                 MenuItem::separator(),

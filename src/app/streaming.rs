@@ -48,7 +48,7 @@ impl Raku {
 
     fn task_notification_title(&self, session: &AgentSession, cx: &App) -> Option<String> {
         let other_project = self.state.selected_project != Some(session.project_id);
-        if cx.active_window().is_some() && !other_project {
+        if cx.active_window() == Some(self.window_handle.into()) && !other_project {
             return None;
         }
         let title = if session.display_title() == AgentSession::DEFAULT_TITLE {

@@ -9,9 +9,9 @@ const FOOTER: f32 = 40.;
 const MAX_LIST_HEIGHT: f32 = 332.;
 
 #[derive(PartialEq)]
-struct ModelRow {
-    provider: ProviderKind,
-    id: SharedString,
+pub(super) struct ModelRow {
+    pub(super) provider: ProviderKind,
+    pub(super) id: SharedString,
     name: SharedString,
     heading: Option<SharedString>,
     favorite: bool,
@@ -53,7 +53,15 @@ impl Default for ModelPicker {
     }
 }
 
-fn available(
+pub(super) struct ModelPickerActions {
+    pub(super) navigate: Rc<dyn Fn(&'static str, bool, &mut App)>,
+    pub(super) choose: Rc<dyn Fn(ProviderKind, String, &mut Window, &mut App)>,
+    pub(super) toggle_favorite: Rc<dyn Fn(ProviderKind, String, &mut App)>,
+    pub(super) confirm: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub(super) toggle_favorite_cursor: Rc<dyn Fn(&mut App)>,
+}
+
+pub(super) fn available(
     probe: &ProviderProbe,
     disabled: &[ProviderKind],
     locked: Option<ProviderKind>,
@@ -86,7 +94,7 @@ fn provider_heading(kind: ProviderKind) -> SharedString {
     }
 }
 
-fn grouped_models(
+pub(super) fn grouped_models(
     probes: &[ProviderProbe],
     favorites: &[FavoriteModel],
     disabled: &[ProviderKind],
@@ -164,13 +172,19 @@ fn grouped_models(
 }
 
 impl ModelPicker {
-    fn cursor(&self) -> Option<usize> {
+    pub(super) fn cursor(&self) -> Option<usize> {
         self.highlight
             .or(self.selected)
             .or_else(|| (!self.rows.is_empty()).then_some(0))
     }
 
-    fn navigate(&mut self, direction: &str, by_group: bool) {
+    pub(super) fn cursor_row(&self) -> Option<(ProviderKind, String)> {
+        let index = self.cursor()?;
+        let row = self.rows.get(index)?;
+        Some((row.provider, row.id.to_string()))
+    }
+
+    pub(super) fn navigate(&mut self, direction: &str, by_group: bool) {
         let current = self.highlight.or(self.selected);
         let next = if by_group {
             let headings: Vec<_> = self
@@ -196,6 +210,17 @@ impl ModelPicker {
         selected: Option<usize>,
         searching: bool,
         reset: bool,
+    ) {
+        self.replace_with_max_height(rows, selected, searching, reset, MAX_LIST_HEIGHT);
+    }
+
+    pub(super) fn replace_with_max_height(
+        &mut self,
+        rows: Vec<ModelRow>,
+        selected: Option<usize>,
+        searching: bool,
+        reset: bool,
+        max_height: f32,
     ) {
         if !reset && *self.rows == rows && selected == self.selected {
             return;
@@ -223,7 +248,7 @@ impl ModelPicker {
                 Some(px(h))
             }),
         );
-        self.height = height.clamp(80., MAX_LIST_HEIGHT);
+        self.height = height.clamp(80., max_height);
         self.rows = Rc::new(rows);
         // On first paint the scroll handle has no viewport yet. Use the known
         // row heights so the selection is visible without a second-frame jump.
@@ -384,165 +409,205 @@ impl Raku {
         weak: &WeakEntity<Self>,
         cx: &App,
     ) -> AnyElement {
-        let theme = Theme::current(cx);
-        if self.model_picker_has_no_providers() {
-            return model_picker_empty_state(
-                &theme,
-                &self.model_picker_empty_focus,
-                popover.clone(),
-                weak.clone(),
-            );
-        }
-        let picker = &self.model_picker;
-        let rows = picker.rows.clone();
-        let selected = picker.selected;
-        let highlight = picker.highlight;
-        let body = if rows.is_empty() {
-            let label = if !self.model_search.read(cx).content().trim().is_empty() {
-                tr!("models.none_found")
-            } else if !self.provider_model_discoveries_pending.is_empty()
-                || !self.provider_detection_completed
-            {
-                tr!("models.loading")
-            } else {
-                tr!("models.none_reported")
-            };
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(sp(SMALL_UI_FONT_SIZE))
-                .text_color(theme.text_secondary)
-                .child(label)
-                .into_any_element()
+        let empty_label = if !self.model_search.read(cx).content().trim().is_empty() {
+            tr!("models.none_found")
+        } else if !self.provider_model_discoveries_pending.is_empty()
+            || !self.provider_detection_completed
+        {
+            tr!("models.loading")
         } else {
-            let owner = weak.clone();
-            let handle = popover.clone();
-            list(picker.scroll.clone(), move |index, _, _| {
-                let row = &rows[index];
-                let first = index == 0;
-                let last = index + 1 == rows.len();
-                div()
-                    .w_full()
-                    .h(px(row.height(first, last)))
-                    .flex()
-                    .flex_col()
-                    .when_some(row.heading.clone(), |el, title| {
-                        el.child(
-                            div()
-                                .h(px(HEADER))
-                                .px(px(12.))
-                                .pt(px(5.))
-                                .when(!first, |el| {
-                                    el.mt(px(GROUP_GAP)).border_t_1().border_color(theme.border)
-                                })
-                                .flex()
-                                .items_center()
-                                .text_size(sp(11.5))
-                                .text_color(theme.text_secondary)
-                                .child(div().truncate().child(title)),
-                        )
-                    })
-                    .child(row.render(
-                        &theme,
-                        &owner,
-                        &handle,
-                        selected == Some(index),
-                        highlight == Some(index),
-                    ))
-                    .into_any_element()
-            })
-            .size_full()
-            .into_any_element()
+            tr!("models.none_reported")
         };
-
-        let navigate = |direction: &'static str, by_group| {
-            let owner = weak.clone();
-            move |cx: &mut App| {
-                let _ = owner.update(cx, |this, cx| {
+        let nav_owner = weak.clone();
+        let choose_owner = weak.clone();
+        let fav_owner = weak.clone();
+        let confirm_owner = weak.clone();
+        let fav_cursor_owner = weak.clone();
+        let actions = ModelPickerActions {
+            navigate: Rc::new(move |direction, by_group, cx| {
+                let _ = nav_owner.update(cx, |this, cx| {
                     this.model_picker.navigate(direction, by_group);
                     cx.notify();
                 });
-            }
-        };
-        let next = navigate("down", false);
-        let prev = navigate("up", false);
-        let next_group = navigate("down", true);
-        let prev_group = navigate("up", true);
-        let confirm = weak.clone();
-        let favorite = weak.clone();
-        let handle = popover.clone();
-        div()
-            .w(px(WIDTH))
-            .h(px(picker.height + FOOTER + 2.))
-            .rounded(px(15.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.menu)
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .on_action(move |_: &SelectNextEntry, _, cx| next(cx))
-            .on_action(move |_: &SelectPreviousEntry, _, cx| prev(cx))
-            .on_action(move |_: &SelectNextTab, _, cx| next_group(cx))
-            .on_action(move |_: &SelectPreviousTab, _, cx| prev_group(cx))
-            .capture_key_down(move |event, window, cx| {
-                let modifiers = event.keystroke.modifiers;
-                if modifiers.secondary()
-                    && modifiers.number_of_modifiers() == 1
-                    && event.keystroke.key == "d"
-                {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    let _ = favorite.update(cx, |this, cx| {
-                        if let Some(index) = this.model_picker.cursor() {
-                            let row = &this.model_picker.rows[index];
-                            this.toggle_favorite_model(row.provider, row.id.to_string(), cx);
-                        }
-                    });
-                }
-            })
-            .on_action(move |_: &ConfirmEntry, window, cx| {
-                let _ = confirm.update(cx, |this, cx| {
-                    if let Some(index) = this.model_picker.cursor() {
-                        let row = &this.model_picker.rows[index];
-                        this.choose_model(row.provider, row.id.to_string(), cx);
+            }),
+            choose: Rc::new(move |provider, model_id, _, cx| {
+                let _ = choose_owner.update(cx, |this, cx| {
+                    this.choose_model(provider, model_id, cx);
+                });
+            }),
+            toggle_favorite: Rc::new(move |provider, model_id, cx| {
+                let _ = fav_owner.update(cx, |this, cx| {
+                    this.toggle_favorite_model(provider, model_id, cx);
+                });
+            }),
+            confirm: Rc::new(move |_, cx| {
+                let _ = confirm_owner.update(cx, |this, cx| {
+                    if let Some((provider, model_id)) = this.model_picker.cursor_row() {
+                        this.choose_model(provider, model_id, cx);
                     }
                 });
-                handle.close(window, cx);
-                window.refresh();
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .overflow_hidden()
-                    .child(body)
-                    .child(scrollbar::vertical(&picker.scroll, &picker.scrollbar)),
-            )
-            .child(
-                div()
-                    .h(px(FOOTER))
-                    .flex_none()
-                    .px(px(12.))
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .child(div().flex_1().min_w_0().child(self.model_search.clone())),
-            )
-            .into_any_element()
+            }),
+            toggle_favorite_cursor: Rc::new(move |cx| {
+                let _ = fav_cursor_owner.update(cx, |this, cx| {
+                    if let Some((provider, model_id)) = this.model_picker.cursor_row() {
+                        this.toggle_favorite_model(provider, model_id, cx);
+                    }
+                });
+            }),
+        };
+        render_model_picker_panel(
+            &self.model_picker,
+            self.model_search.clone(),
+            &self.model_picker_empty_focus,
+            self.model_picker_has_no_providers(),
+            empty_label,
+            popover,
+            Some(weak.clone()),
+            actions,
+            cx,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_model_picker_panel(
+    picker: &ModelPicker,
+    model_search: Entity<TextInput>,
+    empty_focus: &FocusHandle,
+    no_providers: bool,
+    empty_label: String,
+    popover: &ContextMenuHandle,
+    raku: Option<WeakEntity<Raku>>,
+    actions: ModelPickerActions,
+    cx: &App,
+) -> AnyElement {
+    let theme = Theme::current(cx);
+    if no_providers && let Some(raku) = raku {
+        return model_picker_empty_state(&theme, empty_focus, popover.clone(), raku);
+    }
+    let rows = picker.rows.clone();
+    let selected = picker.selected;
+    let highlight = picker.highlight;
+    let body = if rows.is_empty() {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(sp(SMALL_UI_FONT_SIZE))
+            .text_color(theme.text_secondary)
+            .child(empty_label)
+            .into_any_element()
+    } else {
+        let choose = actions.choose.clone();
+        let toggle_favorite = actions.toggle_favorite.clone();
+        let handle = popover.clone();
+        list(picker.scroll.clone(), move |index, _, _| {
+            let row = &rows[index];
+            let first = index == 0;
+            let last = index + 1 == rows.len();
+            div()
+                .w_full()
+                .h(px(row.height(first, last)))
+                .flex()
+                .flex_col()
+                .when_some(row.heading.clone(), |el, title| {
+                    el.child(
+                        div()
+                            .h(px(HEADER))
+                            .px(px(12.))
+                            .pt(px(5.))
+                            .when(!first, |el| {
+                                el.mt(px(GROUP_GAP)).border_t_1().border_color(theme.border)
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(sp(11.5))
+                            .text_color(theme.text_secondary)
+                            .child(div().truncate().child(title)),
+                    )
+                })
+                .child(row.render(
+                    &theme,
+                    choose.clone(),
+                    toggle_favorite.clone(),
+                    &handle,
+                    selected == Some(index),
+                    highlight == Some(index),
+                ))
+                .into_any_element()
+        })
+        .size_full()
+        .into_any_element()
+    };
+
+    let nav_next = actions.navigate.clone();
+    let nav_prev = actions.navigate.clone();
+    let nav_next_group = actions.navigate.clone();
+    let nav_prev_group = actions.navigate.clone();
+    let confirm = actions.confirm.clone();
+    let favorite = actions.toggle_favorite_cursor.clone();
+    let handle = popover.clone();
+    div()
+        .w(px(WIDTH))
+        .h(px(picker.height + FOOTER + 2.))
+        .rounded(px(15.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.border_strong)
+        .bg(theme.menu)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .on_action(move |_: &SelectNextEntry, _, cx| nav_next("down", false, cx))
+        .on_action(move |_: &SelectPreviousEntry, _, cx| nav_prev("up", false, cx))
+        .on_action(move |_: &SelectNextTab, _, cx| nav_next_group("down", true, cx))
+        .on_action(move |_: &SelectPreviousTab, _, cx| nav_prev_group("up", true, cx))
+        .capture_key_down(move |event, window, cx| {
+            let modifiers = event.keystroke.modifiers;
+            if modifiers.secondary()
+                && modifiers.number_of_modifiers() == 1
+                && event.keystroke.key == "d"
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                favorite(cx);
+            }
+        })
+        .on_action(move |_: &ConfirmEntry, window, cx| {
+            confirm(window, cx);
+            handle.close(window, cx);
+            window.refresh();
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .overflow_hidden()
+                .child(body)
+                .child(scrollbar::vertical(&picker.scroll, &picker.scrollbar)),
+        )
+        .child(
+            div()
+                .h(px(FOOTER))
+                .flex_none()
+                .px(px(12.))
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .child(div().flex_1().min_w_0().child(model_search)),
+        )
+        .into_any_element()
 }
 
 impl ModelRow {
     fn render(
         &self,
         theme: &Theme,
-        owner: &WeakEntity<Raku>,
+        choose: Rc<dyn Fn(ProviderKind, String, &mut Window, &mut App)>,
+        pin: Rc<dyn Fn(ProviderKind, String, &mut App)>,
         handle: &ContextMenuHandle,
         selected: bool,
         highlighted: bool,
@@ -550,8 +615,6 @@ impl ModelRow {
         let kind = self.provider;
         let id = self.id.clone();
         let pin_id = id.clone();
-        let choose = owner.clone();
-        let pin = owner.clone();
         let handle = handle.clone();
         div()
             .id(SharedString::from(format!("model-row-{}-{id}", kind.id())))
@@ -608,13 +671,11 @@ impl ModelRow {
                     ))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        let _ = pin.update(cx, |this, cx| {
-                            this.toggle_favorite_model(kind, pin_id.to_string(), cx)
-                        });
+                        pin(kind, pin_id.to_string(), cx);
                     }),
             )
             .on_click(move |_, window, cx| {
-                let _ = choose.update(cx, |this, cx| this.choose_model(kind, id.to_string(), cx));
+                choose(kind, id.to_string(), window, cx);
                 handle.close(window, cx);
             })
     }

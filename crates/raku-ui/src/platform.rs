@@ -213,6 +213,322 @@ pub fn hide_window(window: &mut Window) {
     }
 }
 
+/// Configure a GPUI `WindowKind::PopUp` panel as a floating Quick Entry panel
+/// that appears over the active Space (including fullscreen apps) without
+/// showing up in Mission Control or activating Raku's main window.
+pub fn configure_quick_entry_window(window: &Window) {
+    use objc2_app_kit::NSWindowCollectionBehavior;
+
+    let Some(native_window) = native_ns_window(window) else {
+        return;
+    };
+    // NSFloatingWindowLevel (= 3): floats above normal windows while keeping
+    // system IME candidate windows and popovers above the panel.
+    native_window.setLevel(3);
+    native_window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Transient,
+    );
+    native_window.setHidesOnDeactivate(false);
+    native_window.setHasShadow(true);
+}
+
+/// Move the Quick Entry window to the upper-third of the display that currently
+/// contains the mouse cursor (falling back to the main screen).
+pub fn reposition_quick_entry_window(window: &Window, width: f32, height: f32, top_ratio: f32) {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{MainThreadMarker, msg_send};
+    use objc2_app_kit::NSEvent;
+    use objc2_foundation::{NSArray, NSPoint, NSRect};
+
+    let Some(_main_thread) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(native_window) = native_ns_window(window) else {
+        return;
+    };
+    let Some(ns_screen_class) = AnyClass::get(c"NSScreen") else {
+        return;
+    };
+    let mouse = NSEvent::mouseLocation();
+    let screens: Retained<NSArray<AnyObject>> = unsafe { msg_send![ns_screen_class, screens] };
+    let mut target_screen: Option<Retained<AnyObject>> = None;
+    for index in 0..screens.count() {
+        let screen = screens.objectAtIndex(index);
+        let frame: NSRect = unsafe { msg_send![&*screen, frame] };
+        if mouse.x >= frame.origin.x
+            && mouse.x < frame.origin.x + frame.size.width
+            && mouse.y >= frame.origin.y
+            && mouse.y < frame.origin.y + frame.size.height
+        {
+            target_screen = Some(screen);
+            break;
+        }
+    }
+    let target_screen = target_screen.or_else(|| unsafe { msg_send![ns_screen_class, mainScreen] });
+
+    let Some(screen) = target_screen else {
+        return;
+    };
+    let visible: NSRect = unsafe { msg_send![&*screen, visibleFrame] };
+    let width = f64::from(width);
+    let height = f64::from(height);
+    let x = visible.origin.x + ((visible.size.width - width) * 0.5).max(0.0);
+    // Cocoa coordinates place the origin at the bottom-left; position the top
+    // edge `top_ratio` down from the top of the screen's visible frame.
+    let top_y = visible.origin.y + visible.size.height - visible.size.height * f64::from(top_ratio);
+    let max_y = (visible.origin.y + visible.size.height - height).max(visible.origin.y);
+    let y = (top_y - height).clamp(visible.origin.y, max_y);
+    native_window.setFrameOrigin(NSPoint::new(x, y));
+}
+
+/// Show the non-activating Quick Entry panel and make it key without raising
+/// Raku's main window or deactivating the frontmost app.
+pub fn show_quick_entry_window(window: &Window) {
+    let Some(native_window) = native_ns_window(window) else {
+        return;
+    };
+    native_window.orderFrontRegardless();
+    native_window.makeKeyAndOrderFront(None);
+}
+
+/// Hide the Quick Entry panel. Because a non-activating `NSPanel` never
+/// deactivates the user's other app, ordering it out hands keyboard focus back.
+pub fn hide_quick_entry_window(window: &mut Window) {
+    hide_window(window);
+}
+
+mod global_hotkey {
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    type OSStatus = i32;
+    type EventTargetRef = *mut c_void;
+    type EventHandlerCallRef = *mut c_void;
+    type EventRef = *mut c_void;
+    type EventHandlerRef = *mut c_void;
+    type EventHotKeyRef = *mut c_void;
+
+    const NO_ERR: OSStatus = 0;
+    const EVENT_NOT_HANDLED_ERR: OSStatus = -9874;
+    const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+    const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+    const K_EVENT_HOT_KEY_EXCLUSIVE: u32 = 1 << 0;
+    const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+    const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+    const QUICK_ENTRY_SIGNATURE: u32 = u32::from_be_bytes(*b"RAKU");
+
+    #[repr(C)]
+    struct EventTypeSpec {
+        event_class: u32,
+        event_kind: u32,
+    }
+
+    #[repr(C)]
+    struct EventHotKeyID {
+        signature: u32,
+        id: u32,
+    }
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn GetApplicationEventTarget() -> EventTargetRef;
+        fn InstallEventHandler(
+            in_target: EventTargetRef,
+            in_handler: unsafe extern "C" fn(
+                EventHandlerCallRef,
+                EventRef,
+                *mut c_void,
+            ) -> OSStatus,
+            in_num_types: usize,
+            in_list: *const EventTypeSpec,
+            in_user_data: *mut c_void,
+            out_ref: *mut EventHandlerRef,
+        ) -> OSStatus;
+        fn GetEventParameter(
+            in_event: EventRef,
+            in_name: u32,
+            in_desired_type: u32,
+            out_actual_type: *mut u32,
+            in_buffer_size: usize,
+            out_actual_size: *mut usize,
+            out_data: *mut c_void,
+        ) -> OSStatus;
+        fn RegisterEventHotKey(
+            in_hot_key_code: u32,
+            in_hot_key_modifiers: u32,
+            in_hot_key_id: EventHotKeyID,
+            in_target: EventTargetRef,
+            in_options: u32,
+            out_ref: *mut EventHotKeyRef,
+        ) -> OSStatus;
+        fn UnregisterEventHotKey(in_hot_key: EventHotKeyRef) -> OSStatus;
+    }
+
+    struct State {
+        handler_installed: bool,
+        hotkey_ref: usize,
+        active_id: u32,
+        next_id: u32,
+        current_spec: Option<(u32, u32)>,
+        callback: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    fn state() -> &'static Mutex<State> {
+        static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+        STATE.get_or_init(|| {
+            Mutex::new(State {
+                handler_installed: false,
+                hotkey_ref: 0,
+                active_id: 0,
+                next_id: 1,
+                current_spec: None,
+                callback: None,
+            })
+        })
+    }
+
+    unsafe extern "C" fn hotkey_event_handler(
+        _next_handler: EventHandlerCallRef,
+        event: EventRef,
+        _user_data: *mut c_void,
+    ) -> OSStatus {
+        let mut hotkey_id = EventHotKeyID {
+            signature: 0,
+            id: 0,
+        };
+        let status = unsafe {
+            GetEventParameter(
+                event,
+                K_EVENT_PARAM_DIRECT_OBJECT,
+                TYPE_EVENT_HOT_KEY_ID,
+                std::ptr::null_mut(),
+                std::mem::size_of::<EventHotKeyID>(),
+                std::ptr::null_mut(),
+                (&mut hotkey_id as *mut EventHotKeyID).cast::<c_void>(),
+            )
+        };
+        if status != NO_ERR || hotkey_id.signature != QUICK_ENTRY_SIGNATURE {
+            return EVENT_NOT_HANDLED_ERR;
+        }
+        if let Ok(guard) = state().lock()
+            && guard.active_id != 0
+            && hotkey_id.id == guard.active_id
+            && let Some(callback) = guard.callback.as_ref()
+        {
+            callback();
+            return NO_ERR;
+        }
+        EVENT_NOT_HANDLED_ERR
+    }
+
+    fn appkit_ready() -> bool {
+        use objc2::MainThreadMarker;
+
+        #[link(name = "AppKit", kind = "framework")]
+        unsafe extern "C" {
+            static NSApp: *const c_void;
+        }
+
+        MainThreadMarker::new().is_some() && !unsafe { NSApp.is_null() }
+    }
+
+    pub fn set_handler(handler: impl Fn() + Send + Sync + 'static) {
+        if let Ok(mut guard) = state().lock() {
+            guard.callback = Some(Box::new(handler));
+        }
+    }
+
+    pub fn register(spec: Option<(u32, u32)>) -> bool {
+        if !appkit_ready() {
+            return false;
+        }
+        let Ok(mut guard) = state().lock() else {
+            return false;
+        };
+        if spec == guard.current_spec && (spec.is_none() || guard.hotkey_ref != 0) {
+            return true;
+        }
+        let Some((key_code, modifiers)) = spec else {
+            if guard.hotkey_ref != 0 {
+                unsafe {
+                    UnregisterEventHotKey(guard.hotkey_ref as EventHotKeyRef);
+                }
+                guard.hotkey_ref = 0;
+                guard.active_id = 0;
+            }
+            guard.current_spec = None;
+            return true;
+        };
+        unsafe {
+            let target = GetApplicationEventTarget();
+            if target.is_null() {
+                return false;
+            }
+            if !guard.handler_installed {
+                let event_type = EventTypeSpec {
+                    event_class: K_EVENT_CLASS_KEYBOARD,
+                    event_kind: K_EVENT_HOT_KEY_PRESSED,
+                };
+                let mut handler_ref: EventHandlerRef = std::ptr::null_mut();
+                let status = InstallEventHandler(
+                    target,
+                    hotkey_event_handler,
+                    1,
+                    &event_type,
+                    std::ptr::null_mut(),
+                    &mut handler_ref,
+                );
+                if status != NO_ERR {
+                    return false;
+                }
+                guard.handler_installed = true;
+            }
+            let new_id = guard.next_id;
+            guard.next_id = guard.next_id.wrapping_add(1).max(1);
+            // Register the replacement before releasing the existing hotkey so
+            // a conflict keeps the previous shortcut active.
+            let mut new_ref: EventHotKeyRef = std::ptr::null_mut();
+            let status = RegisterEventHotKey(
+                key_code,
+                modifiers,
+                EventHotKeyID {
+                    signature: QUICK_ENTRY_SIGNATURE,
+                    id: new_id,
+                },
+                target,
+                K_EVENT_HOT_KEY_EXCLUSIVE,
+                &mut new_ref,
+            );
+            if status == NO_ERR && !new_ref.is_null() {
+                if guard.hotkey_ref != 0 {
+                    UnregisterEventHotKey(guard.hotkey_ref as EventHotKeyRef);
+                }
+                guard.hotkey_ref = new_ref as usize;
+                guard.active_id = new_id;
+                guard.current_spec = Some((key_code, modifiers));
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Install the callback fired when the global Quick Entry hotkey is pressed.
+/// Keep the callback non-blocking (e.g. send on a channel).
+pub fn set_quick_entry_hotkey_handler(handler: impl Fn() + Send + Sync + 'static) {
+    global_hotkey::set_handler(handler);
+}
+
+/// Register (or unregister when `None`) the system-wide Quick Entry hotkey via
+/// Carbon `RegisterEventHotKey` (no Accessibility permissions required).
+pub fn register_quick_entry_hotkey(spec: Option<(u32, u32)>) -> bool {
+    global_hotkey::register(spec)
+}
+
 pub fn start_window_move(window: &Window) {
     window.start_window_move();
 }

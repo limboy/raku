@@ -107,6 +107,7 @@ enum PaletteAction {
     ShowBookmarks,
     BookmarkPage(usize),
     OpenSettings,
+    ToggleQuickEntry,
     NewGroupChat,
     OpenAutomations,
     NewAutomation,
@@ -1301,6 +1302,18 @@ impl Raku {
                 PaletteAction::OpenSettings,
             ),
             (
+                "quick_entry.title",
+                &[
+                    "quick entry",
+                    "quick",
+                    "prompt",
+                    "floating",
+                    "inbox",
+                    "快速输入",
+                ][..],
+                PaletteAction::ToggleQuickEntry,
+            ),
+            (
                 "menu.new_group_chat",
                 &["group chat", "group", "agents", "members", "multi", "team"][..],
                 PaletteAction::NewGroupChat,
@@ -1746,6 +1759,10 @@ impl Raku {
             PaletteAction::OpenSettings => {
                 self.close_command_palette(window, cx);
                 self.open_settings_action(&OpenSettings, window, cx);
+            }
+            PaletteAction::ToggleQuickEntry => {
+                self.close_command_palette(window, cx);
+                self.toggle_quick_entry(cx);
             }
             PaletteAction::NewGroupChat => {
                 self.close_command_palette(window, cx);
