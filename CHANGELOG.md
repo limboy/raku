@@ -16,6 +16,9 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [4.4.0] - 2026-12-26
+
+- Add a global Quick Entry floating panel (⌥Space by default, configurable in Settings or via the Command Palette) to start a task from any app — choose a project and model inline, press Enter to send in the background, or ⌘Enter to open it in Raku
 - Transcript summaries are short and consistent again: every group shows counts, such as "Ran 3 commands · 2 file edits". Expand one to see the details
 
 ## [4.3.1] - 2026-12-26
