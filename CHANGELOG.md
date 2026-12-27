@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [4.4.1] - 2026-12-27
+
 - Right-click a project in the sidebar to pin it to the top of the list, reveal it in Finder, or copy its path
 - Show images in Markdown file previews, including paths relative to the file, and click one to enlarge it
 
