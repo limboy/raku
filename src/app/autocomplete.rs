@@ -885,22 +885,23 @@ impl Raku {
                     .anchor(Anchor::BottomLeft)
                     .snap_to_window_with_margin(px(8.0))
                     .child(
-                        div()
-                            .occlude()
-                            .w(card_bounds.size.width)
-                            .max_h(px(302.0))
-                            .rounded(px(11.0))
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .bg(theme.menu)
-                            .shadow_lg()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        autocomplete_popup_shell(
+                            self.composer_focus(cx),
+                            cx.listener(|this, _, _, cx| {
                                 this.dismiss_autocomplete(cx);
-                            }))
-                            .child(list),
+                            }),
+                        )
+                        .w(card_bounds.size.width)
+                        .max_h(px(302.0))
+                        .rounded(px(11.0))
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .bg(theme.menu)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(list),
                     ),
             )
             .with_priority(1)
@@ -1155,6 +1156,28 @@ fn matched_text(
     StyledText::new(text).with_runs(runs)
 }
 
+/// The floating container for the autocomplete popup.
+///
+/// The popup floats above `composer_card`, so a press inside it lands outside
+/// both the card and the input field, firing their capture-phase
+/// `on_mouse_down_out` blur handlers. Restoring the composer's focus in the
+/// bubble pass keeps the popup open across mouse-down and lets the row's
+/// `on_click` run on mouse-up while the composer is still focused.
+fn autocomplete_popup_shell(
+    composer_focus: FocusHandle,
+    on_mouse_down_out: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .occlude()
+        .on_mouse_down_out(on_mouse_down_out)
+        .on_any_mouse_down(move |_, window, cx| {
+            if !window.default_prevented() {
+                window.focus(&composer_focus, cx);
+                window.prevent_default();
+            }
+        })
+}
+
 /// The probe recording the composer card's bounds for the popup's anchor.
 /// `inset_0` so it reports the border box, not the padded content box.
 pub(super) fn composer_card_bounds_probe(
@@ -1251,5 +1274,169 @@ mod tests {
                  discovery belongs in refresh_composer_sources"
             );
         }
+    }
+
+    #[gpui::test]
+    fn clicking_autocomplete_row_keeps_composer_focused_and_accepts(cx: &mut gpui::TestAppContext) {
+        use super::super::composer::composer_card;
+        use crate::input::ComposerInput;
+        use gpui::{Context, Entity, FocusHandle, Modifiers, MouseButton, Render, Window};
+
+        struct Harness {
+            composer: Entity<ComposerInput>,
+            transcript: FocusHandle,
+            dismissed: bool,
+            card_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+            accepted: Option<String>,
+        }
+
+        impl Harness {
+            fn trigger(&self, window: &Window, cx: &App) -> Option<Trigger> {
+                if self.dismissed {
+                    return None;
+                }
+                let input = self.composer.read(cx);
+                if !input.focus().is_focused(window) {
+                    return None;
+                }
+                composer_complete::detect_trigger(input.content(cx), input.cursor(cx))
+            }
+        }
+
+        impl Render for Harness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let focus = self.composer.read(cx).focus();
+                let popup = self
+                    .trigger(window, cx)
+                    .and_then(|_| self.card_bounds.get())
+                    .map(|bounds| {
+                        deferred(
+                            anchored()
+                                .position(point(bounds.origin.x, bounds.origin.y - px(6.0)))
+                                .anchor(Anchor::BottomLeft)
+                                .child(
+                                    autocomplete_popup_shell(
+                                        focus.clone(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.dismissed = true;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .w(bounds.size.width)
+                                    .p(px(4.0))
+                                    .child(
+                                        div().id("row-0").h(px(30.0)).on_click(cx.listener(
+                                            |this, _, window, cx| {
+                                                let Some(trigger) = this.trigger(window, cx) else {
+                                                    return;
+                                                };
+                                                let path = "References/video.mp4";
+                                                let insert = format!("@{path} ");
+                                                this.composer.update(cx, |input, cx| {
+                                                    input.replace_range(
+                                                        trigger.range.clone(),
+                                                        &insert,
+                                                        cx,
+                                                    );
+                                                });
+                                                this.accepted = Some(path.to_owned());
+                                                cx.notify();
+                                            },
+                                        )),
+                                    ),
+                                ),
+                        )
+                        .with_priority(1)
+                    });
+
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .p(px(20.0))
+                    .child(div().flex_1().track_focus(&self.transcript))
+                    .child(
+                        composer_card(focus, &self.transcript)
+                            .relative()
+                            .w(px(300.0))
+                            .p(px(10.0))
+                            .child(composer_card_bounds_probe(self.card_bounds.clone()))
+                            .children(popup)
+                            .child(self.composer.clone()),
+                    )
+            }
+        }
+
+        cx.update(crate::input::init);
+        let (view, cx) = cx.add_window_view(|window, cx| Harness {
+            composer: cx.new(|cx| ComposerInput::new(window, cx)),
+            transcript: cx.focus_handle(),
+            dismissed: false,
+            card_bounds: Rc::new(Cell::new(None)),
+            accepted: None,
+        });
+        let (field, transcript) = cx.read_entity(&view, |view, cx| {
+            (view.composer.read(cx).focus(), view.transcript.clone())
+        });
+        cx.update(|window, cx| {
+            window.focus(&field, cx);
+            view.update(cx, |this, cx| {
+                this.composer.update(cx, |input, cx| {
+                    input.set_content("@Ref", cx);
+                });
+            });
+        });
+        // Two frames: frame 1 records card_bounds, frame 2 paints the popup.
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let card_bounds = cx
+            .read_entity(&view, |view, _| view.card_bounds.get())
+            .expect("card bounds recorded");
+        let row_point = point(
+            card_bounds.origin.x + px(40.0),
+            card_bounds.origin.y - px(20.0),
+        );
+
+        // Pressing down inside the popup must keep focus on the composer so a
+        // frame rendered before mouse-up does not close the popup.
+        cx.simulate_mouse_down(row_point, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| field.is_focused(window)));
+        assert!(cx.read_entity(&view, |view, _| !view.dismissed));
+
+        cx.simulate_mouse_up(row_point, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |view, _| view.accepted.clone()),
+            Some("References/video.mp4".to_owned())
+        );
+        assert_eq!(
+            cx.read_entity(&view, |view, cx| view
+                .composer
+                .read(cx)
+                .content(cx)
+                .to_owned()),
+            "@References/video.mp4 "
+        );
+        assert!(cx.update(|window, _| field.is_focused(window)));
+
+        // Reopen and verify clicking outside both the card and popup still
+        // dismisses the popup and blurs the composer.
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.composer.update(cx, |input, cx| {
+                    input.set_content("@Ref", cx);
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_click(point(px(5.0), px(5.0)), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.read_entity(&view, |view, _| view.dismissed));
+        assert!(cx.update(|window, _| !field.is_focused(window)));
+        assert!(cx.update(|window, _| transcript.is_focused(window)));
     }
 }
