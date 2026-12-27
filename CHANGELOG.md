@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Right-click a project in the sidebar to pin it to the top of the list, reveal it in Finder, or copy its path
+
 ## [4.4.0] - 2026-12-26
 
 - Add a global Quick Entry floating panel (⌥Space by default, configurable in Settings or via the Command Palette) to start a task from any app — choose a project and model inline, press Enter to send in the background, or ⌘Enter to open it in Raku

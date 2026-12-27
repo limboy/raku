@@ -330,6 +330,7 @@ fn selected_sidebar_sessions<'a>(
         sessions,
         projects,
         removed_project_ids,
+        &HashSet::new(),
         projectless_root,
         filter,
         &HashSet::new(),
@@ -1481,6 +1482,10 @@ impl Raku {
             fingerprint = mix(
                 fingerprint,
                 u64::from(self.state.removed_project_ids.contains(&project.id)),
+            );
+            fingerprint = mix(
+                fingerprint,
+                u64::from(self.state.pinned_project_ids.contains(&project.id)),
             );
         }
         let mut bg_live_count: u64 = 0;

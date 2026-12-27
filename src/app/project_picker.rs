@@ -614,6 +614,7 @@ impl Raku {
                 session.interrupt_compactions(unix_time_millis());
             }
         }
+        self.state.pinned_project_ids.remove(&project_id);
         self.finished_project_ids.remove(&project_id);
         self.finished_session_ids.retain(|id| {
             self.state

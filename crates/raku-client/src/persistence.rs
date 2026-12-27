@@ -517,6 +517,8 @@ pub(crate) struct AppState {
     selected_project: Option<Uuid>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     removed_project_ids: HashSet<Uuid>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pinned_project_ids: HashSet<Uuid>,
     #[serde(default)]
     selected_session: Option<Uuid>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
@@ -581,6 +583,9 @@ pub struct PersistedState {
     /// task history so reopening the same folder restores its conversations.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub removed_project_ids: HashSet<Uuid>,
+    /// Projects kept above the rest of this client's project list.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub pinned_project_ids: HashSet<Uuid>,
     pub selected_session: Option<Uuid>,
     /// Desktop sidebar pins. Kept separately from daemon-owned transcripts so
     /// pinning a session never needs to hydrate or rewrite its history.
@@ -717,6 +722,7 @@ impl PersistedState {
             sessions: Vec::new(),
             selected_project: None,
             removed_project_ids: HashSet::new(),
+            pinned_project_ids: HashSet::new(),
             selected_session: None,
             pinned_session_ids: HashSet::new(),
             favorite_session_ids: HashSet::new(),
@@ -1061,6 +1067,7 @@ impl PersistedState {
             app_state_version: APP_STATE_VERSION,
             selected_project: self.selected_project,
             removed_project_ids: self.removed_project_ids.clone(),
+            pinned_project_ids: self.pinned_project_ids.clone(),
             selected_session: self.persistable_selected_session(),
             pinned_session_ids: self.pinned_session_ids.clone(),
             favorite_session_ids: self.favorite_session_ids.clone(),
@@ -1126,6 +1133,7 @@ impl PersistedState {
     fn apply_app_state(&mut self, app_state: AppState) {
         self.selected_project = app_state.selected_project;
         self.removed_project_ids = app_state.removed_project_ids;
+        self.pinned_project_ids = app_state.pinned_project_ids;
         self.selected_session = app_state.selected_session;
         self.pinned_session_ids = app_state.pinned_session_ids;
         self.favorite_session_ids = app_state.favorite_session_ids;
@@ -1187,6 +1195,8 @@ impl PersistedState {
             .iter()
             .map(|session| session.id)
             .collect::<HashSet<_>>();
+        self.pinned_project_ids
+            .retain(|id| self.projects.iter().any(|project| project.id == *id));
         self.pinned_session_ids
             .retain(|id| session_ids.contains(id));
         self.favorite_session_ids
@@ -2810,6 +2820,7 @@ mod tests {
         assert_eq!(state.projects_visible, None);
         assert_eq!(state.last_runtime_mode, RuntimeMode::FullAccess);
         assert!(state.removed_project_ids.is_empty());
+        assert!(state.pinned_project_ids.is_empty());
         assert!(state.pinned_session_ids.is_empty());
         assert!(state.favorite_session_ids.is_empty());
     }
@@ -2859,6 +2870,8 @@ mod tests {
         state.sessions[0].push_message(raku_protocol::model::MessageRole::User, "Started task");
         let session_id = state.sessions[0].id;
         let deleted_id = Uuid::new_v4();
+        let project_id = state.projects[0].id;
+        state.pinned_project_ids = HashSet::from([project_id, deleted_id]);
         state.pinned_session_ids = HashSet::from([session_id, deleted_id]);
         state.favorite_session_ids = HashSet::from([session_id, deleted_id]);
         let message_id = state.sessions[0].messages[0].id;
@@ -2867,6 +2880,7 @@ mod tests {
         let encoded = serde_json::to_vec(&state.app_state()).unwrap();
 
         let mut restored = PersistedState::empty();
+        restored.projects = state.projects.clone();
         restored.sessions = state
             .sessions
             .iter()
@@ -2874,6 +2888,7 @@ mod tests {
             .collect();
         restored.apply_app_state(serde_json::from_slice(&encoded).unwrap());
         restored.migrate_loaded();
+        assert_eq!(restored.pinned_project_ids, HashSet::from([project_id]));
         assert_eq!(restored.pinned_session_ids, HashSet::from([session_id]));
         assert_eq!(restored.favorite_session_ids, HashSet::from([session_id]));
         assert_eq!(

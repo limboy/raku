@@ -21,6 +21,7 @@ struct Activity {
 pub(super) struct ProjectRow {
     filter: Filter,
     name: SharedString,
+    pinned: bool,
     activity: Activity,
 }
 
@@ -105,7 +106,10 @@ impl ProjectRow {
                     theme.text_secondary
                 },
             ))
-            .child(div().min_w_0().flex_1().truncate().child(self.name.clone()));
+            .child(div().min_w_0().flex_1().truncate().child(self.name.clone()))
+            .when(self.pinned, |el| {
+                el.child(icon("icons/pin.svg", 12., theme.text_tertiary))
+            });
         if self.activity.waiting > 0 {
             item = item.child(
                 div()
@@ -326,6 +330,7 @@ pub(super) fn project_snapshot<'a>(
     sessions: &'a [AgentSession],
     projects: &[Project],
     removed: &HashSet<Uuid>,
+    pinned: &HashSet<Uuid>,
     root: Option<&Path>,
     filter: Filter,
     favorites: &HashSet<Uuid>,
@@ -345,6 +350,7 @@ pub(super) fn project_snapshot<'a>(
                 row: ProjectRow {
                     filter: key,
                     name: project.name.clone().into(),
+                    pinned: pinned.contains(&project.id),
                     activity: Activity::default(),
                 },
                 created_at: project.created_at,
@@ -441,30 +447,36 @@ pub(super) fn project_snapshot<'a>(
                 .then_with(|| a.row.name.cmp(&b.row.name))
                 .then_with(|| a.position.cmp(&b.position)),
         };
-        match sort_direction {
+        let ordering = match sort_direction {
             ProjectSortDirection::Ascending => ordering,
             ProjectSortDirection::Descending => ordering.reverse(),
-        }
+        };
+        // Pins lead in either direction; the chosen sort applies within each group.
+        b.row.pinned.cmp(&a.row.pinned).then(ordering)
     });
     let mut visible = vec![
         ProjectRow {
             filter: Filter::All,
             name: tr!("sidebar.all_sessions").into(),
+            pinned: false,
             activity: Activity::default(),
         },
         ProjectRow {
             filter: Filter::NoProject,
             name: tr!("project.no_project_name").into(),
+            pinned: false,
             activity: counts.remove(&Filter::NoProject).unwrap_or_default(),
         },
         ProjectRow {
             filter: Filter::Favorites,
             name: tr!("sidebar.favorites").into(),
+            pinned: false,
             activity: Activity::default(),
         },
         ProjectRow {
             filter: Filter::Automations,
             name: tr!("automation.title").into(),
+            pinned: false,
             activity: counts.remove(&Filter::Automations).unwrap_or_default(),
         },
     ];
@@ -532,8 +544,37 @@ fn project_target(
         .or_else(|| latest.map(|(_, id)| id))
 }
 
-fn project_context_menu_items(project_id: Uuid, raku: WeakEntity<Raku>) -> Vec<MenuItem> {
+fn project_context_menu_items(
+    project_id: Uuid,
+    pinned: bool,
+    raku: WeakEntity<Raku>,
+) -> Vec<MenuItem> {
+    let pin_raku = raku.clone();
+    let reveal_raku = raku.clone();
+    let copy_raku = raku.clone();
     vec![
+        MenuItem::new(
+            if pinned {
+                tr!("session.unpin")
+            } else {
+                tr!("session.pin")
+            },
+            move |_, cx| {
+                let _ = pin_raku.update(cx, |raku, cx| raku.toggle_project_pin(project_id, cx));
+            },
+        ),
+        MenuItem::Separator,
+        MenuItem::new(crate::platform::reveal_label(), move |_, cx| {
+            let _ = reveal_raku.update(cx, |raku, cx| {
+                if let Some(path) = raku.project_path(project_id) {
+                    crate::platform::reveal_in_file_manager(path, cx);
+                }
+            });
+        }),
+        MenuItem::new(tr!("skills.copy_path"), move |_, cx| {
+            let _ = copy_raku.update(cx, |raku, cx| raku.copy_project_path(project_id, cx));
+        }),
+        MenuItem::Separator,
         MenuItem::new(tr!("common.remove"), move |_, cx| {
             let _ = raku.update(cx, |raku, cx| raku.remove_project(project_id, cx));
         })
@@ -587,6 +628,31 @@ fn project_sort_menu_items(
 }
 
 impl Raku {
+    fn toggle_project_pin(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
+        if !self.state.pinned_project_ids.remove(&project_id) {
+            self.state.pinned_project_ids.insert(project_id);
+        }
+        self.save();
+        cx.notify();
+    }
+
+    fn project_path(&self, project_id: Uuid) -> Option<&Path> {
+        self.state
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .map(|project| project.path.as_path())
+    }
+
+    fn copy_project_path(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
+        let Some(path) = self.project_path(project_id) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+        self.show_success_toast(tr!("skills.path_copied"));
+        cx.notify();
+    }
+
     fn set_project_sort_by(&mut self, sort_by: ProjectSortBy, cx: &mut Context<Self>) {
         if self.state.project_sort_by == sort_by {
             return;
@@ -763,6 +829,7 @@ impl Raku {
             &self.state.sessions,
             &self.state.projects,
             &self.state.removed_project_ids,
+            &self.state.pinned_project_ids,
             self.navigation.projectless_root.as_deref(),
             filter,
             &self.state.favorite_session_ids,
@@ -916,6 +983,7 @@ impl Raku {
                                 return div().into_any_element();
                             };
                             let filter = row.filter;
+                            let pinned = row.pinned;
                             let project_menu = match filter {
                                 Filter::Project(project_id) => weak.upgrade().map(|entity| {
                                     let toggled = weak.clone();
@@ -960,6 +1028,7 @@ impl Raku {
                                         move |_| {
                                             project_context_menu_items(
                                                 project_id,
+                                                pinned,
                                                 menu_weak.clone(),
                                             )
                                         },
@@ -1287,6 +1356,7 @@ mod tests {
                 &tasks,
                 &projects,
                 &HashSet::from([projects[2].id]),
+                &HashSet::new(),
                 Some(Path::new("/work/loose")),
                 filter,
                 &favorites,
@@ -1372,6 +1442,7 @@ mod tests {
                 &tasks,
                 &projects,
                 &HashSet::new(),
+                &HashSet::new(),
                 Some(Path::new("/work/loose")),
                 Filter::Project(projects[1].id),
                 &HashSet::new(),
@@ -1453,6 +1524,7 @@ mod tests {
             project_snapshot(
                 &sessions,
                 &projects,
+                &HashSet::new(),
                 &HashSet::new(),
                 root,
                 filter,
@@ -1576,6 +1648,7 @@ mod tests {
                 &sessions,
                 &projects,
                 &HashSet::new(),
+                &HashSet::new(),
                 None,
                 Filter::All,
                 &HashSet::new(),
@@ -1663,17 +1736,62 @@ mod tests {
     }
 
     #[test]
-    fn project_context_menu_items_has_destructive_remove_entry() {
-        let items = project_context_menu_items(Uuid::new_v4(), WeakEntity::new_invalid());
-        assert_eq!(items.len(), 1);
-        match &items[0] {
-            MenuItem::Entry {
-                label, destructive, ..
-            } => {
-                assert_eq!(label, tr!("common.remove").as_str());
-                assert!(*destructive);
-            }
-            _ => panic!("expected remove entry"),
+    fn pinned_projects_lead_in_both_sort_directions() {
+        let projects =
+            ["a", "b", "c", "d"].map(|name| Project::from_path(Path::new("/work").join(name)));
+        let [a, b, c, d] = projects.each_ref().map(|project| project.id);
+        let pinned = HashSet::from([b, d]);
+        for (direction, expected) in [
+            (ProjectSortDirection::Ascending, [b, d, a, c]),
+            (ProjectSortDirection::Descending, [d, b, c, a]),
+        ] {
+            let (rows, _) = project_snapshot(
+                &[],
+                &projects,
+                &HashSet::new(),
+                &pinned,
+                None,
+                Filter::All,
+                &HashSet::new(),
+                &TaskSignals::default(),
+                ProjectSortBy::Name,
+                direction,
+            );
+            assert!(rows[..4].iter().all(|row| !row.pinned));
+            assert_eq!(
+                rows[4..].iter().map(|row| row.filter).collect::<Vec<_>>(),
+                expected.map(Filter::Project)
+            );
+            assert_eq!(
+                rows[4..].iter().map(|row| row.pinned).collect::<Vec<_>>(),
+                [true, true, false, false]
+            );
+        }
+    }
+
+    #[test]
+    fn project_context_menu_offers_pin_path_actions_and_destructive_remove() {
+        for (pinned, pin_label) in [(false, tr!("session.pin")), (true, tr!("session.unpin"))] {
+            let items =
+                project_context_menu_items(Uuid::new_v4(), pinned, WeakEntity::new_invalid());
+            let entries: Vec<_> = items
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Entry {
+                        label, destructive, ..
+                    } => Some((label.to_string(), *destructive)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                entries,
+                [
+                    (pin_label, false),
+                    (crate::platform::reveal_label(), false),
+                    (tr!("skills.copy_path"), false),
+                    (tr!("common.remove"), true),
+                ]
+            );
         }
     }
 
@@ -1800,6 +1918,7 @@ mod tests {
         let (rows, _) = project_snapshot(
             &sessions,
             &projects,
+            &HashSet::new(),
             &HashSet::new(),
             None,
             Filter::All,
