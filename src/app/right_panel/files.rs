@@ -215,12 +215,24 @@ fn percent_decode_file_path(path: &str) -> String {
 /// Resolve Markdown destinations lexically. A newly generated file need not
 /// be in the mention index yet. Never treat a URI or an anchor as a filename.
 pub(in crate::app) fn markdown_workspace_file(target: &str) -> Option<PathBuf> {
+    markdown_workspace_file_in(Path::new(""), target)
+}
+
+/// Like [`markdown_workspace_file`], for a document in `directory`, itself
+/// relative to the workspace. `..` may leave the directory, not the workspace.
+pub(in crate::app) fn markdown_workspace_file_in(
+    directory: &Path,
+    target: &str,
+) -> Option<PathBuf> {
     // Stop at the first path separator before scanning a potentially large data URL.
     if target.split('/').next()?.contains(':') {
         return None;
     }
     let decoded = percent_decode_file_path(target.split(['?', '#']).next()?);
-    let mut relative = PathBuf::new();
+    if decoded.is_empty() {
+        return None;
+    }
+    let mut relative = directory.to_path_buf();
     for component in Path::new(&decoded).components() {
         match component {
             std::path::Component::Normal(name) => relative.push(name),

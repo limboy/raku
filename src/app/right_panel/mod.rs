@@ -18,6 +18,7 @@ pub(super) use diff::{DiffRowStyle, ReviewDiffTreeRow, render_diff_code_row};
 pub(super) use editor::{FileImageSource, is_image_file, is_svg_file, read_workspace_image};
 pub(super) use files::{
     AttachmentFile, WorkingTreeEntry, file_icon_for_path, markdown_workspace_file,
+    markdown_workspace_file_in,
 };
 
 const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
@@ -572,6 +573,7 @@ pub(super) struct RightPanelRootSnapshot {
     pub(super) latest_review_turn: Option<ReviewDiffSource>,
     pub(super) side_chat_tabs_hash: u64,
     pub(super) can_side_chat: bool,
+    pub(super) images_revision: u64,
 }
 
 /// Decides whether an incoming root change should invalidate [`RightPanel`].
@@ -1067,6 +1069,7 @@ impl RightPanel {
             latest_review_turn,
             side_chat_tabs_hash,
             can_side_chat: raku.side_chat_parent_session().is_some(),
+            images_revision: raku.remote_images.borrow().right_panel_revision(),
         }
     }
 

@@ -48,6 +48,7 @@ pub(super) struct RemoteImageCache {
     entries: HashMap<String, RemoteImageEntry>,
     clock: u64,
     epochs: [u64; IMAGE_CACHE_SURFACE_COUNT],
+    right_panel_revision: u64,
 }
 
 impl Default for RemoteImageCache {
@@ -56,6 +57,7 @@ impl Default for RemoteImageCache {
             entries: HashMap::new(),
             clock: 0,
             epochs: [1; IMAGE_CACHE_SURFACE_COUNT],
+            right_panel_revision: 0,
         }
     }
 }
@@ -82,6 +84,12 @@ impl RemoteImageCache {
         let mut stamps = existing.map_or([0; IMAGE_CACHE_SURFACE_COUNT], |entry| entry.last_frame);
         stamps[surface as usize] = self.epochs[surface as usize];
         stamps
+    }
+
+    /// Advances when a load finishes for an image the right panel is showing.
+    /// The panel is a cached view, so it needs this to know to repaint.
+    pub(super) fn right_panel_revision(&self) -> u64 {
+        self.right_panel_revision
     }
 
     /// Closes `surface`'s current epoch: entries no longer touched by any
@@ -147,6 +155,11 @@ impl RemoteImageCache {
     ) {
         let clock = self.next_clock();
         let last_frame = self.updated_stamps(self.entries.get(&key), surface);
+        // The transcript may have started a load the panel is also waiting on.
+        let right_panel = ImageCacheSurface::RightPanel as usize;
+        if last_frame[right_panel] >= self.epochs[right_panel] {
+            self.right_panel_revision = self.right_panel_revision.wrapping_add(1);
+        }
         self.entries.insert(
             key.clone(),
             RemoteImageEntry {
@@ -236,8 +249,17 @@ struct TranscriptImage {
     reference: String,
     name: SharedString,
     source_path: Option<PathBuf>,
+    /// Read when a workspace-relative `source_path` does not exist.
+    fallback_path: Option<PathBuf>,
     max_size: gpui::Size<Pixels>,
     framed: bool,
+}
+
+/// A daemon-owned workspace file to load as an image.
+struct WorkspaceImage<'a> {
+    root: &'a Path,
+    path: &'a Path,
+    fallback: Option<&'a Path>,
 }
 
 impl gpui::RenderOnce for TranscriptImage {
@@ -255,8 +277,49 @@ pub(super) fn markdown_image_renderer(
     raku: gpui::WeakEntity<Raku>,
     surface: ImageCacheSurface,
 ) -> md::render::ImageRenderer {
+    image_renderer(raku, surface, |reference| {
+        (markdown_image_path(reference), None)
+    })
+}
+
+/// Images in a previewed Markdown file resolve against that file's directory,
+/// given relative to `workspace`, rather than against the workspace root.
+pub(super) fn document_image_renderer(
+    raku: gpui::WeakEntity<Raku>,
+    directory: PathBuf,
+    workspace: Option<PathBuf>,
+) -> md::render::ImageRenderer {
+    image_renderer(raku, ImageCacheSurface::RightPanel, move |reference| {
+        document_image_paths(&directory, workspace.as_deref(), reference)
+    })
+}
+
+/// The image's path, plus one to try when that file does not exist.
+fn document_image_paths(
+    directory: &Path,
+    workspace: Option<&Path>,
+    reference: &str,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    // Repository hosts read a leading slash as the repository root. A real
+    // absolute path is still valid locally, so it stays as the fallback.
+    if let Some(rooted) = reference.strip_prefix('/')
+        && workspace.is_some_and(|workspace| !Path::new(reference).starts_with(workspace))
+        && let Some(path) = right_panel::markdown_workspace_file(rooted)
+    {
+        return (Some(path), Some(PathBuf::from(reference)));
+    }
+    let path = image_path_for_reference(reference)
+        .or_else(|| right_panel::markdown_workspace_file_in(directory, reference));
+    (path, None)
+}
+
+fn image_renderer(
+    raku: gpui::WeakEntity<Raku>,
+    surface: ImageCacheSurface,
+    resolve: impl Fn(&str) -> (Option<PathBuf>, Option<PathBuf>) + 'static,
+) -> md::render::ImageRenderer {
     Rc::new(move |id, reference, alt| {
-        let source_path = markdown_image_path(reference);
+        let (source_path, fallback_path) = resolve(reference);
         let max_size = gpui::size(
             px(TRANSCRIPT_IMAGE_MAX_WIDTH),
             px(TRANSCRIPT_IMAGE_MAX_HEIGHT),
@@ -277,6 +340,7 @@ pub(super) fn markdown_image_renderer(
             reference: reference.to_owned(),
             name: name.into(),
             source_path,
+            fallback_path,
             max_size,
             framed: false,
         }
@@ -305,6 +369,18 @@ fn image_from_bytes(bytes: Vec<u8>, format: Option<gpui::ImageFormat>) -> Option
         .and_then(|format| gpui::ImageFormat::from_mime_type(format.to_mime_type()))
         .or(format)?;
     Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
+}
+
+/// Run only on a background worker.
+fn read_local_image(path: &Path, format: Option<gpui::ImageFormat>) -> Option<Arc<gpui::Image>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    image_from_bytes(bytes, format)
 }
 
 pub(super) fn image_menu_items(
@@ -393,7 +469,7 @@ impl Raku {
         reference: &str,
         daemon_path: Option<&Path>,
         name: Option<&str>,
-        workspace_file: Option<(&Path, &Path)>,
+        workspace_file: Option<WorkspaceImage<'_>>,
         cx: &mut Context<Self>,
     ) -> Option<Arc<gpui::Image>> {
         if let Some(state) = self
@@ -437,7 +513,13 @@ impl Raku {
         let cache_key = reference.to_owned();
         let fetch_reference = cache_key.clone();
         let daemon_path = daemon_path.map(Path::to_path_buf);
-        let workspace_file = workspace_file.map(|(root, path)| (root.to_owned(), path.to_owned()));
+        let workspace_file = workspace_file.map(|file| {
+            (
+                file.root.to_owned(),
+                file.path.to_owned(),
+                file.fallback.map(Path::to_path_buf),
+            )
+        });
         let daemon = self.daemon.clone();
         let http = cx.http_client();
         cx.spawn(async move |raku, cx| {
@@ -450,29 +532,21 @@ impl Raku {
                         }
                         return md::render::decode_data_url(&fetch_reference);
                     }
-                    if let Some((root, relative_path)) = workspace_file {
+                    if let Some((root, relative_path, fallback)) = workspace_file {
                         let client = raku_client::WorkspaceClient::new(daemon.client());
-                        let image = right_panel::read_workspace_image(
+                        return match right_panel::read_workspace_image(
                             &client,
                             &root,
                             relative_path.to_str()?,
-                        )
-                        .ok()?;
-                        // Transcript previews and clipboard actions require encoded bytes.
-                        return match image {
-                            right_panel::FileImageSource::Encoded(image) => Some(image),
-                            right_panel::FileImageSource::Rendered(_) => None,
+                        ) {
+                            Ok(right_panel::FileImageSource::Encoded(image)) => Some(image),
+                            // Transcript previews and clipboard actions require encoded bytes.
+                            Ok(right_panel::FileImageSource::Rendered(_)) => None,
+                            Err(_) => read_local_image(&fallback?, format),
                         };
                     }
                     if let Some(path) = source_path {
-                        use std::io::Read as _;
-                        let mut bytes = Vec::new();
-                        std::fs::File::open(path)
-                            .ok()?
-                            .take(MAX_IMAGE_BYTES + 1)
-                            .read_to_end(&mut bytes)
-                            .ok()?;
-                        return image_from_bytes(bytes, format);
+                        return read_local_image(&path, format);
                     }
                     if web_image {
                         use futures_lite::AsyncReadExt as _;
@@ -642,6 +716,7 @@ impl Raku {
             reference: reference.to_owned(),
             name: tr!("activity.image_output").into(),
             source_path: source_path.or_else(|| image_path_for_reference(reference)),
+            fallback_path: None,
             max_size: gpui::size(px(ACTIVITY_IMAGE_WIDTH), px(ACTIVITY_IMAGE_HEIGHT)),
             framed: true,
         }
@@ -661,6 +736,7 @@ impl Raku {
             reference,
             name,
             source_path,
+            fallback_path,
             max_size,
             framed,
         } = target;
@@ -672,7 +748,12 @@ impl Raku {
         {
             let path = root.join(relative);
             let key = path.to_string_lossy().into_owned();
-            let image = self.load_image(surface, &key, None, None, Some((root, relative)), cx);
+            let file = WorkspaceImage {
+                root,
+                path: relative,
+                fallback: fallback_path.as_deref(),
+            };
+            let image = self.load_image(surface, &key, None, None, Some(file), cx);
             (key, Some(path), image)
         } else {
             let image =
@@ -697,9 +778,18 @@ impl Raku {
         if let Some(image) = image {
             let focus = self.transcript_control_focus(id.clone(), cx);
             let restore_focus = focus.clone();
+            let panel =
+                (surface == ImageCacheSurface::RightPanel).then(|| self.right_panel.downgrade());
             let menu = self.menu_handle_with(format!("{id}-menu"), cx, move |open, window, cx| {
                 if !open {
                     window.focus(&restore_focus, cx);
+                }
+                // The right panel is a cached view; without its own notify the
+                // menu would not appear or go away.
+                if let Some(panel) = panel.clone() {
+                    window.defer(cx, move |_, cx| {
+                        let _ = panel.update(cx, |_, cx| cx.notify());
+                    });
                 }
             });
             let key_menu = menu.clone();
@@ -1055,6 +1145,78 @@ mod tests {
         ] {
             assert_eq!(markdown_image_path(target), None);
         }
+    }
+
+    #[test]
+    fn document_images_resolve_against_the_document_and_stay_in_the_workspace() {
+        let workspace = Path::new("/work/project");
+        let resolve = |directory: &str, reference: &str| {
+            document_image_paths(Path::new(directory), Some(workspace), reference)
+        };
+        let relative = |path: &str| (Some(PathBuf::from(path)), None);
+
+        assert_eq!(
+            resolve("", "docs/images/main.webp"),
+            relative("docs/images/main.webp")
+        );
+        assert_eq!(
+            resolve("docs", "./images/a%20b.png?raw=true"),
+            relative("docs/images/a b.png")
+        );
+        assert_eq!(
+            resolve("docs/guide", "../../assets/logo.svg"),
+            relative("assets/logo.svg")
+        );
+        for reference in [
+            "../../outside.png",
+            "#section",
+            "",
+            "https://example.com/image.png",
+            "data:image/png;base64,AAAA",
+        ] {
+            assert_eq!(resolve("docs", reference), (None, None), "{reference}");
+        }
+
+        // A leading slash is the repository root first, a local path second.
+        assert_eq!(
+            resolve("docs", "/assets/logo.png"),
+            (
+                Some(PathBuf::from("assets/logo.png")),
+                Some(PathBuf::from("/assets/logo.png"))
+            )
+        );
+        for reference in [
+            "/work/project/assets/logo.png",
+            "file:///work/project/assets/logo.png",
+        ] {
+            assert_eq!(
+                resolve("docs", reference),
+                relative("/work/project/assets/logo.png")
+            );
+        }
+    }
+
+    #[test]
+    fn right_panel_revision_tracks_only_images_the_panel_is_showing() {
+        let mut cache = RemoteImageCache::default();
+        cache.begin_frame(ImageCacheSurface::RightPanel);
+        cache.insert_loading(ImageCacheSurface::Transcript, "transcript".into());
+        cache.finish_load(ImageCacheSurface::Transcript, "transcript".into(), None);
+        assert_eq!(cache.right_panel_revision(), 0);
+
+        // The transcript started this load, and the panel wants it too.
+        cache.insert_loading(ImageCacheSurface::Transcript, "shared".into());
+        cache.touch_and_get(ImageCacheSurface::RightPanel, "shared");
+        cache.finish_load(
+            ImageCacheSurface::Transcript,
+            "shared".into(),
+            Some(sample_image()),
+        );
+        assert_eq!(cache.right_panel_revision(), 1);
+
+        cache.insert_loading(ImageCacheSurface::RightPanel, "missing".into());
+        cache.finish_load(ImageCacheSurface::RightPanel, "missing".into(), None);
+        assert_eq!(cache.right_panel_revision(), 2);
     }
 
     #[test]

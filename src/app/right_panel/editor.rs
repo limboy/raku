@@ -2601,6 +2601,14 @@ impl RightPanel {
             self.file_preview_selection.clear();
         }
         let (_, view) = cache.as_mut().expect("entry ensured above");
+        // Only a workspace file has a directory its images can be relative to.
+        let directory = self
+            .file_editors
+            .get(relative_path)
+            .filter(|editor| editor.attachment.is_none())
+            .and_then(|_| Path::new(relative_path).parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         match source {
             MarkdownPreviewSource::Editor(editor_state) => {
                 view.set_text(editor_state.read(cx).content(), false);
@@ -2630,7 +2638,12 @@ impl RightPanel {
         .with_font_fallbacks(fonts.fallbacks())
         .with_math_enabled(host.render_math)
         .with_context_menu(preview_menu.clone())
-        .with_link_handler(host.markdown_link_handler.clone());
+        .with_link_handler(host.markdown_link_handler.clone())
+        .with_image_renderer(super::super::image_preview::document_image_renderer(
+            self.raku.clone(),
+            directory,
+            host.workspace_path.clone(),
+        ));
         let document = md::render::markdown(view, &ctx);
 
         let selection_input = {

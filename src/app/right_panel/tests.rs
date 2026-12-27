@@ -1938,6 +1938,7 @@ fn baseline_root_snapshot() -> RightPanelRootSnapshot {
         latest_review_turn: None,
         side_chat_tabs_hash: 0,
         can_side_chat: false,
+        images_revision: 0,
     }
 }
 
@@ -2030,7 +2031,7 @@ fn should_notify_from_root_change_gates_streaming_and_allows_relevant_updates() 
     ));
 
     // Any field change in RightPanelRootSnapshot invalidates self-contained panels.
-    let mutations: [fn(&mut RightPanelRootSnapshot); 13] = [
+    let mutations: [fn(&mut RightPanelRootSnapshot); 14] = [
         |s| s.theme_is_dark = false,
         |s| s.fonts_generation = 1,
         |s| s.language = raku_protocol::i18n::AppLanguage::SimplifiedChinese,
@@ -2044,6 +2045,7 @@ fn should_notify_from_root_change_gates_streaming_and_allows_relevant_updates() 
         |s| s.latest_review_turn = Some(ReviewDiffSource::Uncommitted),
         |s| s.side_chat_tabs_hash = 99,
         |s| s.can_side_chat = true,
+        |s| s.images_revision = 1,
     ];
     for mutate in mutations {
         let mut next = base.clone();
