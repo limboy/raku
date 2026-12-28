@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Quick Entry remembers the last project and model you picked, even after restarting Raku
+
 ## [4.4.3] - 2026-12-28
 
 - Show the Quick Entry shortcut next to its item in the File menu

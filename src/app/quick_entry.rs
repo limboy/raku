@@ -1,9 +1,9 @@
 //! Floating Quick Entry prompt window, triggered system-wide via a global
 //! macOS hotkey (or in-app via Command Palette / menu).
 //!
-//! Defaults to a new projectless task ("No project"), lets the user switch
-//! project or model inline, dispatches in the background on `Enter`, and opens
-//! the created task in Raku's main window on `⌘Enter`.
+//! Starts on the project and model last picked here (at first, "No project"),
+//! lets the user switch either inline, dispatches in the background on `Enter`,
+//! and opens the created task in Raku's main window on `⌘Enter`.
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, IntoElement, KeyBinding, MouseButton,
@@ -177,17 +177,9 @@ impl QuickEntryWindow {
 
         cx.observe(&workspace, |this, workspace, cx| {
             // Drop stale project selection if that project was removed.
-            if let Some(project_id) = this.selected_project {
-                let state = &workspace.read(cx).state;
-                let exists = state.projects.iter().any(|project| {
-                    project.id == project_id
-                        && !project.is_projectless()
-                        && !state.removed_project_ids.contains(&project.id)
-                });
-                if !exists {
-                    this.selected_project = None;
-                }
-            }
+            this.selected_project = this
+                .selected_project
+                .filter(|id| project_selectable(&workspace.read(cx).state, *id));
             if this.visible {
                 if this.model_menu.is_open() {
                     this.sync_model_picker(false, cx);
@@ -264,11 +256,14 @@ impl QuickEntryWindow {
         let send_focus = cx.focus_handle().tab_index(0).tab_stop(true);
         let model_picker_empty_focus = cx.focus_handle();
 
+        let (selected_project, selected_model) =
+            remembered_quick_entry_choices(&workspace.read(cx).state);
+
         let this = Self {
             workspace: Some(workspace.downgrade()),
             input,
-            selected_project: None,
-            selected_model: None,
+            selected_project,
+            selected_model,
             project_menu,
             model_menu,
             model_picker: ModelPicker::default(),
@@ -455,8 +450,7 @@ impl QuickEntryWindow {
                 items.push(
                     MenuItem::new(tr!("project.no_project_name"), move |_, cx| {
                         let _ = this_none.update(cx, |view, cx| {
-                            view.selected_project = None;
-                            cx.notify();
+                            view.choose_project(None, cx);
                         });
                     })
                     .selected(selected_project.is_none()),
@@ -478,8 +472,7 @@ impl QuickEntryWindow {
                         items.push(
                             MenuItem::new(name, move |_, cx| {
                                 let _ = this_pick.update(cx, |view, cx| {
-                                    view.selected_project = Some(project_id);
-                                    cx.notify();
+                                    view.choose_project(Some(project_id), cx);
                                 });
                             })
                             .selected(selected_project == Some(project_id)),
@@ -536,8 +529,28 @@ impl QuickEntryWindow {
         );
     }
 
+    fn choose_project(&mut self, project_id: Option<Uuid>, cx: &mut Context<Self>) {
+        self.selected_project = project_id;
+        if let Some(workspace) = self.upgrade_workspace() {
+            workspace.update(cx, |raku, _| {
+                raku.state.quick_entry_project = project_id;
+                raku.save();
+            });
+        }
+        cx.notify();
+    }
+
     fn choose_model(&mut self, provider: ProviderKind, model_id: String, cx: &mut Context<Self>) {
-        self.selected_model = Some((provider, Some(model_id)));
+        self.selected_model = Some((provider, Some(model_id.clone())));
+        if let Some(workspace) = self.upgrade_workspace() {
+            workspace.update(cx, |raku, _| {
+                raku.state.quick_entry_model = Some(FavoriteModel {
+                    provider,
+                    model: model_id,
+                });
+                raku.save();
+            });
+        }
         cx.notify();
     }
 
@@ -883,9 +896,37 @@ fn quick_entry_initial_bounds(cx: &App) -> (WindowBounds, Option<gpui::DisplayId
     (WindowBounds::Windowed(bounds), display_id)
 }
 
+/// Whether Quick Entry can offer this project.
+fn project_selectable(state: &PersistedState, project_id: Uuid) -> bool {
+    !state.removed_project_ids.contains(&project_id)
+        && state
+            .projects
+            .iter()
+            .any(|project| project.id == project_id && !project.is_projectless())
+}
+
+/// The project and model last picked in Quick Entry, minus a project that has
+/// since been removed.
+fn remembered_quick_entry_choices(
+    state: &PersistedState,
+) -> (Option<Uuid>, Option<(ProviderKind, Option<String>)>) {
+    (
+        state
+            .quick_entry_project
+            .filter(|id| project_selectable(state, *id)),
+        state
+            .quick_entry_model
+            .as_ref()
+            .map(|choice| (choice.provider, Some(choice.model.clone()))),
+    )
+}
+
 /// Build the `AgentSession` Quick Entry would create for `project_id`,
 /// respecting the project's worktree preference, remembered project model
 /// selection, optional explicit model override, and enabled provider set.
+///
+/// The override may be a choice remembered from an earlier launch, so one
+/// whose provider is no longer enabled is ignored rather than an error.
 fn build_quick_entry_session_from_state(
     state: &PersistedState,
     project_id: Uuid,
@@ -894,11 +935,8 @@ fn build_quick_entry_session_from_state(
 ) -> Result<AgentSession, String> {
     let mut session = state.new_session(project_id);
     session.workspace = state.new_task_workspace(project_id);
-    match model_override {
+    match model_override.filter(|(provider, _)| provider_enabled(*provider)) {
         Some((provider, model)) => {
-            if !provider_enabled(*provider) {
-                return Err(tr!("quick_entry.no_provider"));
-            }
             if *provider != session.provider {
                 session.provider = *provider;
                 session.agent_preset = None;
@@ -1238,6 +1276,40 @@ mod tests {
             .unwrap();
         assert_eq!(overridden.provider, ProviderKind::Claude);
         assert_eq!(overridden.model.as_deref(), Some("claude-opus"));
+    }
+
+    #[test]
+    fn remembered_choices_skip_removed_projects_and_disabled_providers() {
+        let mut state = PersistedState::empty();
+        assert_eq!(remembered_quick_entry_choices(&state), (None, None));
+
+        let project = Project::from_path(PathBuf::from("/tmp/quick-entry-remember-test"));
+        let project_id = project.id;
+        state.projects.push(project);
+        state.quick_entry_project = Some(project_id);
+        state.quick_entry_model = Some(FavoriteModel {
+            provider: ProviderKind::Claude,
+            model: "claude-opus".into(),
+        });
+        let model = Some((ProviderKind::Claude, Some("claude-opus".to_owned())));
+        assert_eq!(
+            remembered_quick_entry_choices(&state),
+            (Some(project_id), model.clone())
+        );
+
+        state.removed_project_ids.insert(project_id);
+        assert_eq!(
+            remembered_quick_entry_choices(&state),
+            (None, model.clone())
+        );
+
+        let session =
+            build_quick_entry_session_from_state(&state, Uuid::nil(), model.as_ref(), |provider| {
+                provider != ProviderKind::Claude
+            })
+            .unwrap();
+        assert_eq!(session.provider, ProviderKind::Codex);
+        assert_eq!(session.model, None);
     }
 
     fn init_test_app(cx: &mut TestAppContext) {

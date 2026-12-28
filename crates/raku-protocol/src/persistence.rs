@@ -75,6 +75,12 @@ pub fn migrate_retired_provider_references(value: &mut serde_json::Value) -> boo
                             changed |= selections.len() != previous;
                         }
                     }
+                    "quick_entry_model" => {
+                        if value.get("provider").is_some_and(is_retired_provider) {
+                            *value = serde_json::Value::Null;
+                            changed = true;
+                        }
+                    }
                     "favorite_models" | "remembered_model_traits" => {
                         if let Some(entries) = value.as_array_mut() {
                             let previous = entries.len();

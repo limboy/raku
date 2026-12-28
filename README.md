@@ -54,7 +54,8 @@ structured protocol and session continuity. Update installed CLIs from
 
 Press `⌥Space` in any app to open a floating prompt. Choose a project and model,
 then press `Enter` to start the task in the background or `⌘Enter` to open it in
-Raku. Change or turn off the shortcut in Settings.
+Raku. Quick Entry remembers your last project and model. Change or turn off the
+shortcut in Settings.
 
 ### Finding and saving messages
 

@@ -559,6 +559,10 @@ pub(crate) struct AppState {
     worktree_project_ids: HashSet<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     remembered_model_traits: Vec<RememberedModelTraits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quick_entry_project: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quick_entry_model: Option<FavoriteModel>,
     #[serde(default = "default_sidebar_visibility")]
     sidebar_visible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -629,6 +633,13 @@ pub struct PersistedState {
     worktree_project_ids: HashSet<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remembered_model_traits: Vec<RememberedModelTraits>,
+    /// Last project picked in Quick Entry. `None` is "No project".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_entry_project: Option<Uuid>,
+    /// Last model picked in Quick Entry. `None` follows the project's own
+    /// remembered selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_entry_model: Option<FavoriteModel>,
     #[serde(default)]
     pub favorite_models: Vec<FavoriteModel>,
     #[serde(default)]
@@ -748,6 +759,8 @@ impl PersistedState {
             project_model_selections: HashMap::new(),
             worktree_project_ids: HashSet::new(),
             remembered_model_traits: Vec::new(),
+            quick_entry_project: None,
+            quick_entry_model: None,
             favorite_models: Vec::new(),
             model_picker_favorites_only: false,
             theme: ThemePreference::System,
@@ -1093,6 +1106,8 @@ impl PersistedState {
             project_model_selections: self.project_model_selections.clone(),
             worktree_project_ids: self.worktree_project_ids.clone(),
             remembered_model_traits: self.remembered_model_traits.clone(),
+            quick_entry_project: self.quick_entry_project,
+            quick_entry_model: self.quick_entry_model.clone(),
             sidebar_visible: self.sidebar_visible,
             projects_visible: self.projects_visible,
             right_panel_visible: self.right_panel_visible,
@@ -1159,6 +1174,8 @@ impl PersistedState {
         self.project_model_selections = app_state.project_model_selections;
         self.worktree_project_ids = app_state.worktree_project_ids;
         self.remembered_model_traits = app_state.remembered_model_traits;
+        self.quick_entry_project = app_state.quick_entry_project;
+        self.quick_entry_model = app_state.quick_entry_model;
         // Older layouts could hide the session list. It is now permanent.
         self.sidebar_visible = true;
         self.projects_visible = app_state.projects_visible;
@@ -2541,6 +2558,8 @@ mod tests {
                     "last_service_tier": "fast",
                     "last_context_window": "1m",
                     "sidebar_width": 318.0,
+                    "quick_entry_project": project_id,
+                    "quick_entry_model": {"provider": provider, "model": "retired"},
                     "remembered_model_traits": [
                         {"provider": "deepSeek", "model": "retired"},
                         {"provider": "ohMyPi", "model": "retired"},
@@ -2560,6 +2579,8 @@ mod tests {
             state.apply_app_state(read_app_state_file(&path).unwrap());
             assert_eq!(state.selected_project, Some(project_id));
             assert_eq!(state.sidebar_width, 318.0);
+            assert_eq!(state.quick_entry_project, Some(project_id));
+            assert_eq!(state.quick_entry_model, None);
             let draft = state.new_session(project_id);
             assert_eq!(draft.provider, ProviderKind::Codex);
             assert_eq!(draft.model, None);
@@ -3346,6 +3367,22 @@ mod tests {
         assert_eq!(p4.session_deltas.len(), 1);
         assert_eq!(p4.session_deltas[0].message_count, 2);
         assert!(p4.session_deltas[0].message_upserts.is_empty());
+    }
+
+    #[test]
+    fn quick_entry_choices_survive_app_state_reload() {
+        let mut state = PersistedState::empty();
+        state.quick_entry_project = Some(Uuid::new_v4());
+        state.quick_entry_model = Some(FavoriteModel {
+            provider: ProviderKind::Claude,
+            model: "claude-opus".into(),
+        });
+        let encoded = serde_json::to_vec(&state.app_state()).unwrap();
+
+        let mut restored = PersistedState::empty();
+        restored.apply_app_state(serde_json::from_slice(&encoded).unwrap());
+        assert_eq!(restored.quick_entry_project, state.quick_entry_project);
+        assert_eq!(restored.quick_entry_model, state.quick_entry_model);
     }
 
     #[test]
