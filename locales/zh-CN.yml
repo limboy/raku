@@ -136,6 +136,7 @@ language.system: 跟随系统
 language.description: 选择 Raku 的界面语言
 settings.general: 通用
 settings.appearance: 外观
+settings.behavior: 行为
 settings.providers: 服务商
 settings.general_keywords: 通用 本地 项目 对话 隐私 更新 自动 版本 数学 公式 表达式 math latex
 settings.appearance_keywords: 外观 主题 系统 浅色 深色 语言 英语 中文 简体 字号 字体 大小 编辑器

@@ -2377,7 +2377,7 @@ fn settings_navigation_contains_only_supported_pages() {
     use super::SettingsPage;
 
     let expected = vec![
-        SettingsPage::Appearance,
+        SettingsPage::General,
         SettingsPage::Providers,
         SettingsPage::SideChat,
         SettingsPage::Subagents,

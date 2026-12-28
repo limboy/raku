@@ -18,6 +18,7 @@ the original feature bullet instead of adding separate entries for them.
 
 - Show the Quick Entry shortcut next to its item in the File menu.
 - Fix the "Off" option for the Quick Entry shortcut showing an internal name in Settings.
+- Rename the Appearance settings page to General, and group its options under Appearance and Behavior.
 
 ## [4.4.2] - 2026-12-28
 

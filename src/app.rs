@@ -199,7 +199,7 @@ enum BranchPickerAction {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SettingsPage {
-    Appearance,
+    General,
     Providers,
     Skills,
     Backups,
@@ -2991,7 +2991,7 @@ impl Raku {
                 workspace_queries_stale: false,
                 quit_prompt_open: false,
                 scene_overlay_enabled,
-                settings_page: SettingsPage::Appearance,
+                settings_page: SettingsPage::General,
                 settings_active: false,
                 settings_menus: RefCell::default(),
                 skills_catalog: None,

@@ -277,6 +277,8 @@ settings.general:
   en: General
 settings.appearance:
   en: Appearance
+settings.behavior:
+  en: Behavior
 settings.providers:
   en: Providers
 settings.general_keywords:

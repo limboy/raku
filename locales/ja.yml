@@ -140,6 +140,7 @@ language.description: Raku 全体で使用する言語を選択します
 
 settings.general: 一般
 settings.appearance: 外観
+settings.behavior: 動作
 settings.providers: プロバイダー
 settings.general_keywords: 一般 ローカル プロジェクト 会話 プライバシー アップデート 自動 バージョン 数学 数式 math latex
 settings.appearance_keywords: 外観 テーマ システム ライト ダーク 言語 英語 中国語 簡体字 日本語 フォント サイズ 文字 エディタ

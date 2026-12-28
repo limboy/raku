@@ -29,9 +29,9 @@ enum FontTarget {
 /// The remaining settings sections, in navigation order.
 const SETTINGS_PAGES: [(SettingsPage, &str, &str); 7] = [
     (
-        SettingsPage::Appearance,
-        "settings.appearance",
-        "icons/appearance.svg",
+        SettingsPage::General,
+        "settings.general",
+        "icons/settings.svg",
     ),
     (
         SettingsPage::Providers,
@@ -165,7 +165,7 @@ impl SettingsWindow {
                 }
                 raku.settings_menus.get_mut().clear();
                 raku.settings_active = false;
-                raku.settings_page = SettingsPage::Appearance;
+                raku.settings_page = SettingsPage::General;
                 raku.settings_scroll.set_offset(Point::default());
                 cx.notify();
             });
@@ -424,7 +424,7 @@ impl Raku {
         let theme = Theme::current(cx);
         let page = self.settings_page;
         let title = match page {
-            SettingsPage::Appearance => tr!("settings.appearance"),
+            SettingsPage::General => tr!("settings.general"),
             SettingsPage::Providers => tr!("settings.providers"),
             SettingsPage::Skills => tr!("settings.skills"),
             SettingsPage::Backups => tr!("settings.backups"),
@@ -452,7 +452,7 @@ impl Raku {
                 .max_w(px(SETTINGS_CONTENT_MAX_WIDTH))
                 .mx_auto()
                 .child(match page {
-                    SettingsPage::Appearance => self.render_appearance_settings(cx),
+                    SettingsPage::General => self.render_general_settings(cx),
                     SettingsPage::Providers => self.render_providers_settings(cx),
                     SettingsPage::Backups => self.render_backup_settings(cx),
                     SettingsPage::SideChat => self.render_side_chat_settings(cx),
@@ -495,7 +495,7 @@ impl Raku {
             .child(content)
     }
 
-    fn render_appearance_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_general_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
         let selected_theme = self.state.theme;
         let selected_language = self.state.language;
@@ -622,179 +622,81 @@ impl Raku {
         );
 
         div()
-            .mt(px(15.0))
+            .pt(px(8.0))
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(13.0))
-            .overflow_hidden()
-            .bg(theme.settings_card())
-            .child(
-                div()
-                    .w_full()
-                    .min_h(px(60.0))
-                    .px(px(20.0))
-                    .py(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(24.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(sp(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(tr!("settings.theme")),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(5.0))
-                                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                                    .line_height(sp(18.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(tr!("settings.theme_description")),
-                            ),
-                    )
-                    .child(theme_selector),
-            )
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
-            .child(
-                div()
-                    .w_full()
-                    .min_h(px(60.0))
-                    .px(px(20.0))
-                    .py(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(24.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(sp(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(tr!("language.title")),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(5.0))
-                                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                                    .line_height(sp(18.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(tr!("language.description")),
-                            ),
-                    )
-                    .child(language_selector),
-            )
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
-            .child(self.render_font_setting_row(
-                tr!("settings.interface_font"),
-                tr!("settings.interface_font_description"),
-                interface_font_selector,
+            .gap(px(24.0))
+            .child(settings_section(
+                tr!("settings.appearance"),
+                vec![
+                    self.render_setting_row(
+                        tr!("settings.theme"),
+                        tr!("settings.theme_description"),
+                        theme_selector,
+                        theme,
+                    ),
+                    self.render_setting_row(
+                        tr!("settings.interface_font"),
+                        tr!("settings.interface_font_description"),
+                        interface_font_selector,
+                        theme,
+                    ),
+                    self.render_setting_row(
+                        tr!("settings.transcript_font"),
+                        tr!("settings.transcript_font_description"),
+                        transcript_font_selector,
+                        theme,
+                    ),
+                    self.render_setting_row(
+                        tr!("settings.fallback_font"),
+                        tr!("settings.fallback_font_description"),
+                        fallback_font_selector,
+                        theme,
+                    ),
+                    self.render_setting_row(
+                        tr!("settings.transcript_font_size"),
+                        tr!("settings.transcript_font_size_description"),
+                        transcript_font_size_selector,
+                        theme,
+                    ),
+                    self.render_setting_row(
+                        tr!("settings.code_font"),
+                        tr!("settings.code_font_description"),
+                        code_font_selector,
+                        theme,
+                    ),
+                    self.render_setting_row(
+                        tr!("settings.code_font_size"),
+                        tr!("settings.code_font_size_description"),
+                        code_font_size_selector,
+                        theme,
+                    ),
+                ],
                 theme,
             ))
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
-            .child(self.render_font_setting_row(
-                tr!("settings.transcript_font"),
-                tr!("settings.transcript_font_description"),
-                transcript_font_selector,
-                theme,
-            ))
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
-            .child(self.render_font_setting_row(
-                tr!("settings.fallback_font"),
-                tr!("settings.fallback_font_description"),
-                fallback_font_selector,
-                theme,
-            ))
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
-            .child(
-                div()
-                    .w_full()
-                    .min_h(px(60.0))
-                    .px(px(20.0))
-                    .py(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(24.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(sp(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(tr!("settings.transcript_font_size")),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(5.0))
-                                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                                    .line_height(sp(18.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(tr!("settings.transcript_font_size_description")),
-                            ),
-                    )
-                    .child(transcript_font_size_selector),
-            )
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
-            .child(self.render_font_setting_row(
-                tr!("settings.code_font"),
-                tr!("settings.code_font_description"),
-                code_font_selector,
-                theme,
-            ))
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
-            .child(
-                div()
-                    .w_full()
-                    .min_h(px(60.0))
-                    .px(px(20.0))
-                    .py(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(24.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(sp(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(tr!("settings.code_font_size")),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(5.0))
-                                    .text_size(sp(SMALL_UI_FONT_SIZE))
-                                    .line_height(sp(18.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(tr!("settings.code_font_size_description")),
-                            ),
-                    )
-                    .child(code_font_size_selector),
-            )
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
-            .child(self.render_font_setting_row(
-                tr!("quick_entry.settings_title"),
-                tr!("quick_entry.settings_description"),
-                quick_entry_selector,
+            .child(settings_section(
+                tr!("settings.behavior"),
+                vec![
+                    self.render_setting_row(
+                        tr!("language.title"),
+                        tr!("language.description"),
+                        language_selector,
+                        theme,
+                    ),
+                    self.render_setting_row(
+                        tr!("quick_entry.settings_title"),
+                        tr!("quick_entry.settings_description"),
+                        quick_entry_selector,
+                        theme,
+                    ),
+                ],
                 theme,
             ))
             .into_any_element()
     }
 
-    fn render_font_setting_row(
+    fn render_setting_row(
         &self,
         label: String,
         description: String,
@@ -1576,6 +1478,37 @@ impl Raku {
         cx.refresh_windows();
         cx.notify();
     }
+}
+
+/// A titled card of setting rows, separated by hairlines.
+fn settings_section(title: String, rows: Vec<Div>, theme: Theme) -> Div {
+    let mut card = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(px(13.0))
+        .overflow_hidden()
+        .bg(theme.settings_card());
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            card = card.child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border));
+        }
+        card = card.child(row);
+    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .px(px(20.0))
+                .text_size(sp(SMALL_UI_FONT_SIZE))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .child(title),
+        )
+        .child(card)
 }
 
 /// Rebuild the native menus after something they display has changed.
