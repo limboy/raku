@@ -443,6 +443,18 @@ impl QuickEntryShortcut {
         }
     }
 
+    /// GPUI keystroke for the same chord, which the menu bar displays.
+    pub fn keystroke(self) -> Option<&'static str> {
+        match self {
+            Self::AltSpace => Some("alt-space"),
+            Self::ShiftAltSpace => Some("shift-alt-space"),
+            Self::CtrlShiftSpace => Some("ctrl-shift-space"),
+            Self::ShiftCmdSpace => Some("shift-cmd-space"),
+            Self::CtrlAltSpace => Some("ctrl-alt-space"),
+            Self::Disabled => None,
+        }
+    }
+
     /// Carbon `(virtual_key_code, modifier_flags)` for `RegisterEventHotKey`.
     pub fn carbon_hotkey(self) -> Option<(u32, u32)> {
         const KEY_SPACE: u32 = 49;

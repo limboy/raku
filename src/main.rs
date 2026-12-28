@@ -438,6 +438,9 @@ fn run() {
                     cx.notify();
                 });
             }
+            window
+                .update(cx, |raku, _, cx| raku.bind_initial_quick_entry_shortcut(cx))
+                .ok();
             cx.spawn(async move |cx| {
                 while quick_entry_rx.recv().await.is_ok() {
                     let _ = window.update(cx, |raku, _, cx| {

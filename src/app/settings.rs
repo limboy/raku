@@ -1487,7 +1487,8 @@ impl Raku {
             cx.notify();
             return;
         }
-        self.state.quick_entry_shortcut = shortcut;
+        let previous = std::mem::replace(&mut self.state.quick_entry_shortcut, shortcut);
+        self.rebind_quick_entry_shortcut(previous, cx);
         self.save();
         cx.notify();
     }
@@ -1569,16 +1570,21 @@ impl Raku {
         self.refresh_provider_detection(None);
         self.invalidate_composer_sources(cx);
 
-        let updater_available = cx
-            .try_global::<crate::updater::UpdaterState>()
-            .and_then(|updater| updater.0.as_ref())
-            .is_some();
-        crate::set_app_menus(cx, updater_available);
+        refresh_app_menus(cx);
         self.save();
         window.set_window_title(&tr!("common.settings"));
         cx.refresh_windows();
         cx.notify();
     }
+}
+
+/// Rebuild the native menus after something they display has changed.
+pub(super) fn refresh_app_menus(cx: &mut App) {
+    let updater_available = cx
+        .try_global::<crate::updater::UpdaterState>()
+        .and_then(|updater| updater.0.as_ref())
+        .is_some();
+    crate::set_app_menus(cx, updater_available);
 }
 
 fn font_size_label(size: TranscriptFontSize) -> String {

@@ -10,6 +10,7 @@ use gpui::{
     ParentElement, Render, Styled, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
     WindowHandle, WindowKind, WindowOptions, actions, div, point, px, size,
 };
+use raku_client::persistence::QuickEntryShortcut;
 use raku_input::SubmitSteer;
 use raku_ui::ui::ActivationExt as _;
 use raku_ui::ui::menu::{MenuAlign, scrollable_dropdown_menu_with_priority};
@@ -19,6 +20,7 @@ use super::model_picker::{
     ModelPicker, ModelPickerActions, available as model_provider_available, grouped_models,
     picker_has_no_providers, render_model_picker_panel,
 };
+use super::settings::refresh_app_menus;
 use super::*;
 
 const QUICK_ENTRY_WIDTH: f32 = 580.0;
@@ -40,6 +42,28 @@ pub fn init_quick_entry_keys(cx: &mut App) {
         KeyBinding::new("tab", QuickEntryFocusNext, Some("QuickEntry")),
         KeyBinding::new("shift-tab", QuickEntryFocusPrev, Some("QuickEntry")),
     ]);
+}
+
+/// Point the `ToggleQuickEntry` key binding at `shortcut`, replacing the one for
+/// `previous`. Native menu items take their key equivalent from the keymap, so
+/// rebuild the menus afterwards. While the global hotkey is registered it
+/// consumes the chord before the app sees it, so the two never both fire.
+fn bind_quick_entry_shortcut(
+    previous: Option<QuickEntryShortcut>,
+    shortcut: QuickEntryShortcut,
+    cx: &mut App,
+) {
+    if let Some(keystroke) = previous.and_then(QuickEntryShortcut::keystroke) {
+        let action = gpui::Action::name(&crate::ToggleQuickEntry);
+        cx.bind_keys([KeyBinding::new(
+            keystroke,
+            gpui::Unbind(action.into()),
+            None,
+        )]);
+    }
+    if let Some(keystroke) = shortcut.keystroke() {
+        cx.bind_keys([KeyBinding::new(keystroke, crate::ToggleQuickEntry, None)]);
+    }
 }
 
 /// Request payload produced by Quick Entry when the user submits a prompt.
@@ -921,6 +945,17 @@ impl Raku {
         self.state.quick_entry_shortcut.carbon_hotkey()
     }
 
+    /// Bind the saved shortcut at launch, before the menus are first built.
+    pub(crate) fn bind_initial_quick_entry_shortcut(&self, cx: &mut App) {
+        bind_quick_entry_shortcut(None, self.state.quick_entry_shortcut, cx);
+    }
+
+    /// Swap the shortcut shown on the Quick Entry menu item.
+    pub(super) fn rebind_quick_entry_shortcut(&self, previous: QuickEntryShortcut, cx: &mut App) {
+        bind_quick_entry_shortcut(Some(previous), self.state.quick_entry_shortcut, cx);
+        refresh_app_menus(cx);
+    }
+
     /// Toggle (or lazily open) the floating Quick Entry window.
     pub(crate) fn toggle_quick_entry(&mut self, cx: &mut Context<Self>) {
         let workspace = cx.entity();
@@ -1096,7 +1131,34 @@ impl Raku {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use raku_client::persistence::QuickEntryShortcut;
+
+    #[gpui::test]
+    fn menu_shortcut_follows_the_quick_entry_setting(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let bound = |cx: &App| -> Vec<gpui::Keystroke> {
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_action(&crate::ToggleQuickEntry)
+                    .map(|binding| binding.keystrokes()[0].inner().clone())
+                    .collect()
+            };
+            let mut previous = None;
+            // Ends by returning to a shortcut that was unbound earlier.
+            for shortcut in QuickEntryShortcut::ALL
+                .into_iter()
+                .chain([QuickEntryShortcut::AltSpace])
+            {
+                bind_quick_entry_shortcut(previous, shortcut, cx);
+                let expected: Vec<_> = shortcut
+                    .keystroke()
+                    .map(|keystroke| gpui::Keystroke::parse(keystroke).unwrap())
+                    .into_iter()
+                    .collect();
+                assert_eq!(bound(cx), expected);
+                previous = Some(shortcut);
+            }
+        });
+    }
 
     #[test]
     fn quick_entry_shortcut_carbon_mappings_match_expected_modifiers() {

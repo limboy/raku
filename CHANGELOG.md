@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Show the Quick Entry shortcut next to its item in the File menu.
+
 ## [4.4.2] - 2026-12-28
 
 - Fix clicking items in the composer autocomplete popup so selecting a file, command, or agent inserts it instead of closing the popup
