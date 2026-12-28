@@ -1461,7 +1461,9 @@ impl RightPanel {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(
+                    .child(bounce(
+                        &self.editor_scroll_handle,
+                        &self.editor_scrollbar,
                         div()
                             .id(SharedString::from(format!("file-editor-{relative_path}")))
                             .size_full()
@@ -1484,7 +1486,7 @@ impl RightPanel {
                                             .child(editor_state.clone()),
                                     ),
                             ),
-                    )
+                    ))
                     .child(scrollbar::vertical(
                         &self.editor_scroll_handle,
                         &self.editor_scrollbar,
@@ -2135,6 +2137,7 @@ impl RightPanel {
                         )))
                         .w_full()
                         .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
                         .track_scroll(&h_scroll)
                         .child(header_row),
                 )
@@ -2204,7 +2207,9 @@ impl RightPanel {
                             cx.stop_propagation();
                         }
                     }))
-                    .child(
+                    .child(bounce(
+                        &list_state,
+                        &v_scrollbar,
                         list(list_state.clone(), move |visible_index, window, cx| {
                             let grid_focused = row_grid_focus.is_focused(window);
                             let scroll_x = -f32::from(row_h_scroll.offset().x);
@@ -2230,7 +2235,7 @@ impl RightPanel {
                                 .unwrap_or_else(|| div().h(px(CSV_ROW_HEIGHT)).into_any_element())
                         })
                         .size_full(),
-                    ),
+                    )),
                 SharedString::from(format!("csv-preview-menu-{relative_path}")),
                 &csv_menu,
                 move |_| {
@@ -2262,6 +2267,9 @@ impl RightPanel {
                         .id(SharedString::from(format!("csv-h-scroll-{relative_path}")))
                         .size_full()
                         .overflow_x_scroll()
+                        // Otherwise GPUI turns a vertical wheel into a horizontal
+                        // pan, so scrolling the rows would slide the columns.
+                        .restrict_scroll_to_axis()
                         .track_scroll(&h_scroll)
                         .child(
                             div()
@@ -2688,7 +2696,11 @@ impl RightPanel {
             );
         let preview_menu_for_items = preview_menu.clone();
         let preview = context_menu(
-            div().size_full().child(scroll),
+            div().size_full().child(bounce(
+                &self.file_preview_scroll_handle,
+                &self.file_preview_scrollbar,
+                scroll,
+            )),
             SharedString::from(format!("file-preview-menu-{relative_path}")),
             &preview_menu,
             move |_| {

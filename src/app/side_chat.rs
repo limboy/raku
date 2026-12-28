@@ -1339,7 +1339,9 @@ impl Raku {
                 .w_full()
                 .relative()
                 .child(md::render::frame_reset(self.side_chat.selection.clone()))
-                .child(
+                .child(bounce(
+                    &list_state,
+                    &scrollbar,
                     list(list_state.clone(), move |index, window, cx| {
                         list_weak
                             .upgrade()
@@ -1351,7 +1353,7 @@ impl Raku {
                             .unwrap_or_else(|| div().into_any_element())
                     })
                     .size_full(),
-                )
+                ))
                 .child(scrollbar::vertical(&list_state, &scrollbar))
                 .child({
                     let selection = self.side_chat.selection.clone();

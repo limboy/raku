@@ -1850,18 +1850,20 @@ fn file_webview_id_for_test(display_path: &str, id: Uuid) -> Option<Uuid> {
 fn csv_table_list_renders_and_scrolls_inside_horizontal_scroll(cx: &mut gpui::TestAppContext) {
     struct CsvScrollHarness {
         list_state: ListState,
+        v_scrollbar: Rc<ScrollbarState>,
         h_scroll: ScrollHandle,
     }
 
     impl Render for CsvScrollHarness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let total_width = 900.0;
-            div().size_full().flex().flex_col().child(
+            div().w(px(400.0)).h(px(500.0)).flex().flex_col().child(
                 div()
                     .id("csv-h-scroll-test")
                     .flex_1()
                     .min_h_0()
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .track_scroll(&self.h_scroll)
                     .child(
                         div()
@@ -1878,7 +1880,9 @@ fn csv_table_list_renders_and_scrolls_inside_horizontal_scroll(cx: &mut gpui::Te
                                     .child("Header"),
                             )
                             .child(
-                                div().flex_1().min_h_0().w_full().child(
+                                div().flex_1().min_h_0().w_full().child(bounce(
+                                    &self.list_state,
+                                    &self.v_scrollbar,
                                     list(self.list_state.clone(), |index, _, _| {
                                         div()
                                             .id(SharedString::from(format!("csv-row-{index}")))
@@ -1889,7 +1893,7 @@ fn csv_table_list_renders_and_scrolls_inside_horizontal_scroll(cx: &mut gpui::Te
                                             .into_any_element()
                                     })
                                     .size_full(),
-                                ),
+                                )),
                             ),
                     ),
             )
@@ -1900,6 +1904,7 @@ fn csv_table_list_renders_and_scrolls_inside_horizontal_scroll(cx: &mut gpui::Te
     list_state.reset_with_uniform_height(100, px(32.0));
     let (harness, cx) = cx.add_window_view(|_, _| CsvScrollHarness {
         list_state: list_state.clone(),
+        v_scrollbar: ScrollbarState::new(),
         h_scroll: ScrollHandle::new(),
     });
     cx.run_until_parked();
@@ -1908,7 +1913,7 @@ fn csv_table_list_renders_and_scrolls_inside_horizontal_scroll(cx: &mut gpui::Te
     assert_eq!(first_row.size.height, px(32.0));
 
     // Scroll vertically inside the horizontally-scrollable table wrapper.
-    let target = first_row.center();
+    let target = point(px(100.0), first_row.center().y);
     cx.simulate_event(gpui::ScrollWheelEvent {
         position: target,
         delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-160.0))),
@@ -1921,6 +1926,39 @@ fn csv_table_list_renders_and_scrolls_inside_horizontal_scroll(cx: &mut gpui::Te
         scroll_top.item_ix > 0 || scroll_top.offset_in_item > px(0.0),
         "vertical wheel over list inside overflow_x_scroll should scroll rows: {scroll_top:?}"
     );
+
+    // Only a horizontal gesture pans the columns.
+    let panned = |cx: &mut gpui::VisualTestContext| {
+        cx.read_entity(&harness, |view, _| view.h_scroll.offset().x)
+    };
+    assert_eq!(panned(cx), px(0.0));
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: target,
+        delta: gpui::ScrollDelta::Pixels(point(px(-50.0), px(0.0))),
+        touch_phase: gpui::TouchPhase::Started,
+        ..Default::default()
+    });
+    assert_eq!(panned(cx), px(-50.0));
+
+    // Pulling past the top bounces the rows and leaves the header in place.
+    harness.update(cx, |view, cx| {
+        view.list_state.scroll_to(gpui::ListOffset::default());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    for (touch_phase, delta) in [
+        (gpui::TouchPhase::Started, 0.0),
+        (gpui::TouchPhase::Moved, 120.0),
+    ] {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: target,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(delta))),
+            touch_phase,
+            ..Default::default()
+        });
+    }
+    let stretched = cx.debug_bounds("csv-row-0").expect("first csv row bounds");
+    assert!(stretched.top() > first_row.top());
 }
 
 fn baseline_root_snapshot() -> RightPanelRootSnapshot {

@@ -420,7 +420,11 @@ impl Raku {
             // Painted before any row, so the frame's selection registry holds
             // exactly the text elements this frame put on screen, in order.
             .child(md::render::frame_reset(self.transcript_selection.clone()))
-            .child(
+            // Only the painted position stretches. The list stays clamped, so
+            // tail following and the anchor never see the overscroll.
+            .child(bounce(
+                &scrollbar_handle,
+                &self.transcript_scrollbar,
                 list(transcript_rows, move |index, window, cx| {
                     entity
                         .upgrade()
@@ -431,7 +435,7 @@ impl Raku {
                 })
                 .size_full()
                 .pb(anchor_end_space),
-            )
+            ))
             .children(navigation_rail)
             .children(scroll_to_bottom)
             .child(scrollbar::vertical(

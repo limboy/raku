@@ -798,7 +798,9 @@ impl RightPanel {
             .relative()
             .overflow_hidden()
             .bg(code.background())
-            .child(
+            .child(bounce(
+                &self.diff_list_state,
+                &self.diff_scrollbar,
                 list(self.diff_list_state.clone(), move |index, _window, cx| {
                     entity
                         .upgrade()
@@ -810,7 +812,7 @@ impl RightPanel {
                         .unwrap_or_else(|| div().into_any_element())
                 })
                 .size_full(),
-            )
+            ))
             .when_some(sticky_header, |container, header| container.child(header))
             .child(scrollbar::vertical(
                 &self.diff_list_state,
@@ -1285,7 +1287,9 @@ impl RightPanel {
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         this.right_panel_diff_tree_key_down(event, window, cx)
                     }))
-                    .child(
+                    .child(bounce(
+                        &self.diff_tree_list_state,
+                        &self.diff_tree_scrollbar,
                         list(
                             self.diff_tree_list_state.clone(),
                             move |index, _window, cx| {
@@ -1305,7 +1309,7 @@ impl RightPanel {
                         )
                         .size_full()
                         .py(px(4.0)),
-                    )
+                    ))
                     .child(scrollbar::vertical(
                         &self.diff_tree_list_state,
                         &self.diff_tree_scrollbar,

@@ -19,6 +19,8 @@ the original feature bullet instead of adding separate entries for them.
 - Show the Quick Entry shortcut next to its item in the File menu.
 - Fix the "Off" option for the Quick Entry shortcut showing an internal name in Settings.
 - Rename the Appearance settings page to General, and group its options under Appearance and Behavior.
+- Bounce at the top and bottom of the transcript, Side Chat, sidebar, diff and file panels, and Settings when scrolling with a trackpad, like other Mac apps.
+- Fix wide tables sliding sideways when scrolling up or down over them, in table previews and in replies.
 
 ## [4.4.2] - 2026-12-28
 

@@ -1303,7 +1303,9 @@ impl Raku {
                     .relative()
                     .overflow_hidden()
                     .child(
-                        div().px(px(10.0)).size_full().child(
+                        div().px(px(10.0)).size_full().child(bounce(
+                            &self.sidebar_list_state,
+                            &self.sidebar_scrollbar,
                             list(self.sidebar_list_state.clone(), move |index, window, cx| {
                                 entity
                                     .upgrade()
@@ -1316,7 +1318,7 @@ impl Raku {
                             })
                             .size_full()
                             .pb(px(10.0)),
-                        ),
+                        )),
                     )
                     .child(render_sidebar_sticky_header(
                         self.sidebar_list_state.clone(),

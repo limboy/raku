@@ -977,7 +977,9 @@ impl Raku {
                     .track_focus(&nav.focus)
                     .tab_index(0)
                     .on_key_down(cx.listener(Self::project_list_key))
-                    .child(
+                    .child(bounce(
+                        &nav.list,
+                        &nav.scrollbar,
                         list(nav.list.clone(), move |index, _window, cx| {
                             let Some(row) = rows.get(index) else {
                                 return div().into_any_element();
@@ -1118,7 +1120,7 @@ impl Raku {
                                 .into_any_element()
                         })
                         .size_full(),
-                    )
+                    ))
                     .child(scrollbar::vertical(&nav.list, &nav.scrollbar)),
             )
             .child(

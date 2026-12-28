@@ -464,7 +464,9 @@ impl Raku {
                 .flex_1()
                 .min_h_0()
                 .relative()
-                .child(
+                .child(bounce(
+                    &self.settings_scroll,
+                    &self.settings_scrollbar,
                     div()
                         .id("settings-content-scroll")
                         .size_full()
@@ -473,7 +475,7 @@ impl Raku {
                         .track_scroll(&self.settings_scroll)
                         .pb(px(24.0))
                         .child(inner),
-                )
+                ))
                 .child(scrollbar::vertical(
                     &self.settings_scroll,
                     &self.settings_scrollbar,

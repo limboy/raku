@@ -4,6 +4,7 @@ use gpui::{
     StyleRefinement, Styled, Svg, Window, div, img, prelude::*, px, rgb, svg,
 };
 
+pub mod bounce;
 pub mod image;
 pub mod menu;
 pub mod motion;

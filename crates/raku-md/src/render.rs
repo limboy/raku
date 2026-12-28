@@ -3519,6 +3519,8 @@ fn render_table(
                 .w_full()
                 .min_w_0()
                 .overflow_x_scroll()
+                // A vertical wheel belongs to the page the table sits in.
+                .restrict_scroll_to_axis()
                 .child(table),
         )
         .into_any_element()
@@ -4133,6 +4135,56 @@ mod tests {
             font_family_at(&plain, linked_code).as_ref(),
             INLINE_MONO_FAMILY
         );
+    }
+
+    #[gpui::test]
+    fn a_wide_table_pans_only_with_a_horizontal_gesture(cx: &mut TestAppContext) {
+        struct Harness {
+            markdown: MarkdownView,
+            selection: TranscriptSelection,
+        }
+        impl gpui::Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let palette = Palette::from_theme(&Theme::dark());
+                let ctx = Ctx::new(
+                    "wide-table",
+                    &palette,
+                    Metrics::BODY,
+                    self.selection.clone(),
+                );
+                div()
+                    .w(px(200.0))
+                    .child(frame_reset(self.selection.clone()))
+                    .children(markdown(&self.markdown, &ctx))
+            }
+        }
+        let mut markdown = MarkdownView::new();
+        markdown.set_text(
+            "| first column | second column | third column | fourth column |\n\
+             | --- | --- | --- | --- |\n\
+             | one value | another value | a third value | the last value |\n",
+            false,
+        );
+        let selection = TranscriptSelection::default();
+        let (_view, cx) = cx.add_window_view(|_, _| Harness {
+            markdown,
+            selection: selection.clone(),
+        });
+        cx.run_until_parked();
+
+        let first_cell = || selection.registry.borrow().entries()[0].geometry.bounds();
+        let start = first_cell();
+        let mut wheel = |x: f32, y: f32| {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: start.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(x), px(y))),
+                touch_phase: gpui::TouchPhase::Started,
+                ..Default::default()
+            });
+            first_cell().left() - start.left()
+        };
+        assert_eq!(wheel(0.0, -40.0), px(0.0));
+        assert_eq!(wheel(-40.0, 0.0), px(-40.0));
     }
 
     #[gpui::test]

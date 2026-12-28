@@ -9,7 +9,7 @@
 //! content moves, held briefly, then faded out — and revealed again, wider,
 //! whenever the pointer is over its track.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use gpui::{
     linear_color_stop, linear_gradient, point, prelude::*, px, quad, size,
 };
 
+use super::bounce::Bounce;
 use crate::theme::Theme;
 
 /// Track width, and the thumb's resting and hovered widths inside it.
@@ -90,6 +91,8 @@ pub struct ScrollbarState {
     stabilized: Cell<Option<StabilizedScroll>>,
     /// A hold-expiry wake is in flight; see `arm_fade_wake`.
     fade_wake_armed: Cell<bool>,
+    /// Elastic overscroll, for surfaces wrapped in [`super::bounce::bounce`].
+    pub(super) bounce: RefCell<Bounce>,
 }
 
 impl ScrollbarState {
@@ -106,6 +109,7 @@ impl ScrollbarState {
         self.last_offset.set(None);
         self.last_anchor.set(None);
         self.stabilized.set(None);
+        self.bounce.take();
     }
 
     /// True while the thumb is held. The bar writes offsets straight into the
@@ -404,6 +408,11 @@ pub trait Scrollable {
     fn max_offset(&self) -> Pixels;
     /// How far the content is currently scrolled down.
     fn scrolled(&self) -> Pixels;
+    /// Where the content rests once GPUI clamps it. A surface whose offset can
+    /// sit past an end until the next layout must override this.
+    fn settled(&self) -> Pixels {
+        self.scrolled()
+    }
     fn scroll_to(&self, offset: Pixels);
     fn drag_started(&self) {}
     fn drag_ended(&self) {}
@@ -466,6 +475,11 @@ impl Scrollable for ScrollHandle {
 
     fn scrolled(&self) -> Pixels {
         -self.offset().y
+    }
+
+    fn settled(&self) -> Pixels {
+        self.scrolled()
+            .clamp(Pixels::ZERO, Scrollable::max_offset(self))
     }
 
     fn scroll_to(&self, offset: Pixels) {

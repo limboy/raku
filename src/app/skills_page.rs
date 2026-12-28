@@ -343,7 +343,9 @@ impl Raku {
                 .min_h_0()
                 .relative()
                 .child(
-                    div().px(px(15.0)).size_full().child(
+                    div().px(px(15.0)).size_full().child(bounce(
+                        &self.skills_list_state,
+                        &self.skills_scrollbar,
                         list(self.skills_list_state.clone(), move |index, _window, cx| {
                             entity
                                 .upgrade()
@@ -353,7 +355,7 @@ impl Raku {
                                 .unwrap_or_else(|| div().into_any_element())
                         })
                         .size_full(),
-                    ),
+                    )),
                 )
                 .child(scrollbar::vertical(
                     &self.skills_list_state,

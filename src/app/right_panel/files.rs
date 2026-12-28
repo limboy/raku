@@ -991,7 +991,9 @@ impl RightPanel {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(
+                    .child(bounce(
+                        &self.files_list_state,
+                        &self.files_scrollbar,
                         list(self.files_list_state.clone(), move |index, _window, cx| {
                             entity
                                 .upgrade()
@@ -1008,7 +1010,7 @@ impl RightPanel {
                         })
                         .size_full()
                         .py(px(6.0)),
-                    )
+                    ))
                     .when_some(empty_message, |element, message| {
                         element.child(
                             div()
@@ -1356,14 +1358,16 @@ impl RightPanel {
             .font_family(crate::theme::Fonts::code_family(cx))
             .text_size(px(code_font_size))
             .line_height(px(line_height))
-            .child(
+            .child(bounce(
+                &scroll,
+                &self.pasted_text_scrollbar,
                 div()
                     .id("pasted-text-view")
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
                     .child(div().px(px(14.0)).py(px(10.0)).child(view)),
-            )
+            ))
             .child(scrollbar::vertical(&scroll, &self.pasted_text_scrollbar))
     }
 
