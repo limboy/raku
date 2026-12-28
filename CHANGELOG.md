@@ -16,6 +16,7 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Type `/` or `@` in Quick Entry to pick commands, prompts, skills, agents, and project files, as in the main composer
 - Quick Entry remembers the last project and model you picked, even after restarting Raku
 
 ## [4.4.3] - 2026-12-28

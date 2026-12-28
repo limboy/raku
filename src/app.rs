@@ -59,7 +59,7 @@ use crate::persistence::{
     PersistedState, PersistedWindowState, ProjectSortBy, ProjectSortDirection, SidebarOrdering,
     StateStore,
 };
-use crate::query::{Query, QueryCache};
+use crate::query::{FetchToken, Query, QueryCache};
 use crate::review_diff::{Snapshot as ReviewDiffSnapshot, Source as ReviewDiffSource};
 use crate::terminal::TerminalView;
 use crate::theme::{
@@ -1359,13 +1359,17 @@ pub struct Raku {
     commit_operation: Option<commit_dialog::CommitOperationState>,
     /// Slash commands discovered per (provider, project root, CLI override).
     /// Filesystem and CLI probes live off the UI thread; frames read this cache.
-    slash_commands: QueryCache<(ProviderKind, PathBuf, Option<String>), Vec<SlashCommand>>,
+    slash_commands: QueryCache<autocomplete::SlashCommandKey, Vec<SlashCommand>>,
     /// The merged command list the autocomplete popup draws, and the key it
     /// was built for — a stale key means "no commands", never another
     /// provider's list.
     slash_command_index: Rc<Vec<SlashCommand>>,
-    slash_command_index_key: Option<(ProviderKind, PathBuf, Option<String>)>,
+    slash_command_index_key: Option<autocomplete::SlashCommandKey>,
     slash_command_index_loading: bool,
+    /// Commands a Quick Entry task's first prompt was written against, until
+    /// that prompt reaches its provider. The drawn index above belongs to the
+    /// selected task, which may use another provider or project.
+    quick_entry_commands: HashMap<Uuid, Rc<Vec<SlashCommand>>>,
     /// Workspace file index per project root, shared by mentions and Markdown.
     mention_files: QueryCache<PathBuf, autocomplete::FileIndex>,
     mention_file_index: Arc<Vec<FileEntry>>,
@@ -2929,6 +2933,7 @@ impl Raku {
                 slash_command_index: Rc::new(Vec::new()),
                 slash_command_index_key: None,
                 slash_command_index_loading: false,
+                quick_entry_commands: HashMap::new(),
                 mention_files: QueryCache::new(MAX_CACHED_WORKSPACES),
                 mention_file_index: Arc::new(Vec::new()),
                 mention_file_index_path: None,

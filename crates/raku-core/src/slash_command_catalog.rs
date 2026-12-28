@@ -6,7 +6,7 @@
 //! runs in the daemon's background workspace operation, never on a render path.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -29,6 +29,7 @@ pub(crate) fn discover(
     binary: &Path,
     project_root: &Path,
 ) -> Option<Vec<SlashCommand>> {
+    let project_root = &probe_directory(project_root)?;
     match provider {
         ProviderKind::Claude => discover_claude(binary, project_root),
         ProviderKind::Codex => discover_codex(binary, project_root),
@@ -36,6 +37,17 @@ pub(crate) fn discover(
         // Antigravity publishes its session-scoped slash commands on connect
         // via `available_commands_update`.
         ProviderKind::Antigravity => None,
+    }
+}
+
+/// Where to run a probe for `project_root`. No process can start in a folder
+/// that does not exist, as the one holding projectless tasks does not until
+/// the first of them; the user's own commands are the same from home.
+fn probe_directory(project_root: &Path) -> Option<PathBuf> {
+    if project_root.is_dir() {
+        Some(project_root.to_path_buf())
+    } else {
+        dirs::home_dir()
     }
 }
 
@@ -487,6 +499,14 @@ fn terminate_child(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_folder_is_probed_from_home() {
+        let existing = std::env::temp_dir();
+        assert_eq!(probe_directory(&existing), Some(existing.clone()));
+        let missing = existing.join(format!("raku-missing-{}", uuid::Uuid::new_v4()));
+        assert_eq!(probe_directory(&missing), dirs::home_dir());
+    }
 
     #[test]
     fn parses_claude_initialization_metadata() {

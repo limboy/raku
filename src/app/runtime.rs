@@ -3295,18 +3295,13 @@ impl Raku {
     /// Resolve presentation-preserving composer syntax immediately before a
     /// prompt crosses into a provider transport.
     fn resolve_provider_submission(
-        &self,
         provider: ProviderKind,
         prompt: &str,
         tokens: &[crate::composer_complete::PromptToken],
+        commands: &[SlashCommand],
     ) -> String {
-        crate::composer_complete::resolved_submission(
-            provider,
-            prompt,
-            tokens,
-            &self.slash_command_index,
-        )
-        .unwrap_or_else(|| prompt.to_owned())
+        crate::composer_complete::resolved_submission(provider, prompt, tokens, commands)
+            .unwrap_or_else(|| prompt.to_owned())
     }
 
     /// Resolve only provider-native skill syntax for a live steering message.
@@ -3768,6 +3763,10 @@ impl Raku {
         prepared: anyhow::Result<PreparedSubmission>,
         cx: &mut Context<Self>,
     ) {
+        let commands = self
+            .quick_entry_commands
+            .remove(&session_id)
+            .unwrap_or_else(|| self.slash_command_index.clone());
         if !self.submission_preparations.contains(&session_id) {
             return;
         }
@@ -3897,10 +3896,11 @@ impl Raku {
         // and the transport. The user message keeps the typed slash form,
         // while templates expand and skills adopt provider-native syntax.
         // Claude's commands pass through untouched; its CLI owns expansion.
-        let mut driver_prompt = self.resolve_provider_submission(
+        let mut driver_prompt = Self::resolve_provider_submission(
             provider,
             &submission.prompt,
             &submission.transport_tokens(),
+            &commands,
         );
         if let Some(surfaces_note) = self.ambient_surfaces_suffix(session_id, cx) {
             if !driver_prompt.is_empty() {

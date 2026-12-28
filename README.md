@@ -52,8 +52,8 @@ structured protocol and session continuity. Update installed CLIs from
 
 ### Quick Entry
 
-Press `⌥Space` in any app to open a floating prompt. Choose a project and model,
-then press `Enter` to start the task in the background or `⌘Enter` to open it in
+Press `⌥Space` in any app to open a floating prompt. Type `/` for commands and
+skills or `@` for files, skills, and agents. Choose a project and model, then press `Enter` to start the task in the background or `⌘Enter` to open it in
 Raku. Quick Entry remembers your last project and model. Change or turn off the
 shortcut in Settings.
 

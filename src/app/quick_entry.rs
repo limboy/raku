@@ -4,17 +4,27 @@
 //! Starts on the project and model last picked here (at first, "No project"),
 //! lets the user switch either inline, dispatches in the background on `Enter`,
 //! and opens the created task in Raku's main window on `⌘Enter`.
+//!
+//! The prompt completes `/` commands and `@` references as the main composer
+//! does, from indexes of the project and provider picked here.
+
+use std::cell::RefCell;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, IntoElement, KeyBinding, MouseButton,
-    ParentElement, Render, Styled, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, actions, div, point, px, size,
+    Anchor, AnyElement, App, Bounds, Context, Entity, FocusHandle, IntoElement, KeyBinding,
+    MouseButton, ParentElement, Render, Styled, WeakEntity, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, anchored, deferred, div, point,
+    px, size,
 };
 use raku_client::persistence::QuickEntryShortcut;
 use raku_input::SubmitSteer;
 use raku_ui::ui::ActivationExt as _;
 use raku_ui::ui::menu::{MenuAlign, scrollable_dropdown_menu_with_priority};
 
+use super::autocomplete::{
+    AUTOCOMPLETE_MAX_HEIGHT, AutocompleteRow, AutocompleteSources, AutocompleteUi, SlashCommandKey,
+    autocomplete_popup, open_trigger,
+};
 use super::composer::{composer_preparing_action, composer_send_action};
 use super::model_picker::{
     ModelPicker, ModelPickerActions, available as model_provider_available, grouped_models,
@@ -22,6 +32,10 @@ use super::model_picker::{
 };
 use super::settings::refresh_app_menus;
 use super::*;
+use crate::composer_complete::{
+    self, CommandScope, PromptToken, PromptTokenKind, Trigger, TriggerKind,
+};
+use crate::ui::menu::{ConfirmEntry, DismissMenu, SelectNextEntry, SelectPreviousEntry};
 
 const QUICK_ENTRY_WIDTH: f32 = 580.0;
 const QUICK_ENTRY_HEIGHT: f32 = 244.0;
@@ -30,6 +44,10 @@ const QUICK_ENTRY_RADIUS: f32 = 14.0;
 const QUICK_ENTRY_INNER_RADIUS: f32 = 13.0;
 const PROJECT_MENU_WIDTH: f32 = 220.0;
 const QUICK_ENTRY_MODEL_PICKER_MAX_HEIGHT: f32 = 184.0;
+/// Space between the autocomplete popup and the panel's edges.
+const AUTOCOMPLETE_MARGIN: f32 = 8.0;
+/// Space between the autocomplete popup and the line being typed.
+const AUTOCOMPLETE_GAP: f32 = 4.0;
 
 actions!(
     raku_quick_entry,
@@ -70,6 +88,9 @@ fn bind_quick_entry_shortcut(
 #[derive(Clone, Debug)]
 struct QuickEntrySubmission {
     prompt: String,
+    tokens: Vec<PromptToken>,
+    /// The commands `prompt` was written against, which expand its templates.
+    commands: Rc<Vec<SlashCommand>>,
     project_id: Option<Uuid>,
     model: Option<(ProviderKind, Option<String>)>,
     open_main_window: bool,
@@ -84,6 +105,20 @@ enum QuickEntryDispatch {
     Pending,
 }
 
+/// What the prompt completes from: prefetched for the picked project and
+/// provider, and only read by a frame.
+#[derive(Default)]
+struct QuickEntrySources {
+    commands: Rc<Vec<SlashCommand>>,
+    commands_key: Option<SlashCommandKey>,
+    /// The scan `commands` was filtered from, so an unchanged one is kept.
+    discovered: Option<Arc<Vec<SlashCommand>>>,
+    commands_loading: bool,
+    files: Arc<Vec<FileEntry>>,
+    files_root: Option<PathBuf>,
+    files_loading: bool,
+}
+
 /// Reusable floating Quick Entry window. Kept alive and hidden between
 /// invocations so reopening is immediate.
 pub(super) struct QuickEntryWindow {
@@ -96,10 +131,17 @@ pub(super) struct QuickEntryWindow {
     model_picker: ModelPicker,
     model_search: Entity<TextInput>,
     model_picker_empty_focus: FocusHandle,
+    autocomplete: AutocompleteUi,
+    sources: QuickEntrySources,
     root_focus: FocusHandle,
     send_focus: FocusHandle,
     visible: bool,
     submitting: bool,
+    /// A send held until the first command scan lands, and whether it opens
+    /// the main window. `submitting` is set while one is held.
+    held_send: Option<bool>,
+    /// Where the popup was last placed, and for what.
+    placed: RefCell<Option<(Trigger, (Pixels, Pixels))>>,
     error_message: Option<String>,
 }
 
@@ -137,6 +179,7 @@ impl QuickEntryWindow {
             let mut field = TextInput::new(window, cx)
                 .multi_line()
                 .submit_on_enter()
+                .prompt_tokens()
                 .tab_index(0)
                 .auto_height_within(px(88.0), px(140.0))
                 .placeholder(tr!("quick_entry.placeholder"));
@@ -154,6 +197,7 @@ impl QuickEntryWindow {
                 if this.error_message.is_some() {
                     this.error_message = None;
                 }
+                this.sync_argument_hint(cx);
                 cx.notify();
             }
             _ => {}
@@ -175,11 +219,17 @@ impl QuickEntryWindow {
         })
         .detach();
 
-        cx.observe(&workspace, |this, workspace, cx| {
+        cx.observe_in(&workspace, window, |this, workspace, window, cx| {
             // Drop stale project selection if that project was removed.
             this.selected_project = this
                 .selected_project
                 .filter(|id| project_selectable(&workspace.read(cx).state, *id));
+            // A scan still running when the window hid must land here too, or
+            // the next open would take it for one in flight.
+            if this.visible || this.sources.commands_loading || this.sources.files_loading {
+                this.refresh_sources(false, cx);
+            }
+            this.release_held_send(window, cx);
             if this.visible {
                 if this.model_menu.is_open() {
                     this.sync_model_picker(false, cx);
@@ -259,7 +309,7 @@ impl QuickEntryWindow {
         let (selected_project, selected_model) =
             remembered_quick_entry_choices(&workspace.read(cx).state);
 
-        let this = Self {
+        let mut this = Self {
             workspace: Some(workspace.downgrade()),
             input,
             selected_project,
@@ -269,12 +319,17 @@ impl QuickEntryWindow {
             model_picker: ModelPicker::default(),
             model_search,
             model_picker_empty_focus,
+            autocomplete: AutocompleteUi::new(),
+            sources: QuickEntrySources::default(),
             root_focus,
             send_focus,
             visible: true,
             submitting: false,
+            held_send: None,
+            placed: RefCell::new(None),
             error_message: None,
         };
+        this.refresh_sources(false, cx);
         this.focus_input(window, cx);
         crate::platform::show_quick_entry_window(window);
         this
@@ -293,6 +348,9 @@ impl QuickEntryWindow {
         });
         self.error_message = None;
         self.visible = true;
+        // Commands, files, and agents may all have changed while hidden.
+        self.autocomplete.clear_results();
+        self.refresh_sources(true, cx);
         self.close_menus(window, cx);
         crate::platform::reposition_quick_entry_window(
             window,
@@ -346,6 +404,12 @@ impl QuickEntryWindow {
             self.focus_input(window, cx);
             return;
         }
+        if self.held_send.take().is_some() {
+            // Nothing has left yet, so the prompt goes back to editing.
+            self.submitting = false;
+            cx.notify();
+            return;
+        }
         if self.submitting {
             return;
         }
@@ -377,12 +441,21 @@ impl QuickEntryWindow {
         if self.submitting {
             return;
         }
-        let prompt = self.input.read(cx).content().trim().to_owned();
-        if prompt.is_empty() {
+        if !self.has_sendable_prompt(cx) {
             return;
         }
+        if self.needs_pending_commands(cx) {
+            self.held_send = Some(open_main_window);
+            self.submitting = true;
+            self.error_message = None;
+            cx.notify();
+            return;
+        }
+        let (prompt, tokens) = self.prompt_and_tokens(cx);
         let submission = QuickEntrySubmission {
             prompt,
+            tokens,
+            commands: self.sources.commands.clone(),
             project_id: self.selected_project,
             model: self.selected_model.clone(),
             open_main_window,
@@ -408,6 +481,37 @@ impl QuickEntryWindow {
             Err(message) => {
                 self.fail_submit(message, window, cx);
             }
+        }
+    }
+
+    /// Whether the prompt names something only the running command scan can
+    /// resolve: sent now, a template would reach its provider as `/name`.
+    fn needs_pending_commands(&self, cx: &App) -> bool {
+        if !self.sources.commands_loading || self.sources.discovered.is_some() {
+            return false;
+        }
+        let (prompt, tokens) = self.trimmed_prompt(cx);
+        raku_protocol::composer::typed_prompt_ranges(prompt)
+            .into_iter()
+            .any(|range| {
+                &prompt[range.clone()] != "/plan"
+                    && !tokens.iter().any(|token| {
+                        token.start < range.end
+                            && range.start < token.end
+                            && token.kind != PromptTokenKind::Command
+                    })
+            })
+    }
+
+    /// Send a held prompt once the commands it was waiting for are known.
+    fn release_held_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.held_send.is_none() || self.needs_pending_commands(cx) {
+            return;
+        }
+        if let Some(open_main_window) = self.held_send.take() {
+            self.submitting = false;
+            self.submit(open_main_window, window, cx);
+            cx.notify();
         }
     }
 
@@ -537,7 +641,7 @@ impl QuickEntryWindow {
                 raku.save();
             });
         }
-        cx.notify();
+        self.follow_selection(cx);
     }
 
     fn choose_model(&mut self, provider: ProviderKind, model_id: String, cx: &mut Context<Self>) {
@@ -551,7 +655,298 @@ impl QuickEntryWindow {
                 raku.save();
             });
         }
+        self.follow_selection(cx);
+    }
+
+    /// Complete from the project and provider just picked.
+    fn follow_selection(&mut self, cx: &mut Context<Self>) {
+        self.refresh_sources(false, cx);
+        // A cached index lands without the notification a held send waits on.
+        if self.held_send.is_some()
+            && let Some(workspace) = self.upgrade_workspace()
+        {
+            workspace.update(cx, |_, cx| cx.notify());
+        }
         cx.notify();
+    }
+
+    /// Point the completion indexes at the picked project and provider.
+    ///
+    /// A cached index lands immediately; a miss starts a background scan that
+    /// notifies the workspace, whose observer calls this again. `rescan` drops
+    /// cached results first, while still drawing them until fresh ones land.
+    fn refresh_sources(&mut self, rescan: bool, cx: &mut Context<Self>) {
+        let Some(workspace) = self.upgrade_workspace() else {
+            return;
+        };
+        let (commands_key, files_root) = workspace
+            .read(cx)
+            .quick_entry_source_keys(self.selected_project, self.selected_model.as_ref());
+        self.set_source_keys(commands_key.clone(), files_root.clone(), cx);
+        let rescan_commands = rescan && !self.sources.commands_loading;
+        let rescan_files = rescan && !self.sources.files_loading;
+        let (discovered, files) = workspace.update(cx, |raku, cx| {
+            (
+                commands_key
+                    .as_ref()
+                    .and_then(|key| raku.quick_entry_commands_for(key, rescan_commands, cx)),
+                files_root
+                    .as_ref()
+                    .and_then(|root| raku.quick_entry_files_for(root, rescan_files, cx)),
+            )
+        });
+        self.sources.commands_loading = commands_key.is_some() && discovered.is_none();
+        self.sources.files_loading = files_root.is_some() && files.is_none();
+        if let Some(files) = files {
+            self.sources.files = files;
+        }
+        if let Some((key, discovered)) = commands_key.zip(discovered) {
+            self.land_commands(key.0, discovered, cx);
+        }
+    }
+
+    /// Drop what was drawn for another project or provider.
+    fn set_source_keys(
+        &mut self,
+        commands_key: Option<SlashCommandKey>,
+        files_root: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sources.files_root != files_root {
+            self.sources.files = Arc::default();
+            self.sources.files_loading = false;
+            self.sources.files_root = files_root;
+        }
+        if self.sources.commands_key != commands_key {
+            self.sources.commands = Rc::default();
+            self.sources.discovered = None;
+            self.sources.commands_loading = false;
+            self.sources.commands_key = commands_key;
+            self.autocomplete.clear_results();
+            self.sync_argument_hint(cx);
+        }
+    }
+
+    fn land_commands(
+        &mut self,
+        provider: ProviderKind,
+        discovered: Arc<Vec<SlashCommand>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .sources
+            .discovered
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &discovered))
+        {
+            return;
+        }
+        self.sources.commands = Rc::new(new_task_commands(provider, &discovered));
+        self.sources.discovered = Some(discovered);
+        // A command typed before its index landed gets its hint now.
+        self.sync_argument_hint(cx);
+    }
+
+    /// Show a command's argument hint after `/command `, as the composer does.
+    fn sync_argument_hint(&self, cx: &mut Context<Self>) {
+        let prompt = self.input.read(cx).content();
+        let hint =
+            composer_complete::inline_argument_hint(prompt, &self.sources.commands).map(|hint| {
+                (
+                    SharedString::from(prompt.to_owned()),
+                    SharedString::from(hint.to_owned()),
+                )
+            });
+        self.input
+            .update(cx, |input, cx| input.set_trailing_hint(hint, cx));
+    }
+
+    /// The agents `@` offers: those a task on the picked provider may use.
+    fn agents(&self, cx: &App) -> Vec<crate::model::SubagentToolAgent> {
+        self.upgrade_workspace()
+            .zip(self.sources.commands_key.as_ref())
+            .map(|(workspace, key)| workspace.read(cx).subagent_tool_agents(key.0))
+            .unwrap_or_default()
+    }
+
+    /// The prompt as it is sent, with the tokens picked into it.
+    fn trimmed_prompt<'a>(&self, cx: &'a App) -> (&'a str, Vec<PromptToken>) {
+        let input = self.input.read(cx);
+        let content = input.content();
+        let prompt = content.trim();
+        let leading = content.len() - content.trim_start().len();
+        let tokens = PromptToken::rebased(input.atoms(), prompt, -(leading as isize));
+        (prompt, tokens)
+    }
+
+    /// The trimmed prompt and its tokens, typed references included.
+    fn prompt_and_tokens(&self, cx: &App) -> (String, Vec<PromptToken>) {
+        let (prompt, tokens) = self.trimmed_prompt(cx);
+        let tokens = composer_complete::reference_tokens(
+            prompt,
+            &tokens,
+            &self.sources.commands,
+            &self.sources.files,
+            &self.agents(cx),
+        );
+        (prompt.to_owned(), tokens)
+    }
+
+    /// Whether there is something to start a task with. `/plan` alone is a
+    /// mode switch still waiting for its prompt.
+    fn has_sendable_prompt(&self, cx: &App) -> bool {
+        let input = self.input.read(cx);
+        let prompt = input.content().trim();
+        let bare_plan = prompt == "/plan"
+            && self
+                .sources
+                .commands_key
+                .as_ref()
+                .is_some_and(|key| key.0.capabilities().plan_mode)
+            && !input
+                .atoms()
+                .iter()
+                .any(|token| token.kind == PromptTokenKind::Skill);
+        !prompt.is_empty() && !bare_plan
+    }
+
+    fn autocomplete_trigger(&self, window: &Window, cx: &App) -> Option<Trigger> {
+        let input = self.input.read(cx);
+        let trigger = input
+            .focus()
+            .is_focused(window)
+            .then(|| open_trigger(input.content(), input.cursor(), input.atoms()))
+            .flatten();
+        self.autocomplete.reconcile(trigger)
+    }
+
+    fn autocomplete_rows(&self, trigger: &Trigger, cx: &App) -> Rc<Vec<AutocompleteRow>> {
+        self.autocomplete.rows(
+            trigger,
+            &AutocompleteSources {
+                commands: &self.sources.commands,
+                files: &self.sources.files,
+                // Open tabs belong to the task on screen, not a new one.
+                has_browser: false,
+                has_terminal: false,
+                // A provider switch clears the rows itself.
+                agents_key: (true, None),
+                agents: &|| self.agents(cx),
+            },
+        )
+    }
+
+    fn move_autocomplete(&mut self, key: &str, window: &Window, cx: &mut Context<Self>) {
+        if let Some(trigger) = self.autocomplete_trigger(window, cx)
+            && self
+                .autocomplete
+                .move_highlight(&self.autocomplete_rows(&trigger, cx), key)
+        {
+            cx.notify();
+        }
+    }
+
+    /// Insert a row over the trigger: the clicked one, or the highlighted one.
+    fn accept_autocomplete(
+        &mut self,
+        index: Option<usize>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(trigger) = self.autocomplete_trigger(window, cx) else {
+            return;
+        };
+        let rows = self.autocomplete_rows(&trigger, cx);
+        let index = index.unwrap_or_else(|| self.autocomplete.highlighted(&rows));
+        let Some((insert, token)) = rows.get(index).and_then(|row| row.completion(trigger.kind))
+        else {
+            return;
+        };
+        self.input.update(cx, |input, cx| {
+            input.insert_atom(trigger.range, &insert, token, cx);
+        });
+        cx.notify();
+    }
+
+    fn dismiss_autocomplete(&mut self, cx: &mut Context<Self>) {
+        self.autocomplete.dismiss();
+        cx.notify();
+    }
+
+    /// Whether more rows for `kind` may still arrive.
+    fn autocomplete_loading(&self, kind: TriggerKind) -> bool {
+        match kind {
+            TriggerKind::Command => self.sources.commands_loading,
+            // `@` offers skills as well as files.
+            TriggerKind::File => self.sources.files_loading || self.sources.commands_loading,
+        }
+    }
+
+    /// The line the popup must leave readable: the caret's, since a trigger
+    /// that wrapped starts at an offset GPUI places on the line before.
+    fn autocomplete_line(&self, trigger: &Trigger, cx: &App) -> Option<(Pixels, Pixels)> {
+        self.input.read(cx).row_extent(trigger.range.end)
+    }
+
+    /// The popup and whether it has rows to pick, or `None` when idle. Reads
+    /// only the prefetched indexes.
+    fn render_autocomplete(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(AnyElement, bool)> {
+        let trigger = self.autocomplete_trigger(window, cx)?;
+        let rows = self.autocomplete_rows(&trigger, cx);
+        if rows.is_empty() && !self.autocomplete_loading(trigger.kind) {
+            return None;
+        }
+        let input_focus = self.input.read(cx).focus();
+        let viewport = window.viewport_size();
+        let line = self.autocomplete_line(&trigger, cx)?;
+        let placement = autocomplete_placement(line, viewport.height);
+        // The line comes from the last painted frame, so an edit that wraps or
+        // scrolls the text moves it one frame later. Look again until it rests.
+        let placed = Some((trigger.clone(), line));
+        if *self.placed.borrow() != placed {
+            *self.placed.borrow_mut() = placed;
+            let weak = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+        }
+        let theme = Theme::current(cx);
+        let weak = cx.entity().downgrade();
+        let list = self.autocomplete.render_list(
+            &rows,
+            trigger.kind,
+            &theme,
+            window,
+            Rc::new(move |index, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.accept_autocomplete(Some(index), window, cx);
+                });
+            }),
+        );
+        let popup = autocomplete_popup(
+            list,
+            input_focus,
+            &theme,
+            cx.listener(|this, _, _, cx| this.dismiss_autocomplete(cx)),
+        )
+        .w(viewport.width - px(2.0 * AUTOCOMPLETE_MARGIN))
+        .max_h(placement.max_height);
+        Some((
+            deferred(
+                anchored()
+                    .position(point(px(AUTOCOMPLETE_MARGIN), placement.y))
+                    .anchor(placement.anchor)
+                    .snap_to_window_with_margin(px(AUTOCOMPLETE_MARGIN))
+                    .child(popup),
+            )
+            .with_priority(1)
+            .into_any_element(),
+            !rows.is_empty(),
+        ))
     }
 
     fn render_model_selector(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -723,10 +1118,14 @@ impl QuickEntryWindow {
             model_picker: ModelPicker::default(),
             model_search,
             model_picker_empty_focus: cx.focus_handle(),
+            autocomplete: AutocompleteUi::new(),
+            sources: QuickEntrySources::default(),
             root_focus: cx.focus_handle(),
             send_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             visible: true,
             submitting: false,
+            held_send: None,
+            placed: RefCell::new(None),
             error_message: None,
         };
         this.focus_input(window, cx);
@@ -735,13 +1134,18 @@ impl QuickEntryWindow {
 }
 
 impl Render for QuickEntryWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
+        let (autocomplete, autocomplete_actionable) = self
+            .render_autocomplete(window, cx)
+            .map_or((None, false), |(popup, actionable)| {
+                (Some(popup), actionable)
+            });
+        let autocomplete_loading = autocomplete.is_some() && !autocomplete_actionable;
         let interface_font = self
             .upgrade_workspace()
             .map(|workspace| workspace.read(cx).fonts.interface_font());
-        let has_prompt = !self.input.read(cx).content().trim().is_empty();
-        let can_send = has_prompt && !self.submitting;
+        let can_send = self.has_sendable_prompt(cx) && !self.submitting;
         let input_focus = self.input.read(cx).focus();
         let project_selector = self.render_project_selector(cx);
         let model_selector = self.render_model_selector(cx);
@@ -812,6 +1216,29 @@ impl Render for QuickEntryWindow {
                     .pb(px(6.0))
                     .flex()
                     .flex_col()
+                    // As in the composer card: the context routes the popup's
+                    // keys here only while it is open.
+                    .when(autocomplete_actionable, |area| {
+                        area.key_context("ComposerAutocomplete")
+                            .on_action(cx.listener(|this, _: &SelectNextEntry, window, cx| {
+                                this.move_autocomplete("down", window, cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &SelectPreviousEntry, window, cx| {
+                                this.move_autocomplete("up", window, cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &ConfirmEntry, window, cx| {
+                                this.accept_autocomplete(None, window, cx);
+                            }))
+                    })
+                    .when(autocomplete_loading, |area| {
+                        area.key_context("ComposerAutocompleteLoading")
+                    })
+                    .when(autocomplete.is_some(), |area| {
+                        area.on_action(cx.listener(|this, _: &DismissMenu, _, cx| {
+                            this.dismiss_autocomplete(cx);
+                        }))
+                    })
+                    .children(autocomplete)
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         if !window.default_prevented() {
                             window.focus(&input_focus, cx);
@@ -894,6 +1321,73 @@ fn quick_entry_initial_bounds(cx: &App) -> (WindowBounds, Option<gpui::DisplayId
         )
     };
     (WindowBounds::Windowed(bounds), display_id)
+}
+
+struct AutocompletePlacement {
+    anchor: Anchor,
+    y: Pixels,
+    max_height: Pixels,
+}
+
+/// Put the popup on the roomier side of the line being typed. The panel is
+/// short and nothing draws outside it, so the popup covers the footer below
+/// the first lines and the text above the last ones.
+fn autocomplete_placement(
+    (line_top, line_bottom): (Pixels, Pixels),
+    viewport_height: Pixels,
+) -> AutocompletePlacement {
+    let inset = px(AUTOCOMPLETE_GAP + AUTOCOMPLETE_MARGIN);
+    let below = viewport_height - line_bottom - inset;
+    let above = line_top - inset;
+    let (anchor, y, room) = if below >= above {
+        (Anchor::TopLeft, line_bottom + px(AUTOCOMPLETE_GAP), below)
+    } else {
+        (Anchor::BottomLeft, line_top - px(AUTOCOMPLETE_GAP), above)
+    };
+    AutocompletePlacement {
+        anchor,
+        y,
+        max_height: room.clamp(Pixels::ZERO, px(AUTOCOMPLETE_MAX_HEIGHT)),
+    }
+}
+
+/// The discovered commands that can start a task. The rest act on one that
+/// already exists: its history, its goal, its service tier.
+fn new_task_commands(provider: ProviderKind, commands: &[SlashCommand]) -> Vec<SlashCommand> {
+    commands
+        .iter()
+        .filter(|command| match command.scope {
+            CommandScope::Raku => command.name == "plan",
+            CommandScope::Builtin if command.template.is_none() => match command.name.as_str() {
+                "compact" => false,
+                "fast" => provider != ProviderKind::Codex,
+                "goal" => !provider.capabilities().goals,
+                _ => true,
+            },
+            _ => true,
+        })
+        .cloned()
+        .collect()
+}
+
+/// Take `/plan <prompt>` apart: whether the task starts in plan mode, and the
+/// prompt its provider receives. A skill named `plan` keeps precedence.
+fn split_plan_prompt(
+    provider: ProviderKind,
+    prompt: String,
+    tokens: Vec<PromptToken>,
+) -> (bool, String, Vec<PromptToken>) {
+    let is_skill = tokens
+        .iter()
+        .any(|token| token.start == 0 && token.kind == PromptTokenKind::Skill);
+    match composer_complete::plan_mode_prompt_start(&prompt) {
+        Some(start) if provider.capabilities().plan_mode && !is_skill => {
+            let rest = prompt[start..].to_owned();
+            let tokens = PromptToken::rebased(&tokens, &rest, -(start as isize));
+            (true, rest, tokens)
+        }
+        _ => (false, prompt, tokens),
+    }
 }
 
 /// Whether Quick Entry can offer this project.
@@ -1078,28 +1572,14 @@ impl Raku {
         let _ = self.build_quick_entry_session(preview_project_id, submission.model.as_ref())?;
 
         if let Some(project_id) = submission.project_id {
-            let session = self.build_quick_entry_session(project_id, submission.model.as_ref())?;
-            let session_id = session.id;
-            self.state.push_session(session);
-            self.submit_submission_for_session(
-                session_id,
-                ComposerSubmission::plain(submission.prompt),
-                cx,
-            );
-            if submission.open_main_window {
-                self.reveal_quick_entry_session(session_id, cx);
-            }
-            cx.notify();
+            self.start_quick_entry_task(project_id, submission, cx)?;
             return Ok(QuickEntryDispatch::Completed);
         }
 
         // Projectless task: create the workspace directory off the UI thread
         // and only clear/hide Quick Entry once the daemon succeeds.
         let workspace_client = raku_client::WorkspaceClient::new(self.daemon.client());
-        let prompt = submission.prompt;
-        let prompt_for_slug = prompt.clone();
-        let model = submission.model;
-        let open_main_window = submission.open_main_window;
+        let prompt_for_slug = submission.prompt.clone();
         cx.spawn(async move |raku, cx| {
             let result = cx
                 .background_executor()
@@ -1121,19 +1601,7 @@ impl Raku {
                         project.name = Project::PROJECTLESS_NAME.to_owned();
                         let project_id = project.id;
                         raku.state.projects.push(project);
-                        let session = raku.build_quick_entry_session(project_id, model.as_ref())?;
-                        let session_id = session.id;
-                        raku.state.push_session(session);
-                        raku.submit_submission_for_session(
-                            session_id,
-                            ComposerSubmission::plain(prompt),
-                            cx,
-                        );
-                        if open_main_window {
-                            raku.reveal_quick_entry_session(session_id, cx);
-                        }
-                        cx.notify();
-                        Ok(())
+                        raku.start_quick_entry_task(project_id, submission, cx)
                     }
                     Err(error) => Err(tr!("errors.create_projectless_task", error = error)),
                 })
@@ -1154,6 +1622,106 @@ impl Raku {
         .detach();
 
         Ok(QuickEntryDispatch::Pending)
+    }
+
+    /// Create the task in `project_id` and send it the prompt.
+    fn start_quick_entry_task(
+        &mut self,
+        project_id: Uuid,
+        submission: QuickEntrySubmission,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut session = self.build_quick_entry_session(project_id, submission.model.as_ref())?;
+        let session_id = session.id;
+        let (plan_mode, prompt, tokens) =
+            split_plan_prompt(session.provider, submission.prompt, submission.tokens);
+        session.plan_mode |= plan_mode;
+        self.state.push_session(session);
+        self.quick_entry_commands
+            .insert(session_id, submission.commands);
+        self.submit_submission_for_session(
+            session_id,
+            ComposerSubmission {
+                tokens,
+                ..ComposerSubmission::plain(prompt)
+            },
+            cx,
+        );
+        if !self.submission_preparations.contains(&session_id) {
+            self.quick_entry_commands.remove(&session_id);
+        }
+        if submission.open_main_window {
+            self.reveal_quick_entry_session(session_id, cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// What Quick Entry completes from: the command scan and the file list. A
+    /// task without a project gets its folder on sending, so until then its
+    /// commands are the user's own and there are no files to offer.
+    fn quick_entry_source_keys(
+        &self,
+        project_id: Option<Uuid>,
+        model_override: Option<&(ProviderKind, Option<String>)>,
+    ) -> (Option<SlashCommandKey>, Option<PathBuf>) {
+        let Ok(session) =
+            self.build_quick_entry_session(project_id.unwrap_or(Uuid::nil()), model_override)
+        else {
+            return (None, None);
+        };
+        let project_root = project_id.and_then(|id| {
+            self.state
+                .projects
+                .iter()
+                .find(|project| project.id == id)
+                .map(|project| project.path.clone())
+        });
+        let provider = session.provider;
+        let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
+        let commands_key = project_root
+            .clone()
+            .or_else(crate::projectless::workspace_root)
+            .map(|root| (provider, root, binary_override));
+        (commands_key, project_root)
+    }
+
+    fn quick_entry_commands_for(
+        &mut self,
+        key: &SlashCommandKey,
+        rescan: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<Vec<SlashCommand>>> {
+        if rescan {
+            self.slash_commands.invalidate(key);
+        }
+        match self.slash_commands.read(key) {
+            Query::Ready(commands) => Some(commands),
+            Query::Pending => None,
+            Query::Missing(token) => {
+                self.fetch_slash_commands(key.clone(), token, cx);
+                None
+            }
+        }
+    }
+
+    fn quick_entry_files_for(
+        &mut self,
+        root: &PathBuf,
+        rescan: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<Vec<FileEntry>>> {
+        if rescan {
+            self.mention_files.invalidate(root);
+        }
+        match self.mention_files.read(root) {
+            Query::Ready(files) => Some(files.entries.clone()),
+            Query::Pending => None,
+            Query::Missing(token) => {
+                self.fetch_project_files(root.clone(), token, cx);
+                None
+            }
+        }
     }
 
     fn reveal_quick_entry_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
@@ -1312,11 +1880,364 @@ mod tests {
         assert_eq!(session.model, None);
     }
 
+    fn command(name: &str, scope: CommandScope) -> SlashCommand {
+        SlashCommand {
+            name: name.into(),
+            description: String::new(),
+            scope,
+            argument_hint: None,
+            template: None,
+        }
+    }
+
+    #[test]
+    fn only_commands_that_can_start_a_task_are_offered() {
+        let discovered = [
+            command("resume", CommandScope::Raku),
+            command("plan", CommandScope::Raku),
+            command("compact", CommandScope::Builtin),
+            command("fast", CommandScope::Builtin),
+            command("goal", CommandScope::Builtin),
+            command("review", CommandScope::Builtin),
+            command("release", CommandScope::Project),
+            command("compact", CommandScope::Skill),
+        ];
+        let offered = new_task_commands(ProviderKind::Codex, &discovered)
+            .into_iter()
+            .map(|command| (command.name, command.scope))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            offered,
+            [
+                ("plan".to_owned(), CommandScope::Raku),
+                ("review".to_owned(), CommandScope::Builtin),
+                ("release".to_owned(), CommandScope::Project),
+                ("compact".to_owned(), CommandScope::Skill),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_prefix_becomes_plan_mode_and_tokens_follow_the_prompt() {
+        let provider = ProviderKind::ALL
+            .into_iter()
+            .find(|provider| provider.capabilities().plan_mode)
+            .unwrap();
+        let prompt = "/plan use @deploy";
+        let token = |start: usize, end: usize, kind, name: &str| PromptToken {
+            start,
+            end,
+            kind,
+            name: name.into(),
+        };
+        let tokens = vec![
+            token(0, 5, PromptTokenKind::Command, "plan"),
+            token(10, 17, PromptTokenKind::Skill, "deploy"),
+        ];
+        assert_eq!(
+            split_plan_prompt(provider, prompt.into(), tokens),
+            (
+                true,
+                "use @deploy".to_owned(),
+                vec![token(4, 11, PromptTokenKind::Skill, "deploy")]
+            )
+        );
+
+        let skill = vec![token(0, 5, PromptTokenKind::Skill, "plan")];
+        assert_eq!(
+            split_plan_prompt(provider, "/plan it".into(), skill.clone()),
+            (false, "/plan it".to_owned(), skill)
+        );
+    }
+
+    #[test]
+    fn autocomplete_stays_inside_the_panel_on_the_roomier_side() {
+        let height = px(QUICK_ENTRY_HEIGHT);
+        let first = autocomplete_placement((px(20.0), px(42.0)), height);
+        assert_eq!(first.anchor, Anchor::TopLeft);
+        assert_eq!(first.y + first.max_height, height - px(AUTOCOMPLETE_MARGIN));
+
+        let last = autocomplete_placement((px(134.0), px(156.0)), height);
+        assert_eq!(last.anchor, Anchor::BottomLeft);
+        assert_eq!(last.y - last.max_height, px(AUTOCOMPLETE_MARGIN));
+    }
+
+    #[gpui::test]
+    fn autocomplete_inserts_a_token_from_the_keyboard(cx: &mut TestAppContext) {
+        init_test_app(cx);
+        let (view, cx) = cx.add_window_view(QuickEntryWindow::new_for_test);
+        cx.update(|_, cx| {
+            view.update(cx, |this, _| {
+                this.sources.commands = Rc::new(vec![
+                    command("deploy", CommandScope::Skill),
+                    command("design", CommandScope::Skill),
+                ]);
+            });
+        });
+        cx.run_until_parked();
+
+        // The first press of each key belongs to the open popup.
+        cx.simulate_input("/de");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.input.read(cx).content(), "/design ");
+            let (prompt, tokens) = view.prompt_and_tokens(cx);
+            assert_eq!(prompt, "/design");
+            assert_eq!(tokens.len(), 1);
+            assert_eq!(tokens[0].kind, PromptTokenKind::Skill);
+            assert_eq!(tokens[0].name, "design");
+        });
+
+        // Escape closes the popup, not the panel.
+        cx.simulate_input("@de");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.visible);
+            assert_eq!(view.input.read(cx).content(), "/design @de");
+        });
+        assert!(
+            cx.update(|window, cx| { view.read(cx).autocomplete_trigger(window, cx).is_none() })
+        );
+    }
+
+    /// A provider with plan mode, so `/plan` is Raku's own switch.
+    fn plan_provider() -> ProviderKind {
+        ProviderKind::ALL
+            .into_iter()
+            .find(|provider| provider.capabilities().plan_mode)
+            .unwrap()
+    }
+
+    fn scan_key(provider: ProviderKind) -> Option<SlashCommandKey> {
+        Some((provider, PathBuf::from("/tmp/quick-entry"), None))
+    }
+
+    /// A Quick Entry window whose first command scan is still running.
+    fn loading_window(
+        cx: &mut TestAppContext,
+    ) -> (Entity<QuickEntryWindow>, &mut gpui::VisualTestContext) {
+        init_test_app(cx);
+        let (view, cx) = cx.add_window_view(QuickEntryWindow::new_for_test);
+        view.update(cx, |this, cx| {
+            this.set_source_keys(scan_key(plan_provider()), None, cx);
+            this.sources.commands_loading = true;
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn land(
+        this: &mut QuickEntryWindow,
+        commands: Vec<SlashCommand>,
+        cx: &mut Context<QuickEntryWindow>,
+    ) {
+        this.sources.commands_loading = false;
+        this.land_commands(plan_provider(), Arc::new(commands), cx);
+    }
+
+    fn set_prompt(view: &Entity<QuickEntryWindow>, prompt: &str, cx: &mut gpui::VisualTestContext) {
+        let input = cx.read_entity(view, |this, _| this.input.clone());
+        input.update(cx, |input, cx| input.set_content(prompt.to_owned(), cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn bare_plan_waits_for_a_prompt_even_while_commands_load(cx: &mut TestAppContext) {
+        let (view, cx) = loading_window(cx);
+        for (prompt, sendable) in [("/plan", false), (" /plan ", false), ("/plan it", true)] {
+            set_prompt(&view, prompt, cx);
+            cx.read_entity(&view, |this, cx| {
+                assert_eq!(this.has_sendable_prompt(cx), sendable, "{prompt:?}");
+            });
+        }
+
+        // A skill of that name is a whole request on its own.
+        let input = cx.read_entity(&view, |this, _| this.input.clone());
+        input.update(cx, |input, cx| {
+            let skill = PromptToken {
+                start: 0,
+                end: 5,
+                kind: PromptTokenKind::Skill,
+                name: "plan".into(),
+            };
+            input.set_content_with_atoms("/plan", vec![skill], cx);
+        });
+        cx.read_entity(&view, |this, cx| assert!(this.has_sendable_prompt(cx)));
+    }
+
+    #[gpui::test]
+    fn mentions_report_loading_while_skills_are_scanned(cx: &mut TestAppContext) {
+        let (view, cx) = loading_window(cx);
+        cx.read_entity(&view, |this, _| {
+            assert!(!this.sources.files_loading);
+            assert!(this.autocomplete_loading(TriggerKind::File));
+            assert!(this.autocomplete_loading(TriggerKind::Command));
+        });
+        view.update(cx, |this, cx| {
+            land(this, Vec::new(), cx);
+            assert!(!this.autocomplete_loading(TriggerKind::File));
+        });
+    }
+
+    #[gpui::test]
+    fn switching_provider_drops_the_old_argument_hint(cx: &mut TestAppContext) {
+        let (view, cx) = loading_window(cx);
+        let input = cx.read_entity(&view, |this, _| this.input.clone());
+        set_prompt(&view, "/review ", cx);
+        view.update(cx, |this, cx| {
+            let mut review = command("review", CommandScope::Project);
+            review.argument_hint = Some("[pr]".into());
+            land(this, vec![review], cx);
+        });
+        cx.read_entity(&input, |input, _| {
+            assert_eq!(input.trailing_hint(), Some("[pr]"));
+        });
+
+        let other = ProviderKind::ALL
+            .into_iter()
+            .find(|provider| *provider != plan_provider())
+            .unwrap();
+        view.update(cx, |this, cx| {
+            this.set_source_keys(scan_key(other), None, cx)
+        });
+        cx.read_entity(&input, |input, _| assert_eq!(input.trailing_hint(), None));
+    }
+
+    #[gpui::test]
+    fn an_early_send_waits_for_the_commands_it_names(cx: &mut TestAppContext) {
+        let (view, cx) = loading_window(cx);
+        for (prompt, waits) in [
+            ("fix the build", false),
+            ("/plan fix the build", false),
+            ("/release now", true),
+            ("ship it with @deploy", true),
+        ] {
+            set_prompt(&view, prompt, cx);
+            cx.read_entity(&view, |this, cx| {
+                assert_eq!(this.needs_pending_commands(cx), waits, "{prompt:?}");
+            });
+        }
+
+        set_prompt(&view, "/release now", cx);
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.submit(true, window, cx);
+                assert!(this.submitting);
+                // Unrelated workspace news must not let it go early.
+                this.release_held_send(window, cx);
+                assert_eq!(this.held_send, Some(true));
+
+                let mut release = command("release", CommandScope::Project);
+                release.template = Some("Release: $ARGUMENTS".into());
+                land(this, vec![release], cx);
+                let (_, tokens) = this.prompt_and_tokens(cx);
+                assert_eq!(tokens[0].kind, PromptTokenKind::Command);
+                this.release_held_send(window, cx);
+                assert_eq!(this.held_send, None);
+                assert!(!this.submitting);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn escape_takes_back_a_held_send(cx: &mut TestAppContext) {
+        let (view, cx) = loading_window(cx);
+        set_prompt(&view, "/release now", cx);
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| this.submit(false, window, cx));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.read_entity(&view, |this, cx| {
+            assert_eq!(this.held_send, None);
+            assert!(!this.submitting);
+            assert!(this.visible);
+            assert_eq!(this.input.read(cx).content(), "/release now");
+        });
+    }
+
+    #[gpui::test]
+    fn the_popup_follows_a_mention_onto_its_wrapped_line(cx: &mut TestAppContext) {
+        let (view, cx) = loading_window(cx);
+        let line = |cx: &mut gpui::VisualTestContext| {
+            cx.read_entity(&view, |this, cx| {
+                let input = this.input.read(cx);
+                input.row_extent(input.content().len()).unwrap()
+            })
+        };
+        set_prompt(&view, "word", cx);
+        let first = line(cx);
+        let mut text = String::new();
+        loop {
+            set_prompt(&view, &format!("{text}word"), cx);
+            if line(cx) != first {
+                break;
+            }
+            text.push_str("word ");
+            assert!(text.len() < 4000, "the prompt never wrapped");
+        }
+
+        let prompt = format!("{text}@deployment");
+        set_prompt(&view, &prompt, cx);
+        let caret = line(cx);
+        assert!(caret.0 > first.0);
+        cx.read_entity(&view, |this, cx| {
+            let trigger = open_trigger(&prompt, prompt.len(), &[]).unwrap();
+            assert_eq!(this.autocomplete_line(&trigger, cx), Some(caret));
+        });
+    }
+
+    #[gpui::test]
+    fn tab_and_click_pick_a_row_and_keep_the_prompt_focused(cx: &mut TestAppContext) {
+        let (view, cx) = loading_window(cx);
+        view.update(cx, |this, cx| {
+            land(this, vec![command("deploy", CommandScope::Skill)], cx);
+        });
+        let input = cx.read_entity(&view, |this, _| this.input.clone());
+        let focus = cx.read_entity(&input, |input, _| input.focus());
+        let picked = |cx: &mut gpui::VisualTestContext| {
+            cx.read_entity(&input, |input, _| {
+                (input.content() == "/deploy ").then(|| input.atoms().len())
+            })
+        };
+
+        cx.simulate_input("/de");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert_eq!(picked(cx), Some(1));
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+
+        input.update(cx, |input, cx| input.clear(cx));
+        cx.run_until_parked();
+        cx.simulate_input("/de");
+        cx.run_until_parked();
+        // Step down past the group header, which ignores clicks.
+        let (_, bottom) = cx.read_entity(&input, |input, _| input.row_extent(3).unwrap());
+        for step in 1..=8 {
+            let y = bottom + px(AUTOCOMPLETE_GAP + 8.0 * step as f32);
+            cx.simulate_click(point(px(60.0), y), gpui::Modifiers::none());
+            cx.run_until_parked();
+            if picked(cx).is_some() {
+                break;
+            }
+        }
+        assert_eq!(picked(cx), Some(1));
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+    }
+
     fn init_test_app(cx: &mut TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
             crate::input::init(cx);
             crate::ui::menu::init(cx);
+            crate::app::init_composer_autocomplete(cx);
             init_quick_entry_keys(cx);
         });
     }

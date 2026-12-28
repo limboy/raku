@@ -1054,6 +1054,14 @@ impl TextInput {
         }
     }
 
+    /// The hint set for the current content, if any.
+    pub fn trailing_hint(&self) -> Option<&str> {
+        self.trailing_hint
+            .as_ref()
+            .filter(|hint| hint.for_content == self.content)
+            .map(|hint| hint.hint.as_ref())
+    }
+
     /// Participate in keyboard Tab focus traversal at the given tab index.
     pub fn tab_index(mut self, index: isize) -> Self {
         self.focus_handle = self.focus_handle.tab_index(index).tab_stop(true);
@@ -1126,6 +1134,12 @@ impl TextInput {
         self.auto_height = true;
         self.auto_height_min = min;
         self.auto_height_max = max.max(min);
+        self
+    }
+
+    /// Keep the atomic tokens of prompt text pasted from another composer.
+    pub fn prompt_tokens(mut self) -> Self {
+        self.accepts_atoms = true;
         self
     }
 
@@ -1297,6 +1311,21 @@ impl TextInput {
     /// The caret's byte offset into `content`.
     pub fn cursor(&self) -> usize {
         self.cursor_offset()
+    }
+
+    /// Window position of the row a caret at byte `offset` sits on, as
+    /// `(top, bottom)`, from the last painted frame. A row scrolled out of
+    /// view stands at the edge it left by. `None` before the first paint.
+    pub fn row_extent(&self, offset: usize) -> Option<(Pixels, Pixels)> {
+        let layout = self.last_layout.as_ref()?;
+        // Text set since that paint can reach past it; its end is closest.
+        let index = self.content_offset_to_display(offset).min(layout.len());
+        let height = layout.line_height();
+        let mut top = layout.position_for_index(index)?.y;
+        if let Some(clip) = self.last_clip_bounds {
+            top = top.min(clip.bottom() - height).max(clip.top());
+        }
+        Some((top, top + height))
     }
 
     /// Splice `text` over `range` and put the caret after it. This is the
@@ -6316,6 +6345,33 @@ mod tests {
         cx.read_entity(&input, |input, _| {
             assert!(input.look_up_request_at(char_pos).is_none());
             assert!(input.look_up_request_at_selection().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn row_extent_stays_inside_the_visible_part_of_the_field(cx: &mut TestAppContext) {
+        use gpui::{Bounds, point, size};
+
+        let (input, cx) = setup_input(cx, "one\ntwo\nthree\nfour", px(300.));
+        input.update(cx, |input, _| {
+            let bounds = input.last_layout.as_ref().unwrap().bounds();
+            let (first_top, first_bottom) = input.row_extent(0).unwrap();
+            let height = first_bottom - first_top;
+            let end = input.content.len();
+            assert_eq!(input.row_extent(end).unwrap().0, first_top + height * 3.0);
+
+            // Scrolled to the top: the last row waits at the bottom edge.
+            input.last_clip_bounds = Some(Bounds::new(
+                bounds.origin,
+                size(bounds.size.width, height * 2.0),
+            ));
+            assert_eq!(input.row_extent(end).unwrap().0, first_top + height);
+            // Scrolled to the bottom: the first waits at the top edge.
+            input.last_clip_bounds = Some(Bounds::new(
+                point(bounds.left(), first_top + height * 2.0),
+                size(bounds.size.width, height * 2.0),
+            ));
+            assert_eq!(input.row_extent(0).unwrap().0, first_top + height * 2.0);
         });
     }
 
