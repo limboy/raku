@@ -17,6 +17,7 @@ the original feature bullet instead of adding separate entries for them.
 ## [unreleased]
 
 - Show the Quick Entry shortcut next to its item in the File menu.
+- Fix the "Off" option for the Quick Entry shortcut showing an internal name in Settings.
 
 ## [4.4.2] - 2026-12-28
 

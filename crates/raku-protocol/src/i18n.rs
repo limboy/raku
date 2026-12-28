@@ -267,6 +267,21 @@ mod tests {
         }
     }
 
+    /// YAML reads an unquoted `Off`, `No`, or number as a non-string, which
+    /// `rust_i18n` drops, leaving the raw key on screen.
+    #[test]
+    fn every_locale_key_resolves_to_text() {
+        let unresolved: Vec<_> =
+            parse_top_level_locale_keys(include_str!("../../../locales/app.yml"))
+                .into_iter()
+                .filter(|key| *rust_i18n::t!(key.as_str(), locale = "en") == **key)
+                .collect();
+        assert!(
+            unresolved.is_empty(),
+            "locale values that are not text (quote them): {unresolved:?}"
+        );
+    }
+
     #[test]
     fn locale_files_stay_in_sync_and_cover_every_tr_key() {
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
