@@ -948,7 +948,7 @@ impl ClaudeDriver {
         );
         // A subagent cannot delegate further, and a read-only launch has no
         // tools beyond reading.
-        let delegates = !read_only && !subagent.child && !subagent.agents.is_empty();
+        let delegates = !read_only && subagent.may_delegate() && !subagent.agents.is_empty();
         let has_raku_mcp =
             delegates || !enabled_host_tools.is_empty() || !enabled_daemon_tools.is_empty();
         let human_prompts = !subagent.child;

@@ -398,6 +398,7 @@ mod tests {
                 delivered: true,
                 worked_seconds: None,
                 resumed_calls: Vec::new(),
+                scheduled_run: None,
             });
             session
         };

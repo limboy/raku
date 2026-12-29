@@ -4,15 +4,13 @@ use super::*;
 
 /// Whether `session` may move to `target` at all, before asking if it is idle.
 ///
-/// An automation always owns a private workspace, and a child follows the task
-/// it branched off, so neither moves by itself.
+/// A child follows the task it branched off, so it never moves by itself.
 fn can_move_to(
     session: &AgentSession,
     target: &Project,
     removed_project_ids: &HashSet<Uuid>,
 ) -> bool {
     session.is_listed_task()
-        && !session.is_automation()
         && session.project_id != target.id
         && !target.is_projectless()
         && !removed_project_ids.contains(&target.id)
@@ -151,7 +149,14 @@ impl Raku {
             self.ensure_session_loaded(session_id, cx);
             return None;
         }
-        let family = self.session_family(session_id);
+        // A scheduled run and its subagents do not hold a move up; they end
+        // with it, once nothing else refuses it.
+        let run_subagents = self.run_subagents(session_id);
+        let family = self
+            .session_family(session_id)
+            .into_iter()
+            .filter(|id| !run_subagents.contains(id))
+            .collect::<Vec<_>>();
         if family.iter().any(|id| self.session_is_settling(*id)) {
             return Some(MoveNotice::Refused(tr!("session.move_busy")));
         }
@@ -165,6 +170,10 @@ impl Raku {
         {
             return Some(MoveNotice::Refused(tr!("session.move_unsaved_files")));
         }
+        self.cancel_automation_run(session_id);
+        for id in run_subagents {
+            self.remove_side_chat(id, cx);
+        }
         // The daemon also ends any runtime left in the old directory that this
         // app never attached to, once it saves the move.
         let now = unix_time();
@@ -175,6 +184,10 @@ impl Raku {
                 let worktree = reassign_project(session, project_id, now);
                 if *id == session_id {
                     left_worktree = worktree;
+                    // It describes what the task found in the old project.
+                    if let Some(automation) = session.automation.as_mut() {
+                        automation.last_snapshot = None;
+                    }
                 }
             }
         }
@@ -236,8 +249,20 @@ mod tests {
         assert!(can_move_to(&session, &target, &none));
         assert!(!can_move_to(&session, &source, &none));
         assert!(!can_move_to(&session, &target, &HashSet::from([target.id])));
-        let draft = AgentSession::new(source.id, ProviderKind::Claude);
+        let mut draft = AgentSession::new(source.id, ProviderKind::Claude);
         assert!(!can_move_to(&draft, &target, &none));
+        // A scheduled task counts as started before its first run.
+        draft.automation = Some(crate::model::SessionAutomation::new(
+            "Fetch new articles".into(),
+            Default::default(),
+            Default::default(),
+            ProviderKind::Claude,
+            None,
+            None,
+            Default::default(),
+            1,
+        ));
+        assert!(can_move_to(&draft, &target, &none));
     }
 
     #[test]

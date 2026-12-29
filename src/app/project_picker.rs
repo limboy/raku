@@ -560,6 +560,15 @@ impl Raku {
         &self,
         session: &AgentSession,
     ) -> Rc<[(Uuid, SharedString)]> {
+        self.project_choices()
+            .into_iter()
+            .filter(|(id, _)| *id != session.project_id)
+            .collect()
+    }
+
+    /// Every listed project, in the picker's order. Sorts them all, so build
+    /// it only while a menu that shows it is open.
+    pub(super) fn project_choices(&self) -> Vec<(Uuid, SharedString)> {
         visible_project_entries(
             &self.state.projects,
             &self.state.sessions,
@@ -569,7 +578,6 @@ impl Raku {
             &mut self.project_picker_matcher.borrow_mut(),
         )
         .into_iter()
-        .filter(|entry| entry.id != session.project_id)
         .map(|entry| (entry.id, entry.name))
         .collect()
     }
@@ -584,6 +592,8 @@ impl Raku {
         {
             return;
         }
+        // First, so that stopping a run's subagents below is not news to it.
+        let paused_automations = self.pause_automations_in_project(project_id);
         let removed_sessions: Vec<(Uuid, bool)> = self
             .state
             .sessions
@@ -653,6 +663,10 @@ impl Raku {
         // the workspace moves there too.
         if self.state.selected_project == Some(project_id) || pending_in_removed {
             self.create_projectless_session(cx);
+        }
+        // Opening a session hides the current toast, so this comes last.
+        if paused_automations {
+            self.show_info_toast(tr!("automation.toast_project_removed"));
         }
         cx.notify();
     }
@@ -770,7 +784,8 @@ fn visible_project_entries(
     let mut last_changed = HashMap::<Uuid, u64>::with_capacity(projects.len());
     let mut project_status = HashMap::<Uuid, SessionStatus>::with_capacity(projects.len());
     for session in sessions {
-        if !session.is_listed_task() {
+        // Scheduled tasks are listed on their own, not under their project.
+        if !session.is_listed_task() || session.is_automation() {
             continue;
         }
         let timestamp = session.last_reply_at.unwrap_or(session.created_at);
@@ -1042,6 +1057,42 @@ mod tests {
         session.last_reply_at = Some(timestamp);
         session.updated_at = timestamp;
         session
+    }
+
+    #[test]
+    fn a_scheduled_task_does_not_rank_or_mark_its_project() {
+        let projects = vec![project("read"), project("crow")];
+        let mut scheduled = session(&projects[0], 90);
+        scheduled.status = SessionStatus::Working;
+        scheduled.automation = Some(crate::model::SessionAutomation::new(
+            "Fetch new articles".into(),
+            Default::default(),
+            Default::default(),
+            ProviderKind::Claude,
+            None,
+            None,
+            Default::default(),
+            1,
+        ));
+        let sessions = vec![scheduled, session(&projects[1], 20)];
+        let entries = visible_project_entries(
+            &projects,
+            &sessions,
+            &HashSet::new(),
+            &HashSet::new(),
+            "",
+            &mut Matcher::new(nucleo_matcher::Config::DEFAULT),
+        );
+        assert_eq!(names(&entries), vec!["crow", "read"]);
+        let idle = visible_project_entries(
+            &projects,
+            &sessions[1..],
+            &HashSet::new(),
+            &HashSet::new(),
+            "",
+            &mut Matcher::new(nucleo_matcher::Config::DEFAULT),
+        );
+        assert!(entries[1].status == idle[1].status);
     }
 
     #[test]

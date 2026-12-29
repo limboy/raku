@@ -154,6 +154,14 @@ pub(super) fn merge_remote_session_catalog(
     removed
 }
 
+/// Closes a runtime that was started for a turn that will not run. Dropping
+/// its handle only disconnects from it: the provider would keep running.
+fn close_prepared_driver(driver: Option<anyhow::Result<PreparedDriver>>) {
+    if let Some(Ok(driver)) = driver {
+        driver.handle.close();
+    }
+}
+
 /// Perform every blocking operation between accepting a submission and
 /// starting its provider. This function is called only from the background
 /// executor; the UI thread owns applying the returned workspace afterward.
@@ -3768,6 +3776,10 @@ impl Raku {
             .remove(&session_id)
             .unwrap_or_else(|| self.slash_command_index.clone());
         if !self.submission_preparations.contains(&session_id) {
+            // The session was deleted meanwhile.
+            if let Ok(prepared) = prepared {
+                close_prepared_driver(prepared.driver);
+            }
             return;
         }
         let selected = self.state.selected_session == Some(session_id);
@@ -3840,8 +3852,17 @@ impl Raku {
                     })
             });
         if !can_start {
+            close_prepared_driver(prepared_driver);
             self.submission_preparations.remove(&session_id);
             cx.notify();
+            return;
+        }
+        // Whoever wanted this subagent stopped while it was starting, so its
+        // prompt is never sent.
+        if self.subagent_is_abandoned(session_id) {
+            close_prepared_driver(prepared_driver);
+            self.submission_preparations.remove(&session_id);
+            self.cancel_session_turn(session_id, cx);
             return;
         }
 

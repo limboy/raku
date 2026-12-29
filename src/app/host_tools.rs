@@ -1792,6 +1792,11 @@ impl super::Raku {
     }
 
     pub(super) fn host_tools_launch_for(&self, session: &AgentSession) -> HostToolLaunch {
+        // A scheduled run gets no panel tools, and neither do its subagents:
+        // nobody is there to approve their use.
+        if self.subagents.is_unattended(session.id) {
+            return HostToolLaunch::default();
+        }
         host_tools_launch_for_sessions(
             &self.state.sessions,
             session,
@@ -7494,6 +7499,7 @@ mod tests {
             delivered: false,
             worked_seconds: None,
             resumed_calls: Vec::new(),
+            scheduled_run: None,
         });
         let sessions = vec![parent.clone(), side_chat.clone(), subagent.clone()];
 

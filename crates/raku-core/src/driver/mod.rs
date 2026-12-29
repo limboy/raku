@@ -105,6 +105,15 @@ pub(crate) const SUBAGENT_READ_ONLY_INSTRUCTIONS: &str = concat!(
     "to code by path and line instead of quoting it, and leave out how you got there."
 );
 
+/// System instructions for a scheduled run that may act. Unlike a subagent it
+/// answers the user, and it may delegate.
+pub(crate) const SCHEDULED_RUN_INSTRUCTIONS: &str = concat!(
+    "You are carrying out a scheduled task inside Raku. Nobody is watching this run, so nobody ",
+    "can answer questions or approve anything: make reasonable assumptions and say which ones ",
+    "you made. Work until the task is done, then end with one final message for the user, in the ",
+    "format the task asks for. Lead with the result, and say plainly what you could not do."
+);
+
 /// System instructions for a member of a group chat that may edit the
 /// workspace. Its turns arrive as `<group from="…">` blocks, explained in its
 /// first prompt; this only sets how it works and what it may not do.
@@ -184,6 +193,9 @@ fn role_instructions(read_only: bool, subagent: &crate::model::SubagentLaunch) -
         } else {
             GROUP_MEMBER_INSTRUCTIONS
         };
+    }
+    if subagent.scheduled.is_some() && !read_only {
+        return SCHEDULED_RUN_INSTRUCTIONS;
     }
     match (subagent.child, read_only) {
         (true, true) => SUBAGENT_READ_ONLY_INSTRUCTIONS,
@@ -589,6 +601,36 @@ mod tests {
         assert_eq!(
             system_instructions(false, &subagent, &no_host_tools, None),
             SUBAGENT_INSTRUCTIONS
+        );
+    }
+
+    #[test]
+    fn a_scheduled_run_may_delegate_but_a_subagent_or_member_may_not() {
+        let subagent = crate::model::SubagentLaunch {
+            child: true,
+            ..Default::default()
+        };
+        let member = crate::model::SubagentLaunch {
+            group_member: true,
+            ..subagent.clone()
+        };
+        let scheduled = crate::model::SubagentLaunch {
+            scheduled: Some(uuid::Uuid::new_v4()),
+            ..subagent.clone()
+        };
+        assert!(crate::model::SubagentLaunch::default().may_delegate());
+        assert!(!subagent.may_delegate());
+        assert!(!member.may_delegate());
+        assert!(scheduled.may_delegate());
+        assert!(!scheduled.is_default());
+        assert_eq!(
+            system_instructions(
+                false,
+                &scheduled,
+                &crate::model::HostToolLaunch::default(),
+                None
+            ),
+            SCHEDULED_RUN_INSTRUCTIONS
         );
     }
 

@@ -85,7 +85,7 @@ Use the bookmark button beside Copy under a prompt or completed reply to save it
 
 - Delegate work to subagents that run on any configured provider and model. Set them up in **Settings → Subagents**, and follow their progress in the task.
 - Start a group chat (`⌘⇧N`) to put several models in one conversation. Members can answer at once or in turn, and you can mention the ones you want to hear from.
-- Schedule recurring tasks from Scheduled in the sidebar. Each has its own session, and runs only while Raku is open.
+- Schedule recurring tasks from Scheduled in the sidebar, in a project or on their own. Each has its own session, and runs only while Raku is open.
 
 ![A group chat in dark mode: Claude, Codex, and Pi members each answer the same question](docs/images/group-chat.webp)
 

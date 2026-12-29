@@ -22,8 +22,8 @@ use crate::skills::SkillsCatalog;
 use crate::usage::PlanUsage;
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-// v35 keeps long subagent reports in files.
-pub const PROTOCOL_VERSION: u32 = 35;
+// v36 lets scheduled runs delegate to subagents.
+pub const PROTOCOL_VERSION: u32 = 36;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 /// Limit on messages before the daemon has authenticated the client,
 /// including the hello and its replay cursors.

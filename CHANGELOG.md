@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Run a scheduled task in one of your projects, so it follows that project's instructions and works on its files
+- Scheduled tasks with Read & write access can use your subagents
+- Set how long each run of a scheduled task may take, up to 2 hours
+- Fix scheduled tasks posting a half-finished reply as the result when the agent failed or quit partway through
 - Fix agent processes staying open after their task was closed or left idle, which could make new messages fail with "failed to execute git" after a few hours
 
 ## [4.4.4] - 2026-12-29

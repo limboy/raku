@@ -167,6 +167,7 @@ impl Raku {
                 raku.session_hydrations.remove(&session_id);
                 match result {
                     Ok((mut session, baseline)) => {
+                        let mut automation_edited = false;
                         let replaced = if let Some(existing) = raku
                             .state
                             .sessions
@@ -178,6 +179,8 @@ impl Raku {
                             // update and would drop it.
                             if !existing.detail_loaded {
                                 session_move::keep_newer_move(existing, &mut session);
+                                automation_edited =
+                                    automations::keep_newer_automation(existing, &mut session);
                                 *existing = session;
                                 if let Some(baseline) = baseline {
                                     raku.store.record_session_baseline(baseline);
@@ -187,6 +190,9 @@ impl Raku {
                         } else {
                             false
                         };
+                        if automation_edited {
+                            raku.state.mark_session_dirty(session_id);
+                        }
                         // Before any activation, which then opens the session
                         // where it now lives.
                         let move_notice = raku

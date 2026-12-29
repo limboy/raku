@@ -1,9 +1,9 @@
-//! Standalone scheduled automations: each automation owns its own session
-//! backed by a projectless workspace, runs on a schedule in a fresh isolated
-//! context using its configured provider, model, reasoning effort, and access
-//! mode, and delivers results into its session transcript.
+//! Standalone scheduled automations: each automation owns its own session, in
+//! a project or in a projectless workspace of its own, runs on a schedule in a
+//! fresh isolated context using its configured provider, model, reasoning
+//! effort, and access mode, and delivers results into its session transcript.
 
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, TimeZone as _};
@@ -20,11 +20,15 @@ use crate::model::{
 
 /// How often the in-app scheduler wakes to check for due automations.
 const AUTOMATION_SCHEDULER_TICK_INTERVAL: Duration = Duration::from_secs(5);
-/// Hard upper bound for a single isolated read-only automation run.
-const AUTOMATION_READ_ONLY_TIMEOUT: Duration = Duration::from_secs(180);
-/// Upper bound for a run that may act: a CLI it runs (a sync, a build, a
-/// report) can legitimately take minutes.
-const AUTOMATION_ACTING_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a read-only run may take unless its task says otherwise.
+const AUTOMATION_READ_ONLY_LIMIT_MINUTES: u32 = 3;
+/// The same for a run that may act: a CLI it runs (a sync, a build, a report)
+/// can legitimately take minutes.
+const AUTOMATION_ACTING_LIMIT_MINUTES: u32 = 10;
+/// Time limits the dialog offers beside the default.
+pub(super) const AUTOMATION_TIME_LIMITS_MINUTES: [u32; 7] = [3, 5, 10, 20, 30, 60, 120];
+/// How often a waiting run checks for cancellation and subagent reports.
+const AUTOMATION_RUN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Maximum simultaneous automation runs across all sessions.
 const MAX_CONCURRENT_AUTOMATION_RUNS: usize = 2;
 /// Deferral window when a session is actively streaming a user turn.
@@ -53,6 +57,11 @@ pub(super) struct AutomationChecks {
 /// edits, and quit stop it.
 pub(super) struct InFlightAutomationRun {
     generation: u64,
+    /// The id its provider runtime goes by. Subagent calls arrive under it.
+    run_id: Uuid,
+    /// What its subagents take from it. `None` for a run that cannot delegate.
+    delegation: Option<RunDelegation>,
+    reports: Arc<RunReports>,
     cancel: Arc<AtomicBool>,
     driver: Arc<Mutex<Option<DriverHandle>>>,
 }
@@ -71,6 +80,222 @@ impl InFlightAutomationRun {
             driver.close();
         }
     }
+}
+
+/// The settings a run started with, which its subagents fall back to. The
+/// session's own may have changed since: they are what the user chats with.
+#[derive(Clone)]
+pub(super) struct RunDelegation {
+    pub(super) provider: ProviderKind,
+    pub(super) model: Option<String>,
+    pub(super) reasoning_effort: Option<String>,
+    pub(super) mode: RuntimeMode,
+}
+
+/// Reports of subagents a run's model is not blocked on. The model gets them
+/// in a new prompt once its turn is over.
+struct RunReports {
+    /// Announced to the model but not yet taken by [`Self::take_arrived`].
+    owed: AtomicUsize,
+    sender: crossbeam_channel::Sender<String>,
+    receiver: crossbeam_channel::Receiver<String>,
+}
+
+impl RunReports {
+    fn new() -> Self {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        Self {
+            owed: AtomicUsize::new(0),
+            sender,
+            receiver,
+        }
+    }
+
+    /// Call this before the model learns that the report will follow, so that
+    /// a turn ending on that news finds it owed.
+    fn expect(&self) {
+        self.owed.fetch_add(1, AtomicOrdering::AcqRel);
+    }
+
+    fn deliver(&self, report: String) {
+        let _ = self.sender.send(report);
+    }
+
+    /// Moves the reports that are in to `taken`. Returns whether that was all
+    /// the model was promised.
+    fn take_arrived(&self, taken: &mut Vec<String>) -> bool {
+        while let Ok(report) = self.receiver.try_recv() {
+            self.owed.fetch_sub(1, AtomicOrdering::AcqRel);
+            taken.push(report);
+        }
+        self.owed.load(AtomicOrdering::Acquire) == 0
+    }
+}
+
+/// Sends a started run its prompt and follows it to the end of its work.
+/// Returns its reply. A run that fails or ends early is an error, whatever it
+/// had written by then: nobody watches it, so half an answer would pass for a
+/// whole one.
+fn drive_automation_run(
+    handle: &DriverHandle,
+    events: &crossbeam_channel::Receiver<DriverEvent>,
+    reports: &RunReports,
+    prompt: String,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> anyhow::Result<String> {
+    let mut reply = String::new();
+    let mut last_error: Option<String> = None;
+    let mut arrived = Vec::new();
+    let mut turn_over = false;
+    if !cancel.load(AtomicOrdering::Acquire) {
+        handle.prompt(prompt);
+    }
+    loop {
+        if cancel.load(AtomicOrdering::Acquire) {
+            anyhow::bail!("scheduled run cancelled");
+        }
+        if turn_over && reports.take_arrived(&mut arrived) {
+            if arrived.is_empty() {
+                break;
+            }
+            // What it wrote so far only bridged the wait; the answer follows
+            // the reports.
+            reply.clear();
+            last_error = None;
+            turn_over = false;
+            handle.prompt(std::mem::take(&mut arrived).join("\n\n"));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            match last_error {
+                Some(error) => anyhow::bail!("scheduled run timed out: {error}"),
+                None if turn_over => {
+                    anyhow::bail!("scheduled run timed out waiting for its subagents")
+                }
+                None => anyhow::bail!("scheduled run timed out"),
+            }
+        };
+        match events.recv_timeout(remaining.min(AUTOMATION_RUN_POLL_INTERVAL)) {
+            Ok(DriverEvent::TextDelta(delta)) => reply.push_str(&delta),
+            Ok(DriverEvent::TurnFinished { success: true, .. }) => turn_over = true,
+            Ok(DriverEvent::TurnFinished { summary, .. }) => {
+                anyhow::bail!(
+                    "{}",
+                    summary.or(last_error).unwrap_or_else(|| {
+                        "provider ended scheduled run unsuccessfully".to_owned()
+                    })
+                );
+            }
+            Ok(DriverEvent::Error(error)) => last_error = Some(error),
+            Ok(DriverEvent::ProcessExited)
+            | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!(
+                    "{}",
+                    last_error
+                        .unwrap_or_else(|| "scheduled run exited before completing".to_owned())
+                );
+            }
+            Ok(DriverEvent::Permission {
+                request_id,
+                options,
+                ..
+            }) => match declining_option(&options) {
+                Some(option) => handle.respond(request_id, option),
+                None => anyhow::bail!("scheduled run requested interactive permission"),
+            },
+            Ok(DriverEvent::UserInputRequested { .. } | DriverEvent::PlanProposed { .. }) => {
+                anyhow::bail!("scheduled run requested interactive user input");
+            }
+            Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    match last_error {
+        Some(error) if reply.trim().is_empty() => anyhow::bail!("{error}"),
+        _ => Ok(reply),
+    }
+}
+
+/// The option that declines a permission request, if there is one. Nobody
+/// watches a scheduled run or its subagents, so every request is declined.
+pub(super) fn declining_option(options: &[crate::model::PermissionOption]) -> Option<String> {
+    options
+        .iter()
+        .find(|option| !option.allow)
+        .map(|option| option.id.clone())
+}
+
+/// The subagents that scheduled runs of `task` started, of those `accept`
+/// allows. Ones the user or a turn of the task started are never among them.
+fn run_subagents_of(
+    sessions: &[AgentSession],
+    task: Uuid,
+    accept: impl Fn(&AgentSession) -> bool,
+) -> Vec<Uuid> {
+    sessions
+        .iter()
+        .filter(|session| {
+            session.subagent.as_ref().is_some_and(|origin| {
+                origin.parent_session_id == task && origin.scheduled_run.is_some()
+            }) && accept(session)
+        })
+        .map(|session| session.id)
+        .collect()
+}
+
+/// The scheduled tasks in a project, and whether each is enabled.
+fn automations_in_project(sessions: &[AgentSession], project_id: Uuid) -> Vec<(Uuid, bool)> {
+    sessions
+        .iter()
+        .filter(|session| session.project_id == project_id)
+        .filter_map(|session| Some((session.id, session.automation.as_ref()?.enabled)))
+        .collect()
+}
+
+/// Carries a scheduled task's settings and run history over to a copy the
+/// daemon produced before they were saved. Returns whether it had others.
+pub(super) fn keep_newer_automation(local: &AgentSession, stored: &mut AgentSession) -> bool {
+    let Some(automation) = local.automation.as_ref() else {
+        return false;
+    };
+    if local.updated_at < stored.updated_at || stored.automation.as_ref() == Some(automation) {
+        return false;
+    }
+    // The session chats with the settings the task was last given. `local` may
+    // be a skeleton that does not know them all, so they come from the task.
+    let settings = |automation: &SessionAutomation| {
+        (
+            automation.provider,
+            automation.model.clone(),
+            automation.reasoning_effort.clone(),
+            automation.access,
+        )
+    };
+    if stored.automation.as_ref().map(settings) != Some(settings(automation)) {
+        stored.provider = automation.provider;
+        stored.model = automation.model.clone();
+        stored.reasoning_effort = automation.reasoning_effort.clone();
+        stored.runtime_mode = AutomationAccess::resolve(automation.access, automation.provider)
+            .launch(automation.provider)
+            .0;
+    }
+    stored.automation = Some(automation.clone());
+    stored.updated_at = local.updated_at;
+    true
+}
+
+/// What the dialog sets on a scheduled task.
+pub(super) struct AutomationSettings {
+    pub(super) prompt: String,
+    /// The project to run in. `None` gives a new task a workspace of its own
+    /// and leaves an existing one where it is.
+    pub(super) project: Option<Uuid>,
+    pub(super) schedule: AutomationSchedule,
+    pub(super) delivery: AutomationDeliveryMode,
+    pub(super) provider: ProviderKind,
+    pub(super) model: Option<String>,
+    pub(super) reasoning_effort: Option<String>,
+    pub(super) access: AutomationAccessMode,
+    pub(super) time_limit_minutes: Option<u32>,
 }
 
 struct PendingAutomationUpdate {
@@ -172,6 +397,17 @@ pub(super) fn automation_access_mode_label(access: AutomationAccessMode) -> Stri
     }
 }
 
+/// Localized length of a run's time limit.
+pub(super) fn automation_time_limit_label(minutes: u32) -> String {
+    match minutes {
+        60 => tr!("automation.time_limit_hour"),
+        minutes if minutes > 60 && minutes % 60 == 0 => {
+            tr!("automation.time_limit_hours", count = minutes / 60)
+        }
+        minutes => tr!("automation.time_limit_minutes", count = minutes),
+    }
+}
+
 /// Formats a unix timestamp concisely for automation headers and status rows.
 pub(super) fn format_automation_timestamp(unix_secs: u64) -> String {
     let Some(dt) = Local.timestamp_opt(unix_secs as i64, 0).single() else {
@@ -225,6 +461,14 @@ impl AutomationAccess {
             Self::ReadOnly | Self::NoUnattendedMode(_) => {
                 (side_chat::side_chat_runtime_mode(provider), true)
             }
+        }
+    }
+
+    /// How long a run may take when its task sets no limit.
+    pub(super) fn default_limit_minutes(self) -> u32 {
+        match self {
+            Self::Acting(_) => AUTOMATION_ACTING_LIMIT_MINUTES,
+            Self::ReadOnly | Self::NoUnattendedMode(_) => AUTOMATION_READ_ONLY_LIMIT_MINUTES,
         }
     }
 
@@ -698,6 +942,7 @@ pub(super) fn attach_unseen_automation_updates(
 fn execute_automation_run(
     daemon: raku_client::DaemonSupervisor,
     target_session_id: Uuid,
+    run_id: Uuid,
     generation: u64,
     needs_hydration: bool,
     manual: bool,
@@ -708,114 +953,33 @@ fn execute_automation_run(
     timeout: Duration,
     cancel: Arc<AtomicBool>,
     driver_slot: Arc<Mutex<Option<DriverHandle>>>,
+    reports: Arc<RunReports>,
 ) -> AutomationRunOutcomeData {
     let started = Instant::now();
-    let probe_session_id = Uuid::new_v4();
     let (wake_tx, _wake_rx) = smol::channel::bounded(1);
     let (event_tx, event_rx) = driver::event_channel(wake_tx);
 
     let run = || -> anyhow::Result<AutomationRunResult> {
-        let handle = driver::start_remote(
-            daemon.clone(),
-            probe_session_id,
-            provider,
-            options,
-            event_tx,
-        )?;
+        let handle = driver::start_remote(daemon.clone(), run_id, provider, options, event_tx)?;
         *driver_slot.lock() = Some(handle.clone());
-        let stop = |handle: &DriverHandle| {
-            driver_slot.lock().take();
-            handle.cancel();
-            handle.close();
-        };
-        if cancel.load(AtomicOrdering::Acquire) {
-            stop(&handle);
-            anyhow::bail!("scheduled run cancelled");
-        }
-        handle.prompt(run_prompt);
-
-        let deadline = Instant::now() + timeout;
-        let mut response_text = String::new();
-        let mut last_error: Option<String> = None;
-        let mut finished = false;
-
-        loop {
-            if cancel.load(AtomicOrdering::Acquire) {
-                stop(&handle);
-                anyhow::bail!("scheduled run cancelled");
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                stop(&handle);
-                match last_error {
-                    Some(error) => anyhow::bail!("scheduled run timed out: {error}"),
-                    None => anyhow::bail!("scheduled run timed out"),
-                }
-            };
-            match event_rx.recv_timeout(remaining.min(Duration::from_millis(500))) {
-                Ok(DriverEvent::TextDelta(delta)) => response_text.push_str(&delta),
-                Ok(DriverEvent::TurnFinished {
-                    success, summary, ..
-                }) => {
-                    finished = true;
-                    if !success {
-                        last_error = summary.or(last_error).or_else(|| {
-                            Some("provider ended scheduled run unsuccessfully".to_owned())
-                        });
-                    }
-                    break;
-                }
-                Ok(DriverEvent::Error(error)) => {
-                    last_error = Some(error);
-                }
-                Ok(DriverEvent::ProcessExited) => {
-                    break;
-                }
-                Ok(DriverEvent::Permission {
-                    request_id,
-                    options,
-                    ..
-                }) => {
-                    if let Some(reject) = options.iter().find(|opt| {
-                        let lower = opt.label.to_lowercase();
-                        lower.contains("deny")
-                            || lower.contains("reject")
-                            || lower.contains("cancel")
-                    }) {
-                        handle.respond(request_id, reject.id.clone());
-                    } else {
-                        stop(&handle);
-                        anyhow::bail!("scheduled run requested interactive permission");
-                    }
-                }
-                Ok(DriverEvent::UserInputRequested { .. })
-                | Ok(DriverEvent::PlanProposed { .. }) => {
-                    stop(&handle);
-                    anyhow::bail!("scheduled run requested interactive user input");
-                }
-                Ok(_) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-
+        let reply = drive_automation_run(
+            &handle,
+            &event_rx,
+            &reports,
+            run_prompt,
+            started + timeout,
+            &cancel,
+        );
         driver_slot.lock().take();
+        if reply.is_err() {
+            handle.cancel();
+        }
         handle.close();
-
-        if !finished && response_text.trim().is_empty() {
-            anyhow::bail!(
-                "{}",
-                last_error.unwrap_or_else(|| "scheduled run exited before completing".to_owned())
-            );
-        }
-        if let Some(error) = last_error
-            && response_text.trim().is_empty()
-        {
-            anyhow::bail!("{error}");
-        }
+        let reply = reply?;
 
         match delivery {
-            AutomationDeliveryMode::Always => parse_always_run_response(&response_text),
-            AutomationDeliveryMode::OnlyWhenChanged => parse_change_probe_response(&response_text),
+            AutomationDeliveryMode::Always => parse_always_run_response(&reply),
+            AutomationDeliveryMode::OnlyWhenChanged => parse_change_probe_response(&reply),
         }
     };
 
@@ -884,8 +1048,60 @@ impl Raku {
     pub(super) fn cancel_automation_run(&mut self, session_id: Uuid) {
         if let Some(run) = self.automation_checks.in_flight.remove(&session_id) {
             run.stop();
+            // The next pass stops the subagents it leaves behind.
+            signal_event_pump(&self.event_wake_tx);
         }
         self.automation_checks.pending.remove(&session_id);
+    }
+
+    /// The task and settings of a run in flight that may delegate.
+    pub(super) fn delegating_run(&self, run_id: Uuid) -> Option<(Uuid, &RunDelegation)> {
+        self.automation_checks
+            .in_flight
+            .iter()
+            .find(|(_, run)| run.run_id == run_id)
+            .and_then(|(session_id, run)| Some((*session_id, run.delegation.as_ref()?)))
+    }
+
+    fn run_reports(&self, run_id: Uuid) -> Option<&RunReports> {
+        self.automation_checks
+            .in_flight
+            .values()
+            .find(|run| run.run_id == run_id)
+            .map(|run| &*run.reports)
+    }
+
+    /// See [`RunReports::expect`].
+    pub(super) fn expect_run_report(&self, run_id: Uuid) {
+        if let Some(reports) = self.run_reports(run_id) {
+            reports.expect();
+        }
+    }
+
+    pub(super) fn deliver_run_report(&self, run_id: Uuid, report: String) {
+        if let Some(reports) = self.run_reports(run_id) {
+            reports.deliver(report);
+        }
+    }
+
+    /// Every subagent a scheduled run of `session_id` started.
+    pub(super) fn run_subagents(&self, session_id: Uuid) -> Vec<Uuid> {
+        run_subagents_of(&self.state.sessions, session_id, |_| true)
+    }
+
+    /// Deletes the subagents of earlier runs. They stay readable until the
+    /// task runs again; without this, a frequent task would pile them up.
+    fn remove_finished_run_subagents(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        // One the user is looking at goes with a later run.
+        let open = self.side_chat.composer_target;
+        let finished = run_subagents_of(&self.state.sessions, session_id, |child| {
+            !child.is_busy()
+                && open != Some(child.id)
+                && !self.submission_preparations.contains(&child.id)
+        });
+        for child_id in finished {
+            self.remove_side_chat(child_id, cx);
+        }
     }
 
     pub(super) fn tick_automation_scheduler(&mut self, cx: &mut Context<Self>) {
@@ -969,26 +1185,22 @@ impl Raku {
         self.start_automation_run(session_id, true, cx);
     }
 
-    /// Creates a new standalone automation backed by its own projectless
-    /// workspace and session.
-    #[allow(clippy::too_many_arguments)]
+    /// Creates a new standalone automation with its own session, in the chosen
+    /// project or in a new projectless workspace.
     pub(super) fn create_automation(
         &mut self,
-        prompt: String,
-        schedule: AutomationSchedule,
-        delivery: AutomationDeliveryMode,
-        provider: ProviderKind,
-        model: Option<String>,
-        reasoning_effort: Option<String>,
-        access: AutomationAccessMode,
+        settings: AutomationSettings,
         run_immediately: bool,
         cx: &mut Context<Self>,
     ) {
-        let prompt = prompt.trim().to_owned();
-        if prompt.is_empty() {
+        if settings.prompt.is_empty() {
             return;
         }
-        let workspace_label = prompt.clone();
+        if let Some(project_id) = settings.project {
+            self.add_automation_session(project_id, settings, run_immediately, cx);
+            return;
+        }
+        let workspace_label = settings.prompt.clone();
         let workspace = raku_client::WorkspaceClient::new(self.daemon.client());
         cx.spawn(async move |raku, cx| {
             let result = cx
@@ -1006,42 +1218,11 @@ impl Raku {
                 .await;
             let _ = raku.update(cx, |raku, cx| match result {
                 Ok(cwd) => {
-                    let now = unix_time();
                     let mut project = Project::from_path(cwd);
                     project.name = Project::PROJECTLESS_NAME.to_owned();
                     let project_id = project.id;
                     raku.state.projects.push(project);
-
-                    let mut session = AgentSession::new(project_id, provider);
-                    session.model = model.clone();
-                    session.reasoning_effort = reasoning_effort.clone();
-                    session.runtime_mode = AutomationAccess::resolve(access, provider)
-                        .launch(provider)
-                        .0;
-                    session.detail_loaded = true;
-                    session.automation = Some(SessionAutomation::new(
-                        prompt.clone(),
-                        schedule,
-                        delivery,
-                        provider,
-                        model,
-                        reasoning_effort,
-                        access,
-                        now,
-                    ));
-                    session.set_title_from_prompt(&prompt);
-                    session.updated_at = now;
-                    let session_id = session.id;
-                    raku.state.push_session(session);
-                    raku.navigation.global = Some(SidebarProjectFilter::Automations);
-                    raku.select_session(session_id, cx);
-                    raku.save();
-                    raku.show_success_toast(tr!("automation.toast_created"));
-                    if run_immediately {
-                        raku.trigger_automation_now(session_id, cx);
-                    } else {
-                        cx.notify();
-                    }
+                    raku.add_automation_session(project_id, settings, run_immediately, cx);
                 }
                 Err(error) => {
                     raku.show_toast(tr!("errors.create_projectless_task", error = error));
@@ -1052,20 +1233,76 @@ impl Raku {
         .detach();
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn add_automation_session(
+        &mut self,
+        project_id: Uuid,
+        settings: AutomationSettings,
+        run_immediately: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let AutomationSettings {
+            prompt,
+            project: _,
+            schedule,
+            delivery,
+            provider,
+            model,
+            reasoning_effort,
+            access,
+            time_limit_minutes,
+        } = settings;
+        let now = unix_time();
+        let mut session = AgentSession::new(project_id, provider);
+        session.model = model.clone();
+        session.reasoning_effort = reasoning_effort.clone();
+        session.runtime_mode = AutomationAccess::resolve(access, provider)
+            .launch(provider)
+            .0;
+        session.detail_loaded = true;
+        session.set_title_from_prompt(&prompt);
+        let mut automation = SessionAutomation::new(
+            prompt,
+            schedule,
+            delivery,
+            provider,
+            model,
+            reasoning_effort,
+            access,
+            now,
+        );
+        automation.time_limit_minutes = time_limit_minutes;
+        session.automation = Some(automation);
+        session.updated_at = now;
+        let session_id = session.id;
+        self.state.push_session(session);
+        self.navigation.global = Some(SidebarProjectFilter::Automations);
+        self.select_session(session_id, cx);
+        self.save();
+        self.show_success_toast(tr!("automation.toast_created"));
+        if run_immediately {
+            self.trigger_automation_now(session_id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub(super) fn update_automation(
         &mut self,
         session_id: Uuid,
-        prompt: String,
-        schedule: AutomationSchedule,
-        delivery: AutomationDeliveryMode,
-        provider: ProviderKind,
-        model: Option<String>,
-        reasoning_effort: Option<String>,
-        access: AutomationAccessMode,
+        settings: AutomationSettings,
         cx: &mut Context<Self>,
     ) {
-        let prompt = prompt.trim().to_owned();
+        let AutomationSettings {
+            prompt,
+            project,
+            schedule,
+            delivery,
+            provider,
+            model,
+            reasoning_effort,
+            access,
+            time_limit_minutes,
+        } = settings;
         if prompt.is_empty() {
             return;
         }
@@ -1073,6 +1310,7 @@ impl Raku {
         let Some(session) = self.state.session_mut(session_id) else {
             return;
         };
+        let new_project = project.filter(|project| *project != session.project_id);
         let Some(automation) = session.automation.as_mut() else {
             return;
         };
@@ -1090,6 +1328,7 @@ impl Raku {
         automation.model = model.clone();
         automation.reasoning_effort = reasoning_effort.clone();
         automation.access = access;
+        automation.time_limit_minutes = time_limit_minutes;
         automation.updated_at = now;
         automation.consecutive_failures = 0;
         automation.last_error = None;
@@ -1110,7 +1349,7 @@ impl Raku {
         session.runtime_mode = AutomationAccess::resolve(access, provider)
             .launch(provider)
             .0;
-        session.updated_at = now;
+        session.updated_at = now.max(session.updated_at);
 
         if prompt_changed || delivery_changed || target_changed {
             self.cancel_automation_run(session_id);
@@ -1118,7 +1357,43 @@ impl Raku {
 
         self.save();
         self.show_success_toast(tr!("automation.toast_saved"));
+        if let Some(project_id) = new_project
+            && let Some(session_move::MoveNotice::Refused(reason)) =
+                self.relocate_session(session_id, project_id, cx)
+        {
+            self.show_toast(reason);
+        }
         cx.notify();
+    }
+
+    /// Pauses the scheduled tasks of a project the user removed and stops
+    /// their runs. They stay under Scheduled, where one can be moved to
+    /// another project or resumed. Returns whether there was one to pause.
+    pub(super) fn pause_automations_in_project(&mut self, project_id: Uuid) -> bool {
+        let now = unix_time();
+        let mut paused = false;
+        for (session_id, enabled) in automations_in_project(&self.state.sessions, project_id) {
+            // A paused task can have a run too, started with Run now.
+            self.cancel_automation_run(session_id);
+            if enabled
+                && let Some(session) = self.state.session_mut(session_id)
+                && let Some(automation) = session.automation.as_mut()
+            {
+                automation.set_enabled(false, now);
+                session.updated_at = now.max(session.updated_at);
+                paused = true;
+            }
+        }
+        paused
+    }
+
+    /// The project a scheduled task runs in, if it has one.
+    pub(super) fn automation_project_name(&self, session: &AgentSession) -> Option<String> {
+        self.state
+            .projects
+            .iter()
+            .find(|project| project.id == session.project_id && !project.is_projectless())
+            .map(Project::display_name)
     }
 
     pub(super) fn set_automation_enabled(
@@ -1135,7 +1410,7 @@ impl Raku {
             return;
         };
         automation.set_enabled(enabled, now);
-        session.updated_at = now;
+        session.updated_at = now.max(session.updated_at);
 
         self.save();
         self.show_info_toast(if enabled {
@@ -1202,7 +1477,23 @@ impl Raku {
             .map(std::path::Path::to_path_buf)
             .or_else(crate::projectless::workspace_root)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let (mode, read_only) = AutomationAccess::resolve(access, provider).launch(provider);
+        let resolved_access = AutomationAccess::resolve(access, provider);
+        let (mode, read_only) = resolved_access.launch(provider);
+        let project_id = session.project_id;
+        let timeout = Duration::from_secs(
+            60 * u64::from(
+                automation
+                    .time_limit_minutes
+                    .unwrap_or_else(|| resolved_access.default_limit_minutes())
+                    .max(1),
+            ),
+        );
+        let delegation = (!read_only).then(|| RunDelegation {
+            provider,
+            model: model.clone(),
+            reasoning_effort: reasoning_effort.clone(),
+            mode,
+        });
         let options = DriverStartOptions {
             binary,
             cwd,
@@ -1218,17 +1509,16 @@ impl Raku {
             subagent: if read_only {
                 Default::default()
             } else {
+                let agents = self.subagent_tool_agents(provider);
                 crate::model::SubagentLaunch {
                     child: true,
+                    scheduled: Some(project_id),
+                    delegates: !agents.is_empty(),
+                    agents,
                     ..Default::default()
                 }
             },
             host_tools: Default::default(),
-        };
-        let timeout = if read_only {
-            AUTOMATION_READ_ONLY_TIMEOUT
-        } else {
-            AUTOMATION_ACTING_TIMEOUT
         };
         let now = unix_time();
         let language = automation_reply_language(self.state.language);
@@ -1259,14 +1549,20 @@ impl Raku {
             automation_mut.next_run_at = Some(automation_mut.schedule.next_run_after(now));
         }
 
+        self.remove_finished_run_subagents(session_id, cx);
         self.automation_checks.next_generation += 1;
         let generation = self.automation_checks.next_generation;
         let cancel = Arc::new(AtomicBool::new(false));
         let driver_slot = Arc::new(Mutex::new(None));
+        let run_id = Uuid::new_v4();
+        let reports = Arc::new(RunReports::new());
         self.automation_checks.in_flight.insert(
             session_id,
             InFlightAutomationRun {
                 generation,
+                run_id,
+                delegation,
+                reports: reports.clone(),
                 cancel: cancel.clone(),
                 driver: driver_slot.clone(),
             },
@@ -1280,6 +1576,7 @@ impl Raku {
                     execute_automation_run(
                         daemon,
                         session_id,
+                        run_id,
                         generation,
                         needs_hydration,
                         manual,
@@ -1290,6 +1587,7 @@ impl Raku {
                         timeout,
                         cancel,
                         driver_slot,
+                        reports,
                     )
                 })
                 .await;
@@ -1325,6 +1623,8 @@ impl Raku {
             return;
         }
         self.automation_checks.in_flight.remove(&session_id);
+        // A run that timed out or failed may leave subagents working.
+        self.reconcile_subagents(cx);
 
         let parsed = match result {
             Ok(res) if res.has_update => {
@@ -1866,6 +2166,363 @@ mod tests {
                 AutomationAccess::ReadOnly => panic!("unexpected ReadOnly for ReadWrite"),
             }
         }
+    }
+
+    /// A provider that plays one scripted turn per prompt.
+    struct ScriptedDriver {
+        turns: Mutex<std::collections::VecDeque<Vec<DriverEvent>>>,
+        events: crossbeam_channel::Sender<DriverEvent>,
+        prompts: Arc<Mutex<Vec<String>>>,
+        responses: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl driver::DriverControl for ScriptedDriver {
+        fn capabilities(&self) -> raku_protocol::capabilities::RuntimeCapabilities {
+            Default::default()
+        }
+        fn prompt(&self, prompt: String) {
+            self.prompts.lock().push(prompt);
+            for event in self.turns.lock().pop_front().expect("an unexpected prompt") {
+                let _ = self.events.send(event);
+            }
+        }
+        fn cancel(&self) {}
+        fn respond(&self, request_id: String, option_id: String) {
+            self.responses.lock().push((request_id, option_id));
+        }
+        fn rollback(&self, _: usize) -> anyhow::Result<Option<crate::model::ProviderResumeCursor>> {
+            Ok(None)
+        }
+    }
+
+    struct ScriptedRun {
+        result: Result<String, String>,
+        prompts: Vec<String>,
+        responses: Vec<(String, String)>,
+    }
+
+    fn run_script(
+        reports: &RunReports,
+        limit: Duration,
+        cancelled: bool,
+        turns: Vec<Vec<DriverEvent>>,
+    ) -> ScriptedRun {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let responses = Arc::new(Mutex::new(Vec::new()));
+        let handle = DriverHandle::from_control(Arc::new(ScriptedDriver {
+            turns: Mutex::new(turns.into()),
+            events: sender,
+            prompts: prompts.clone(),
+            responses: responses.clone(),
+        }));
+        let result = drive_automation_run(
+            &handle,
+            &receiver,
+            reports,
+            "fetch".into(),
+            Instant::now() + limit,
+            &AtomicBool::new(cancelled),
+        )
+        .map_err(|error| error.to_string());
+        ScriptedRun {
+            result,
+            prompts: std::mem::take(&mut *prompts.lock()),
+            responses: std::mem::take(&mut *responses.lock()),
+        }
+    }
+
+    const AMPLE: Duration = Duration::from_secs(30);
+
+    fn text(text: &str) -> DriverEvent {
+        DriverEvent::TextDelta(text.into())
+    }
+
+    fn finished(success: bool) -> DriverEvent {
+        DriverEvent::TurnFinished {
+            success,
+            summary: None,
+            completion_token: None,
+        }
+    }
+
+    fn permission(options: &[(&str, bool)]) -> DriverEvent {
+        DriverEvent::Permission {
+            request_id: "ask".into(),
+            title: String::new(),
+            detail: String::new(),
+            options: options
+                .iter()
+                .map(|(id, allow)| crate::model::PermissionOption {
+                    id: (*id).into(),
+                    label: (*id).into(),
+                    allow: *allow,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_run_replies_with_the_text_of_its_turn() {
+        let run = run_script(
+            &RunReports::new(),
+            AMPLE,
+            false,
+            vec![vec![text("Two new "), text("articles"), finished(true)]],
+        );
+        assert_eq!(run.result.as_deref(), Ok("Two new articles"));
+        assert_eq!(run.prompts, ["fetch"]);
+    }
+
+    #[test]
+    fn a_run_waits_for_every_report_and_replies_with_what_follows_them() {
+        let reports = RunReports::new();
+        reports.expect();
+        reports.expect();
+        reports.deliver("first".into());
+        let run = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                reports.deliver("second".into());
+            });
+            run_script(
+                &reports,
+                AMPLE,
+                false,
+                vec![
+                    vec![text("Waiting for them"), finished(true)],
+                    vec![text("Both are in"), finished(true)],
+                ],
+            )
+        });
+        assert_eq!(run.result.as_deref(), Ok("Both are in"));
+        assert_eq!(run.prompts, ["fetch", "first\n\nsecond"]);
+    }
+
+    #[test]
+    fn a_run_whose_agent_dies_while_it_waits_fails_at_once() {
+        let reports = RunReports::new();
+        reports.expect();
+        let started = Instant::now();
+        let run = run_script(
+            &reports,
+            AMPLE,
+            false,
+            vec![vec![
+                text("Waiting"),
+                finished(true),
+                DriverEvent::ProcessExited,
+            ]],
+        );
+        assert!(run.result.unwrap_err().contains("exited"));
+        assert!(started.elapsed() < AMPLE / 2);
+    }
+
+    #[test]
+    fn half_a_reply_is_a_failure_and_never_posted() {
+        for ending in [
+            vec![finished(false)],
+            vec![DriverEvent::ProcessExited],
+            vec![DriverEvent::Error("overloaded".into()), finished(false)],
+        ] {
+            let overloaded = ending.len() == 2;
+            let mut turn = vec![text("The first article is")];
+            turn.extend(ending);
+            let error = run_script(&RunReports::new(), AMPLE, false, vec![turn])
+                .result
+                .unwrap_err();
+            assert!(!error.contains("article"), "{error}");
+            assert_eq!(error == "overloaded", overloaded, "{error}");
+        }
+    }
+
+    #[test]
+    fn an_error_fails_a_run_only_if_no_reply_followed() {
+        let error = || DriverEvent::Error("retrying".into());
+        let run = |turn| run_script(&RunReports::new(), AMPLE, false, vec![turn]).result;
+        assert_eq!(
+            run(vec![error(), text("Done"), finished(true)]).as_deref(),
+            Ok("Done")
+        );
+        assert_eq!(run(vec![error(), finished(true)]), Err("retrying".into()));
+    }
+
+    #[test]
+    fn a_run_ends_at_its_limit_and_when_it_is_cancelled() {
+        let short = Duration::from_millis(30);
+        let working = run_script(&RunReports::new(), short, false, vec![vec![text("Hm")]]);
+        assert_eq!(working.result, Err("scheduled run timed out".into()));
+
+        let reports = RunReports::new();
+        reports.expect();
+        let waiting = run_script(&reports, short, false, vec![vec![finished(true)]]);
+        assert!(waiting.result.unwrap_err().contains("its subagents"));
+
+        let cancelled = run_script(&RunReports::new(), AMPLE, true, Vec::new());
+        assert!(cancelled.result.unwrap_err().contains("cancelled"));
+        assert!(cancelled.prompts.is_empty());
+    }
+
+    #[test]
+    fn a_run_declines_permissions_and_fails_if_it_cannot() {
+        let run = run_script(
+            &RunReports::new(),
+            AMPLE,
+            false,
+            vec![vec![
+                permission(&[("allow", true), ("deny", false)]),
+                text("Skipped it"),
+                finished(true),
+            ]],
+        );
+        assert_eq!(run.result.as_deref(), Ok("Skipped it"));
+        assert_eq!(run.responses, [("ask".to_owned(), "deny".to_owned())]);
+
+        let run = run_script(
+            &RunReports::new(),
+            AMPLE,
+            false,
+            vec![vec![permission(&[("allow", true)])]],
+        );
+        assert!(run.result.unwrap_err().contains("permission"));
+        assert!(run.responses.is_empty());
+    }
+
+    fn scheduled_session(project_id: Uuid) -> AgentSession {
+        let mut session = AgentSession::new(project_id, ProviderKind::Claude);
+        session.automation = Some(SessionAutomation::new(
+            "Fetch new articles".into(),
+            AutomationSchedule::default(),
+            AutomationDeliveryMode::Always,
+            ProviderKind::Claude,
+            None,
+            None,
+            AutomationAccessMode::ReadOnly,
+            1,
+        ));
+        session
+    }
+
+    #[test]
+    fn only_subagents_of_scheduled_runs_are_cleaned_up() {
+        let task = scheduled_session(Uuid::new_v4());
+        let child = |parent: &AgentSession, scheduled_run| {
+            let mut child = AgentSession::new(parent.project_id, ProviderKind::Pi);
+            child.subagent = Some(crate::model::SubagentOrigin {
+                parent_session_id: parent.id,
+                call_id: None,
+                agent: "explore".into(),
+                description: "Read a page".into(),
+                read_only: true,
+                background: false,
+                delivered: false,
+                worked_seconds: None,
+                resumed_calls: Vec::new(),
+                scheduled_run,
+            });
+            child
+        };
+        let run = Some(Uuid::new_v4());
+        let finished = child(&task, run);
+        let open = child(&task, run);
+        let mut busy = child(&task, run);
+        busy.begin_turn("read");
+        busy.status = SessionStatus::Working;
+        let own = child(&task, None);
+        let elsewhere = child(&scheduled_session(Uuid::new_v4()), run);
+        let sessions = [
+            task.clone(),
+            finished.clone(),
+            open.clone(),
+            busy.clone(),
+            own,
+            elsewhere,
+        ];
+
+        assert_eq!(
+            run_subagents_of(&sessions, task.id, |_| true),
+            [finished.id, open.id, busy.id]
+        );
+        assert_eq!(
+            run_subagents_of(&sessions, task.id, |child| {
+                !child.is_busy() && child.id != open.id
+            }),
+            [finished.id]
+        );
+    }
+
+    #[test]
+    fn removing_a_project_reaches_its_paused_tasks_too() {
+        let project = Uuid::new_v4();
+        let enabled = scheduled_session(project);
+        let mut paused = scheduled_session(project);
+        paused.automation.as_mut().unwrap().set_enabled(false, 2);
+        let sessions = [
+            enabled.clone(),
+            paused.clone(),
+            AgentSession::new(project, ProviderKind::Claude),
+            scheduled_session(Uuid::new_v4()),
+        ];
+        assert_eq!(
+            automations_in_project(&sessions, project),
+            [(enabled.id, true), (paused.id, false)]
+        );
+    }
+
+    #[test]
+    fn a_daemon_copy_from_before_an_edit_does_not_undo_it() {
+        let mut stored = scheduled_session(Uuid::new_v4());
+        stored.updated_at = 40;
+        stored.runtime_mode = AutomationAccess::ReadOnly.launch(ProviderKind::Claude).0;
+        let original = stored.clone();
+        let mut local = stored.clone();
+        local.updated_at = 42;
+        let edited = local.automation.as_mut().unwrap();
+        edited.prompt = "Fetch and summarize".into();
+        edited.model = Some("claude-test".into());
+        edited.access = AutomationAccessMode::ReadWrite;
+
+        assert!(keep_newer_automation(&local, &mut stored));
+        assert_eq!(stored.automation, local.automation);
+        assert_eq!(stored.updated_at, 42);
+        assert_eq!(stored.model.as_deref(), Some("claude-test"));
+        assert_eq!(
+            stored.runtime_mode,
+            AutomationAccess::resolve(AutomationAccessMode::ReadWrite, ProviderKind::Claude)
+                .launch(ProviderKind::Claude)
+                .0
+        );
+        assert!(!keep_newer_automation(&local, &mut stored), "nothing left");
+
+        // An edit from elsewhere that the daemon already has wins.
+        let mut newer = original.clone();
+        newer.updated_at = 50;
+        assert!(!keep_newer_automation(&local, &mut newer));
+        assert_eq!(newer.automation, original.automation);
+    }
+
+    #[test]
+    fn rescheduling_leaves_the_model_picked_in_the_chat() {
+        let mut stored = scheduled_session(Uuid::new_v4());
+        stored.updated_at = 40;
+        let mut local = stored.clone();
+        stored.model = Some("picked-in-chat".into());
+        local.updated_at = 42;
+        local.automation.as_mut().unwrap().schedule =
+            AutomationSchedule::Daily { hour: 7, minute: 0 };
+
+        assert!(keep_newer_automation(&local, &mut stored));
+        assert_eq!(stored.automation, local.automation);
+        assert_eq!(stored.model.as_deref(), Some("picked-in-chat"));
+    }
+
+    #[test]
+    fn runs_that_can_act_get_more_time_by_default() {
+        let limit = |access| {
+            AutomationAccess::resolve(access, ProviderKind::Claude).default_limit_minutes()
+        };
+        assert_eq!(limit(AutomationAccessMode::ReadOnly), 3);
+        assert_eq!(limit(AutomationAccessMode::ReadWrite), 10);
     }
 
     #[test]

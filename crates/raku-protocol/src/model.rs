@@ -1101,6 +1101,9 @@ pub struct SessionAutomation {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub access: AutomationAccessMode,
+    /// How long one run may take. `None` uses the default for its access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_minutes: Option<u32>,
     pub created_at: u64,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1142,6 +1145,7 @@ impl SessionAutomation {
             model,
             reasoning_effort,
             access,
+            time_limit_minutes: None,
             created_at: now,
             updated_at: now,
             last_checked_at: None,
@@ -1331,6 +1335,10 @@ pub struct SubagentOrigin {
     /// Later tool calls of the task that continued this session, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resumed_calls: Vec<SubagentCall>,
+    /// The scheduled run that delegated, when it was not a turn of the task.
+    /// Such a child is deleted when the scheduled task runs again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_run: Option<Uuid>,
 }
 
 /// A tool call that continued a subagent, as [`SubagentOrigin`] keeps the one
@@ -1474,11 +1482,27 @@ pub struct SubagentLaunch {
     /// Protocol 21.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group_member: bool,
+    /// This runtime is a scheduled run that may act, with the project of its
+    /// task: a run is not a stored session the daemon could look that up from.
+    /// Always set together with `child`, as nobody is there to answer a
+    /// question, but unlike a subagent it may delegate. Protocol 36.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<Uuid>,
 }
 
 impl SubagentLaunch {
     pub fn is_default(&self) -> bool {
-        self.agents.is_empty() && !self.child && !self.delegates && !self.group_member
+        self.agents.is_empty()
+            && !self.child
+            && !self.delegates
+            && !self.group_member
+            && self.scheduled.is_none()
+    }
+
+    /// Whether this runtime's role lets it have the `subagent` tool. A
+    /// subagent or group member never does, which keeps delegation one deep.
+    pub fn may_delegate(&self) -> bool {
+        !self.child || self.scheduled.is_some()
     }
 }
 
@@ -8154,5 +8178,32 @@ mod tests {
         assert_eq!(hist_act.daemon_tool_kind(), Some(DaemonToolKind::History));
         hist_act.mcp_server = Some("other".into());
         assert_eq!(hist_act.daemon_tool_kind(), None);
+    }
+
+    #[test]
+    fn a_scheduled_task_stored_before_time_limits_keeps_the_default() {
+        let mut automation = SessionAutomation::new(
+            "Fetch new articles".into(),
+            AutomationSchedule::Daily { hour: 9, minute: 0 },
+            AutomationDeliveryMode::Always,
+            ProviderKind::Claude,
+            None,
+            None,
+            AutomationAccessMode::ReadWrite,
+            1_700_000_000,
+        );
+        let stored = serde_json::to_value(&automation).unwrap();
+        assert!(stored.get("timeLimitMinutes").is_none());
+        assert_eq!(
+            serde_json::from_value::<SessionAutomation>(stored).unwrap(),
+            automation
+        );
+
+        automation.time_limit_minutes = Some(60);
+        let stored = serde_json::to_value(&automation).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SessionAutomation>(stored).unwrap(),
+            automation
+        );
     }
 }

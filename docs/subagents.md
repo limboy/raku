@@ -60,6 +60,7 @@ pub struct SubagentOrigin {
     description: String,     // 3–5 word label from the model
     read_only: bool,         // launched under the read-only execution policy
     delivered: bool,         // result handed to the parent exactly once
+    scheduled_run: Option<Uuid>, // the scheduled run that delegated, if one did
 }
 // AgentSession.subagent: Option<SubagentOrigin>
 ```
@@ -562,7 +563,9 @@ connects to HTTP MCP servers passed in `mcpServers` on `session/new`,
 - Foreground stays the default on all providers (Antigravity promotes calls
   still running at 165 s to the background before its 3-minute MCP limit).
 - A subagent never gets the tool (depth 1), and neither does a side chat or a
-  read-only launch.
+  read-only launch. A read & write scheduled run does, although it launches as
+  a child otherwise; see
+  [scheduled-tasks.md](scheduled-tasks.md#subagents).
 - Every provider learns its agents when its runtime starts. Saving an agent
   edit releases every idle task runtime (the idle sweep's rule: no turn, no
   live background work, no subagents running for it), so the next prompt

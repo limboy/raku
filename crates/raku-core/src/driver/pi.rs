@@ -1157,6 +1157,7 @@ impl PiDriver {
         // subagent's would block with nobody to see it, and a side chat's
         // read-only tool allowlist would drop the tool anyway.
         let asks_user = !subagent.child && !read_only;
+        let delegates = !read_only && subagent.may_delegate() && !subagent.agents.is_empty();
         if asks_user {
             configure_pi_ask_user_command(&mut command, flavor, pi_ask_user_extension_path);
             // It keeps a copy of each request, so only a session that wants
@@ -1172,14 +1173,14 @@ impl PiDriver {
         }
         if !subagent.child {
             configure_pi_title_command(&mut command, flavor, pi_title_extension_path);
-            if !read_only && !subagent.agents.is_empty() {
-                configure_pi_subagent_command(
-                    &mut command,
-                    flavor,
-                    &subagent.agents,
-                    pi_subagent_extension_path,
-                );
-            }
+        }
+        if delegates {
+            configure_pi_subagent_command(
+                &mut command,
+                flavor,
+                &subagent.agents,
+                pi_subagent_extension_path,
+            );
         }
         if !enabled_host_tools.is_empty() || !enabled_daemon_tools.is_empty() {
             configure_pi_host_tools_command(
@@ -1196,10 +1197,7 @@ impl PiDriver {
             asks_user
                 .then(|| PI_ASK_USER_TOOL.to_owned())
                 .into_iter()
-                .chain(
-                    (!subagent.child && !read_only && !subagent.agents.is_empty())
-                        .then(|| crate::model::SUBAGENT_TOOL.to_owned()),
-                )
+                .chain(delegates.then(|| crate::model::SUBAGENT_TOOL.to_owned()))
                 .chain(
                     enabled_host_tools
                         .iter()
@@ -1221,7 +1219,7 @@ impl PiDriver {
         let mut child = crate::command_env::spawn(command)
             .with_context(|| format!("failed to start `{} --mode rpc`", binary.display()))?;
         let _ = events.send(DriverEvent::LaunchManifest(Box::new(manifest)));
-        if !subagent.child && !read_only && !subagent.agents.is_empty() {
+        if delegates {
             let record = super::context_inspection::raku_tool_context(
                 RakuToolContextSource::ExtensionConfiguration,
                 &subagent.agents,

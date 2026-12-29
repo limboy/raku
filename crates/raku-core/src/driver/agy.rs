@@ -449,7 +449,7 @@ impl AgyDriver {
 
         let effective_mode = if read_only { RuntimeMode::Ask } else { mode };
         let effective_plan_mode = !read_only && plan_mode;
-        let delegates = !read_only && !subagent.child && !subagent.agents.is_empty();
+        let delegates = !read_only && subagent.may_delegate() && !subagent.agents.is_empty();
         let enabled_host_tools: Vec<HostToolKind> = host_tools
             .enabled_tools
             .iter()
@@ -4900,6 +4900,7 @@ for line in sys.stdin:
                     child: false,
                     delegates: true,
                     group_member: false,
+                    scheduled: None,
                 },
                 host_tools: Default::default(),
                 daemon_tools: Vec::new(),
@@ -5009,6 +5010,7 @@ for line in sys.stdin:
                     child: false,
                     delegates: true,
                     group_member: false,
+                    scheduled: None,
                 },
                 host_tools: Default::default(),
                 daemon_tools: Vec::new(),
@@ -5465,6 +5467,7 @@ for line in sys.stdin:
                     child: false,
                     delegates: true,
                     group_member: false,
+                    scheduled: None,
                 },
                 host_tools: Default::default(),
                 daemon_tools: Vec::new(),

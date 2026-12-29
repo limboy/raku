@@ -2389,6 +2389,9 @@ impl Raku {
                     self.model_display_name(automation.provider, automation.model.as_deref())
                 ),
             ];
+            if let Some(project) = self.automation_project_name(session) {
+                meta_parts.insert(0, project);
+            }
             if let Some(last) = automation.last_checked_at {
                 meta_parts.push(tr!(
                     "automation.last_run",
@@ -2761,7 +2764,7 @@ fn sidebar_session_menu_items(
     let copy_raku = raku.clone();
     let export_raku = raku.clone();
     let remove_raku = raku;
-    // An automation keeps the private workspace it was created with.
+    // A scheduled task changes its project in its own dialog.
     let move_item = automation_state.is_none().then(|| {
         let label = tr!("session.move_to_project");
         if move_targets.is_empty() {

@@ -30,6 +30,33 @@ fn foreground_subagent_limit(provider: ProviderKind) -> Option<Duration> {
     }
 }
 
+/// Whose model asked for a subagent, and what the child takes from it: a
+/// turn of a task, or a scheduled run, which works beside its task's turns.
+struct Delegator {
+    /// Whom the calls come from and are answered to: the task's session, or
+    /// the scheduled run.
+    caller: Uuid,
+    /// The session the children belong to.
+    task: Uuid,
+    /// Set when the caller is a scheduled run.
+    run: Option<Uuid>,
+    turn: Option<Uuid>,
+    provider: ProviderKind,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    mode: RuntimeMode,
+}
+
+impl Delegator {
+    /// Whether `session` is a subagent this caller may continue. A task's
+    /// turns and its scheduled runs know nothing of each other's subagents.
+    fn owns(&self, session: &AgentSession) -> bool {
+        session.subagent.as_ref().is_some_and(|origin| {
+            origin.parent_session_id == self.task && origin.scheduled_run == self.run
+        })
+    }
+}
+
 /// What a new subagent is asked to do, and who is waiting on it.
 struct NewSubagent<'a> {
     parent_turn: Option<Uuid>,
@@ -143,6 +170,8 @@ struct PendingSubagentCall {
     /// A tool delegation belongs to one turn, even after promotion. Direct
     /// slash commands are independent of any turn running at launch.
     parent_turn: Option<Uuid>,
+    /// The scheduled run of `parent` that delegated, instead of a turn.
+    run: Option<Uuid>,
     runtime_id: Option<Uuid>,
     /// The tool call the parent's model is blocked on. `None` once nothing
     /// is: a background launch, `/agent`, or a call promoted by a steer. Its
@@ -188,6 +217,31 @@ enum SettledStep {
     Storing,
 }
 
+/// What a pass of [`Raku::reconcile_subagents`] does with a child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChildStep {
+    Wait,
+    /// Nothing is waiting for its report any more.
+    Stop,
+    Settle,
+}
+
+/// `preparing` is a child whose provider is still starting; `late_request`
+/// one that finished before it could take up a request of its task's model.
+fn child_step(abandoned: bool, preparing: bool, busy: bool, late_request: bool) -> ChildStep {
+    match (abandoned, preparing) {
+        // A start cannot be interrupted. The call stays pending, so that the
+        // child is stopped as soon as its start is over.
+        (true, true) => ChildStep::Wait,
+        (true, false) => ChildStep::Stop,
+        // A blocking call waits while both run; a background child only needs
+        // to finish, whatever its task is doing. The provider's answer about
+        // a late request wakes the event pump.
+        (false, _) if preparing || busy || late_request => ChildStep::Wait,
+        (false, _) => ChildStep::Settle,
+    }
+}
+
 /// What the delegating model gets for a long report. One that could not be
 /// put in a file goes over whole: a long report beats a lost one.
 fn handed_over_report(
@@ -207,6 +261,18 @@ fn handed_over_report(
 }
 
 impl PendingSubagentCall {
+    /// Whom the call came from, which is where its answer goes.
+    fn caller(&self) -> Uuid {
+        self.run.unwrap_or(self.parent)
+    }
+
+    /// Whether nothing will read the report of this call, given whether its
+    /// caller is still at work. A task reads a background report later, but a
+    /// scheduled run is gone for good once it ends.
+    fn is_abandoned(&self, caller_at_work: bool) -> bool {
+        !caller_at_work && (self.request_id.is_some() || self.run.is_some())
+    }
+
     /// The next step for the report of `child`, which finished its turn. Every
     /// pass of the event pump asks while a report is being stored, so that
     /// answer comes before the report is copied.
@@ -561,7 +627,7 @@ impl SubagentsState {
             return None;
         }
         if self.pending.values().any(|call| {
-            call.parent == parent
+            call.caller() == parent
                 && call.runtime_id == runtime_id
                 && call.request_id.as_deref() == Some(request.request_id.as_str())
         }) {
@@ -583,6 +649,14 @@ impl SubagentsState {
         }
         self.recent_answers
             .push_back(((parent, runtime_id, request_id), result));
+    }
+
+    /// Whether `child` works for a scheduled run, so that nobody is there to
+    /// approve what it asks for.
+    pub(super) fn is_unattended(&self, child: Uuid) -> bool {
+        self.pending
+            .get(&child)
+            .is_some_and(|call| call.run.is_some())
     }
 
     /// Whether a drain has anything to start or settle.
@@ -654,6 +728,15 @@ fn subagent_prompt(instructions: &str, task: &str) -> String {
     prompt.push_str(crate::model::SUBAGENT_TASK_MARKER);
     prompt.push_str(task);
     prompt
+}
+
+/// The answer for a child that is gone.
+fn deleted_result() -> String {
+    subagent_result(
+        None,
+        SubagentOutcome::Cancelled,
+        "The subagent was deleted before it finished.",
+    )
 }
 
 /// Splits `/name task` into the name and a non-empty task.
@@ -941,7 +1024,18 @@ impl Raku {
 
     /// A deleted session takes its place in any delegation with it.
     pub(super) fn forget_subagent_session(&mut self, id: Uuid) {
-        self.subagents.pending.remove(&id);
+        if let Some(call) = self.subagents.pending.remove(&id)
+            && let Some(run) = call.run
+        {
+            // The run waits for this report, whichever way it was to arrive.
+            let result = deleted_result();
+            match call.request_id {
+                Some(request_id) => {
+                    self.answer_subagent_call(run, call.runtime_id, request_id, result);
+                }
+                None => self.deliver_run_report(run, result),
+            }
+        }
         self.subagents.pending.retain(|_, call| call.parent != id);
         self.subagents
             .early_messages
@@ -994,6 +1088,7 @@ impl Raku {
                 child: true,
                 delegates: false,
                 group_member: session.is_group_member(),
+                scheduled: None,
             };
         }
         if session.is_side_chat() {
@@ -1008,6 +1103,7 @@ impl Raku {
             agents,
             child: false,
             group_member: false,
+            scheduled: None,
         }
     }
 
@@ -1078,11 +1174,43 @@ impl Raku {
         )
     }
 
-    /// Start a fresh subagent session for `parent_id` and submit its task.
+    /// Who `caller` is: a task's session, or a scheduled run in flight.
+    fn delegator(&self, caller: Uuid) -> Option<Delegator> {
+        if let Some(session) = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == caller)
+        {
+            return (!session.is_child()).then(|| Delegator {
+                caller,
+                task: caller,
+                run: None,
+                turn: session.active_turn_id(),
+                provider: session.provider,
+                model: session.model.clone(),
+                reasoning_effort: session.reasoning_effort.clone(),
+                mode: session.runtime_mode,
+            });
+        }
+        let (task, run) = self.delegating_run(caller)?;
+        Some(Delegator {
+            caller,
+            task,
+            run: Some(caller),
+            turn: None,
+            provider: run.provider,
+            model: run.model.clone(),
+            reasoning_effort: run.reasoning_effort.clone(),
+            mode: run.mode,
+        })
+    }
+
+    /// Start a fresh subagent session for `delegator` and submit its task.
     /// The caller has already checked the agent and the live-subagent limit.
     fn launch_subagent(
         &mut self,
-        parent_id: Uuid,
+        delegator: &Delegator,
         agent: &SubagentDefinition,
         launch: NewSubagent<'_>,
         cx: &mut Context<Self>,
@@ -1095,12 +1223,13 @@ impl Raku {
             request_id: call,
             runtime_id,
         } = launch;
+        let parent_id = delegator.task;
         let parent = self
             .state
             .sessions
             .iter()
             .find(|session| session.id == parent_id && !session.is_child())?;
-        let parent_provider = parent.provider;
+        let parent_provider = delegator.provider;
         let provider = agent.provider.unwrap_or(parent_provider);
         let same_provider = provider == parent_provider;
         let mut session = AgentSession::new(parent.project_id, provider);
@@ -1113,14 +1242,13 @@ impl Raku {
         session.model = agent
             .model
             .clone()
-            .or_else(|| same_provider.then(|| parent.model.clone()).flatten());
+            .or_else(|| same_provider.then(|| delegator.model.clone()).flatten());
         session.reasoning_effort = agent.reasoning_effort.clone().or_else(|| {
             (same_provider && agent.model.is_none())
-                .then(|| parent.reasoning_effort.clone())
+                .then(|| delegator.reasoning_effort.clone())
                 .flatten()
         });
-        let (runtime_mode, read_only) =
-            subagent_access(agent.read_only, provider, parent.runtime_mode);
+        let (runtime_mode, read_only) = subagent_access(agent.read_only, provider, delegator.mode);
         session.runtime_mode = runtime_mode;
         let description = if description.is_empty() {
             agent.name.clone()
@@ -1138,16 +1266,23 @@ impl Raku {
             delivered: false,
             worked_seconds: None,
             resumed_calls: Vec::new(),
+            scheduled_run: delegator.run,
         });
         let child_id = session.id;
         let blocking_request_id = call.clone();
         self.state.push_session(session);
         self.invalidate_subagent_index();
+        if let Some(run) = delegator.run
+            && call.is_none()
+        {
+            self.expect_run_report(run);
+        }
         self.subagents.pending.insert(
             child_id,
             PendingSubagentCall {
                 parent: parent_id,
                 parent_turn,
+                run: delegator.run,
                 runtime_id,
                 request_id: call,
                 call_ids: call_id.into_iter().collect(),
@@ -1180,8 +1315,12 @@ impl Raku {
         Some(child_id)
     }
 
-    fn live_subagents_for(&self, parent: Uuid) -> usize {
-        self.live_subagent_count(parent)
+    fn live_subagents_for(&self, caller: Uuid) -> usize {
+        self.subagents
+            .pending
+            .values()
+            .filter(|call| call.caller() == caller)
+            .count()
     }
 
     fn too_many_subagents(&self) -> String {
@@ -1200,13 +1339,7 @@ impl Raku {
         request: SubagentRequest,
         cx: &mut Context<Self>,
     ) {
-        let Some((parent_provider, parent_turn)) = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == parent_id && !session.is_child())
-            .map(|session| (session.provider, session.active_turn_id()))
-        else {
+        let Some(delegator) = self.delegator(parent_id) else {
             self.reject_subagent_call(
                 parent_id,
                 runtime_id,
@@ -1225,17 +1358,10 @@ impl Raku {
             return;
         }
         if let Some(session_id) = request.session_id.clone() {
-            self.continue_subagent(
-                parent_id,
-                runtime_id,
-                parent_provider,
-                &session_id,
-                request,
-                cx,
-            );
+            self.continue_subagent(&delegator, runtime_id, &session_id, request, cx);
             return;
         }
-        let agents = self.subagent_tool_agents(parent_provider);
+        let agents = self.subagent_tool_agents(delegator.provider);
         let Some(agent) = self
             .state
             .subagents
@@ -1269,10 +1395,10 @@ impl Raku {
         let background = request.background;
         let request_id = request.request_id.clone();
         let Some(child) = self.launch_subagent(
-            parent_id,
+            &delegator,
             &agent,
             NewSubagent {
-                parent_turn,
+                parent_turn: delegator.turn,
                 description: &request.description,
                 call_id: request.call_id,
                 prompt: request.prompt,
@@ -1298,17 +1424,19 @@ impl Raku {
     /// steered, and its pending report covers both.
     fn continue_subagent(
         &mut self,
-        parent_id: Uuid,
+        delegator: &Delegator,
         runtime_id: Option<Uuid>,
-        parent_provider: ProviderKind,
         session_id: &str,
         request: SubagentRequest,
         cx: &mut Context<Self>,
     ) {
-        let Some(child) = Uuid::parse_str(session_id.trim())
-            .ok()
-            .filter(|id| self.subagent_ids_for(parent_id).contains(id))
-        else {
+        let parent_id = delegator.caller;
+        let Some(child) = Uuid::parse_str(session_id.trim()).ok().filter(|id| {
+            self.state
+                .sessions
+                .iter()
+                .any(|session| session.id == *id && delegator.owns(session))
+        }) else {
             self.reject_subagent_call(
                 parent_id,
                 runtime_id,
@@ -1340,15 +1468,8 @@ impl Raku {
             if background && can_steer {
                 // The steering turn now owns the report: it must hold open
                 // for it, and delivery must not drop it as a stale turn's.
-                let parent_turn = self
-                    .state
-                    .sessions
-                    .iter()
-                    .find(|session| session.id == parent_id)
-                    .and_then(AgentSession::active_turn_id);
                 if let Some(call) = self.subagents.pending.get_mut(&child) {
-                    call.parent = parent_id;
-                    call.parent_turn = parent_turn;
+                    call.parent_turn = delegator.turn;
                     call.runtime_id = runtime_id;
                     call.call_ids.extend(request.call_id.clone());
                     call.asked.push(request.prompt.clone());
@@ -1394,17 +1515,17 @@ impl Raku {
             origin.delivered = false;
         }
         self.link_resumed_call(child, request.call_id.clone());
-        let parent_turn = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == parent_id)
-            .and_then(AgentSession::active_turn_id);
+        if let Some(run) = delegator.run
+            && background
+        {
+            self.expect_run_report(run);
+        }
         self.subagents.pending.insert(
             child,
             PendingSubagentCall {
-                parent: parent_id,
-                parent_turn,
+                parent: delegator.task,
+                parent_turn: delegator.turn,
+                run: delegator.run,
                 runtime_id,
                 request_id: (!background).then(|| request.request_id.clone()),
                 call_ids: request.call_id.into_iter().collect(),
@@ -1416,7 +1537,7 @@ impl Raku {
         );
         if !background {
             self.schedule_subagent_promotion(
-                parent_provider,
+                delegator.provider,
                 child,
                 request.request_id.clone(),
                 cx,
@@ -1446,7 +1567,8 @@ impl Raku {
         let Some(parent) = self
             .selected_session()
             .filter(|session| !session.is_child() && !session.is_group())
-            .map(|session| (session.id, session.provider))
+            .map(|session| session.id)
+            .and_then(|id| self.delegator(id))
         else {
             return false;
         };
@@ -1457,19 +1579,19 @@ impl Raku {
             .find(|agent| {
                 agent.name == agent_name
                     && agent.enabled
-                    && self.subagent_is_available(agent, parent.1)
+                    && self.subagent_is_available(agent, parent.provider)
             })
             .cloned()
         else {
             return false;
         };
-        if self.live_subagents_for(parent.0) >= MAX_LIVE_SUBAGENTS {
+        if self.live_subagents_for(parent.caller) >= MAX_LIVE_SUBAGENTS {
             self.show_toast(tr!("subagent.too_many", count = MAX_LIVE_SUBAGENTS));
             return true;
         }
         let description = single_line_label(task).chars().take(60).collect::<String>();
         self.launch_subagent(
-            parent.0,
+            &parent,
             &agent,
             NewSubagent {
                 parent_turn: None,
@@ -1557,15 +1679,26 @@ impl Raku {
         expected_request_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some((parent, runtime_id, request_id)) = self
+        let Some((caller, run, runtime_id, request_id)) = self
             .subagents
             .pending
             .get_mut(&child)
             .filter(|call| call.request_id.as_deref() == Some(expected_request_id))
-            .and_then(|call| Some((call.parent, call.runtime_id, call.request_id.take()?)))
+            .and_then(|call| {
+                Some((
+                    call.caller(),
+                    call.run,
+                    call.runtime_id,
+                    call.request_id.take()?,
+                ))
+            })
         else {
             return;
         };
+        // Before the answer, which may be all the run's model waits for.
+        if let Some(run) = run {
+            self.expect_run_report(run);
+        }
         if let Some(origin) = self
             .state
             .session_mut(child)
@@ -1573,7 +1706,7 @@ impl Raku {
         {
             origin.background = true;
         }
-        self.answer_subagent_call(parent, runtime_id, request_id, Self::running_result(child));
+        self.answer_subagent_call(caller, runtime_id, request_id, Self::running_result(child));
         self.save();
         cx.notify();
     }
@@ -1586,7 +1719,9 @@ impl Raku {
             .subagents
             .pending
             .iter_mut()
-            .filter(|(_, call)| call.parent == parent && call.request_id.is_some())
+            .filter(|(_, call)| {
+                call.parent == parent && call.run.is_none() && call.request_id.is_some()
+            })
             .filter_map(|(child, call)| Some((*child, call.runtime_id, call.request_id.take()?)))
             .collect::<Vec<_>>();
         for (child, runtime_id, request_id) in promoted {
@@ -1606,7 +1741,7 @@ impl Raku {
         self.subagents
             .pending
             .values()
-            .any(|call| call.parent == parent && call.request_id.is_some())
+            .any(|call| call.parent == parent && call.run.is_none() && call.request_id.is_some())
     }
 
     pub(super) fn awaiting_subagent_reports(&self, session: &AgentSession) -> bool {
@@ -1853,6 +1988,34 @@ impl Raku {
         }
     }
 
+    /// Whether nothing waits for the report of `child` any more: the task, or
+    /// the scheduled run, that blocks on it is over.
+    pub(super) fn subagent_is_abandoned(&self, child: Uuid) -> bool {
+        self.subagents.pending.get(&child).is_some_and(|call| {
+            call.is_abandoned(match call.run {
+                Some(run) => self.delegating_run(run).is_some(),
+                None => self
+                    .state
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == call.parent && session.is_busy()),
+            })
+        })
+    }
+
+    /// Makes sure a stopped child of a scheduled run does not start again. A
+    /// request of the run that came too late for the child's turn would
+    /// otherwise come back and run as its next one. The user can still
+    /// continue the child: its conversation stays.
+    fn retire_run_subagent(&mut self, child_id: Uuid, asked: &[String]) {
+        self.reset_session_runtime(child_id);
+        if let Some(child) = self.state.session_mut(child_id) {
+            child
+                .queued_messages
+                .retain(|queued| !asked.iter().any(|ask| same_message(ask, &queued.content)));
+        }
+    }
+
     /// Start queued delegations and settle the subagents that finished.
     /// Cheap when nothing is pending, and safe to call from any path that
     /// changes a session's status.
@@ -1868,43 +2031,35 @@ impl Raku {
         let mut settled = false;
         let mut resumed_queue = false;
         for child_id in children {
-            let Some((parent_id, blocking)) = self
-                .subagents
-                .pending
-                .get(&child_id)
-                .map(|call| (call.parent, call.request_id.is_some()))
-            else {
+            if !self.subagents.pending.contains_key(&child_id) {
                 continue;
-            };
-            let parent_waiting = self
+            }
+            let child_busy = self
                 .state
                 .sessions
                 .iter()
-                .any(|session| session.id == parent_id && session.is_busy());
-            let child_busy = self.submission_preparations.contains(&child_id)
-                || self
-                    .state
-                    .sessions
-                    .iter()
-                    .any(|session| session.id == child_id && session.is_busy());
-            // A blocking call waits while both run; a background child only
-            // needs to finish, whatever its task is doing.
-            if child_busy && (parent_waiting || !blocking) {
-                continue;
-            }
-            // The provider's answer about the request wakes the event pump.
-            if self.subagent_awaits_late_request(child_id) {
-                continue;
-            }
-            // Nothing reads the report of a call whose task stopped.
-            let report = if blocking && !parent_waiting {
-                None
-            } else {
-                match self.settled_subagent_report(child_id, cx) {
+                .any(|session| session.id == child_id && session.is_busy());
+            let step = child_step(
+                self.subagent_is_abandoned(child_id),
+                self.submission_preparations.contains(&child_id),
+                child_busy,
+                self.subagent_awaits_late_request(child_id),
+            );
+            let report = match step {
+                ChildStep::Wait => continue,
+                ChildStep::Stop => {
+                    // Still pending while it stops: until then it counts as
+                    // unattended, and what it asks for is declined.
+                    if child_busy {
+                        self.cancel_session_turn(child_id, cx);
+                    }
+                    None
+                }
+                ChildStep::Settle => match self.settled_subagent_report(child_id, cx) {
                     SettledReport::Ready(outcome, report) => Some((outcome, report)),
                     SettledReport::Storing => continue,
                     SettledReport::Gone => None,
-                }
+                },
             };
             let Some(call) = self.subagents.pending.remove(&child_id) else {
                 continue;
@@ -1912,17 +2067,17 @@ impl Raku {
             settled = true;
             // Messages held back while the report was stored start now.
             resumed_queue |= self.pending_queue_drains.contains(&child_id);
+            let caller = call.caller();
+            let run = call.run;
             match (call.request_id, report) {
-                (Some(_), _) if !parent_waiting => {
-                    // The task stopped or failed; nothing is waiting for this
-                    // child any more, so it stops too.
-                    if child_busy {
-                        self.cancel_session_turn(child_id, cx);
+                _ if step == ChildStep::Stop => {
+                    if run.is_some() {
+                        self.retire_run_subagent(child_id, &call.asked);
                     }
                 }
                 (Some(request_id), Some((outcome, report))) => {
                     self.answer_subagent_call(
-                        call.parent,
+                        caller,
                         call.runtime_id,
                         request_id,
                         subagent_result(Some(child_id), outcome, &report),
@@ -1930,15 +2085,17 @@ impl Raku {
                 }
                 (Some(request_id), None) => {
                     self.answer_subagent_call(
-                        call.parent,
+                        caller,
                         call.runtime_id,
                         request_id,
-                        subagent_result(
-                            None,
-                            SubagentOutcome::Cancelled,
-                            "The subagent was deleted before it finished.",
-                        ),
+                        deleted_result(),
                     );
+                }
+                (None, report) if run.is_some() => {
+                    let result = report.map_or_else(deleted_result, |(outcome, report)| {
+                        subagent_result(Some(child_id), outcome, &report)
+                    });
+                    self.deliver_run_report(caller, result);
                 }
                 (None, Some((outcome, report))) => {
                     self.deliver_subagent_report(
@@ -2003,6 +2160,7 @@ mod tests {
             let mut call = PendingSubagentCall {
                 parent: session.id,
                 parent_turn: Some(turn),
+                run: None,
                 runtime_id: None,
                 request_id: Some("foreground".into()),
                 call_ids: vec!["call".into()],
@@ -2119,6 +2277,7 @@ mod tests {
         let mut call = PendingSubagentCall {
             parent: session.id,
             parent_turn: None,
+            run: None,
             runtime_id: None,
             request_id: None,
             call_ids: Vec::new(),
@@ -2238,6 +2397,7 @@ mod tests {
             delivered: false,
             worked_seconds: None,
             resumed_calls: Vec::new(),
+            scheduled_run: None,
         });
         child
     }
@@ -2313,6 +2473,7 @@ mod tests {
         PendingSubagentCall {
             parent: parent.id,
             parent_turn: None,
+            run: None,
             runtime_id: None,
             request_id: Some("call".into()),
             call_ids: vec!["call-1".into()],
@@ -2321,6 +2482,75 @@ mod tests {
             earlier_report: None,
             earlier_user_messages: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_scheduled_run_is_answered_itself_and_never_holds_a_turn_of_its_task() {
+        let mut parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        parent.begin_turn("hello");
+        let mut call = call_for(&parent);
+        assert_eq!(call.caller(), parent.id);
+
+        let run = Uuid::new_v4();
+        call.run = Some(run);
+        assert_eq!(call.caller(), run);
+        assert_eq!(call.parent, parent.id);
+        call.request_id = None;
+        assert!(!call.holds_turn(&parent));
+    }
+
+    #[test]
+    fn a_child_is_abandoned_once_nobody_will_read_its_report() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let mut call = call_for(&parent);
+        assert!(!call.is_abandoned(true));
+        assert!(call.is_abandoned(false), "its task stopped waiting");
+        call.request_id = None;
+        assert!(!call.is_abandoned(false), "the task reads it later");
+        call.run = Some(Uuid::new_v4());
+        assert!(!call.is_abandoned(true));
+        assert!(call.is_abandoned(false), "a finished run never does");
+    }
+
+    #[test]
+    fn an_abandoned_child_stops_as_soon_as_it_can_be_stopped() {
+        // Neither a turn nor a late request keeps it going.
+        for (busy, late) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(child_step(true, true, busy, late), ChildStep::Wait);
+            assert_eq!(child_step(true, false, busy, late), ChildStep::Stop);
+        }
+        assert_eq!(child_step(false, false, false, false), ChildStep::Settle);
+        assert_eq!(child_step(false, true, false, false), ChildStep::Wait);
+        assert_eq!(child_step(false, false, true, false), ChildStep::Wait);
+        assert_eq!(child_step(false, false, false, true), ChildStep::Wait);
+    }
+
+    #[test]
+    fn a_run_and_its_task_cannot_continue_each_others_subagents() {
+        let parent = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
+        let run = Uuid::new_v4();
+        let delegator = |task, run: Option<Uuid>| Delegator {
+            caller: run.unwrap_or(task),
+            task,
+            run,
+            turn: None,
+            provider: ProviderKind::Claude,
+            model: None,
+            reasoning_effort: None,
+            mode: RuntimeMode::default(),
+        };
+        let of_task = child_of(&parent, "call-1");
+        let mut of_run = child_of(&parent, "call-2");
+        of_run.subagent.as_mut().unwrap().scheduled_run = Some(run);
+
+        assert!(delegator(parent.id, None).owns(&of_task));
+        assert!(!delegator(parent.id, None).owns(&of_run));
+        assert!(delegator(parent.id, Some(run)).owns(&of_run));
+        assert!(!delegator(parent.id, Some(run)).owns(&of_task));
+        let next_run = delegator(parent.id, Some(Uuid::new_v4()));
+        assert!(!next_run.owns(&of_run));
+        assert!(!delegator(Uuid::new_v4(), None).owns(&of_task));
+        assert!(!delegator(parent.id, None).owns(&parent));
     }
 
     fn working_child(parent: &AgentSession, activity: ActivityItem) -> AgentSession {

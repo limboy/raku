@@ -201,6 +201,20 @@ fn live_driver(
         .map(|(_, driver)| driver.clone())
 }
 
+/// The project the History tool searches by default. A scheduled run is not a
+/// stored session, so its launch names the project of its task instead.
+fn caller_project(
+    sessions: &[AgentSession],
+    session_id: Uuid,
+    scheduled_in: Option<Uuid>,
+) -> Option<Uuid> {
+    sessions
+        .iter()
+        .find(|session| session.id == session_id)
+        .map(|session| session.project_id)
+        .or(scheduled_in)
+}
+
 pub struct RakuBackend {
     sessions: Arc<LiveSessions>,
     /// The runtime each session last started and the directory it runs in.
@@ -1192,6 +1206,7 @@ impl Backend for RakuBackend {
                     composer_predictions_enabled,
                 };
                 let directory = options.cwd.clone();
+                let scheduled_in = options.subagent.scheduled;
                 let (wake, _wake_events) = smol::channel::bounded(1);
                 let (event_sender, event_receiver) = driver::event_channel(wake);
                 let handle = driver::start_local(provider, options, event_sender)?;
@@ -1238,12 +1253,11 @@ impl Backend for RakuBackend {
                                         else {
                                             continue;
                                         };
-                                        let caller_project_id = task_state_for_events
-                                            .lock()
-                                            .sessions
-                                            .iter()
-                                            .find(|s| s.id == session_id)
-                                            .map(|s| s.project_id);
+                                        let caller_project_id = caller_project(
+                                            &task_state_for_events.lock().sessions,
+                                            session_id,
+                                            scheduled_in,
+                                        );
                                         history_controller.dispatch(
                                             db_path.clone(),
                                             session_id,
@@ -2717,6 +2731,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_of_a_scheduled_run_defaults_to_the_project_of_its_task() {
+        let task = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        let sessions = [task.clone()];
+        let (run, project) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(caller_project(&sessions, run, Some(project)), Some(project));
+        assert_eq!(caller_project(&sessions, run, None), None);
+        assert_eq!(
+            caller_project(&sessions, task.id, None),
+            Some(task.project_id)
+        );
+    }
+
+    #[test]
     fn sweep_skips_both_blob_and_attachment_cleanup_while_backup_lock_is_held() {
         use std::fs::{self, File, FileTimes};
         use std::time::{Duration, SystemTime};
@@ -2914,6 +2941,7 @@ mod tests {
                 delivered: true,
                 worked_seconds: None,
                 resumed_calls: Vec::new(),
+                scheduled_run: None,
             });
             child.begin_turn("look");
             child

@@ -2842,6 +2842,18 @@ automation.access_read_write:
   en: "Read & write: runs commands and edits files without asking (%{mode})."
 automation.access_no_unattended_mode:
   en: "Read-only fallback: %{provider} can't edit without asking for approval."
+automation.project_label:
+  en: "Project"
+automation.time_limit_label:
+  en: "Time limit"
+automation.time_limit_default:
+  en: "Default (%{limit})"
+automation.time_limit_minutes:
+  en: "%{count} min"
+automation.time_limit_hour:
+  en: "1 hour"
+automation.time_limit_hours:
+  en: "%{count} hours"
 automation.header_running:
   en: "Running…"
 automation.header_failed:
@@ -2906,6 +2918,8 @@ automation.toast_failed:
   en: "Scheduled run failed: %{error}"
 automation.toast_auto_paused:
   en: "Scheduled task paused after repeated failures"
+automation.toast_project_removed:
+  en: "Scheduled tasks in this project were paused"
 automation.sidebar_tooltip_active:
   en: "Scheduled (%{schedule})"
 automation.sidebar_tooltip_running:

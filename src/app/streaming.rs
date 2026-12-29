@@ -657,7 +657,13 @@ impl Raku {
                 detail,
                 options,
             } => {
-                if self.accepts_turn_output(session_id) {
+                if self.subagents.is_unattended(session_id) {
+                    // Works for a scheduled run, which declines too.
+                    match automations::declining_option(&options) {
+                        Some(option) => runtime.driver.respond(request_id, option),
+                        None => runtime.driver.cancel(),
+                    }
+                } else if self.accepts_turn_output(session_id) {
                     runtime.pending_approvals.push_back(PendingApproval {
                         requested_at: Instant::now(),
                         kind: PendingApprovalKind::Provider(PendingPermission {

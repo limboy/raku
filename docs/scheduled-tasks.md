@@ -9,9 +9,28 @@ task or group chat.
 - **Create and edit dialog:** [automation_dialog.rs](../src/app/automation_dialog.rs)
 - **Stored data:** `SessionAutomation` in [model.rs](../crates/raku-protocol/src/model.rs)
 
-Creating a scheduled task creates a projectless workspace and a session. The
-schedule, prompt, provider, model, reasoning effort, delivery, and access are
-stored on that session.
+Creating a scheduled task creates a session, in the chosen project or, with
+"No project", in a new projectless workspace. The schedule, prompt, provider,
+model, reasoning effort, delivery, access, and time limit are stored on that
+session.
+
+## Project
+
+A task in a project runs in that project's folder, so its `AGENTS.md`, skills,
+and scripts apply as they do in any other task there. It is still listed under
+Scheduled only, never among the project's own tasks.
+
+Editing the project moves the task as
+[session_move.rs](../src/app/session_move.rs) moves any other: the session keeps
+its conversation, and its files stay behind. The move cancels a run in
+progress, deletes the subagents of the last run, and clears the stored
+snapshot. It is refused while the user has a turn running in the session or
+unsaved files open. A refused move leaves the run alone, and the other edits are
+saved anyway. A task in a project cannot go back to "No project".
+
+Removing a project from Raku cancels the runs of its scheduled tasks and pauses
+them. They stay under
+Scheduled, where one can be moved to another project or resumed.
 
 ## Schedule
 
@@ -46,21 +65,28 @@ write in the session, results posted since the last turn are added to your
 prompt as hidden context, up to about 8,000 characters. Slash commands are sent
 without it.
 
-Changing anything except the schedule, or deleting the session, cancels a run
-in progress. Quitting Raku closes its provider runtime.
+Changing the prompt, delivery, provider, model, reasoning effort, or access,
+moving the task to another project, or deleting the session cancels a run in
+progress. Quitting Raku closes its provider runtime.
+
+The time limit covers the whole run, including the wait for its subagents. The
+default depends on the access, below; a new limit applies from the next run.
 
 ## Access
 
 Nobody watches a run, so a mode that asks for approval would only make it fail.
 `AutomationAccess` picks the mode from the task's setting and its provider:
 
-- **Read-only** (default): the read-only tool policy, with a 3-minute limit.
+- **Read-only** (default): the read-only tool policy, limited to 3 minutes by
+  default.
   The run can read files and the web.
 - **Read & write:** the widest mode the provider supports out of Full access,
-  Auto, and Auto-accept edits, with a 10-minute limit. The run can use commands
-  and change files. It launches as a child runtime, so it gets no question,
-  title, or delegation tools. If the provider supports none of these modes, the
-  run is read-only and the dialog says so.
+  Auto, and Auto-accept edits, limited to 10 minutes by default. The run can
+  use commands and change files. It launches as a child runtime
+  (`SubagentLaunch::scheduled`, which also names the task's project for the
+  History tool), so it gets no question or title tools, but it
+  can [use subagents](#subagents). If the provider supports none of these modes,
+  the run is read-only and the dialog says so.
 
 Permission requests are declined automatically, and a read & write prompt tells
 the agent to report them instead of retrying. A run fails if a request has no
@@ -70,7 +96,31 @@ To run a CLI every day, choose Read & write and a daily schedule, and name the
 command in the prompt, for example: "Run `my-cli sync` and post a short summary
 of its output."
 
+## Subagents
+
+A read & write run gets the `subagent` tool, with the agents from
+Settings → Subagents. See [subagents.md](subagents.md) for how they work. What
+differs for a run:
+
+- **Routing.** The daemon sends a run's calls to the app under the run's own id
+  (`InFlightAutomationRun::run_id`), not the session's. `Raku::delegator` maps
+  that id to the task, and answers go back to it. The child belongs to the
+  task's session and starts from the settings the run started with.
+- **Background reports.** A run has no turn to steer a report into. When its
+  model finishes while reports are owed, the run waits for all of them, then
+  sends them as one prompt (`RunReports`). Only the reply after that is posted.
+- **Approvals.** A child's permission requests are declined like the run's own,
+  and it gets no browser, terminal, or simulator tools.
+- **End of the run.** When a run finishes, fails, times out, or is cancelled,
+  the subagents still working for it are stopped. One that is still starting is
+  closed as soon as it is up, before it gets its prompt.
+- **Cleanup.** A run's subagents can be opened from the work menu until the task
+  runs again, which deletes them.
+
 ## Failures
+
+A run fails if its agent reports a failed turn, exits, or runs out of time, even
+if it had already written part of a reply. That part is not posted.
 
 Three failed runs in a row pause the task. Resuming or editing it resets the
 count. A missing provider CLI counts as a failure once provider detection has

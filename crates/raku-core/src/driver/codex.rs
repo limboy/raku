@@ -319,7 +319,7 @@ impl CodexDriver {
         // any agent is enabled. Panel-owning Codex threads also declare all
         // implemented host tools upfront regardless of initial `read_only`
         // state, with Desktop enforcing Read-only/Plan mode structurally.
-        let delegates = !read_only && !subagent.child && subagent.delegates;
+        let delegates = !read_only && subagent.may_delegate() && subagent.delegates;
         let enabled_host_tools = host_tools.enabled_tools;
         let enabled_daemon_tools: Vec<crate::model::DaemonToolKind> = daemon_tools
             .into_iter()
