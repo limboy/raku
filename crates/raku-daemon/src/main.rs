@@ -7,12 +7,19 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow, bail};
 use raku_protocol::{DAEMON_TOKEN_ENV, DaemonReady, PROTOCOL_VERSION};
 
+/// macOS's `OPEN_MAX`. It rejects a higher soft limit even when the hard limit
+/// is unlimited.
+const OPEN_MAX: libc::rlim_t = 10_240;
+
 fn main() -> anyhow::Result<()> {
     run_daemon(std::env::args().skip(1))
 }
 
 fn run_daemon(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let arguments = Arguments::parse(args)?;
+    if let Err(error) = raise_open_file_limit() {
+        eprintln!("could not raise the open file limit: {error}");
+    }
     let token =
         std::env::var(DAEMON_TOKEN_ENV).context("Raku daemon authentication token is missing")?;
     // The bearer capability belongs only to this server process. Remove it
@@ -117,6 +124,34 @@ impl Arguments {
     }
 }
 
+/// Raises the soft open file limit. Apps opened from Finder start with 256,
+/// and every provider process takes several for its pipes and MCP listener.
+fn raise_open_file_limit() -> std::io::Result<()> {
+    let mut limit = open_file_limit()?;
+    let target = limit.rlim_max.min(OPEN_MAX);
+    if limit.rlim_cur >= target {
+        return Ok(());
+    }
+    limit.rlim_cur = target;
+    // SAFETY: `limit` is a valid `rlimit`.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_file_limit() -> std::io::Result<libc::rlimit> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable `rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(limit)
+}
+
 fn process_is_alive(pid: u32) -> bool {
     let result = unsafe { libc::kill(pid as i32, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
@@ -125,6 +160,19 @@ fn process_is_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_file_limit_is_raised_from_the_finder_default() {
+        let mut limit = open_file_limit().unwrap();
+        limit.rlim_cur = 256;
+        // SAFETY: `limit` is a valid `rlimit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        raise_open_file_limit().unwrap();
+        assert_eq!(
+            open_file_limit().unwrap().rlim_cur,
+            limit.rlim_max.min(OPEN_MAX)
+        );
+    }
 
     #[test]
     fn non_loopback_listener_is_rejected() {

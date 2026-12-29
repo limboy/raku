@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Fix agent processes staying open after their task was closed or left idle, which could make new messages fail with "failed to execute git" after a few hours
+
 ## [4.4.4] - 2026-12-29
 
 - Type `/` or `@` in Quick Entry to pick commands, prompts, skills, agents, and project files, as in the main composer

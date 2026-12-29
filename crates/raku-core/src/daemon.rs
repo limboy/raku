@@ -181,8 +181,28 @@ impl DaemonHistoryExecutor {
     }
 }
 
+/// Live drivers by session, each with the runtime it belongs to.
+///
+/// This map owns the drivers: a provider process is told to exit when its
+/// driver drops. A clone may only be held briefly, never by anything that
+/// lives as long as the runtime, or removing the entry would not end it.
+type LiveSessions = Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>;
+
+/// The driver of `session_id`, if `runtime_id` is still its live runtime.
+fn live_driver(
+    sessions: &LiveSessions,
+    session_id: Uuid,
+    runtime_id: Uuid,
+) -> Option<DriverHandle> {
+    sessions
+        .lock()
+        .get(&session_id)
+        .filter(|(active_runtime_id, _)| *active_runtime_id == runtime_id)
+        .map(|(_, driver)| driver.clone())
+}
+
 pub struct RakuBackend {
-    sessions: Arc<Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>>,
+    sessions: Arc<LiveSessions>,
     /// The runtime each session last started and the directory it runs in.
     /// Lock ordering: `task_state`, then `sessions`, then this.
     runtime_directories: Mutex<HashMap<Uuid, (Uuid, PathBuf)>>,
@@ -218,22 +238,14 @@ impl RakuBackend {
                 .join("attachments"),
         );
         let settings = Arc::new(settings);
-        let sessions: Arc<Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let sessions: Arc<LiveSessions> = Arc::default();
         let hub = Arc::new(crate::server::Hub::default());
         let weak_sessions = Arc::downgrade(&sessions);
         hub.set_owner_fail_fast(Arc::new(move |session_id, runtime_id, fail_fast| {
             let Some(sessions) = weak_sessions.upgrade() else {
                 return;
             };
-            let driver = {
-                let guard = sessions.lock();
-                guard
-                    .get(&session_id)
-                    .filter(|(active_runtime_id, _)| *active_runtime_id == runtime_id)
-                    .map(|(_, driver)| driver.clone())
-            };
-            let Some(driver) = driver else {
+            let Some(driver) = live_driver(&sessions, session_id, runtime_id) else {
                 return;
             };
             match fail_fast {
@@ -1186,7 +1198,6 @@ impl Backend for RakuBackend {
                 let capabilities = handle.capabilities();
                 let blobs = self.task_store.blobs();
                 let db_path = self.task_store.path().to_path_buf();
-                let history_driver = handle.clone();
                 let history_controller = Arc::clone(&self.history);
                 let task_state_for_events = Arc::clone(&self.task_state);
                 {
@@ -1218,6 +1229,15 @@ impl Backend for RakuBackend {
                             if let DriverEvent::DaemonToolRequested(request) = event {
                                 match request.tool {
                                     DaemonToolKind::History => {
+                                        // Looked up per request: a handle kept
+                                        // by this thread would outlive
+                                        // `CloseSession` and keep the provider
+                                        // process running.
+                                        let Some(driver) =
+                                            live_driver(&sessions, session_id, runtime_id)
+                                        else {
+                                            continue;
+                                        };
                                         let caller_project_id = task_state_for_events
                                             .lock()
                                             .sessions
@@ -1228,7 +1248,7 @@ impl Backend for RakuBackend {
                                             db_path.clone(),
                                             session_id,
                                             caller_project_id,
-                                            history_driver.clone(),
+                                            driver,
                                             request,
                                         );
                                     }
@@ -2316,6 +2336,7 @@ mod capability_tests {
     use raku_protocol::compaction::CompactionRequest;
     use raku_protocol::model::{GoalOperation, RuntimeMode};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     struct RecordingDriver {
         provider: ProviderKind,
@@ -2451,6 +2472,73 @@ mod capability_tests {
             assert_eq!(result.is_ok(), accepted, "{provider:?}: {result:?}");
             assert_eq!(calls.load(Ordering::Relaxed), usize::from(accepted));
         }
+    }
+
+    /// Closing a session must end its provider process and the thread that
+    /// forwarded its events. Anything holding on to the driver leaks both,
+    /// along with their pipes and MCP listener.
+    #[test]
+    fn closing_a_session_ends_its_provider_process() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = std::env::temp_dir().join(format!("raku-close-runtime-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        // Like agy, runs until its stdin closes.
+        let binary = directory.join("agy");
+        let exited = directory.join("exited");
+        std::fs::write(
+            &binary,
+            format!("#!/bin/sh\ncat > /dev/null\ntouch '{}'\n", exited.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = RakuBackend::new(
+            DaemonSettingsStore::open(directory.join("settings.json")).unwrap(),
+            StateStore::daemon(directory.join("app.db")),
+        )
+        .unwrap();
+        let (session_id, runtime_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let request = |command| {
+            backend
+                .handle(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id,
+                        runtime_id,
+                        command,
+                    },
+                    backend.hub.event_sink(session_id, runtime_id),
+                )
+                .unwrap()
+        };
+        let options = serde_json::from_value(serde_json::json!({
+            "provider": "antigravity",
+            "binary": binary,
+            "cwd": directory,
+            "mode": RuntimeMode::FullAccess,
+        }))
+        .unwrap();
+        request(Command::Start { options });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!exited.exists(), "the provider runs until it is closed");
+        // The forwarding thread holds the second reference while it runs.
+        assert_eq!(Arc::strong_count(&backend.task_state), 2);
+
+        request(Command::CloseSession);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline
+            && !(exited.exists() && Arc::strong_count(&backend.task_state) == 1)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(exited.exists(), "the provider process outlived its session");
+        assert_eq!(
+            Arc::strong_count(&backend.task_state),
+            1,
+            "the forwarding thread outlived its session"
+        );
+        drop(backend);
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     /// A provider process keeps the directory it started in, so moving its
