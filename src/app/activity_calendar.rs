@@ -496,27 +496,25 @@ impl Raku {
         let theme = Theme::current(cx);
         let weak = cx.entity().downgrade();
         let handle = self.menu_handle_with(MENU_ID, cx, move |open, window, cx| {
-            let focus = weak
-                .update(cx, |this, cx| {
-                    this.activity_calendar_toggled(open, cx);
-                    if open {
-                        let menus = this.menus.borrow();
-                        menus.get(MENU_ID).map(|menu| menu.focus_handle().clone())
-                    } else {
-                        Some(this.composer.read(cx).focus())
-                    }
-                })
-                .ok()
-                .flatten();
-            let Some(focus) = focus else { return };
-            if open {
-                // The card joins the dispatch tree after its deferred draw.
-                window.on_next_frame(move |window, _| {
-                    window.on_next_frame(move |window, cx| window.focus(&focus, cx));
-                });
-            } else {
-                window.focus(&focus, cx);
+            let Some(this) = weak.upgrade() else { return };
+            this.update(cx, |this, cx| this.activity_calendar_toggled(open, cx));
+            if !open {
+                let composer = this.read(cx).composer.read(cx).focus();
+                window.focus(&composer, cx);
+                return;
             }
+            let Some(menu) = this.read(cx).menus.borrow().get(MENU_ID).cloned() else {
+                return;
+            };
+            // The card joins the dispatch tree after its deferred draw, unless
+            // it was dismissed before that.
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, cx| {
+                    if menu.is_open() {
+                        window.focus(menu.focus_handle(), cx);
+                    }
+                });
+            });
         });
         let open = handle.is_open();
         let filtering = self.activity_calendar.is_filtering();

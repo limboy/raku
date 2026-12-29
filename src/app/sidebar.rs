@@ -1,6 +1,7 @@
 use chrono::{Datelike, NaiveDate, TimeZone};
 use gpui::{AvailableSpace, ContentMask, KeyBinding, actions, size};
 
+use super::run_progress::{PAGE_BOX_WIDTH, RunProgressPlace};
 use super::*;
 use crate::ui::ActivationExt as _;
 
@@ -2291,6 +2292,106 @@ impl Raku {
 
     // ── Empty states ───────────────────────────────────────────────────────
 
+    /// A scheduled task's prompt on its page, scrolling once it is long. While
+    /// the task runs it leaves room for what the run is doing.
+    fn render_automation_prompt(
+        &self,
+        session_id: Uuid,
+        prompt: &str,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = Theme::current(cx);
+        // Kept with those of sent prompts, whose message ids never match.
+        let viewport = self
+            .user_message_viewports
+            .borrow_mut()
+            .entry(session_id)
+            .or_default()
+            .clone();
+        let scroll = viewport.scroll_handle.clone();
+        // As of the last frame. The probe below asks for another one when this
+        // frame finds otherwise, as the first one of a long prompt does.
+        let scrolls = scroll.max_offset().y > px(0.5);
+        let probe_scroll = scroll.clone();
+        let weak = cx.entity().downgrade();
+        let focus =
+            self.transcript_control_focus(format!("automation-ready-prompt-{session_id}"), cx);
+        div()
+            .relative()
+            .mt(px(14.0))
+            .w_full()
+            .max_w(px(PAGE_BOX_WIDTH))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.raised)
+            .child(
+                div()
+                    .id("automation-ready-prompt")
+                    .w_full()
+                    .max_h(px(if running { 160.0 } else { 320.0 }))
+                    .p(px(12.0))
+                    .rounded(px(9.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .text_size(sp(13.0))
+                    .line_height(sp(19.0))
+                    .text_color(theme.text_secondary)
+                    .when(scrolls, |element| {
+                        element
+                            .track_focus(&focus)
+                            .tab_index(0)
+                            .focus_ring(theme)
+                            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.modifiers.modified() {
+                                    return;
+                                }
+                                let offset = scroll.offset();
+                                let max_offset = scroll.max_offset().y;
+                                let page = scroll.bounds().size.height * 0.9;
+                                let next = match event.keystroke.key.as_str() {
+                                    "up" => offset.y + px(40.0),
+                                    "down" => offset.y - px(40.0),
+                                    "pageup" => offset.y + page,
+                                    "pagedown" => offset.y - page,
+                                    "home" => Pixels::ZERO,
+                                    "end" => -max_offset,
+                                    _ => return,
+                                };
+                                scroll.set_offset(point(
+                                    offset.x,
+                                    next.clamp(-max_offset, Pixels::ZERO),
+                                ));
+                                cx.notify();
+                                cx.stop_propagation();
+                            }))
+                    })
+                    .child(SharedString::from(prompt.to_owned())),
+            )
+            .child(
+                canvas(
+                    move |_, window, cx| {
+                        if (probe_scroll.max_offset().y > px(0.5)) != scrolls {
+                            window.defer(cx, move |_, cx| {
+                                let _ = weak.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .size_0(),
+            )
+            .child(
+                scrollbar::vertical(&viewport.scroll_handle, &viewport.scrollbar)
+                    // Its own full height would reach past the inset.
+                    .h_auto()
+                    .top(px(8.0))
+                    .bottom(px(8.0)),
+            )
+    }
+
     pub(super) fn render_empty_state(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         if self.viewing_empty_favorites() {
@@ -2396,13 +2497,21 @@ impl Raku {
             if let Some(project) = self.automation_project_name(session) {
                 meta_parts.insert(0, project);
             }
-            if let Some(last) = automation.last_checked_at {
-                meta_parts.push(tr!(
+            let last_run = automation.last_checked_at.map(|last| {
+                tr!(
                     "automation.last_run",
                     time = automations::format_automation_timestamp(last)
-                ));
-            } else {
-                meta_parts.push(tr!("automation.never_run"));
+                )
+            });
+            // No result announces a run here, so this leads to its steps.
+            let last_run_link = automation
+                .recent_runs
+                .last()
+                .filter(|run| !running && !run.steps.is_empty())
+                .zip(last_run.clone())
+                .and_then(|(run, label)| self.render_run_link(session_id, label, run, cx));
+            if last_run_link.is_none() {
+                meta_parts.push(last_run.unwrap_or_else(|| tr!("automation.never_run")));
             }
             if automation.enabled
                 && let Some(next) = automation.next_run_at
@@ -2421,6 +2530,7 @@ impl Raku {
             } else {
                 ("icons/ant/alarm-clock.svg", theme.accent)
             };
+            let run_card = self.render_run_progress(RunProgressPlace::TaskPage, cx);
             let run_focus =
                 self.transcript_control_focus(format!("automation-ready-run-{session_id}"), cx);
             let edit_focus =
@@ -2457,32 +2567,23 @@ impl Raku {
                         .text_color(theme.text_tertiary)
                         .child(SharedString::from(meta_parts.join(" · "))),
                 )
-                .child(
-                    div()
-                        .mt(px(14.0))
-                        .w_full()
-                        .max_w(px(480.0))
-                        .p(px(12.0))
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.raised)
-                        .text_size(sp(13.0))
-                        .line_height(sp(19.0))
-                        .text_color(theme.text_secondary)
-                        .child(SharedString::from(automation.prompt.clone())),
+                .children(last_run_link.map(|link| div().mt(px(10.0)).child(link)))
+                .child(self.render_automation_prompt(session_id, &automation.prompt, running, cx))
+                .children(run_card)
+                .when_some(
+                    automation.last_error.clone().filter(|_| !running),
+                    |el, error| {
+                        el.child(
+                            div()
+                                .mt(px(10.0))
+                                .max_w(px(PAGE_BOX_WIDTH))
+                                .text_center()
+                                .text_size(sp(12.0))
+                                .text_color(theme.danger)
+                                .child(tr!("automation.error_banner", error = error)),
+                        )
+                    },
                 )
-                .when_some(automation.last_error.clone(), |el, error| {
-                    el.child(
-                        div()
-                            .mt(px(10.0))
-                            .max_w(px(480.0))
-                            .text_center()
-                            .text_size(sp(12.0))
-                            .text_color(theme.danger)
-                            .child(tr!("automation.error_banner", error = error)),
-                    )
-                })
                 .child(
                     div()
                         .mt(px(18.0))

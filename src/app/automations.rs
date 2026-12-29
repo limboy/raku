@@ -10,12 +10,13 @@ use chrono::{Local, TimeZone as _};
 use parking_lot::Mutex;
 use serde::Deserialize;
 
+use super::run_progress::{RunLog, RunPhase, RunProgress, RunProgressSlot};
 use super::sidebar::localized_session_title;
 use super::*;
 use crate::model::{
     AUTOMATION_MAX_CONSECUTIVE_FAILURES, AutomationAccessMode, AutomationDeliveryMode,
-    AutomationRunOutcome, AutomationSchedule, DriverEvent, Message, MessageRole, ProviderKind,
-    SessionAutomation,
+    AutomationRunOutcome, AutomationRunStep, AutomationSchedule, DriverEvent, Message, MessageRole,
+    ProviderKind, SessionAutomation,
 };
 
 /// How often the in-app scheduler wakes to check for due automations.
@@ -65,6 +66,10 @@ pub(super) struct InFlightAutomationRun {
     reports: Arc<RunReports>,
     cancel: Arc<AtomicBool>,
     driver: Arc<Mutex<Option<DriverHandle>>>,
+    started_at: u64,
+    /// What the run is doing, as of the last [`Raku::drain_run_progress`].
+    progress: RunProgress,
+    progress_slot: RunProgressSlot,
 }
 
 impl InFlightAutomationRun {
@@ -145,6 +150,7 @@ fn drive_automation_run(
     prompt: String,
     deadline: Instant,
     cancel: &AtomicBool,
+    log: &mut RunLog,
 ) -> anyhow::Result<String> {
     let mut reply = String::new();
     let mut last_error: Option<String> = None;
@@ -166,6 +172,7 @@ fn drive_automation_run(
             reply.clear();
             last_error = None;
             turn_over = false;
+            log.set_phase(RunPhase::Working);
             handle.prompt(std::mem::take(&mut arrived).join("\n\n"));
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -177,9 +184,20 @@ fn drive_automation_run(
                 None => anyhow::bail!("scheduled run timed out"),
             }
         };
-        match events.recv_timeout(remaining.min(AUTOMATION_RUN_POLL_INTERVAL)) {
-            Ok(DriverEvent::TextDelta(delta)) => reply.push_str(&delta),
-            Ok(DriverEvent::TurnFinished { success: true, .. }) => turn_over = true,
+        log.publish();
+        let wait = remaining
+            .min(AUTOMATION_RUN_POLL_INTERVAL)
+            .min(log.next_publish().unwrap_or(Duration::MAX));
+        match events.recv_timeout(wait) {
+            Ok(DriverEvent::TextDelta(delta)) => {
+                reply.push_str(&delta);
+                log.set_phase(RunPhase::Writing);
+            }
+            // The run goes on only if reports are owed.
+            Ok(DriverEvent::TurnFinished { success: true, .. }) => {
+                turn_over = true;
+                log.set_phase(RunPhase::WaitingForSubagents);
+            }
             Ok(DriverEvent::TurnFinished { summary, .. }) => {
                 anyhow::bail!(
                     "{}",
@@ -208,7 +226,8 @@ fn drive_automation_run(
             Ok(DriverEvent::UserInputRequested { .. } | DriverEvent::PlanProposed { .. }) => {
                 anyhow::bail!("scheduled run requested interactive user input");
             }
-            Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Ok(event) => log.observe(event),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
         }
     }
     match last_error {
@@ -304,6 +323,7 @@ struct PendingAutomationUpdate {
     duration_ms: u64,
     manual: bool,
     outcome: AutomationRunResult,
+    steps: Vec<AutomationRunStep>,
     hydrated_session: Option<AgentSession>,
     hydration_attempts: u32,
 }
@@ -323,6 +343,7 @@ struct AutomationRunOutcomeData {
     checked_at: u64,
     duration_ms: u64,
     hydrated_session: Option<AgentSession>,
+    steps: Vec<AutomationRunStep>,
     result: anyhow::Result<AutomationRunResult>,
 }
 
@@ -410,6 +431,15 @@ pub(super) fn format_automation_timestamp(unix_secs: u64) -> String {
         dt.format("%m/%d %H:%M").to_string()
     } else {
         dt.format("%b %-d, %H:%M").to_string()
+    }
+}
+
+pub(super) fn automation_run_outcome_label(outcome: AutomationRunOutcome) -> String {
+    match outcome {
+        AutomationRunOutcome::Updated => tr!("automation.outcome_updated"),
+        AutomationRunOutcome::NoUpdate => tr!("automation.outcome_no_update"),
+        AutomationRunOutcome::Failed => tr!("automation.outcome_failed"),
+        AutomationRunOutcome::SkippedBusy => tr!("automation.outcome_skipped_busy"),
     }
 }
 
@@ -944,11 +974,13 @@ fn execute_automation_run(
     cancel: Arc<AtomicBool>,
     driver_slot: Arc<Mutex<Option<DriverHandle>>>,
     reports: Arc<RunReports>,
+    progress: RunProgressSlot,
 ) -> AutomationRunOutcomeData {
     let started = Instant::now();
     let (wake_tx, _wake_rx) = smol::channel::bounded(1);
     let (event_tx, event_rx) = driver::event_channel(wake_tx);
 
+    let mut log = RunLog::new(progress);
     let run = || -> anyhow::Result<AutomationRunResult> {
         let handle = driver::start_remote(daemon.clone(), run_id, provider, options, event_tx)?;
         *driver_slot.lock() = Some(handle.clone());
@@ -959,6 +991,7 @@ fn execute_automation_run(
             run_prompt,
             started + timeout,
             &cancel,
+            &mut log,
         );
         driver_slot.lock().take();
         if reply.is_err() {
@@ -992,6 +1025,7 @@ fn execute_automation_run(
         checked_at: unix_time(),
         duration_ms: started.elapsed().as_millis() as u64,
         hydrated_session,
+        steps: log.into_steps(),
         result,
     }
 }
@@ -1030,6 +1064,27 @@ impl Raku {
 
     pub(super) fn is_automation_running(&self, session_id: Uuid) -> bool {
         self.automation_checks.in_flight.contains_key(&session_id)
+    }
+
+    /// The run of `session_id` in flight: its id, when it started, and what it
+    /// is doing.
+    pub(super) fn run_progress(&self, session_id: Uuid) -> Option<(Uuid, u64, &RunProgress)> {
+        let run = self.automation_checks.in_flight.get(&session_id)?;
+        Some((run.run_id, run.started_at, &run.progress))
+    }
+
+    /// Takes in what the runs report about themselves. Returns whether that
+    /// changes anything on screen.
+    pub(super) fn drain_run_progress(&mut self) -> bool {
+        let selected = self.state.selected_session;
+        let mut changed = false;
+        for (session_id, run) in &mut self.automation_checks.in_flight {
+            if let Some(progress) = run.progress_slot.take() {
+                run.progress = progress;
+                changed |= selected == Some(*session_id);
+            }
+        }
+        changed
     }
 
     /// Stops any run for `session_id` and drops an update it found but has not
@@ -1468,7 +1523,7 @@ impl Raku {
                 self.show_toast(error);
                 cx.notify();
             } else if self.provider_detection_remaining == 0 && self.provider_detection_completed {
-                self.record_automation_failure(session_id, 0, error, false, cx);
+                self.record_automation_failure(session_id, 0, error, Vec::new(), false, cx);
             }
             return false;
         };
@@ -1558,6 +1613,7 @@ impl Raku {
         let driver_slot = Arc::new(Mutex::new(None));
         let run_id = Uuid::new_v4();
         let reports = Arc::new(RunReports::new());
+        let progress_slot = RunProgressSlot::new(self.event_wake_tx.clone());
         self.automation_checks.in_flight.insert(
             session_id,
             InFlightAutomationRun {
@@ -1567,6 +1623,9 @@ impl Raku {
                 reports: reports.clone(),
                 cancel: cancel.clone(),
                 driver: driver_slot.clone(),
+                started_at: now,
+                progress: RunProgress::default(),
+                progress_slot: progress_slot.clone(),
             },
         );
         cx.notify();
@@ -1590,6 +1649,7 @@ impl Raku {
                         cancel,
                         driver_slot,
                         reports,
+                        progress_slot,
                     )
                 })
                 .await;
@@ -1613,6 +1673,7 @@ impl Raku {
             checked_at,
             duration_ms,
             hydrated_session,
+            steps,
             result,
         } = outcome;
 
@@ -1639,6 +1700,7 @@ impl Raku {
                         duration_ms,
                         manual,
                         outcome: res,
+                        steps,
                         hydrated_session,
                         hydration_attempts: 0,
                     },
@@ -1653,6 +1715,7 @@ impl Raku {
                     session_id,
                     duration_ms,
                     error.to_string(),
+                    steps,
                     manual,
                     cx,
                 );
@@ -1676,6 +1739,7 @@ impl Raku {
             parsed.snapshot,
             None,
         );
+        automation.record_steps(steps);
         session.updated_at = checked_at;
         self.save();
         if manual {
@@ -1689,6 +1753,7 @@ impl Raku {
         session_id: Uuid,
         duration_ms: u64,
         message: String,
+        steps: Vec<AutomationRunStep>,
         manual: bool,
         cx: &mut Context<Self>,
     ) {
@@ -1708,6 +1773,7 @@ impl Raku {
             None,
             Some(message.clone()),
         );
+        automation.record_steps(steps);
         let auto_paused = was_enabled
             && !automation.enabled
             && automation.consecutive_failures >= AUTOMATION_MAX_CONSECUTIVE_FAILURES;
@@ -1831,6 +1897,7 @@ impl Raku {
                                 session_id,
                                 pending.duration_ms,
                                 format!("could not load the scheduled task to deliver an update: {error}"),
+                                pending.steps,
                                 pending.manual,
                                 cx,
                             );
@@ -1854,6 +1921,7 @@ impl Raku {
             duration_ms,
             manual,
             outcome,
+            steps,
             ..
         } = pending;
         let previous_kinds = self.snapshot_selected_transcript_rows(session_id);
@@ -1871,6 +1939,7 @@ impl Raku {
             outcome.snapshot,
             None,
         );
+        automation.record_steps(steps);
         let body = outcome
             .message
             .or_else(|| outcome.summary.clone())
@@ -2203,6 +2272,7 @@ mod tests {
         result: Result<String, String>,
         prompts: Vec<String>,
         responses: Vec<(String, String)>,
+        progress: Option<RunProgress>,
     }
 
     fn run_script(
@@ -2220,6 +2290,7 @@ mod tests {
             prompts: prompts.clone(),
             responses: responses.clone(),
         }));
+        let progress = RunProgressSlot::new(smol::channel::bounded(1).0);
         let result = drive_automation_run(
             &handle,
             &receiver,
@@ -2227,12 +2298,14 @@ mod tests {
             "fetch".into(),
             Instant::now() + limit,
             &AtomicBool::new(cancelled),
+            &mut RunLog::new(progress.clone()),
         )
         .map_err(|error| error.to_string());
         ScriptedRun {
             result,
             prompts: std::mem::take(&mut *prompts.lock()),
             responses: std::mem::take(&mut *responses.lock()),
+            progress: progress.take(),
         }
     }
 
@@ -2301,6 +2374,30 @@ mod tests {
         });
         assert_eq!(run.result.as_deref(), Ok("Both are in"));
         assert_eq!(run.prompts, ["fetch", "first\n\nsecond"]);
+    }
+
+    #[test]
+    fn a_waiting_run_says_so_and_keeps_its_steps() {
+        let reports = RunReports::new();
+        reports.expect();
+        let step = DriverEvent::Activity {
+            id: Some("call".into()),
+            kind: crate::model::ActivityKind::Command,
+            title: "make".into(),
+            detail: None,
+            complete: true,
+        };
+        // Longer than the pause between two updates.
+        let limit = STREAM_FRAME_INTERVAL * 3;
+        let run = run_script(
+            &reports,
+            limit,
+            false,
+            vec![vec![step, text("Waiting"), finished(true)]],
+        );
+        let progress = run.progress.unwrap();
+        assert_eq!(progress.phase(), RunPhase::WaitingForSubagents);
+        assert_eq!(progress.step_count(), 1);
     }
 
     #[test]

@@ -1743,6 +1743,68 @@ pub(super) fn append_session_reasoning(
     true
 }
 
+/// Whether `item` is a provider's next report on `activity`.
+pub(super) fn is_same_activity(activity: &ActivityItem, item: &ActivityItem) -> bool {
+    match &item.source_id {
+        Some(id) => activity.source_id.as_ref() == Some(id),
+        None => activity.title == item.title && !activity.complete,
+    }
+}
+
+/// Updates `activity` with a later report, which may leave out what an earlier
+/// one said.
+pub(super) fn merge_activity(activity: &mut ActivityItem, item: ActivityItem) {
+    let has_arguments = item.arguments.is_some();
+    if item.compaction.is_some() {
+        activity.compaction = item.compaction.clone();
+    }
+    activity.kind = item.kind;
+    activity.title = item.title;
+    if item.complete && !activity.complete && activity.finished_at_ms == 0 {
+        activity.finished_at_ms = item.finished_at_ms;
+    }
+    activity.complete = item.complete;
+    activity.failed = item.failed;
+    if item.tool_name.is_some() {
+        activity.tool_name = item.tool_name;
+    }
+    if item.skill_name.is_some() {
+        activity.skill_name = item.skill_name;
+    }
+    if item.mcp_server.is_some() {
+        activity.mcp_server = item.mcp_server;
+    }
+    if item.detail.is_some() {
+        activity.detail = item.detail;
+    }
+    if item.arguments.is_some() {
+        activity.arguments = item.arguments;
+    }
+    if item.output.is_some() {
+        activity.output = item.output;
+    }
+    if !item.image_urls.is_empty() {
+        activity.image_urls = item.image_urls;
+    }
+    if !item.file_changes.is_empty() {
+        activity.file_changes = item.file_changes;
+    }
+    if item.display_target.is_some() && (activity.display_target.is_none() || has_arguments) {
+        activity.display_target = item.display_target;
+    }
+    if item.display_description.is_some()
+        && (activity.display_description.is_none() || has_arguments)
+    {
+        activity.display_description = item.display_description;
+    }
+    if item.reasoning.is_some() {
+        activity.reasoning = item.reasoning;
+    }
+    if !item.plan_steps.is_empty() {
+        activity.plan_steps = item.plan_steps;
+    }
+}
+
 /// Merge provider snapshots without moving their original ordered row.
 pub(super) fn update_session_activity(
     session: &mut AgentSession,
@@ -1750,62 +1812,13 @@ pub(super) fn update_session_activity(
     item: ActivityItem,
 ) -> (Uuid, bool) {
     for block in session.transcript_blocks.iter_mut().rev() {
-        if let Some(activity) = block.activities.iter_mut().rev().find(|activity| {
-            item.source_id
-                .as_ref()
-                .is_some_and(|id| activity.source_id.as_ref() == Some(id))
-                || (item.source_id.is_none() && activity.title == item.title && !activity.complete)
-        }) {
-            let has_arguments = item.arguments.is_some();
-            if item.compaction.is_some() {
-                activity.compaction = item.compaction.clone();
-            }
-            activity.kind = item.kind;
-            activity.title = item.title;
-            if item.complete && !activity.complete && activity.finished_at_ms == 0 {
-                activity.finished_at_ms = item.finished_at_ms;
-            }
-            activity.complete = item.complete;
-            activity.failed = item.failed;
-            if item.tool_name.is_some() {
-                activity.tool_name = item.tool_name;
-            }
-            if item.skill_name.is_some() {
-                activity.skill_name = item.skill_name;
-            }
-            if item.mcp_server.is_some() {
-                activity.mcp_server = item.mcp_server;
-            }
-            if item.detail.is_some() {
-                activity.detail = item.detail;
-            }
-            if item.arguments.is_some() {
-                activity.arguments = item.arguments;
-            }
-            if item.output.is_some() {
-                activity.output = item.output;
-            }
-            if !item.image_urls.is_empty() {
-                activity.image_urls = item.image_urls;
-            }
-            if !item.file_changes.is_empty() {
-                activity.file_changes = item.file_changes;
-            }
-            if item.display_target.is_some() && (activity.display_target.is_none() || has_arguments)
-            {
-                activity.display_target = item.display_target;
-            }
-            if item.display_description.is_some()
-                && (activity.display_description.is_none() || has_arguments)
-            {
-                activity.display_description = item.display_description;
-            }
-            if item.reasoning.is_some() {
-                activity.reasoning = item.reasoning;
-            }
-            if !item.plan_steps.is_empty() {
-                activity.plan_steps = item.plan_steps;
-            }
+        if let Some(activity) = block
+            .activities
+            .iter_mut()
+            .rev()
+            .find(|activity| is_same_activity(activity, &item))
+        {
+            merge_activity(activity, item);
             session.updated_at = unix_time();
             return (activity.id, false);
         }

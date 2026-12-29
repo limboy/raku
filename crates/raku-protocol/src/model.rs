@@ -957,6 +957,9 @@ pub const AUTOMATION_MIN_INTERVAL_MINUTES: u32 = 1;
 pub const AUTOMATION_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 /// Maximum number of recent run records kept on a session automation.
 pub const AUTOMATION_MAX_RUN_HISTORY: usize = 12;
+/// How many steps a session automation keeps across its recent runs. The
+/// latest run keeps all of its own even if they are more.
+pub const AUTOMATION_MAX_STORED_STEPS: usize = 1000;
 /// Maximum character length kept for `SessionAutomation::last_snapshot`.
 pub const AUTOMATION_MAX_SNAPSHOT_CHARS: usize = 4000;
 
@@ -1070,6 +1073,31 @@ pub enum AutomationRunOutcome {
     SkippedBusy,
 }
 
+/// How one step of a run ended.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomationStepOutcome {
+    #[default]
+    Done,
+    Failed,
+    /// The run ended before the step did.
+    Unfinished,
+}
+
+/// One thing a run did, such as a command or a tool call.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRunStep {
+    /// What kind of step it was, in the language the app had: "Terminal".
+    pub action: String,
+    pub detail: String,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub outcome: AutomationStepOutcome,
+}
+
 /// One historical entry in [`SessionAutomation::recent_runs`].
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1079,6 +1107,8 @@ pub struct AutomationRunRecord {
     pub outcome: AutomationRunOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<AutomationRunStep>,
 }
 
 /// Standalone scheduled automation owned by its own session.
@@ -1228,10 +1258,27 @@ impl SessionAutomation {
             duration_ms,
             outcome,
             summary,
+            steps: Vec::new(),
         });
         if self.recent_runs.len() > AUTOMATION_MAX_RUN_HISTORY {
             let excess = self.recent_runs.len() - AUTOMATION_MAX_RUN_HISTORY;
             self.recent_runs.drain(..excess);
+        }
+    }
+
+    /// Stores the steps of the run recorded last, at the cost of those of the
+    /// oldest runs if there are too many.
+    pub fn record_steps(&mut self, steps: Vec<AutomationRunStep>) {
+        let Some((latest, earlier)) = self.recent_runs.split_last_mut() else {
+            return;
+        };
+        latest.steps = steps;
+        let mut stored = latest.steps.len();
+        for run in earlier.iter_mut().rev() {
+            stored += run.steps.len();
+            if stored > AUTOMATION_MAX_STORED_STEPS {
+                run.steps = Vec::new();
+            }
         }
     }
 }
@@ -6360,6 +6407,56 @@ pub fn compact_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_long_run_costs_the_oldest_runs_their_steps() {
+        let mut automation = SessionAutomation::new(
+            "Check".into(),
+            AutomationSchedule::EveryMinutes { minutes: 30 },
+            AutomationDeliveryMode::Always,
+            ProviderKind::Codex,
+            None,
+            None,
+            AutomationAccessMode::ReadOnly,
+            1,
+        );
+        let steps = |count| {
+            vec![
+                AutomationRunStep {
+                    action: "Run".into(),
+                    detail: "ls".into(),
+                    started_at: 1,
+                    duration_ms: None,
+                    outcome: AutomationStepOutcome::Done,
+                };
+                count
+            ]
+        };
+        for (at, count) in [(1, 300), (2, 300), (3, 500)] {
+            automation.record_run(at, 1, AutomationRunOutcome::Updated, None, None, None);
+            automation.record_steps(steps(count));
+        }
+        let kept = |automation: &SessionAutomation| {
+            automation
+                .recent_runs
+                .iter()
+                .map(|run| run.steps.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&automation), [0, 300, 500]);
+
+        automation.record_run(4, 1, AutomationRunOutcome::Failed, None, None, None);
+        automation.record_steps(steps(AUTOMATION_MAX_STORED_STEPS + 1));
+        assert_eq!(
+            kept(&automation),
+            [0, 0, 0, AUTOMATION_MAX_STORED_STEPS + 1]
+        );
+
+        // Runs recorded before steps were kept still load.
+        let old: AutomationRunRecord =
+            serde_json::from_str(r#"{"checkedAt":1,"durationMs":2,"outcome":"updated"}"#).unwrap();
+        assert!(old.steps.is_empty());
+    }
+
+    #[test]
     fn replacing_provider_output_preserves_prompts_steers_and_prior_turns() {
         use super::*;
         let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
@@ -8214,7 +8311,8 @@ mod tests {
             );
             assert_eq!(daemon_tool_definition(kind).read_only, kind.is_read_only());
         }
-        let mut hist_act = ActivityItem::new(None, ActivityKind::Tool, "session_history", None, true);
+        let mut hist_act =
+            ActivityItem::new(None, ActivityKind::Tool, "session_history", None, true);
         hist_act.tool_name = Some("mcp__raku__session_history".into());
         assert_eq!(hist_act.daemon_tool_kind(), Some(DaemonToolKind::History));
         hist_act.mcp_server = Some("other".into());

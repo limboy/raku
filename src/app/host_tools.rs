@@ -2834,8 +2834,16 @@ impl super::Raku {
             self.select_session(surface_id, cx);
             return;
         };
+        self.reveal_panel_surface(RightPanelSurface::of_kind(panel_kind, surface_id), cx);
+    }
+
+    /// Opens the panel on one of the selected session's tabs.
+    pub(super) fn reveal_panel_surface(
+        &mut self,
+        surface: RightPanelSurface,
+        cx: &mut Context<Self>,
+    ) {
         let host = self.right_panel_context();
-        let surface = RightPanelSurface::of_kind(panel_kind, surface_id);
         let effects = self.right_panel.update(cx, |panel, cx| {
             panel.reveal_surface_by_id(surface, &host, cx)
         });

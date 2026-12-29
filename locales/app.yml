@@ -2846,6 +2846,18 @@ automation.project_label:
   en: "Project"
 automation.header_running:
   en: "Running…"
+automation.run_starting:
+  en: "Starting"
+automation.run_writing:
+  en: "Writing the reply"
+automation.run_waiting_subagents:
+  en: "Waiting for subagents"
+automation.run_show_steps:
+  en: "Show steps"
+automation.run_step_unfinished:
+  en: "Not finished"
+automation.run_show_tabs:
+  en: "Show open tabs (%{count})"
 automation.header_failed:
   en: "Error"
 automation.status_active:

@@ -1,5 +1,6 @@
 use super::group_chat::MemberRoundStatus;
 use super::right_panel::{DiffRowStyle, render_diff_code_row};
+use super::run_progress::announced_run;
 use super::*;
 
 pub(super) const CHANGED_FILES_PREVIEW_LIMIT: usize = 3;
@@ -197,17 +198,18 @@ fn inline_history_actions(message: &Message, has_turn_footer: bool, bookmarked: 
     }
 }
 
+/// Keeps each digit the same width, so ticking seconds do not jitter their row
+/// and times line up under each other.
+pub(super) fn tabular_figures() -> gpui::FontFeatures {
+    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
+
 /// The time a running turn has taken, ticking beside what it is doing.
-fn elapsed_label(seconds: u64, theme: &Theme) -> Div {
+pub(super) fn elapsed_label(seconds: u64, theme: &Theme) -> Div {
     div()
         .flex_none()
         .text_color(theme.text_tertiary)
-        // Tabular figures keep each digit the same width, so the ticking
-        // seconds do not jitter the row.
-        .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
-            "tnum".into(),
-            1,
-        )])))
+        .font_features(tabular_figures())
         .child(SharedString::from(format_working_elapsed(seconds)))
 }
 
@@ -1877,8 +1879,24 @@ impl Raku {
             }
             _ => None,
         };
+        let run_link = match kind {
+            TranscriptRowKind::Message(message_index) => {
+                self.selected_session().and_then(|session| {
+                    let run = announced_run(session, message_index)?;
+                    let message = &session.messages[message_index];
+                    self.render_run_link(message.id, message.content.clone(), run, cx)
+                })
+            }
+            _ => None,
+        };
         let inner = match kind {
             TranscriptRowKind::Message(_) if blank_assistant => div().into_any_element(),
+            TranscriptRowKind::Message(_) if run_link.is_some() => div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .children(run_link)
+                .into_any_element(),
             TranscriptRowKind::Message(_) if subagent_notice.is_some() => {
                 let (message_id, child, outcome, label) =
                     subagent_notice.expect("checked by the guard");

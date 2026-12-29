@@ -75,6 +75,31 @@ That covers the whole run, including the wait for its subagents. The limit is no
 a setting: it only has to end a run that hangs, as such a run holds up the
 task's next ones and one of the two scheduler slots.
 
+## Progress and past runs
+
+Only a run's result reaches the session, so the task shows separately what a run
+did ([run_progress.rs](../src/app/run_progress.rs)): every step, with the time
+it started and how long it took.
+
+- **While a run is going** a card follows its steps and names its phase. It has
+  a button for the tabs the run opened if the panel is closed. The card stands
+  under the prompt on the page of a task without results, and above the composer
+  otherwise.
+- **After it ended** the card is gone. The "Scheduled run" label above a posted
+  result pops up the steps of the run behind it (`announced_run`). On the page
+  of a task without results, "Last run" does the same. A run that failed or
+  found nothing new has no label in a session that already has results.
+
+The run's thread keeps the steps (`RunLog`) and prepares their labels. It hands
+the UI only the latest state, when something changed and at most every 120 ms,
+through `RunProgressSlot`, which the event pump reads.
+
+When the run ends, its steps are saved with its `AutomationRunRecord`: a label,
+the times, and the outcome, but not what a step returned. A task keeps its last
+12 runs. As they are loaded with the list of sessions, the oldest runs lose
+their steps once all of them have more than 1,000; the latest keeps all of its
+own. A run that is cancelled leaves no record.
+
 ## Access
 
 Nobody watches a run, so a mode that asks for approval would only make it fail.
@@ -108,7 +133,8 @@ maps it to the task's panel with the provider and access mode the run started
 with. What differs for a run:
 
 - **Tabs** open in the task's session, always in the background, even if the
-  agent asks to show them. Tabs of the session's own chat stay hidden from the
+  agent asks to show them. The [run card](#progress-and-past-runs) opens the panel on
+  them. Tabs of the session's own chat stay hidden from the
   run. It can use a tab the user shared with the task, as far as it is shared.
 - **Browser data.** Each run starts with an empty browser, so it is not signed
   in anywhere.

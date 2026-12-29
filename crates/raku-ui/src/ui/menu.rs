@@ -18,6 +18,8 @@
 //!   menu and reopen it.
 //! - **Escape** is an action bound in the menu's own key context, so it beats
 //!   the transcript's `escape` binding instead of also cancelling the turn.
+//! - **Losing its trigger** closes a menu too. The trigger draws the card, so
+//!   when it scrolls away or is removed, nothing is left to dismiss the menu.
 //! - **Focus** is taken two frames after opening. Deferred elements are not
 //!   linked into the dispatch tree until after the deferred draw runs, so
 //!   focusing any earlier silently does nothing — and then no key reaches the
@@ -27,11 +29,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, Display, Element, ElementId, FocusHandle, FontWeight, GlobalElementId,
-    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, ListAlignment,
-    ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Position, RenderOnce,
-    ScrollHandle, SharedString, Size, StatefulInteractiveElement, Style, Styled, Window, actions,
-    canvas, deferred, div, list, prelude::FluentBuilder, px,
+    AnyElement, App, Bounds, Display, Element, ElementId, EntityId, FocusHandle, FontWeight,
+    GlobalElementId, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Position,
+    RenderOnce, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Style, Styled,
+    Window, actions, canvas, deferred, div, list, prelude::FluentBuilder, px,
 };
 
 actions!(
@@ -283,6 +285,8 @@ pub struct ContextMenuHandle {
     trigger_pressed: Rc<Cell<bool>>,
     /// Whether the anchored element itself acts as a clickable trigger.
     trigger_interactive: Rc<Cell<bool>>,
+    /// The [`DrawnCard`] of the open menu, once it has been drawn.
+    card: Rc<Cell<Option<EntityId>>>,
     /// Notified with the new open state whenever the menu toggles, in order.
     /// The composer's caret preservation is one of these; a site can add its
     /// own on top.
@@ -301,6 +305,7 @@ impl ContextMenuHandle {
             context_position: Rc::new(Cell::new(None)),
             trigger_pressed: Rc::new(Cell::new(false)),
             trigger_interactive: Rc::new(Cell::new(true)),
+            card: Rc::new(Cell::new(None)),
             on_toggle: Rc::new(Vec::new()),
         }
     }
@@ -430,6 +435,7 @@ impl ContextMenuHandle {
             let mut state = self.state.borrow_mut();
             let was_open = state.open.is_some();
             state.open = Some(position);
+            self.card.set(None);
             state.context_items = std::mem::take(&mut state.pending_context_items);
             state.highlighted = None;
             state.list = None;
@@ -475,12 +481,44 @@ fn open_menu(
     // request it when the card is what should end up focused.
     handle.open_at(position, trigger_click_toggles, window, cx);
     if focus_target == SurfaceFocus::Card {
-        let focus = handle.focus.clone();
+        let handle = handle.clone();
         window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| window.focus(&focus, cx));
+            window.on_next_frame(move |window, cx| {
+                // It may have been dismissed before it could take focus.
+                if handle.is_open() {
+                    window.focus(&handle.focus, cx);
+                }
+            });
         });
     }
     window.refresh();
+}
+
+/// Lives for as long as consecutive frames draw the card of an open menu.
+struct DrawnCard;
+
+/// Called by every card as it is drawn. Closes the menu once a frame no longer
+/// draws the card although nothing dismissed it.
+fn close_when_no_longer_drawn(handle: &ContextMenuHandle, window: &mut Window, cx: &mut App) {
+    let card = window.use_keyed_state(&handle.focus, cx, |window, cx| {
+        let handle = handle.clone();
+        let window = window.window_handle();
+        let card = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            // Another card means that the trigger only moved to another parent,
+            // and none that the menu was reopened and is yet to be drawn.
+            if handle.card.get() != Some(card) || !handle.is_open() {
+                return;
+            }
+            let _ = window.update(cx, |_, window, cx| {
+                handle.close(window, cx);
+                window.refresh();
+            });
+        })
+        .detach();
+        DrawnCard
+    });
+    handle.card.set(Some(card.entity_id()));
 }
 
 /// A zero-cost canvas that records its parent's bounds into the handle.
@@ -1026,6 +1064,7 @@ struct FontMenuCard {
 
 impl RenderOnce for FontMenuCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        close_when_no_longer_drawn(&self.handle, window, cx);
         let theme = Theme::current(cx);
         let count = self.families.len() + 1;
         let selected = self.selected;
@@ -1362,6 +1401,7 @@ struct PopoverCard {
 
 impl RenderOnce for PopoverCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        close_when_no_longer_drawn(&self.handle, window, cx);
         let body = (self.content)(&self.handle, window, cx);
         div()
             .occlude()
@@ -1485,6 +1525,7 @@ struct MenuCard {
 
 impl RenderOnce for MenuCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        close_when_no_longer_drawn(&self.handle, window, cx);
         let theme = Theme::current(cx);
         let parent_bounds = Rc::new(Cell::new(None));
         self.handle.submenu_bounds.set(None);
@@ -2380,6 +2421,112 @@ mod tests {
 
         cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
         assert!(!handle.is_open(), "click outside should dismiss");
+    }
+
+    /// A menu closes with the row that draws it, but not when the row moves.
+    fn assert_closes_with_its_row(popup: bool, cx: &mut TestAppContext) {
+        struct RowHarness {
+            handle: ContextMenuHandle,
+            row: Option<usize>,
+            popup: bool,
+        }
+        impl Render for RowHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().children(self.row.map(|row| {
+                    let trigger = div().w(px(120.0)).h(px(32.0));
+                    div().id(("row", row)).child(if self.popup {
+                        popover(trigger, &self.handle, MenuAlign::BelowLeft, |_, _, _| {
+                            div().size(px(50.0)).into_any_element()
+                        })
+                    } else {
+                        context_menu(trigger, "menu", &self.handle, |_| {
+                            vec![MenuItem::new("Entry", |_, _| {})]
+                        })
+                    })
+                }))
+            }
+        }
+
+        let closed = Rc::new(Cell::new(0));
+        let count = closed.clone();
+        let handle = cx
+            .update(ContextMenuHandle::new)
+            .on_toggle(move |open, _, _| {
+                if !open {
+                    count.set(count.get() + 1);
+                }
+            });
+        let menu = handle.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| RowHarness {
+            handle: menu,
+            row: Some(0),
+            popup,
+        });
+        let show = |row: Option<usize>, cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.row = row;
+                cx.notify();
+            });
+            // Tests draw at the end of an update, and what a draw drops is
+            // released by the next one.
+            cx.update(|_, _| ());
+        };
+        let open = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                open_menu(
+                    &handle,
+                    point(px(10.0), px(40.0)),
+                    SurfaceFocus::Content,
+                    popup,
+                    window,
+                    cx,
+                );
+            });
+            cx.update(|_, _| ());
+        };
+
+        open(cx);
+        show(Some(0), cx);
+        show(Some(1), cx);
+        assert!(handle.is_open());
+        assert_eq!(closed.get(), 0);
+
+        show(None, cx);
+        assert!(!handle.is_open());
+        assert_eq!(closed.get(), 1);
+
+        // It stays closed when the row returns, and opens again as usual.
+        show(Some(1), cx);
+        assert!(!handle.is_open());
+        open(cx);
+        assert!(handle.is_open());
+        assert_eq!(closed.get(), 1);
+
+        // Closed and reopened before a frame could tell.
+        cx.update(|window, cx| handle.close(window, cx));
+        cx.update(|window, cx| {
+            open_menu(
+                &handle,
+                point(px(10.0), px(40.0)),
+                SurfaceFocus::Content,
+                popup,
+                window,
+                cx,
+            );
+        });
+        cx.update(|_, _| ());
+        assert!(handle.is_open());
+        assert_eq!(closed.get(), 2);
+    }
+
+    #[gpui::test]
+    fn a_popover_closes_with_its_row(cx: &mut TestAppContext) {
+        assert_closes_with_its_row(true, cx);
+    }
+
+    #[gpui::test]
+    fn a_context_menu_closes_with_its_row(cx: &mut TestAppContext) {
+        assert_closes_with_its_row(false, cx);
     }
 
     #[gpui::test]

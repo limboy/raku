@@ -1539,4 +1539,46 @@ mod tests {
         );
         assert_eq!(state.last_scroll.get(), Some(t2));
     }
+
+    #[gpui::test]
+    fn an_inset_bar_stays_inside_its_box(cx: &mut gpui::TestAppContext) {
+        use gpui::{InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _};
+
+        struct Harness(gpui::ScrollHandle, Rc<ScrollbarState>);
+        impl gpui::Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                // The root itself is stretched to the window.
+                gpui::div().size_full().child(
+                    gpui::div()
+                        .relative()
+                        .w(px(100.0))
+                        .child(
+                            gpui::div()
+                                .id("content")
+                                .w_full()
+                                .max_h(px(160.0))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.0)
+                                .child(gpui::div().w_full().h(px(500.0))),
+                        )
+                        .child(
+                            vertical(&self.0, &self.1)
+                                .h_auto()
+                                .top(px(8.0))
+                                .bottom(px(8.0)),
+                        ),
+                )
+            }
+        }
+        let state = ScrollbarState::new();
+        let harness = state.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Harness(gpui::ScrollHandle::new(), harness));
+        // The bar learns that there is something to scroll from the last frame.
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        for (y, over_bar) in [(4.0, false), (12.0, true), (148.0, true), (156.0, false)] {
+            cx.simulate_mouse_move(gpui::point(px(95.0), px(y)), None, gpui::Modifiers::none());
+            assert_eq!(state.engaged(), over_bar, "at {y}");
+        }
+    }
 }

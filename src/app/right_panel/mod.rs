@@ -2713,6 +2713,23 @@ impl RightPanel {
         })
     }
 
+    /// The tabs a scheduled run of `task` has open, oldest first.
+    pub(super) fn run_tabs(
+        &self,
+        selected_session: Option<Uuid>,
+        task: Uuid,
+        run_id: Uuid,
+    ) -> Vec<(Uuid, host_tools::PanelSurfaceKind)> {
+        if selected_session == Some(task) {
+            agent_tabs(&self.surfaces, &self.surface_meta, run_id)
+        } else {
+            self.session_states
+                .get(&task)
+                .map(|state| agent_tabs(&state.surfaces, &state.surface_meta, run_id))
+                .unwrap_or_default()
+        }
+    }
+
     /// Closes the tabs a scheduled run opened, terminals included.
     pub(super) fn close_run_tabs(
         &mut self,
@@ -2722,15 +2739,7 @@ impl RightPanel {
         cx: &mut Context<Self>,
     ) -> RightPanelEffects {
         let mut effects = self.close_agent_tabs_for_caller(run_id, cx);
-        let left = if selected_session == Some(task) {
-            agent_tabs(&self.surfaces, &self.surface_meta, run_id)
-        } else {
-            self.session_states
-                .get(&task)
-                .map(|state| agent_tabs(&state.surfaces, &state.surface_meta, run_id))
-                .unwrap_or_default()
-        };
-        for (id, kind) in left {
+        for (id, kind) in self.run_tabs(selected_session, task, run_id) {
             if kind == host_tools::PanelSurfaceKind::Terminal
                 && let Some(closed) = self.close_terminal_tab_by_id(selected_session, task, id, cx)
             {
@@ -4547,6 +4556,15 @@ impl Raku {
         }
         if effects.surfaces_changed {
             self.invalidate_agent_completions();
+            // The card of a run counts the tabs in the hidden panel.
+            if !self.right_panel_visible
+                && self
+                    .state
+                    .selected_session
+                    .is_some_and(|session_id| self.is_automation_running(session_id))
+            {
+                cx.notify();
+            }
         }
         for closed_id in effects.closed_surfaces {
             self.cancel_host_tools_for_surface(

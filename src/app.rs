@@ -1331,6 +1331,8 @@ pub struct Raku {
     goal_dialog: Option<goal_dialog::GoalDialogState>,
     automation_dialog: Option<automation_dialog::AutomationDialogState>,
     automation_checks: automations::AutomationChecks,
+    /// The steps of the run in flight in the selected scheduled task.
+    run_steps: run_progress::RunStepsView,
     automation_scheduler_task: Option<gpui::Task<()>>,
     /// View state of the right panel's Context tab.
     context_panel: context_inspector::ContextInspectorState,
@@ -1766,6 +1768,7 @@ mod quick_entry;
 mod quit;
 mod render;
 mod right_panel;
+mod run_progress;
 mod runtime;
 mod save_status;
 mod session_export;
@@ -1926,7 +1929,13 @@ impl Raku {
     /// hidden. Repeated frames reuse the same pending wake-up.
     fn schedule_time_label_wake(&self, cx: &mut Context<Self>) {
         let now = unix_time();
-        let target = next_time_label_change(&self.state.sessions).map(|seconds| now + seconds);
+        let run_shown = self
+            .state
+            .selected_session
+            .is_some_and(|session_id| self.is_automation_running(session_id));
+        let target = next_time_label_change(&self.state.sessions)
+            .or(run_shown.then_some(1))
+            .map(|seconds| now + seconds);
         if self.time_label_wake.get() == target {
             return;
         }
@@ -2917,6 +2926,7 @@ impl Raku {
                 goal_dialog: None,
                 automation_dialog: None,
                 automation_checks: automations::AutomationChecks::default(),
+                run_steps: run_progress::RunStepsView::new(),
                 automation_scheduler_task: None,
                 context_panel: context_inspector::ContextInspectorState::new(cx),
                 context_inspections: HashMap::new(),

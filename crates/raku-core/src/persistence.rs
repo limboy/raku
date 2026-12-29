@@ -5731,14 +5731,21 @@ mod tests {
     #[test]
     fn session_automation_survives_list_only_reload_and_skeleton_update() {
         use crate::model::{
-            AutomationAccessMode, AutomationDeliveryMode, AutomationRunOutcome, AutomationSchedule,
-            ProviderKind, SessionAutomation,
+            AutomationAccessMode, AutomationDeliveryMode, AutomationRunOutcome, AutomationRunStep,
+            AutomationSchedule, AutomationStepOutcome, ProviderKind, SessionAutomation,
         };
 
         let directory = temporary_directory();
         let store = store_in(&directory);
         let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
         let id = state.sessions[0].id;
+        let steps = vec![AutomationRunStep {
+            action: "Run".into(),
+            detail: "gh release list".into(),
+            started_at: 1_700_001_790,
+            duration_ms: Some(400),
+            outcome: AutomationStepOutcome::Failed,
+        }];
         {
             let session = state.session_mut(id).unwrap();
             session.begin_turn("Track release");
@@ -5770,7 +5777,8 @@ mod tests {
         // Update automation metadata on the unhydrated skeleton and save.
         {
             let session = loaded.session_mut(id).unwrap();
-            session.automation.as_mut().unwrap().record_run(
+            let automation = session.automation.as_mut().unwrap();
+            automation.record_run(
                 1_700_001_800,
                 420,
                 AutomationRunOutcome::NoUpdate,
@@ -5778,6 +5786,7 @@ mod tests {
                 Some("v1.0".into()),
                 None,
             );
+            automation.record_steps(steps.clone());
             session.updated_at = 1_700_001_800;
         }
         reopened.save(&mut loaded).unwrap();
@@ -5794,13 +5803,9 @@ mod tests {
         );
         verify.hydrate(&mut restored.sessions[0]).unwrap();
         assert_eq!(restored.sessions[0].messages.len(), 1);
-        assert_eq!(
-            restored.sessions[0]
-                .automation
-                .as_ref()
-                .and_then(|r| r.last_snapshot.as_deref()),
-            Some("v1.0")
-        );
+        let automation = restored.sessions[0].automation.as_ref().unwrap();
+        assert_eq!(automation.last_snapshot.as_deref(), Some("v1.0"));
+        assert_eq!(automation.recent_runs[0].steps, steps);
         fs::remove_dir_all(directory).ok();
     }
 

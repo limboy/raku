@@ -3990,6 +3990,7 @@ impl Raku {
         let driver_changed = self.drain_driver_events(cx);
         let owner_changed = self.drain_owner_request_events(cx);
         let host_tools_changed = self.drain_host_tool_requests(cx);
+        let run_progress_changed = self.drain_run_progress();
         let subagents_changed = if self.subagents.has_work() {
             self.reconcile_subagents(cx);
             true
@@ -3999,6 +4000,7 @@ impl Raku {
         if driver_changed
             | owner_changed
             | host_tools_changed
+            | run_progress_changed
             | subagents_changed
             | probes_changed
             | detection_changed

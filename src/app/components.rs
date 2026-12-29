@@ -1809,6 +1809,8 @@ pub(super) fn render_message(
                                             &viewport.scroll_handle,
                                             &viewport.scrollbar,
                                         )
+                                        // Its own full height would reach past the inset.
+                                        .h_auto()
                                         .top(px(8.0))
                                         .bottom(px(8.0)),
                                     )

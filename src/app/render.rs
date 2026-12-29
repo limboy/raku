@@ -1,3 +1,4 @@
+use super::run_progress::RunProgressPlace;
 use super::*;
 
 pub(super) fn should_render_empty_state(session: Option<&AgentSession>) -> bool {
@@ -296,6 +297,7 @@ impl Render for Raku {
         // Keep running-turn elapsed labels current while the workspace is
         // visible; settled sessions leave the wake-up chain parked.
         self.schedule_time_label_wake(cx);
+        self.sync_run_steps();
 
         let theme = Theme::current(cx);
         let permission = self.render_permission(cx);
@@ -418,6 +420,11 @@ impl Render for Raku {
                             .clone()
                             .cached(StyleRefinement::default().flex_1().min_h(px(0.0)).w_full())
                             .into_any_element()
+                    })
+                    // An empty task's page shows it itself.
+                    .when(!empty, |element| {
+                        element
+                            .children(self.render_run_progress(RunProgressPlace::AboveComposer, cx))
                     })
                     .children(permission)
                     .when(
