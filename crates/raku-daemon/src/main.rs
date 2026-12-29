@@ -161,10 +161,24 @@ fn process_is_alive(pid: u32) -> bool {
 mod tests {
     use super::*;
 
+    /// Puts the test process's own limit back, even when an assertion fails.
+    struct RestoreOpenFileLimit(libc::rlimit);
+
+    impl Drop for RestoreOpenFileLimit {
+        fn drop(&mut self) {
+            // macOS reports an unlimited soft limit but does not accept one.
+            self.0.rlim_cur = self.0.rlim_cur.min(OPEN_MAX);
+            // SAFETY: the limit is a valid `rlimit`.
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.0) };
+        }
+    }
+
     #[test]
     fn open_file_limit_is_raised_from_the_finder_default() {
-        let mut limit = open_file_limit().unwrap();
-        limit.rlim_cur = 256;
+        let original = open_file_limit().unwrap();
+        let _restore = RestoreOpenFileLimit(original);
+        let mut limit = original;
+        limit.rlim_cur = limit.rlim_max.min(256);
         // SAFETY: `limit` is a valid `rlimit`.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
         raise_open_file_limit().unwrap();

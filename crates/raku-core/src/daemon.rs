@@ -2474,21 +2474,60 @@ mod capability_tests {
         }
     }
 
-    /// Closing a session must end its provider process and the thread that
-    /// forwarded its events. Anything holding on to the driver leaks both,
-    /// along with their pipes and MCP listener.
     #[test]
-    fn closing_a_session_ends_its_provider_process() {
+    fn a_driver_is_live_only_for_its_own_runtime() {
+        let sessions = LiveSessions::default();
+        let session_id = Uuid::new_v4();
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let start = |runtime_id| {
+            let driver = DriverHandle::from_control(Arc::new(RecordingDriver {
+                provider: ProviderKind::Codex,
+                capabilities: RuntimeCapabilities { steer: false },
+                calls: Arc::default(),
+            }));
+            sessions.lock().insert(session_id, (runtime_id, driver));
+        };
+        let live = |runtime_id| live_driver(&sessions, session_id, runtime_id).is_some();
+
+        start(first);
+        assert!(live(first));
+        start(second);
+        assert!(!live(first), "a replaced runtime has no driver");
+        assert!(live(second));
+        sessions.lock().remove(&session_id);
+        assert!(!live(second), "a closed runtime has no driver");
+    }
+
+    /// A running provider gets its history requests answered. Closing the
+    /// session must then end the process and the thread that forwarded its
+    /// events: anything holding on to the driver leaks both, along with their
+    /// pipes and MCP listener.
+    #[test]
+    fn a_session_answers_history_until_closing_ends_its_provider_process() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let directory = std::env::temp_dir().join(format!("raku-close-runtime-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
-        // Like agy, runs until its stdin closes.
+        // Like agy, calls the MCP server it is given with its session, and
+        // runs until its stdin closes.
         let binary = directory.join("agy");
+        let answer = directory.join("answer");
         let exited = directory.join("exited");
         std::fs::write(
             &binary,
-            format!("#!/bin/sh\ncat > /dev/null\ntouch '{}'\n", exited.display()),
+            r#"#!/bin/sh
+read -r initialize
+echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+read -r session
+url=$(printf '%s' "$session" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+token=$(printf '%s' "$session" | sed -n 's/.*"value":"\(Bearer [^"]*\)".*/\1/p')
+curl --silent --noproxy '*' --max-time 10 --header "Authorization: $token" \
+  --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_history","arguments":{"action":"overview","project":"all"}}}' \
+  "$url" > answer.partial
+mv answer.partial answer
+cat > /dev/null
+touch exited
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2518,19 +2557,23 @@ mod capability_tests {
             "mode": RuntimeMode::FullAccess,
         }))
         .unwrap();
+        let wait_until = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !done() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
         request(Command::Start { options });
-        std::thread::sleep(Duration::from_millis(200));
+        wait_until(&|| answer.exists());
+        let answered = std::fs::read_to_string(&answer).expect("the provider never called");
+        let answered: Value = serde_json::from_str(&answered).expect("history went unanswered");
+        assert_eq!(answered["result"]["isError"], false, "{answered}");
         assert!(!exited.exists(), "the provider runs until it is closed");
         // The forwarding thread holds the second reference while it runs.
         assert_eq!(Arc::strong_count(&backend.task_state), 2);
 
         request(Command::CloseSession);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while std::time::Instant::now() < deadline
-            && !(exited.exists() && Arc::strong_count(&backend.task_state) == 1)
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_until(&|| exited.exists() && Arc::strong_count(&backend.task_state) == 1);
         assert!(exited.exists(), "the provider process outlived its session");
         assert_eq!(
             Arc::strong_count(&backend.task_state),
