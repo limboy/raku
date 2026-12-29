@@ -11,14 +11,14 @@ task or group chat.
 
 Creating a scheduled task creates a session, in the chosen project or, with
 "No project", in a new projectless workspace. The schedule, prompt, provider,
-model, reasoning effort, delivery, access, and time limit are stored on that
-session.
+model, reasoning effort, delivery, and access are stored on that session.
 
 ## Project
 
 A task in a project runs in that project's folder, so its `AGENTS.md`, skills,
 and scripts apply as they do in any other task there. It is still listed under
-Scheduled only, never among the project's own tasks.
+Scheduled only, never among the project's own tasks. Its row there names the
+project.
 
 Editing the project moves the task as
 [session_move.rs](../src/app/session_move.rs) moves any other: the session keeps
@@ -69,24 +69,24 @@ Changing the prompt, delivery, provider, model, reasoning effort, or access,
 moving the task to another project, or deleting the session cancels a run in
 progress. Quitting Raku closes its provider runtime.
 
-The time limit covers the whole run, including the wait for its subagents. The
-default depends on the access, below; a new limit applies from the next run.
+A run is stopped after 10 minutes if it is read-only and after 30 if it may act.
+That covers the whole run, including the wait for its subagents. The limit is not
+a setting: it only has to end a run that hangs, as such a run holds up the
+task's next ones and one of the two scheduler slots.
 
 ## Access
 
 Nobody watches a run, so a mode that asks for approval would only make it fail.
 `AutomationAccess` picks the mode from the task's setting and its provider:
 
-- **Read-only** (default): the read-only tool policy, limited to 3 minutes by
-  default.
-  The run can read files and the web.
+- **Read-only** (default): the read-only tool policy. The run can read files and
+  the web.
 - **Read & write:** the widest mode the provider supports out of Full access,
-  Auto, and Auto-accept edits, limited to 10 minutes by default. The run can
-  use commands and change files. It launches as a child runtime
-  (`SubagentLaunch::scheduled`, which also names the task's project for the
-  History tool), so it gets no question or title tools, but it
-  can [use subagents](#subagents). If the provider supports none of these modes,
-  the run is read-only and the dialog says so.
+  Auto, and Auto-accept edits. The run can use commands and change files. It
+  launches as a child runtime (`SubagentLaunch::scheduled`, which also names the
+  task's project for the History tool), so it gets no question or title tools,
+  but it can [use subagents](#subagents). If the provider supports none of these
+  modes, the run is read-only and the dialog says so.
 
 Permission requests are declined automatically, and a read & write prompt tells
 the agent to report them instead of retrying. A run fails if a request has no

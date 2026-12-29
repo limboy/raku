@@ -20,13 +20,13 @@ use crate::model::{
 
 /// How often the in-app scheduler wakes to check for due automations.
 const AUTOMATION_SCHEDULER_TICK_INTERVAL: Duration = Duration::from_secs(5);
-/// How long a read-only run may take unless its task says otherwise.
-const AUTOMATION_READ_ONLY_LIMIT_MINUTES: u32 = 3;
-/// The same for a run that may act: a CLI it runs (a sync, a build, a report)
-/// can legitimately take minutes.
-const AUTOMATION_ACTING_LIMIT_MINUTES: u32 = 10;
-/// Time limits the dialog offers beside the default.
-pub(super) const AUTOMATION_TIME_LIMITS_MINUTES: [u32; 7] = [3, 5, 10, 20, 30, 60, 120];
+/// How long a read-only run may take. Reading many pages takes minutes; the
+/// limit only has to end a run that hangs, as it holds up the task's next runs
+/// and one of the few slots for simultaneous ones.
+const AUTOMATION_READ_ONLY_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// The same for a run that may act: it can wait for a sync, a build, or its
+/// subagents.
+const AUTOMATION_ACTING_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// How often a waiting run checks for cancellation and subagent reports.
 const AUTOMATION_RUN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Maximum simultaneous automation runs across all sessions.
@@ -295,7 +295,6 @@ pub(super) struct AutomationSettings {
     pub(super) model: Option<String>,
     pub(super) reasoning_effort: Option<String>,
     pub(super) access: AutomationAccessMode,
-    pub(super) time_limit_minutes: Option<u32>,
 }
 
 struct PendingAutomationUpdate {
@@ -397,17 +396,6 @@ pub(super) fn automation_access_mode_label(access: AutomationAccessMode) -> Stri
     }
 }
 
-/// Localized length of a run's time limit.
-pub(super) fn automation_time_limit_label(minutes: u32) -> String {
-    match minutes {
-        60 => tr!("automation.time_limit_hour"),
-        minutes if minutes > 60 && minutes % 60 == 0 => {
-            tr!("automation.time_limit_hours", count = minutes / 60)
-        }
-        minutes => tr!("automation.time_limit_minutes", count = minutes),
-    }
-}
-
 /// Formats a unix timestamp concisely for automation headers and status rows.
 pub(super) fn format_automation_timestamp(unix_secs: u64) -> String {
     let Some(dt) = Local.timestamp_opt(unix_secs as i64, 0).single() else {
@@ -464,11 +452,11 @@ impl AutomationAccess {
         }
     }
 
-    /// How long a run may take when its task sets no limit.
-    pub(super) fn default_limit_minutes(self) -> u32 {
+    /// How long a run may take, the wait for its subagents included.
+    fn time_limit(self) -> Duration {
         match self {
-            Self::Acting(_) => AUTOMATION_ACTING_LIMIT_MINUTES,
-            Self::ReadOnly | Self::NoUnattendedMode(_) => AUTOMATION_READ_ONLY_LIMIT_MINUTES,
+            Self::Acting(_) => AUTOMATION_ACTING_LIMIT,
+            Self::ReadOnly | Self::NoUnattendedMode(_) => AUTOMATION_READ_ONLY_LIMIT,
         }
     }
 
@@ -1249,7 +1237,6 @@ impl Raku {
             model,
             reasoning_effort,
             access,
-            time_limit_minutes,
         } = settings;
         let now = unix_time();
         let mut session = AgentSession::new(project_id, provider);
@@ -1260,7 +1247,7 @@ impl Raku {
             .0;
         session.detail_loaded = true;
         session.set_title_from_prompt(&prompt);
-        let mut automation = SessionAutomation::new(
+        let automation = SessionAutomation::new(
             prompt,
             schedule,
             delivery,
@@ -1270,7 +1257,6 @@ impl Raku {
             access,
             now,
         );
-        automation.time_limit_minutes = time_limit_minutes;
         session.automation = Some(automation);
         session.updated_at = now;
         let session_id = session.id;
@@ -1301,7 +1287,6 @@ impl Raku {
             model,
             reasoning_effort,
             access,
-            time_limit_minutes,
         } = settings;
         if prompt.is_empty() {
             return;
@@ -1328,7 +1313,6 @@ impl Raku {
         automation.model = model.clone();
         automation.reasoning_effort = reasoning_effort.clone();
         automation.access = access;
-        automation.time_limit_minutes = time_limit_minutes;
         automation.updated_at = now;
         automation.consecutive_failures = 0;
         automation.last_error = None;
@@ -1480,14 +1464,7 @@ impl Raku {
         let resolved_access = AutomationAccess::resolve(access, provider);
         let (mode, read_only) = resolved_access.launch(provider);
         let project_id = session.project_id;
-        let timeout = Duration::from_secs(
-            60 * u64::from(
-                automation
-                    .time_limit_minutes
-                    .unwrap_or_else(|| resolved_access.default_limit_minutes())
-                    .max(1),
-            ),
-        );
+        let timeout = resolved_access.time_limit();
         let delegation = (!read_only).then(|| RunDelegation {
             provider,
             model: model.clone(),
@@ -2517,12 +2494,16 @@ mod tests {
     }
 
     #[test]
-    fn runs_that_can_act_get_more_time_by_default() {
-        let limit = |access| {
-            AutomationAccess::resolve(access, ProviderKind::Claude).default_limit_minutes()
-        };
-        assert_eq!(limit(AutomationAccessMode::ReadOnly), 3);
-        assert_eq!(limit(AutomationAccessMode::ReadWrite), 10);
+    fn runs_that_can_act_get_more_time() {
+        let limit = |access| AutomationAccess::resolve(access, ProviderKind::Claude).time_limit();
+        assert_eq!(
+            limit(AutomationAccessMode::ReadOnly),
+            AUTOMATION_READ_ONLY_LIMIT
+        );
+        assert_eq!(
+            limit(AutomationAccessMode::ReadWrite),
+            AUTOMATION_ACTING_LIMIT
+        );
     }
 
     #[test]

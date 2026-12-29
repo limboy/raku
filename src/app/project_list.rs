@@ -839,7 +839,15 @@ impl Raku {
         );
         let mut names = self.navigation.names.borrow_mut();
         names.clear();
-        if filter.is_cross_project_history() {
+        if filter.names_projects() {
+            // A scheduled task stays listed when its project is removed.
+            names.extend(
+                self.state
+                    .projects
+                    .iter()
+                    .filter(|project| !project.is_projectless())
+                    .map(|project| (project.id, project.display_name().into())),
+            );
             names.extend(rows.iter().filter_map(|row| match row.filter {
                 Filter::Project(id) => Some((id, row.name.clone())),
                 _ => None,

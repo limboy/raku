@@ -309,6 +309,11 @@ impl SidebarProjectFilter {
         matches!(self, Self::All | Self::Favorites)
     }
 
+    /// Whether the rows say which project they belong to.
+    pub(super) fn names_projects(self) -> bool {
+        self.is_cross_project_history() || self == Self::Automations
+    }
+
     /// Whether the list is browsed by date, with week headings and the
     /// activity calendar. Favorites and Scheduled are short curated lists:
     /// their rows are plain, and dates selected elsewhere do not narrow them.
@@ -1913,9 +1918,8 @@ impl Raku {
                     .when(
                         self.navigation
                             .global
-                            .is_some_and(SidebarProjectFilter::is_cross_project_history)
-                            && !renaming
-                            && !session.is_automation(),
+                            .is_some_and(SidebarProjectFilter::names_projects)
+                            && !renaming,
                         |row| {
                             let name = self
                                 .navigation

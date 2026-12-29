@@ -6,9 +6,8 @@ use gpui::{
 };
 
 use super::automations::{
-    AUTOMATION_TIME_LIMITS_MINUTES, AutomationAccess, AutomationSettings,
-    automation_access_mode_label, automation_delivery_label, automation_schedule_label,
-    automation_time_label, automation_time_limit_label, automation_weekday_label,
+    AutomationAccess, AutomationSettings, automation_access_mode_label, automation_delivery_label,
+    automation_schedule_label, automation_time_label, automation_weekday_label,
     format_automation_timestamp,
 };
 use super::*;
@@ -110,7 +109,6 @@ pub(super) struct AutomationDialogState {
     model: Option<String>,
     reasoning_effort: Option<String>,
     access: AutomationAccessMode,
-    time_limit_minutes: Option<u32>,
     card_focus: FocusHandle,
     delivery_info_focus: FocusHandle,
     access_info_focus: FocusHandle,
@@ -286,7 +284,6 @@ impl Raku {
                 model,
                 reasoning_effort,
                 access: AutomationAccessMode::ReadOnly,
-                time_limit_minutes: None,
             },
             window,
             cx,
@@ -322,7 +319,6 @@ impl Raku {
                 model: automation.model,
                 reasoning_effort: automation.reasoning_effort,
                 access: automation.access,
-                time_limit_minutes: automation.time_limit_minutes,
             },
             window,
             cx,
@@ -352,7 +348,6 @@ impl Raku {
             model,
             reasoning_effort,
             access,
-            time_limit_minutes,
         } = settings;
         let prompt = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
@@ -432,7 +427,6 @@ impl Raku {
             model,
             reasoning_effort,
             access,
-            time_limit_minutes,
             card_focus: cx.focus_handle(),
             delivery_info_focus: cx.focus_handle(),
             access_info_focus: cx.focus_handle(),
@@ -529,7 +523,6 @@ impl Raku {
             model: dialog.model.clone(),
             reasoning_effort: dialog.reasoning_effort.clone(),
             access: dialog.access,
-            time_limit_minutes: dialog.time_limit_minutes,
         };
         if !self.automation_provider_available(settings.provider) {
             return;
@@ -693,7 +686,6 @@ impl Raku {
         let selected_model = dialog.model.clone();
         let selected_effort = dialog.reasoning_effort.clone();
         let access = dialog.access;
-        let time_limit = dialog.time_limit_minutes;
         let project = dialog.project;
         let offers_no_project = dialog.offers_no_project;
         let provider_available = self.automation_provider_available(provider);
@@ -1086,37 +1078,6 @@ impl Raku {
             .collect(),
         );
         let resolved_access = AutomationAccess::resolve(access, provider);
-        let limit_label = |limit: Option<u32>| match limit {
-            Some(minutes) => automation_time_limit_label(minutes),
-            None => tr!(
-                "automation.time_limit_default",
-                limit = automation_time_limit_label(resolved_access.default_limit_minutes())
-            ),
-        };
-        let mut limits = AUTOMATION_TIME_LIMITS_MINUTES.to_vec();
-        if let Some(minutes) = time_limit
-            && !limits.contains(&minutes)
-        {
-            limits.push(minutes);
-            limits.sort_unstable();
-        }
-        let limit_handle = self.menu_handle("automation-time-limit-menu", cx);
-        let limit_field = menu(
-            "automation-time-limit",
-            limit_label(time_limit),
-            &limit_handle,
-            std::iter::once(None)
-                .chain(limits.into_iter().map(Some))
-                .map(|option| {
-                    let apply: AutomationMenuApply = Rc::new(move |raku, cx| {
-                        raku.update_automation_dialog(cx, |dialog| {
-                            dialog.time_limit_minutes = option;
-                        });
-                    });
-                    (limit_label(option), option == time_limit, apply)
-                })
-                .collect(),
-        );
         let access_warning = matches!(resolved_access, AutomationAccess::NoUnattendedMode(_));
 
         let info = |id: &'static str, focus: &FocusHandle, description: String, warning: bool| {
@@ -1317,11 +1278,6 @@ impl Raku {
             )),
             access_field.into_any_element(),
             vec![dialog.access_info_focus.clone(), trigger(&access_handle)],
-        ));
-        rows.push(row(
-            label(tr!("automation.time_limit_label")),
-            limit_field.into_any_element(),
-            vec![trigger(&limit_handle)],
         ));
 
         let mut settings = div()
