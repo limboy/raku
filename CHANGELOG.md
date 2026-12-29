@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [4.5.0] - 2026-12-30
+
 - Ask an agent to send work to another project: it starts a new session there, which you can open from the conversation. The new session has the same access as the one that sent it, and Raku asks first unless that is Full access
 - Run a scheduled task in one of your projects, so it follows that project's instructions and works on its files
 - Scheduled tasks with Read & write access can use your subagents, open browser, terminal, and simulator tabs, and send work to another project once per run. Their tabs open in the background and close when the run ends
