@@ -1719,7 +1719,8 @@ pub fn strip_surfaces_context(text: &str) -> String {
         .to_owned()
 }
 
-/// Which Raku-hosted browser, terminal, or simulator tool is requested or enabled.
+/// Which tool hosted by the Raku app is requested or enabled: the right panel's
+/// browsers, terminals, and simulators, or a session in another project.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum HostToolKind {
@@ -1729,16 +1730,18 @@ pub enum HostToolKind {
     TerminalWrite,
     SimulatorInspect,
     SimulatorAct,
+    SendToProject,
 }
 
 impl HostToolKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::BrowserInspect,
         Self::BrowserAct,
         Self::TerminalRead,
         Self::TerminalWrite,
         Self::SimulatorInspect,
         Self::SimulatorAct,
+        Self::SendToProject,
     ];
 
     pub const fn tool_name(self) -> &'static str {
@@ -1749,6 +1752,7 @@ impl HostToolKind {
             Self::TerminalWrite => "terminal_write",
             Self::SimulatorInspect => "simulator_inspect",
             Self::SimulatorAct => "simulator_act",
+            Self::SendToProject => "send_to_project",
         }
     }
 
@@ -1760,6 +1764,7 @@ impl HostToolKind {
             Self::TerminalWrite => "raku_terminal_write",
             Self::SimulatorInspect => "raku_simulator_inspect",
             Self::SimulatorAct => "raku_simulator_act",
+            Self::SendToProject => "raku_send_to_project",
         }
     }
 
@@ -1779,6 +1784,7 @@ impl HostToolKind {
             "terminal_write" => Some(Self::TerminalWrite),
             "simulator_inspect" => Some(Self::SimulatorInspect),
             "simulator_act" => Some(Self::SimulatorAct),
+            "send_to_project" => Some(Self::SendToProject),
             _ => None,
         }
     }
@@ -2292,6 +2298,26 @@ pub fn host_tool_definition(tool: HostToolKind) -> HostToolDefinition {
                     "url": { "type": "string" }
                 },
                 "required": ["action"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+        },
+        HostToolKind::SendToProject => HostToolDefinition {
+            name: tool.tool_name(),
+            description: "Start a new session in another of the user's projects in Raku (the local folders in Raku's sidebar, not cloud projects) and send it a prompt. Use it when the user asks to send, hand off, or pass work to another project; to delegate work and get the result back, use a subagent instead. The session belongs to the user: it runs on its own in that project's folder, with at most your access mode, and its reply does not come back here. It knows nothing of this conversation, so make the prompt self-contained. Returns the session's id and link as soon as it is created. Its agent is still starting then, and if that fails, only the new session shows it. If you do not know the project's exact name, pass your best guess: an unknown name returns the list of projects.".to_owned(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Name of the project, or the absolute path of its folder."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "The complete first message of the new session."
+                    }
+                },
+                "required": ["project", "prompt"],
                 "additionalProperties": false
             }),
             read_only: false,
@@ -4550,6 +4576,10 @@ impl ActivityItem {
         }
     }
 
+    fn sends_to_project(&self) -> bool {
+        self.host_tool_kind() == Some(HostToolKind::SendToProject)
+    }
+
     /// Which Raku daemon-hosted tool this activity represents, if any.
     pub fn daemon_tool_kind(&self) -> Option<DaemonToolKind> {
         let name = self.tool_name.as_deref()?;
@@ -4663,7 +4693,7 @@ impl ActivityItem {
                     .is_some_and(|existing| !matches!(existing, "write" | "read"));
             if !keeps_unwrapped_xdev_tool {
                 self.apply_tool_name(name);
-                if self.is_subagent() || name == "Skill" {
+                if self.is_subagent() || self.sends_to_project() || name == "Skill" {
                     self.refresh_activity_metadata();
                 }
             }
@@ -4880,6 +4910,21 @@ impl ActivityItem {
             }
             if let Some(description) = find_activity_string(source, &["description"], 0) {
                 self.display_description = Some(compact_activity_target(&description));
+            }
+        }
+        // The prompt can be long, so the row must not read it from the
+        // arguments on every frame.
+        if self.sends_to_project() {
+            if let Some(project) = find_activity_string(source, &["project"], 0) {
+                let name = Path::new(project.trim())
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&project);
+                self.display_target = Some(compact_activity_target(name));
+            }
+            if let Some(prompt) = find_activity_string(source, &["prompt"], 0) {
+                let line = prompt.trim().lines().next().unwrap_or_default();
+                self.display_description = Some(compact_activity_target(line));
             }
         }
     }

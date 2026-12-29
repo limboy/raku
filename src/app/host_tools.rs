@@ -1,6 +1,6 @@
 //! Desktop host-tool ownership, permissions, and execution bridge.
 //!
-//! Coordinates the browser, terminal, and simulator tools
+//! Coordinates the browser, terminal, simulator, and `send_to_project` tools
 //! over the client-level owner channel while keeping UI-thread frames free of
 //! blocking I/O, full-scrollback locks, and image encoding.
 
@@ -34,6 +34,7 @@ use crate::terminal::{
     TerminalSignal, TerminalWaitCondition, TerminalWriteError,
 };
 
+mod send_to_project;
 mod simulator;
 
 const MAX_SCREENSHOT_PNG_BYTES: usize = 1_572_864;
@@ -93,6 +94,8 @@ pub(super) struct PendingHostToolApproval {
     pub(super) snapshot_ref: Option<String>,
     pub(super) workspace_root: Option<std::path::PathBuf>,
     pub(super) surface_session_id: Uuid,
+    /// The session a `send_to_project` call starts once approved.
+    send: Option<Box<send_to_project::PreparedSend>>,
 }
 
 /// Classification of a browser target URL under the navigation security policy.
@@ -327,6 +330,16 @@ pub(super) fn evaluate_write_policy(
         HostToolKind::BrowserInspect
         | HostToolKind::TerminalRead
         | HostToolKind::SimulatorInspect => WritePolicyOutcome::Allow,
+        // It sets an agent to work in a folder this session was not given.
+        HostToolKind::SendToProject => match ctx.runtime_mode {
+            RuntimeMode::FullAccess => WritePolicyOutcome::Allow,
+            RuntimeMode::Ask | RuntimeMode::AutoAcceptEdits | RuntimeMode::Auto => {
+                WritePolicyOutcome::Prompt {
+                    offer_allow_origin: false,
+                    policy_origin: None,
+                }
+            }
+        },
         // Has its own rules in `simulator::evaluate_policy`.
         HostToolKind::SimulatorAct => WritePolicyOutcome::Prompt {
             offer_allow_origin: false,
@@ -746,11 +759,13 @@ pub(super) enum PanelSurfaceKind {
 }
 
 impl PanelSurfaceKind {
-    pub(super) const fn of(tool: HostToolKind) -> Self {
+    /// The kind of tab a tool works on, or `None` if it does not use the panel.
+    pub(super) const fn of(tool: HostToolKind) -> Option<Self> {
         match tool {
-            HostToolKind::BrowserInspect | HostToolKind::BrowserAct => Self::Browser,
-            HostToolKind::TerminalRead | HostToolKind::TerminalWrite => Self::Terminal,
-            HostToolKind::SimulatorInspect | HostToolKind::SimulatorAct => Self::Simulator,
+            HostToolKind::BrowserInspect | HostToolKind::BrowserAct => Some(Self::Browser),
+            HostToolKind::TerminalRead | HostToolKind::TerminalWrite => Some(Self::Terminal),
+            HostToolKind::SimulatorInspect | HostToolKind::SimulatorAct => Some(Self::Simulator),
+            HostToolKind::SendToProject => None,
         }
     }
 
@@ -840,6 +855,7 @@ pub(super) fn host_tools_launch_for_sessions(
             HostToolKind::BrowserAct,
             HostToolKind::TerminalRead,
             HostToolKind::TerminalWrite,
+            HostToolKind::SendToProject,
         ];
     }
     if simulators {
@@ -1208,9 +1224,17 @@ pub(super) struct HostToolsState {
     pub(super) agent_boots: HashMap<String, (Uuid, u32)>,
     /// Dynamic non-user-gesture navigation gates attached to agent-owned browser tabs.
     pub(super) agent_tab_policies: HashMap<Uuid, Rc<RefCell<AgentTabNavPolicy>>>,
+    /// Sessions started by `send_to_project` that the user has not written in
+    /// yet. They cannot send on, so agents never pass work around unattended.
+    pub(super) agent_started: HashSet<Uuid>,
 }
 
 impl HostToolsState {
+    /// Call when the user sends a message of their own in a session.
+    pub(super) fn user_wrote_in(&mut self, session_id: Uuid) {
+        self.agent_started.remove(&session_id);
+    }
+
     pub(super) fn withdraw_terminal_write_trust(&mut self, caller_session_id: Uuid) {
         self.allowed_origins
             .remove(&(caller_session_id, TERMINAL_WRITE_TRUST_KEY.to_owned()));
@@ -1549,11 +1573,15 @@ pub(super) fn activity_host_tool_action_label(kind: HostToolKind) -> String {
         HostToolKind::SimulatorInspect | HostToolKind::SimulatorAct => {
             tr!("activity.action_simulator")
         }
+        HostToolKind::SendToProject => tr!("activity.action_send_to_project"),
     }
 }
 
 pub(super) fn activity_host_tool_detail(activity: &ActivityItem) -> Option<String> {
     let kind = activity.host_tool_kind()?;
+    if kind == HostToolKind::SendToProject {
+        return Some(send_to_project::activity_summary(activity));
+    }
     let parsed = activity
         .arguments
         .as_deref()
@@ -1662,6 +1690,7 @@ pub(super) fn activity_host_tool_detail(activity: &ActivityItem) -> Option<Strin
             "" => activity.title.clone(),
             action => simulator::activity_summary(action, obj),
         },
+        HostToolKind::SendToProject => unreachable!("answered above"),
     };
     Some(summary)
 }
@@ -1701,6 +1730,18 @@ pub(super) fn activity_host_tool_surface(
     {
         return Some(*hit);
     }
+    let from_output = |key| {
+        let output = activity.output.as_deref()?;
+        let prefix = output.get(..output.len().min(512)).unwrap_or(output);
+        extract_uuid_field(prefix, key).map(|id| (kind, id))
+    };
+    // Only the result names the session: the arguments have no such field, so
+    // an id there is the agent's invention.
+    if kind == HostToolKind::SendToProject {
+        return (!activity.failed)
+            .then(|| from_output("session_id"))
+            .flatten();
+    }
     let key = if kind.is_terminal() {
         "terminal_id"
     } else {
@@ -1715,9 +1756,7 @@ pub(super) fn activity_host_tool_surface(
     {
         return Some((kind, id));
     }
-    let output = activity.output.as_deref()?;
-    let prefix = output.get(..output.len().min(512)).unwrap_or(output);
-    extract_uuid_field(prefix, key).map(|id| (kind, id))
+    from_output(key)
 }
 
 fn extract_uuid_field(json_prefix: &str, key: &str) -> Option<Uuid> {
@@ -2435,6 +2474,9 @@ impl super::Raku {
             HostToolKind::SimulatorAct => {
                 self.execute_approved_simulator_act(approval, ctx, cx);
             }
+            HostToolKind::SendToProject => {
+                self.execute_approved_send_to_project(approval, ctx, cx);
+            }
             _ => {
                 let surface_id = approval.pinned.as_ref().map(|p| p.surface_id);
                 self.host_tools.take_in_flight(&approval.key);
@@ -2633,8 +2675,12 @@ impl super::Raku {
         surface_id: Uuid,
         cx: &mut Context<Self>,
     ) {
+        let Some(panel_kind) = PanelSurfaceKind::of(kind) else {
+            self.select_session(surface_id, cx);
+            return;
+        };
         let host = self.right_panel_context();
-        let surface = RightPanelSurface::of_kind(PanelSurfaceKind::of(kind), surface_id);
+        let surface = RightPanelSurface::of_kind(panel_kind, surface_id);
         let effects = self.right_panel.update(cx, |panel, cx| {
             panel.reveal_surface_by_id(surface, &host, cx)
         });
@@ -2949,6 +2995,9 @@ impl super::Raku {
             }
             HostToolKind::SimulatorInspect => {
                 self.dispatch_simulator_inspect(key, conn, ctx, req, cx);
+            }
+            HostToolKind::SendToProject => {
+                self.dispatch_send_to_project(key, conn, received_at, ctx, req, cx);
             }
             HostToolKind::SimulatorAct => {
                 self.dispatch_simulator_act(
@@ -7063,6 +7112,10 @@ fn build_host_tool_approval(
         HostToolKind::SimulatorAct => args
             .map(|args| simulator::approval_summary(&action, args))
             .unwrap_or_default(),
+        HostToolKind::SendToProject => args
+            .and_then(|args| non_empty_str(args, "prompt"))
+            .map(|prompt| escape_approval_control_chars(prompt, false))
+            .unwrap_or_default(),
         _ => String::new(),
     };
     let target_summary = if request.tool == HostToolKind::BrowserAct {
@@ -7141,6 +7194,7 @@ fn build_host_tool_approval(
         snapshot_ref,
         workspace_root,
         surface_session_id: ctx.surface_session_id,
+        send: None,
     }
 }
 
@@ -7734,7 +7788,7 @@ mod tests {
                 .enabled_tools
                 .ends_with(&[HostToolKind::TerminalRead, HostToolKind::SimulatorInspect])
         );
-        // Writable sessions declare all 4 host tools alongside read tools.
+        // Writable sessions declare the write tools alongside the read tools.
         assert_eq!(
             host_tools_launch_for_sessions(&sessions, &claude_ro, false).enabled_tools,
             vec![
@@ -7742,6 +7796,7 @@ mod tests {
                 HostToolKind::BrowserAct,
                 HostToolKind::TerminalRead,
                 HostToolKind::TerminalWrite,
+                HostToolKind::SendToProject,
             ]
         );
         // Read-only group members hide write tools on Claude, but keep them declared on Codex.
@@ -7756,6 +7811,7 @@ mod tests {
                 HostToolKind::BrowserAct,
                 HostToolKind::TerminalRead,
                 HostToolKind::TerminalWrite,
+                HostToolKind::SendToProject,
             ]
         );
     }

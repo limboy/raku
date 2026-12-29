@@ -2685,6 +2685,10 @@ impl Raku {
                 )),
             }
         }
+        // An edited prompt is the user's own; a retry sends the old one again.
+        if !retry {
+            self.host_tools.user_wrote_in(session_id);
+        }
         cx.notify();
         self.submit_submission_for_session(session_id, submission, cx);
     }
@@ -3146,6 +3150,9 @@ impl Raku {
         submission: ComposerSubmission,
         cx: &mut Context<Self>,
     ) {
+        if let Some(session_id) = self.state.selected_session {
+            self.host_tools.user_wrote_in(session_id);
+        }
         if self.revise_pending_plan(&submission, cx) {
             return;
         }
@@ -3277,6 +3284,7 @@ impl Raku {
         let Some(session_id) = self.state.selected_session else {
             return;
         };
+        self.host_tools.user_wrote_in(session_id);
         self.steer_submission_for_session(session_id, submission, cx);
     }
 

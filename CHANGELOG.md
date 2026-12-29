@@ -16,6 +16,7 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Ask an agent to send work to another project: it starts a new session there, which you can open from the conversation. The new session has the same access as the one that sent it, and Raku asks first unless that is Full access
 - Run a scheduled task in one of your projects, so it follows that project's instructions and works on its files
 - Scheduled tasks with Read & write access can use your subagents
 - Runs of a scheduled task may take longer before Raku stops them: 10 minutes for Read-only and 30 for Read & write

@@ -422,6 +422,7 @@ impl Raku {
         self.host_tools
             .allowed_origins
             .retain(|(caller, _)| *caller != session_id);
+        self.host_tools.agent_started.remove(&session_id);
         self.submission_preparations.remove(&session_id);
         self.goal_runtime_starts.remove(&session_id);
         self.pending_goal_operations.remove(&session_id);

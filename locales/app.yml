@@ -3158,10 +3158,16 @@ activity.action_terminal:
   en: "Terminal"
 activity.action_simulator:
   en: "iOS Simulator"
+activity.action_send_to_project:
+  en: "Send to project"
+activity.open_session:
+  en: "Open session"
 activity.action_history:
   en: "History"
 activity.status_timed_out:
   en: "Timed out"
+permission.send_to_project:
+  en: "Start a session in %{project}"
 permission.allow_origin_for_task:
   en: "Allow this origin for this task"
 permission.allow_terminals_for_session:

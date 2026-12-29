@@ -15,6 +15,7 @@ pub fn desktop_owner_capabilities() -> raku_client::OwnerCapabilities {
             raku_client::HostToolKind::TerminalWrite,
             raku_client::HostToolKind::SimulatorInspect,
             raku_client::HostToolKind::SimulatorAct,
+            raku_client::HostToolKind::SendToProject,
         ],
     }
 }

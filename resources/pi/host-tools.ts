@@ -1,5 +1,5 @@
 /**
- * Raku host tools for Pi (browser_inspect, browser_act, terminal_read, terminal_write, simulator_inspect, simulator_act).
+ * Raku host tools for Pi (browser_inspect, browser_act, terminal_read, terminal_write, simulator_inspect, simulator_act, send_to_project).
  *
  * Mirrors `subagent.ts`: tool declarations arrive in `RAKU_HOST_TOOLS`, and
  * invocations travel in-band over RPC `extension_ui_request` (`raku:host_tool`)

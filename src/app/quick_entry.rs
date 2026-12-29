@@ -1421,7 +1421,7 @@ fn remembered_quick_entry_choices(
 ///
 /// The override may be a choice remembered from an earlier launch, so one
 /// whose provider is no longer enabled is ignored rather than an error.
-fn build_quick_entry_session_from_state(
+pub(super) fn build_quick_entry_session_from_state(
     state: &PersistedState,
     project_id: Uuid,
     model_override: Option<&(ProviderKind, Option<String>)>,

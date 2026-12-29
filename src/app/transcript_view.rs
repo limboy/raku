@@ -1309,6 +1309,11 @@ impl Raku {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let focus = self.transcript_control_focus(id.clone(), cx);
+        let (icon_path, label) = if kind == crate::model::HostToolKind::SendToProject {
+            ("icons/ant/arrow-up-right.svg", tr!("activity.open_session"))
+        } else {
+            ("icons/panel-right.svg", tr!("right_panel.open_tab"))
+        };
         div()
             .id(SharedString::from(id))
             .track_focus(&focus)
@@ -1327,8 +1332,8 @@ impl Raku {
             .text_color(theme.text_secondary)
             .focus_ring(theme)
             .hover(|button| button.bg(theme.overlay_strong))
-            .child(icon("icons/panel-right.svg", 12.0, theme.text_ghost))
-            .child(tr!("right_panel.open_tab"))
+            .child(icon(icon_path, 12.0, theme.text_ghost))
+            .child(label)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -3513,29 +3518,34 @@ impl Raku {
                     activity,
                     &self.host_tools.call_timed_out,
                 );
-            let open_surface_button = host_tool_kind
-                .and_then(|_| {
-                    super::host_tools::activity_host_tool_surface(
-                        activity,
-                        &self.host_tools.call_surfaces,
-                    )
-                })
-                .filter(|(kind, surface_id)| {
-                    let target = super::right_panel::RightPanelSurface::of_kind(
-                        super::host_tools::PanelSurfaceKind::of(*kind),
-                        *surface_id,
-                    );
-                    self.right_panel.read(cx).has_live_surface(&target)
-                })
-                .map(|(kind, surface_id)| {
-                    self.render_activity_open_surface_button(
-                        format!("activity-open-surface-{id}"),
-                        kind,
-                        surface_id,
-                        theme,
-                        cx,
-                    )
-                });
+            let open_surface_button =
+                host_tool_kind
+                    .and_then(|_| {
+                        super::host_tools::activity_host_tool_surface(
+                            activity,
+                            &self.host_tools.call_surfaces,
+                        )
+                    })
+                    .filter(|(kind, surface_id)| {
+                        match super::host_tools::PanelSurfaceKind::of(*kind) {
+                            Some(kind) => self.right_panel.read(cx).has_live_surface(
+                                &super::right_panel::RightPanelSurface::of_kind(kind, *surface_id),
+                            ),
+                            // A session started in another project.
+                            None => self.state.sessions.iter().any(|session| {
+                                session.id == *surface_id && session.is_listed_task()
+                            }),
+                        }
+                    })
+                    .map(|(kind, surface_id)| {
+                        self.render_activity_open_surface_button(
+                            format!("activity-open-surface-{id}"),
+                            kind,
+                            surface_id,
+                            theme,
+                            cx,
+                        )
+                    });
             let shows_diff = reasoning.is_none() && activity_shows_diff(activity);
             let has_detail = reasoning
                 .is_some_and(|reasoning| !reasoning.content.trim().is_empty())
@@ -3575,11 +3585,14 @@ impl Raku {
                     })
                     .when_some(host_tool_kind, |row, kind| {
                         let surface_icon = match super::host_tools::PanelSurfaceKind::of(kind) {
-                            super::host_tools::PanelSurfaceKind::Browser => "icons/globe.svg",
-                            super::host_tools::PanelSurfaceKind::Terminal => "icons/terminal.svg",
-                            super::host_tools::PanelSurfaceKind::Simulator => {
+                            Some(super::host_tools::PanelSurfaceKind::Browser) => "icons/globe.svg",
+                            Some(super::host_tools::PanelSurfaceKind::Terminal) => {
+                                "icons/terminal.svg"
+                            }
+                            Some(super::host_tools::PanelSurfaceKind::Simulator) => {
                                 "icons/ant/mobile-app.svg"
                             }
+                            None => "icons/ant/send.svg",
                         };
                         row.child(icon(surface_icon, 12.0, theme.text_secondary))
                     })
