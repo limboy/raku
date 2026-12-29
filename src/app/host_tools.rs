@@ -294,7 +294,7 @@ pub(super) enum WritePolicyOutcome {
 }
 
 /// Applies the write permission policy, evaluating Read-only/Plan mode, blocked URLs,
-/// `eval` precedence, and the stricter of current/destination origins.
+/// and the stricter of current/destination origins.
 pub(super) fn evaluate_write_policy(
     ctx: &CallerContext,
     tool: HostToolKind,
@@ -343,17 +343,6 @@ pub(super) fn evaluate_write_policy(
                 .and_then(UrlPolicyClass::origin)
                 .or_else(|| current_class.and_then(UrlPolicyClass::origin))
                 .map(str::to_owned);
-
-            // The `eval` rule takes precedence over any origin allowlist.
-            if action == "eval" {
-                if ctx.runtime_mode == RuntimeMode::FullAccess && agent_owned {
-                    return WritePolicyOutcome::Allow;
-                }
-                return WritePolicyOutcome::Prompt {
-                    offer_allow_origin: false,
-                    policy_origin,
-                };
-            }
 
             match ctx.runtime_mode {
                 RuntimeMode::FullAccess => WritePolicyOutcome::Allow,
@@ -7979,7 +7968,7 @@ mod tests {
             }
         ));
 
-        // eval takes precedence over origin allowlists & loopback; only FullAccess + agent_owned allows.
+        // `eval` follows the same rules as every other action, on agent and user tabs alike.
         assert_eq!(
             evaluate_write_policy(
                 &ctx,
@@ -7990,10 +7979,7 @@ mod tests {
                 None,
                 &allowed_origins,
             ),
-            WritePolicyOutcome::Prompt {
-                offer_allow_origin: false,
-                policy_origin: Some("http://localhost:3000".into()),
-            }
+            WritePolicyOutcome::Allow
         );
         ctx.runtime_mode = RuntimeMode::FullAccess;
         assert_eq!(
@@ -8008,7 +7994,7 @@ mod tests {
             ),
             WritePolicyOutcome::Allow
         );
-        assert!(matches!(
+        assert_eq!(
             evaluate_write_policy(
                 &ctx,
                 HostToolKind::BrowserAct,
@@ -8018,11 +8004,8 @@ mod tests {
                 None,
                 &allowed_origins,
             ),
-            WritePolicyOutcome::Prompt {
-                offer_allow_origin: false,
-                ..
-            }
-        ));
+            WritePolicyOutcome::Allow
+        );
 
         // Plan mode and Read-only override FullAccess with read_only_mode.
         ctx.plan_mode = true;
@@ -8241,67 +8224,65 @@ mod tests {
     }
 
     #[test]
-    fn phase4_eval_policy_overrides_origin_allowlist_and_prompts_user_tabs() {
+    fn phase4_eval_policy_follows_access_mode_on_agent_and_user_tabs() {
         let caller = Uuid::new_v4();
         let mut ctx = CallerContext {
             caller_session_id: caller,
             surface_session_id: caller,
             provider: ProviderKind::Claude,
-            runtime_mode: RuntimeMode::Auto,
+            runtime_mode: RuntimeMode::FullAccess,
             effective_read_only: false,
             plan_mode: false,
             group_member_name: None,
         };
-        let mut allowed = HashSet::new();
-        allowed.insert((caller, "http://localhost:3000".into()));
+        let allowed = HashSet::new();
         let localhost_cls = classify_browser_url("http://localhost:3000/app", None, true);
-
-        // Even with Auto mode + loopback + explicit origin allowlist, `eval` prompts and never offers allow-origin.
-        assert_eq!(
+        let external_cls = classify_browser_url("https://a.example/post", None, true);
+        let eval = |ctx: &CallerContext, agent_owned: bool, cls: &UrlPolicyClass| {
             evaluate_write_policy(
-                &ctx,
+                ctx,
                 HostToolKind::BrowserAct,
                 "eval",
-                true,
-                Some(&localhost_cls),
+                agent_owned,
+                Some(cls),
                 None,
                 &allowed,
-            ),
-            WritePolicyOutcome::Prompt {
-                offer_allow_origin: false,
-                policy_origin: Some("http://localhost:3000".into()),
-            }
-        );
+            )
+        };
 
-        // Full access allows `eval` only on agent-owned tabs; user Control tabs still prompt.
+        for agent_owned in [true, false] {
+            // Full access never prompts, including on user tabs shared with Control.
+            ctx.runtime_mode = RuntimeMode::FullAccess;
+            assert_eq!(
+                eval(&ctx, agent_owned, &external_cls),
+                WritePolicyOutcome::Allow
+            );
+
+            // Auto trusts loopback and offers to trust an external origin.
+            ctx.runtime_mode = RuntimeMode::Auto;
+            assert_eq!(
+                eval(&ctx, agent_owned, &localhost_cls),
+                WritePolicyOutcome::Allow
+            );
+            assert_eq!(
+                eval(&ctx, agent_owned, &external_cls),
+                WritePolicyOutcome::Prompt {
+                    offer_allow_origin: true,
+                    policy_origin: Some("https://a.example:443".into()),
+                }
+            );
+
+            // Ask still asks.
+            ctx.runtime_mode = RuntimeMode::Ask;
+            assert!(matches!(
+                eval(&ctx, agent_owned, &localhost_cls),
+                WritePolicyOutcome::Prompt {
+                    offer_allow_origin: false,
+                    ..
+                }
+            ));
+        }
         ctx.runtime_mode = RuntimeMode::FullAccess;
-        assert_eq!(
-            evaluate_write_policy(
-                &ctx,
-                HostToolKind::BrowserAct,
-                "eval",
-                true,
-                Some(&localhost_cls),
-                None,
-                &allowed,
-            ),
-            WritePolicyOutcome::Allow
-        );
-        assert_eq!(
-            evaluate_write_policy(
-                &ctx,
-                HostToolKind::BrowserAct,
-                "eval",
-                false,
-                Some(&localhost_cls),
-                None,
-                &allowed,
-            ),
-            WritePolicyOutcome::Prompt {
-                offer_allow_origin: false,
-                policy_origin: Some("http://localhost:3000".into()),
-            }
-        );
 
         // Plan mode overrides FullAccess for `eval`.
         ctx.plan_mode = true;
