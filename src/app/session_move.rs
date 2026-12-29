@@ -170,7 +170,7 @@ impl Raku {
         {
             return Some(MoveNotice::Refused(tr!("session.move_unsaved_files")));
         }
-        self.cancel_automation_run(session_id);
+        self.cancel_automation_run(session_id, cx);
         for id in run_subagents {
             self.remove_side_chat(id, cx);
         }

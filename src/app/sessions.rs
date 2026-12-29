@@ -384,7 +384,6 @@ impl Raku {
         }
         self.forget_group(session_id);
         self.finished_session_ids.remove(&session_id);
-        self.cancel_automation_run(session_id);
         if self
             .automation_dialog
             .as_ref()
@@ -431,6 +430,9 @@ impl Raku {
         self.background_work.remove(&session_id);
         self.task_lists.remove(&session_id);
         self.remove_right_panel_session_state(session_id, cx);
+        // Once the panel is gone, so that a tab in it does not keep alive a
+        // simulator the run booted.
+        self.cancel_automation_run(session_id, cx);
         self.remove_composer_draft(composer_draft_key, cx);
         self.navigation.positions.remove(&session_id);
         self.state.sessions.remove(index);

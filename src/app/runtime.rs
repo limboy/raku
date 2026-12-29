@@ -976,6 +976,7 @@ impl Raku {
             self.background_work.remove(session_id);
             self.task_lists.remove(session_id);
             self.remove_right_panel_session_state(*session_id, cx);
+            self.cancel_automation_run(*session_id, cx);
             self.task_switcher.remove(*session_id);
         }
         self.state.projects = snapshot.projects;

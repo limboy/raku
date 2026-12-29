@@ -350,6 +350,18 @@ fn encode_screenshot(png: &[u8], mut max_edge: u32) -> Result<(u32, u32, String)
     }
 }
 
+/// Runs subprocesses, so never on the UI thread.
+fn shut_down_boot(udid: &str, boot: u32) -> Result<(), ToolError> {
+    // Someone may have shut the device down and booted it again.
+    if simctl::boot_id(udid) != Some(boot) {
+        return Err((
+            "control_not_granted",
+            "This simulator is no longer running the boot you started".to_owned(),
+        ));
+    }
+    simctl::shutdown(&ready_xcode()?, udid).map_err(failed)
+}
+
 fn ready_xcode() -> Result<Xcode, ToolError> {
     match xcode::detect() {
         XcodeStatus::Ready(xcode) => Ok(xcode),
@@ -505,7 +517,7 @@ impl crate::app::Raku {
             }
             None => None,
         };
-        let panels = self.panel_surfaces_for(ctx.surface_session_id, cx);
+        let panels = self.caller_surfaces(ctx, cx);
         let (tab_id, access, _) = evaluate_surface_access(
             &panels,
             ctx.caller_session_id,
@@ -703,7 +715,7 @@ impl crate::app::Raku {
     }
 
     fn reachable_simulator_tabs(&self, ctx: &CallerContext, cx: &App) -> Vec<Value> {
-        self.panel_surfaces_for(ctx.surface_session_id, cx)
+        self.caller_surfaces(ctx, cx)
             .iter()
             .filter(|entry| entry.kind == PanelSurfaceKind::Simulator)
             .filter_map(|entry| {
@@ -1047,6 +1059,7 @@ impl crate::app::Raku {
         let Some((_, cancel_rx)) = self.rearm_in_flight_execution(&key, false) else {
             return self.release_write_and_drain(&key, cx);
         };
+        let reveal = ctx.may_reveal(reveal);
         // Asking again for the same device returns the tab the agent has.
         let existing = self
             .panel_surfaces_for(ctx.surface_session_id, cx)
@@ -1064,16 +1077,18 @@ impl crate::app::Raku {
                 (view.read(cx).udid() == Some(udid.as_str())).then_some((entry.id, view))
             });
         let window_handle = self.window_handle;
-        let right_panel = self.right_panel.clone();
-        let selected = self.state.selected_session;
         let surface_session_id = ctx.surface_session_id;
         cx.spawn(async move |this, cx| {
             let reused = existing.is_some();
             let (tab_id, view) = match existing {
                 Some(existing) => existing,
                 None => {
-                    let opened = window_handle.update(cx, |_, window, cx| {
-                        right_panel.update(cx, |panel, cx| {
+                    let opened = Self::open_tab_for_call(
+                        &this,
+                        window_handle,
+                        &key,
+                        cx,
+                        |panel, selected, window, cx| {
                             panel.open_agent_simulator_tab(
                                 selected,
                                 surface_session_id,
@@ -1082,17 +1097,19 @@ impl crate::app::Raku {
                                 window,
                                 cx,
                             )
-                        })
-                    });
-                    let Ok((tab_id, view, effects)) = opened else {
+                        },
+                    );
+                    let Ok(opened) = opened else {
                         let _ = this.update(cx, |raku, cx| {
                             let error = ("not_found", "Raku's window is not available".to_owned());
                             raku.finish_without_tab(&key, conn, Err(error), cx);
                         });
                         return;
                     };
-                    let _ = this.update(cx, |raku, cx| raku.apply_right_panel_effects(effects, cx));
-                    (tab_id, view)
+                    let Some(opened) = opened else {
+                        return;
+                    };
+                    opened
                 }
             };
             let opening = this.update(cx, |raku, cx| {
@@ -1149,7 +1166,7 @@ impl crate::app::Raku {
             let opened = match outcome {
                 Outcome::Opened(Opened { boot, result }) => {
                     let _ = this.update(cx, |raku, cx| {
-                        raku.remember_agent_boot(&udid, ctx.caller_session_id, boot);
+                        raku.remember_agent_boot(&udid, &ctx, boot, cx);
                         // The user may have turned the new tab to another device.
                         let useless = result.is_err()
                             && !reused
@@ -1190,23 +1207,62 @@ impl crate::app::Raku {
                             cx,
                         );
                     });
+                    // Without its view, a tab that closes meanwhile does not
+                    // connect to the device, and the wait ends with the boot.
+                    drop(view);
                     opening.await
                 }
-                Outcome::Cancelled => opening.await,
+                Outcome::Cancelled => {
+                    drop(view);
+                    opening.await
+                }
             };
             // The device may still finish booting, and that boot is the agent's.
-            let _ = this.update(cx, |raku, _| {
-                raku.remember_agent_boot(&udid, ctx.caller_session_id, opened.boot);
+            let _ = this.update(cx, |raku, cx| {
+                raku.remember_agent_boot(&udid, &ctx, opened.boot, cx);
             });
         })
         .detach();
     }
 
-    fn remember_agent_boot(&mut self, udid: &str, caller: Uuid, boot: Option<u32>) {
-        if let Some(boot) = boot {
-            self.host_tools
-                .agent_boots
-                .insert(udid.to_owned(), (caller, boot));
+    fn remember_agent_boot(
+        &mut self,
+        udid: &str,
+        ctx: &CallerContext,
+        boot: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(boot) = boot else {
+            return;
+        };
+        let caller = ctx.caller_session_id;
+        self.host_tools
+            .agent_boots
+            .insert(udid.to_owned(), (caller, boot));
+        // The run may have ended while the device was booting.
+        if ctx.is_scheduled_run() && self.acting_run(caller).is_none() {
+            self.shut_down_booted_by(caller, cx);
+        }
+    }
+
+    /// Shuts down the simulators a scheduled run booted and nobody else is
+    /// looking at. Later runs could not: an agent may only shut down its own.
+    pub(super) fn shut_down_booted_by(&mut self, run_id: Uuid, cx: &mut Context<Self>) {
+        for (udid, boot) in self.host_tools.take_boots(run_id) {
+            if self
+                .right_panel
+                .read(cx)
+                .others_show_device(run_id, &udid, cx)
+            {
+                continue;
+            }
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err((_, error)) = shut_down_boot(&udid, boot) {
+                        eprintln!("could not shut down a scheduled run's simulator: {error}");
+                    }
+                })
+                .detach();
         }
     }
 
@@ -1269,16 +1325,9 @@ impl crate::app::Raku {
             Err(error) => return self.finish_without_tab(&key, conn, Err(error), cx),
         };
         let target = udid.clone();
-        let stopping = cx.background_executor().spawn(async move {
-            // Someone may have shut the device down and booted it again.
-            if simctl::boot_id(&target) != Some(boot) {
-                return Err((
-                    "control_not_granted",
-                    "This simulator is no longer running the boot you started".to_owned(),
-                ));
-            }
-            simctl::shutdown(&ready_xcode()?, &target).map_err(failed)
-        });
+        let stopping = cx
+            .background_executor()
+            .spawn(async move { shut_down_boot(&target, boot) });
         cx.spawn(async move |this, cx| {
             let Some(result) = race_with_cancel(stopping, &cancel_rx).await else {
                 return;

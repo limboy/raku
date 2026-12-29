@@ -18,7 +18,7 @@ the original feature bullet instead of adding separate entries for them.
 
 - Ask an agent to send work to another project: it starts a new session there, which you can open from the conversation. The new session has the same access as the one that sent it, and Raku asks first unless that is Full access
 - Run a scheduled task in one of your projects, so it follows that project's instructions and works on its files
-- Scheduled tasks with Read & write access can use your subagents
+- Scheduled tasks with Read & write access can use your subagents, open browser, terminal, and simulator tabs, and send work to another project once per run. Their tabs open in the background and close when the run ends
 - Runs of a scheduled task may take longer before Raku stops them: 10 minutes for Read-only and 30 for Read & write
 - Fix scheduled tasks posting a half-finished reply as the result when the agent failed or quit partway through
 - Fix agent processes staying open after their task was closed or left idle, which could make new messages fail with "failed to execute git" after a few hours

@@ -67,7 +67,8 @@ without it.
 
 Changing the prompt, delivery, provider, model, reasoning effort, or access,
 moving the task to another project, or deleting the session cancels a run in
-progress. Quitting Raku closes its provider runtime.
+progress. Quitting Raku closes its provider runtime, and with the app go the
+tabs the run opened, but a simulator it booted stays on.
 
 A run is stopped after 10 minutes if it is read-only and after 30 if it may act.
 That covers the whole run, including the wait for its subagents. The limit is not
@@ -85,8 +86,10 @@ Nobody watches a run, so a mode that asks for approval would only make it fail.
   Auto, and Auto-accept edits. The run can use commands and change files. It
   launches as a child runtime (`SubagentLaunch::scheduled`, which also names the
   task's project for the History tool), so it gets no question or title tools,
-  but it can [use subagents](#subagents). If the provider supports none of these
-  modes, the run is read-only and the dialog says so.
+  but it can use [subagents](#subagents) and
+  [the browser, terminal, and simulator](#browser-terminal-and-simulator), and
+  [send work to other projects](#sending-to-other-projects). If the provider
+  supports none of these modes, the run is read-only and the dialog says so.
 
 Permission requests are declined automatically, and a read & write prompt tells
 the agent to report them instead of retrying. A run fails if a request has no
@@ -95,6 +98,35 @@ option to decline, or if the agent asks a question or proposes a plan.
 To run a CLI every day, choose Read & write and a daily schedule, and name the
 command in the prompt, for example: "Run `my-cli sync` and post a short summary
 of its output."
+
+## Browser, terminal, and simulator
+
+A read & write run gets the same panel tools as an ordinary session. The code
+calls them host tools: [host_tools.rs](../src/app/host_tools.rs). Their calls
+arrive under the run's id, as subagent calls do, and `resolve_caller_context`
+maps it to the task's panel with the provider and access mode the run started
+with. What differs for a run:
+
+- **Tabs** open in the task's session, always in the background, even if the
+  agent asks to show them. Tabs of the session's own chat stay hidden from the
+  run. It can use a tab the user shared with the task, as far as it is shared.
+- **Browser data.** Each run starts with an empty browser, so it is not signed
+  in anywhere.
+- **Approvals.** An action that would ask the user is declined at once
+  (`enqueue_host_tool_approval`). In Full access that is mostly typing in a
+  terminal the user shared.
+- **End of the run.** However a run ends while Raku is open,
+  `end_run_host_tools` drops the calls still waiting, closes the tabs the run
+  opened, and shuts down the simulators it booted, unless another tab shows
+  them. A server started in such a terminal stops with it.
+
+## Sending to other projects
+
+A read & write run can use `send_to_project` once
+(`HostToolsState::runs_that_sent`), so that a task cannot fill a project with
+sessions. Only Full access allows it, as any other mode would have to ask. The
+new session keeps going when the run ends. Like every session an agent started,
+it cannot send on until the user writes in it.
 
 ## Subagents
 
@@ -110,7 +142,7 @@ differs for a run:
   model finishes while reports are owed, the run waits for all of them, then
   sends them as one prompt (`RunReports`). Only the reply after that is posted.
 - **Approvals.** A child's permission requests are declined like the run's own,
-  and it gets no browser, terminal, or simulator tools.
+  and it gets no browser, terminal, or simulator tools, as no subagent does.
 - **End of the run.** When a run finishes, fails, times out, or is cancelled,
   the subagents still working for it are stopped. One that is still starting is
   closed as soon as it is up, before it gets its prompt.

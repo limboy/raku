@@ -152,6 +152,13 @@ const SIMULATOR_TOOLS_INSTRUCTIONS: &str = concat!(
     "`open` a device to get a tab, then take a snapshot or screenshot before you tap."
 );
 
+/// Added for a scheduled run that has host tools.
+const SCHEDULED_RUN_TOOLS_INSTRUCTIONS: &str = concat!(
+    "The tabs you open stay in the background. They close when this run ends, which also stops ",
+    "whatever runs in them and shuts down simulators you booted. You can send work to another ",
+    "project only once per run."
+);
+
 /// Introduces the user's own text from Settings → Providers, so the model
 /// can tell it apart from Raku's conventions above it.
 const CUSTOM_INSTRUCTIONS_HEADER: &str =
@@ -178,6 +185,10 @@ pub(crate) fn system_instructions(
         {
             base.push_str("\n\n");
             base.push_str(SIMULATOR_TOOLS_INSTRUCTIONS);
+        }
+        if subagent.scheduled.is_some() {
+            base.push_str("\n\n");
+            base.push_str(SCHEDULED_RUN_TOOLS_INSTRUCTIONS);
         }
     }
     match custom.map(str::trim).filter(|text| !text.is_empty()) {
@@ -631,6 +642,18 @@ mod tests {
                 None
             ),
             SCHEDULED_RUN_INSTRUCTIONS
+        );
+
+        let with_host_tools = crate::model::HostToolLaunch {
+            enabled_tools: vec![crate::model::HostToolKind::BrowserInspect],
+        };
+        let run = system_instructions(false, &scheduled, &with_host_tools, None);
+        assert!(run.starts_with(SCHEDULED_RUN_INSTRUCTIONS));
+        assert!(run.ends_with(SCHEDULED_RUN_TOOLS_INSTRUCTIONS));
+        let task = crate::model::SubagentLaunch::default();
+        assert!(
+            !system_instructions(false, &task, &with_host_tools, None)
+                .contains(SCHEDULED_RUN_TOOLS_INSTRUCTIONS)
         );
     }
 

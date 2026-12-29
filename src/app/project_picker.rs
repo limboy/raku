@@ -593,7 +593,7 @@ impl Raku {
             return;
         }
         // First, so that stopping a run's subagents below is not news to it.
-        let paused_automations = self.pause_automations_in_project(project_id);
+        let paused_automations = self.pause_automations_in_project(project_id, cx);
         let removed_sessions: Vec<(Uuid, bool)> = self
             .state
             .sessions

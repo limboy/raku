@@ -1193,7 +1193,7 @@ impl Raku {
                 mode: session.runtime_mode,
             });
         }
-        let (task, run) = self.delegating_run(caller)?;
+        let (task, run) = self.acting_run(caller)?;
         Some(Delegator {
             caller,
             task,
@@ -1993,7 +1993,7 @@ impl Raku {
     pub(super) fn subagent_is_abandoned(&self, child: Uuid) -> bool {
         self.subagents.pending.get(&child).is_some_and(|call| {
             call.is_abandoned(match call.run {
-                Some(run) => self.delegating_run(run).is_some(),
+                Some(run) => self.acting_run(run).is_some(),
                 None => self
                     .state
                     .sessions

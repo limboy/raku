@@ -57,10 +57,11 @@ pub(super) struct AutomationChecks {
 /// edits, and quit stop it.
 pub(super) struct InFlightAutomationRun {
     generation: u64,
-    /// The id its provider runtime goes by. Subagent calls arrive under it.
+    /// The id its provider runtime goes by. Its calls to the app, for
+    /// subagents and for host tools, arrive under it.
     run_id: Uuid,
-    /// What its subagents take from it. `None` for a run that cannot delegate.
-    delegation: Option<RunDelegation>,
+    /// `None` for a read-only run, which makes no such calls.
+    acting: Option<ActingRun>,
     reports: Arc<RunReports>,
     cancel: Arc<AtomicBool>,
     driver: Arc<Mutex<Option<DriverHandle>>>,
@@ -82,10 +83,11 @@ impl InFlightAutomationRun {
     }
 }
 
-/// The settings a run started with, which its subagents fall back to. The
-/// session's own may have changed since: they are what the user chats with.
+/// The settings a read & write run started with. Its host tool calls are judged
+/// by them and its subagents fall back to them. The session's own may have
+/// changed since: they are what the user chats with.
 #[derive(Clone)]
-pub(super) struct RunDelegation {
+pub(super) struct ActingRun {
     pub(super) provider: ProviderKind,
     pub(super) model: Option<String>,
     pub(super) reasoning_effort: Option<String>,
@@ -1033,22 +1035,33 @@ impl Raku {
     /// Stops any run for `session_id` and drops an update it found but has not
     /// delivered. Called when the automation is removed or retargeted, or its
     /// session is deleted, so a superseded result can never land.
-    pub(super) fn cancel_automation_run(&mut self, session_id: Uuid) {
+    pub(super) fn cancel_automation_run(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         if let Some(run) = self.automation_checks.in_flight.remove(&session_id) {
             run.stop();
+            self.end_run_host_tools(session_id, run.run_id, cx);
             // The next pass stops the subagents it leaves behind.
             signal_event_pump(&self.event_wake_tx);
         }
         self.automation_checks.pending.remove(&session_id);
     }
 
-    /// The task and settings of a run in flight that may delegate.
-    pub(super) fn delegating_run(&self, run_id: Uuid) -> Option<(Uuid, &RunDelegation)> {
+    /// The task and settings of a read & write run in flight.
+    pub(super) fn acting_run(&self, run_id: Uuid) -> Option<(Uuid, &ActingRun)> {
         self.automation_checks
             .in_flight
             .iter()
             .find(|(_, run)| run.run_id == run_id)
-            .and_then(|(session_id, run)| Some((*session_id, run.delegation.as_ref()?)))
+            .and_then(|(session_id, run)| Some((*session_id, run.acting.as_ref()?)))
+    }
+
+    /// The driver of a run in flight, while its provider runs.
+    pub(super) fn run_driver(&self, run_id: Uuid) -> Option<DriverHandle> {
+        let run = self
+            .automation_checks
+            .in_flight
+            .values()
+            .find(|run| run.run_id == run_id)?;
+        run.driver.lock().clone()
     }
 
     fn run_reports(&self, run_id: Uuid) -> Option<&RunReports> {
@@ -1336,7 +1349,7 @@ impl Raku {
         session.updated_at = now.max(session.updated_at);
 
         if prompt_changed || delivery_changed || target_changed {
-            self.cancel_automation_run(session_id);
+            self.cancel_automation_run(session_id, cx);
         }
 
         self.save();
@@ -1353,12 +1366,16 @@ impl Raku {
     /// Pauses the scheduled tasks of a project the user removed and stops
     /// their runs. They stay under Scheduled, where one can be moved to
     /// another project or resumed. Returns whether there was one to pause.
-    pub(super) fn pause_automations_in_project(&mut self, project_id: Uuid) -> bool {
+    pub(super) fn pause_automations_in_project(
+        &mut self,
+        project_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let now = unix_time();
         let mut paused = false;
         for (session_id, enabled) in automations_in_project(&self.state.sessions, project_id) {
             // A paused task can have a run too, started with Run now.
-            self.cancel_automation_run(session_id);
+            self.cancel_automation_run(session_id, cx);
             if enabled
                 && let Some(session) = self.state.session_mut(session_id)
                 && let Some(automation) = session.automation.as_mut()
@@ -1465,7 +1482,7 @@ impl Raku {
         let (mode, read_only) = resolved_access.launch(provider);
         let project_id = session.project_id;
         let timeout = resolved_access.time_limit();
-        let delegation = (!read_only).then(|| RunDelegation {
+        let acting = (!read_only).then(|| ActingRun {
             provider,
             model: model.clone(),
             reasoning_effort: reasoning_effort.clone(),
@@ -1495,7 +1512,15 @@ impl Raku {
                     ..Default::default()
                 }
             },
-            host_tools: Default::default(),
+            host_tools: if read_only {
+                Default::default()
+            } else {
+                host_tools::enabled_host_tools(
+                    provider,
+                    false,
+                    crate::simulator::xcode::is_available(),
+                )
+            },
         };
         let now = unix_time();
         let language = automation_reply_language(self.state.language);
@@ -1538,7 +1563,7 @@ impl Raku {
             InFlightAutomationRun {
                 generation,
                 run_id,
-                delegation,
+                acting,
                 reports: reports.clone(),
                 cancel: cancel.clone(),
                 driver: driver_slot.clone(),
@@ -1599,7 +1624,9 @@ impl Raku {
         {
             return;
         }
-        self.automation_checks.in_flight.remove(&session_id);
+        if let Some(run) = self.automation_checks.in_flight.remove(&session_id) {
+            self.end_run_host_tools(session_id, run.run_id, cx);
+        }
         // A run that timed out or failed may leave subagents working.
         self.reconcile_subagents(cx);
 

@@ -183,6 +183,13 @@ fn check_may_send(host_tools: &HostToolsState, caller: Uuid) -> Result<(), HostT
             None,
         ));
     }
+    if host_tools.runs_that_sent.contains(&caller) {
+        return Err(host_tool_error_response(
+            "not_allowed",
+            "A scheduled run can send work to a project once, and this run already has",
+            None,
+        ));
+    }
     Ok(())
 }
 
@@ -239,19 +246,22 @@ impl crate::app::Raku {
     ) -> Result<PreparedSend, HostToolResponse> {
         check_may_send(&self.host_tools, ctx.caller_session_id)?;
         let (wanted, prompt) = parse_arguments(arguments)?;
+        let run = self.acting_run(ctx.caller_session_id);
+        let caller_session = run.map_or(ctx.caller_session_id, |(task, _)| task);
         let caller = self
             .state
             .sessions
             .iter()
-            .find(|session| session.id == ctx.caller_session_id)
+            .find(|session| session.id == caller_session)
             .ok_or_else(|| {
                 host_tool_error_response("cancelled", "Caller session is no longer eligible", None)
             })?;
+        let model = run.map_or(&caller.model, |(_, run)| &run.model);
         let project = find_project(&self.state, caller.project_id, wanted)?;
         let session = new_session(
             &self.state,
             project.id,
-            (ctx.provider, caller.model.clone()),
+            (ctx.provider, model.clone()),
             ctx.runtime_mode,
             |provider| self.provider_enabled(provider),
         )
@@ -287,6 +297,9 @@ impl crate::app::Raku {
             &self.host_tools.allowed_origins,
         ) {
             WritePolicyOutcome::Allow => {
+                if ctx.is_scheduled_run() {
+                    self.host_tools.runs_that_sent.insert(ctx.caller_session_id);
+                }
                 self.start_sent_session(&key, conn, req.call_id.as_deref(), send, cx);
             }
             WritePolicyOutcome::Prompt { .. } => {
@@ -520,6 +533,19 @@ mod tests {
         assert!(check_may_send(&host_tools, other).is_ok());
         host_tools.user_wrote_in(sent);
         assert!(check_may_send(&host_tools, sent).is_ok());
+    }
+
+    #[test]
+    fn a_scheduled_run_sends_once() {
+        let (run, next_run) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut host_tools = HostToolsState::default();
+        assert!(check_may_send(&host_tools, run).is_ok());
+        host_tools.runs_that_sent.insert(run);
+        assert_eq!(
+            error(check_may_send(&host_tools, run).unwrap_err())["error"],
+            "not_allowed"
+        );
+        assert!(check_may_send(&host_tools, next_run).is_ok());
     }
 
     #[test]

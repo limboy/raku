@@ -323,6 +323,27 @@ impl RightPanelSessionState {
         }
     }
 
+    /// Closes a tab of a session that is not on screen. The panel closes with
+    /// its last tab, so returning to the session does not show an empty one.
+    fn remove_surface(&mut self, index: usize) {
+        let removed = self.surfaces.remove(index);
+        if let Some((id, _)) = removed.shareable() {
+            self.surface_meta.remove(&id);
+        }
+        if self.surfaces.is_empty() {
+            self.active_surface = None;
+            self.pending_tab_reveal = None;
+            self.visible = false;
+            return;
+        }
+        self.active_surface = Some(match self.active_surface {
+            Some(active) if active > index => active - 1,
+            Some(active) if active == index => index.saturating_sub(1),
+            Some(active) => active.min(self.surfaces.len() - 1),
+            None => 0,
+        });
+    }
+
     fn take_or_closed(states: &mut HashMap<Uuid, Self>, session_id: Uuid) -> Self {
         states
             .remove(&session_id)
@@ -2053,6 +2074,27 @@ impl RightPanel {
         effects
     }
 
+    /// Closes a tab on an agent's behalf. The user may be typing elsewhere, so
+    /// the tab that takes its place does not ask for the keyboard.
+    fn close_surface_for_agent(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        let focus = (
+            self.pending_terminal_focus,
+            self.pending_browser_focus,
+            self.pending_simulator_focus,
+        );
+        let effects = self.close_surface(index, cx);
+        (
+            self.pending_terminal_focus,
+            self.pending_browser_focus,
+            self.pending_simulator_focus,
+        ) = focus;
+        effects
+    }
+
     fn subscribe_browser_view(
         &mut self,
         browser_id: Uuid,
@@ -2267,13 +2309,7 @@ impl RightPanel {
                         .values()
                         .find_map(|state| state.surface_meta.get(id))
                 });
-                !meta.is_some_and(|meta| {
-                    matches!(
-                        meta.owner,
-                        host_tools::SurfaceOwner::Agent { caller_session_id }
-                            if caller_session_id == caller
-                    )
-                })
+                !meta.is_some_and(|meta| meta.is_owned_by(caller))
             })
     }
 
@@ -2326,25 +2362,14 @@ impl RightPanel {
                 .surfaces
                 .iter()
                 .position(|s| s.closable_id() == Some(id))?;
-            return Some(self.close_surface(pos, cx));
+            return Some(self.close_surface_for_agent(pos, cx));
         }
         let state = self.session_states.get_mut(&surface_session_id)?;
         let pos = state
             .surfaces
             .iter()
             .position(|s| s.closable_id() == Some(id))?;
-        state.surfaces.remove(pos);
-        state.surface_meta.remove(&id);
-        state.active_surface = if state.surfaces.is_empty() {
-            None
-        } else {
-            Some(match state.active_surface {
-                Some(active) if active > pos => active - 1,
-                Some(active) if active == pos => pos.saturating_sub(1),
-                Some(active) => active.min(state.surfaces.len() - 1),
-                None => 0,
-            })
-        };
+        state.remove_surface(pos);
         self.browsers.remove(&id);
         self.browser_download_blocks.remove(&id);
         self.simulators.remove(&id);
@@ -2362,60 +2387,23 @@ impl RightPanel {
         cx: &mut Context<Self>,
     ) -> RightPanelEffects {
         let mut effects = RightPanelEffects::default();
-        let active_ids: Vec<Uuid> = self
-            .surface_meta
-            .iter()
-            .filter_map(|(&id, meta)| {
-                matches!(
-                    meta.owner,
-                    host_tools::SurfaceOwner::Agent {
-                        caller_session_id: c
-                    } if c == caller_session_id
-                )
-                .then_some(id)
-            })
-            .collect();
-        for id in active_ids {
+        for (id, _) in agent_tabs(&self.surfaces, &self.surface_meta, caller_session_id) {
             if let Some(pos) = self
                 .surfaces
                 .iter()
                 .position(|s| s.closable_id() == Some(id))
             {
-                effects.merge(self.close_surface(pos, cx));
+                effects.merge(self.close_surface_for_agent(pos, cx));
             }
         }
         for state in self.session_states.values_mut() {
-            let bg_ids: Vec<Uuid> = state
-                .surface_meta
-                .iter()
-                .filter_map(|(&id, meta)| {
-                    matches!(
-                        meta.owner,
-                        host_tools::SurfaceOwner::Agent {
-                            caller_session_id: c
-                        } if c == caller_session_id
-                    )
-                    .then_some(id)
-                })
-                .collect();
-            for id in bg_ids {
+            for (id, _) in agent_tabs(&state.surfaces, &state.surface_meta, caller_session_id) {
                 if let Some(pos) = state
                     .surfaces
                     .iter()
                     .position(|s| s.closable_id() == Some(id))
                 {
-                    state.surfaces.remove(pos);
-                    state.surface_meta.remove(&id);
-                    state.active_surface = if state.surfaces.is_empty() {
-                        None
-                    } else {
-                        Some(match state.active_surface {
-                            Some(active) if active > pos => active - 1,
-                            Some(active) if active == pos => pos.saturating_sub(1),
-                            Some(active) => active.min(state.surfaces.len() - 1),
-                            None => 0,
-                        })
-                    };
+                    state.remove_surface(pos);
                     self.browsers.remove(&id);
                     self.browser_download_blocks.remove(&id);
                     self.simulators.remove(&id);
@@ -2708,25 +2696,14 @@ impl RightPanel {
                 .surfaces
                 .iter()
                 .position(|s| s.terminal_id() == Some(terminal_id))?;
-            return Some(self.close_surface(pos, cx));
+            return Some(self.close_surface_for_agent(pos, cx));
         }
         let state = self.session_states.get_mut(&surface_session_id)?;
         let pos = state
             .surfaces
             .iter()
             .position(|s| s.terminal_id() == Some(terminal_id))?;
-        state.surfaces.remove(pos);
-        state.surface_meta.remove(&terminal_id);
-        state.active_surface = if state.surfaces.is_empty() {
-            None
-        } else {
-            Some(match state.active_surface {
-                Some(active) if active > pos => active - 1,
-                Some(active) if active == pos => pos.saturating_sub(1),
-                Some(active) => active.min(state.surfaces.len() - 1),
-                None => 0,
-            })
-        };
+        state.remove_surface(pos);
         self.terminals.remove(&terminal_id);
         cx.notify();
         Some(RightPanelEffects {
@@ -2734,6 +2711,33 @@ impl RightPanel {
             closed_surfaces: vec![terminal_id],
             ..Default::default()
         })
+    }
+
+    /// Closes the tabs a scheduled run opened, terminals included.
+    pub(super) fn close_run_tabs(
+        &mut self,
+        selected_session: Option<Uuid>,
+        task: Uuid,
+        run_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> RightPanelEffects {
+        let mut effects = self.close_agent_tabs_for_caller(run_id, cx);
+        let left = if selected_session == Some(task) {
+            agent_tabs(&self.surfaces, &self.surface_meta, run_id)
+        } else {
+            self.session_states
+                .get(&task)
+                .map(|state| agent_tabs(&state.surfaces, &state.surface_meta, run_id))
+                .unwrap_or_default()
+        };
+        for (id, kind) in left {
+            if kind == host_tools::PanelSurfaceKind::Terminal
+                && let Some(closed) = self.close_terminal_tab_by_id(selected_session, task, id, cx)
+            {
+                effects.merge(closed);
+            }
+        }
+        effects
     }
 
     pub(super) fn detach_agent_terminals_for_caller(
@@ -4961,24 +4965,32 @@ impl Raku {
     }
 }
 
+/// The browser, terminal, and simulator tabs `caller` opened.
+fn agent_tabs(
+    surfaces: &[RightPanelSurface],
+    surface_meta: &HashMap<Uuid, host_tools::SurfaceMetadata>,
+    caller: Uuid,
+) -> Vec<(Uuid, host_tools::PanelSurfaceKind)> {
+    surfaces
+        .iter()
+        .filter_map(RightPanelSurface::shareable)
+        .filter(|(id, _)| {
+            surface_meta
+                .get(id)
+                .is_some_and(|meta| meta.is_owned_by(caller))
+        })
+        .collect()
+}
+
 fn detach_agent_terminals_in(
     surfaces: &[RightPanelSurface],
     surface_meta: &mut HashMap<Uuid, host_tools::SurfaceMetadata>,
     caller_session_id: Uuid,
 ) -> bool {
-    let matching_ids: Vec<Uuid> = surfaces
-        .iter()
-        .filter_map(RightPanelSurface::terminal_id)
-        .filter(|id| {
-            surface_meta.get(id).is_some_and(|meta| {
-                matches!(
-                    meta.owner,
-                    host_tools::SurfaceOwner::Agent {
-                        caller_session_id: c
-                    } if c == caller_session_id
-                )
-            })
-        })
+    let matching_ids: Vec<Uuid> = agent_tabs(surfaces, surface_meta, caller_session_id)
+        .into_iter()
+        .filter(|(_, kind)| *kind == host_tools::PanelSurfaceKind::Terminal)
+        .map(|(id, _)| id)
         .collect();
     if matching_ids.is_empty() {
         return false;

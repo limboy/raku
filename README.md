@@ -86,7 +86,7 @@ Use the bookmark button beside Copy under a prompt or completed reply to save it
 - Delegate work to subagents that run on any configured provider and model. Set them up in **Settings → Subagents**, and follow their progress in the task.
 - Ask an agent to send work to another project, for example "tell the api project to add this endpoint". It starts a new session there, which works on its own and has the same access as the current one.
 - Start a group chat (`⌘⇧N`) to put several models in one conversation. Members can answer at once or in turn, and you can mention the ones you want to hear from.
-- Schedule recurring tasks from Scheduled in the sidebar, in a project or on their own. Each has its own session, and runs only while Raku is open.
+- Schedule recurring tasks from Scheduled in the sidebar, in a project or on their own. Each has its own session, and runs only while Raku is open. With Read & write access, a run can also use your subagents, the browser, terminal, and simulator, and send work to another project.
 
 ![A group chat in dark mode: Claude, Codex, and Pi members each answer the same question](docs/images/group-chat.webp)
 

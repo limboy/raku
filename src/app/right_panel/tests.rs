@@ -3321,3 +3321,78 @@ fn cached_panel_delivers_clicks_to_nested_simulator_screen(cx: &mut gpui::TestAp
     let (cu, cv) = last_uv.get().expect("uv recorded");
     assert!((cu - 0.5).abs() < 0.01 && (cv - 0.5).abs() < 0.01);
 }
+
+#[test]
+fn a_run_owns_the_tabs_it_opened_and_no_others() {
+    use host_tools::{PanelSurfaceKind, SurfaceMetadata};
+
+    let (run, chat) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let ids: Vec<Uuid> = (10..16).map(Uuid::from_u128).collect();
+    let surfaces = [
+        RightPanelSurface::Files,
+        RightPanelSurface::Browser(ids[0]),
+        RightPanelSurface::Browser(ids[1]),
+        RightPanelSurface::Terminal(ids[2]),
+        RightPanelSurface::Terminal(ids[3]),
+        RightPanelSurface::Simulator(ids[4]),
+        // A tab without an entry is the user's.
+        RightPanelSurface::Terminal(ids[5]),
+    ];
+    let mut meta = HashMap::from([
+        (ids[0], SurfaceMetadata::agent(run)),
+        (ids[1], SurfaceMetadata::agent(chat)),
+        (ids[2], SurfaceMetadata::agent(run)),
+        (ids[3], SurfaceMetadata::user()),
+        (ids[4], SurfaceMetadata::agent(run)),
+    ]);
+    assert_eq!(
+        agent_tabs(&surfaces, &meta, run),
+        [
+            (ids[0], PanelSurfaceKind::Browser),
+            (ids[2], PanelSurfaceKind::Terminal),
+            (ids[4], PanelSurfaceKind::Simulator),
+        ]
+    );
+
+    // A group member that leaves hands its terminals to the user, nothing else.
+    assert!(detach_agent_terminals_in(&surfaces, &mut meta, run));
+    assert_eq!(
+        agent_tabs(&surfaces, &meta, run),
+        [
+            (ids[0], PanelSurfaceKind::Browser),
+            (ids[4], PanelSurfaceKind::Simulator),
+        ]
+    );
+    assert!(!detach_agent_terminals_in(&surfaces, &mut meta, run));
+}
+
+#[test]
+fn a_hidden_session_keeps_its_tab_and_closes_the_panel_after_the_last() {
+    let (own, opened) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let mut state = RightPanelSessionState::empty(true);
+    state.surfaces = vec![
+        RightPanelSurface::Browser(opened),
+        RightPanelSurface::Terminal(own),
+    ];
+    state.surface_meta = HashMap::from([
+        (own, host_tools::SurfaceMetadata::user()),
+        (
+            opened,
+            host_tools::SurfaceMetadata::agent(Uuid::from_u128(3)),
+        ),
+    ]);
+    state.active_surface = Some(1);
+
+    state.remove_surface(0);
+    assert_eq!(state.surfaces, [RightPanelSurface::Terminal(own)]);
+    assert_eq!(state.active_surface, Some(0));
+    assert!(state.visible);
+    assert!(!state.surface_meta.contains_key(&opened));
+
+    state.pending_tab_reveal = Some(0);
+    state.remove_surface(0);
+    assert_eq!(state.active_surface, None);
+    assert_eq!(state.pending_tab_reveal, None);
+    assert!(!state.visible);
+    assert!(state.surface_meta.is_empty());
+}

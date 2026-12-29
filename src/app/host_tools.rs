@@ -16,7 +16,7 @@ use base64::Engine as _;
 use gpui::{App, Context, Entity};
 use uuid::Uuid;
 
-use super::right_panel::RightPanelSurface;
+use super::right_panel::{RightPanel, RightPanelEffects, RightPanelSurface};
 use super::subagents::subagent_access;
 use crate::browser::{
     BrowserConsoleEntry, BrowserNavActionPolicy, BrowserView, DomActionError, NavWaitError,
@@ -489,6 +489,11 @@ impl SurfaceMetadata {
         }
     }
 
+    /// Whether `caller` opened this surface.
+    pub(super) fn is_owned_by(&self, caller: Uuid) -> bool {
+        matches!(self.owner, SurfaceOwner::Agent { caller_session_id } if caller_session_id == caller)
+    }
+
     pub(super) fn is_agent_owned(&self) -> bool {
         matches!(self.owner, SurfaceOwner::Agent { .. })
     }
@@ -666,6 +671,15 @@ impl SurfaceMetadata {
         }
     }
 
+    /// Lets `to` use this surface as far as the user shared it with `from`.
+    fn lend_grant(&mut self, from: Uuid, to: Uuid) {
+        if let SurfaceOwner::User { grants, .. } = &mut self.owner
+            && let Some(record) = grants.get(&from).cloned()
+        {
+            grants.insert(to, record);
+        }
+    }
+
     pub(super) fn effective_access_for(
         &self,
         caller_session_id: Uuid,
@@ -796,6 +810,37 @@ pub(super) struct CallerContext {
     pub(super) group_member_name: Option<String>,
 }
 
+impl CallerContext {
+    fn for_scheduled_run(
+        run_id: Uuid,
+        task: Uuid,
+        provider: ProviderKind,
+        mode: RuntimeMode,
+    ) -> Self {
+        Self {
+            caller_session_id: run_id,
+            surface_session_id: task,
+            provider,
+            runtime_mode: mode,
+            effective_read_only: false,
+            plan_mode: false,
+            group_member_name: None,
+        }
+    }
+
+    /// Whether a scheduled run is calling. Like a group member, a run uses the
+    /// panel of another session, but it is nobody the user knows by name.
+    pub(super) fn is_scheduled_run(&self) -> bool {
+        self.caller_session_id != self.surface_session_id && self.group_member_name.is_none()
+    }
+
+    /// Whether a tab the caller opens may come to the front. The user did not
+    /// start a scheduled run and may be in the middle of something else.
+    fn may_reveal(&self, requested: bool) -> bool {
+        requested && !self.is_scheduled_run()
+    }
+}
+
 /// Derives panel ownership and live access permissions from persisted sessions.
 pub(super) fn resolve_caller_context_from_sessions(
     sessions: &[AgentSession],
@@ -848,8 +893,16 @@ pub(super) fn host_tools_launch_for_sessions(
     let Some(ctx) = resolve_caller_context_from_sessions(sessions, session.id) else {
         return HostToolLaunch::default();
     };
+    enabled_host_tools(ctx.provider, ctx.effective_read_only, simulators)
+}
+
+pub(super) fn enabled_host_tools(
+    provider: ProviderKind,
+    read_only: bool,
+    simulators: bool,
+) -> HostToolLaunch {
     let mut enabled_tools = vec![HostToolKind::BrowserInspect, HostToolKind::TerminalRead];
-    if ctx.provider == ProviderKind::Codex || !ctx.effective_read_only {
+    if provider == ProviderKind::Codex || !read_only {
         enabled_tools = vec![
             HostToolKind::BrowserInspect,
             HostToolKind::BrowserAct,
@@ -860,7 +913,7 @@ pub(super) fn host_tools_launch_for_sessions(
     }
     if simulators {
         enabled_tools.push(HostToolKind::SimulatorInspect);
-        if ctx.provider == ProviderKind::Codex || !ctx.effective_read_only {
+        if provider == ProviderKind::Codex || !read_only {
             enabled_tools.push(HostToolKind::SimulatorAct);
         }
     }
@@ -1227,6 +1280,8 @@ pub(super) struct HostToolsState {
     /// Sessions started by `send_to_project` that the user has not written in
     /// yet. They cannot send on, so agents never pass work around unattended.
     pub(super) agent_started: HashSet<Uuid>,
+    /// Scheduled runs in flight that have used `send_to_project`.
+    pub(super) runs_that_sent: HashSet<Uuid>,
 }
 
 impl HostToolsState {
@@ -1336,6 +1391,41 @@ impl HostToolsState {
             },
         );
         (cancelled, cancel_rx)
+    }
+
+    /// Ends a call that will not run. Returns the write lock it held, whose
+    /// next write the caller has to start.
+    fn drop_call(&mut self, key: &HostToolKey) -> Option<Uuid> {
+        self.in_flight.remove(key);
+        let lock = self.write_lock_of(key)?;
+        self.active_surface_writes.remove(&lock);
+        Some(lock)
+    }
+
+    /// Removes the calls on a tab: all of them, or those that rely on what the
+    /// user shared with `only_caller`. A task's scheduled runs do too.
+    fn cancel_for_surface(
+        &mut self,
+        surface_id: Uuid,
+        only_caller: Option<Uuid>,
+    ) -> Vec<(HostToolKey, Uuid)> {
+        self.cancel_matching(|key, _, item| {
+            let relies_on = |caller| {
+                key.caller_session_id == caller
+                    || item
+                        .pinned()
+                        .is_some_and(|pinned| pinned.surface_session_id == caller)
+            };
+            only_caller.is_none_or(relies_on) && item.surface_id() == Some(surface_id)
+        })
+    }
+
+    /// Takes the simulators `caller` booted, each with the boot it started.
+    fn take_boots(&mut self, caller: Uuid) -> Vec<(String, u32)> {
+        self.agent_boots
+            .extract_if(|_, (booted_by, _)| *booted_by == caller)
+            .map(|(udid, (_, boot))| (udid, boot))
+            .collect()
     }
 
     pub(super) fn take_in_flight(&mut self, key: &HostToolKey) -> Option<InFlightHostTool> {
@@ -1782,6 +1872,23 @@ impl super::Raku {
             .find(|session| session.id == caller_session_id)
             .and_then(AgentSession::active_turn_id)
             .is_some()
+            // A run is one long turn that no session records.
+            || self.acting_run(caller_session_id).is_some()
+    }
+
+    /// Whether the runtime that made a call is still the caller's, and the
+    /// call was not cancelled along with the turn it came from.
+    fn call_is_current(&self, key: &HostToolKey, cancel_generation: u64) -> bool {
+        match self.runtimes.get(&key.caller_session_id) {
+            Some(runtime) => {
+                runtime.runtime_id == Some(key.runtime_id)
+                    && cancel_generation >= runtime.cancel_generation
+            }
+            // Cancelling a run ends its runtime too.
+            None => self
+                .run_driver(key.caller_session_id)
+                .is_some_and(|driver| driver.runtime_id() == Some(key.runtime_id)),
+        }
     }
 
     fn approval_surface_target_label(
@@ -1827,15 +1934,50 @@ impl super::Raku {
     }
 
     pub(super) fn resolve_caller_context(&self, caller_session_id: Uuid) -> Option<CallerContext> {
-        resolve_caller_context_from_sessions(&self.state.sessions, caller_session_id)
+        resolve_caller_context_from_sessions(&self.state.sessions, caller_session_id).or_else(
+            || {
+                let (task, run) = self.acting_run(caller_session_id)?;
+                Some(CallerContext::for_scheduled_run(
+                    caller_session_id,
+                    task,
+                    run.provider,
+                    run.mode,
+                ))
+            },
+        )
+    }
+
+    /// The tabs in the caller's panel. A scheduled run may use those the user
+    /// shared with its task.
+    fn caller_surfaces(&self, ctx: &CallerContext, cx: &App) -> Vec<PanelSurfaceEntry> {
+        let mut entries = self.panel_surfaces_for(ctx.surface_session_id, cx);
+        if ctx.is_scheduled_run() {
+            for entry in &mut entries {
+                entry
+                    .metadata
+                    .lend_grant(ctx.surface_session_id, ctx.caller_session_id);
+            }
+        }
+        entries
+    }
+
+    /// Clears up after a scheduled run, however it ended: what it still waits
+    /// for, the tabs it opened, and the simulators it booted.
+    pub(super) fn end_run_host_tools(&mut self, task: Uuid, run_id: Uuid, cx: &mut Context<Self>) {
+        self.cancel_host_tools_for_caller(run_id, CancelDisposition::SuppressReply);
+        let selected = self.state.selected_session;
+        let effects = self.right_panel.update(cx, |panel, cx| {
+            panel.close_run_tabs(selected, task, run_id, cx)
+        });
+        self.apply_right_panel_effects(effects, cx);
+        self.host_tools
+            .agent_tab_policies
+            .retain(|_, policy| policy.borrow().caller_session_id != run_id);
+        self.host_tools.runs_that_sent.remove(&run_id);
+        self.shut_down_booted_by(run_id, cx);
     }
 
     pub(super) fn host_tools_launch_for(&self, session: &AgentSession) -> HostToolLaunch {
-        // A scheduled run gets no panel tools, and neither do its subagents:
-        // nobody is there to approve their use.
-        if self.subagents.is_unattended(session.id) {
-            return HostToolLaunch::default();
-        }
         host_tools_launch_for_sessions(
             &self.state.sessions,
             session,
@@ -1974,15 +2116,17 @@ impl super::Raku {
         if self.active_owner_connection_id != Some(connection_id) {
             return;
         }
-        let Some(runtime) = self.runtimes.get(&key.caller_session_id) else {
-            return;
+        let driver = match self.runtimes.get(&key.caller_session_id) {
+            Some(runtime) => {
+                (runtime.runtime_id == Some(key.runtime_id)).then(|| runtime.driver.clone())
+            }
+            None => self
+                .run_driver(key.caller_session_id)
+                .filter(|driver| driver.runtime_id() == Some(key.runtime_id)),
         };
-        if runtime.runtime_id != Some(key.runtime_id) {
-            return;
+        if let Some(driver) = driver {
+            driver.respond_host_tool(key.request_id.clone(), response);
         }
-        runtime
-            .driver
-            .respond_host_tool(key.request_id.clone(), response);
     }
 
     pub(super) fn restore_session_status_after_approval(&mut self, session_id: Uuid) {
@@ -2146,8 +2290,22 @@ impl super::Raku {
         let key = approval.key.clone();
         let deadline = approval.deadline;
         let Some(runtime) = self.runtimes.get_mut(&session_id) else {
-            self.host_tools.take_in_flight(&key);
-            self.release_write_and_drain(&key, cx);
+            let lock = self.host_tools.drop_call(&key);
+            if self.acting_run(session_id).is_some() {
+                self.send_host_tool_response_if_live(
+                    &key,
+                    approval.connection_id,
+                    host_tool_error_response(
+                        "permission_denied",
+                        "This needs the user's approval, and nobody is watching a scheduled run. \
+                         Do not retry it; say in your final message what you could not do",
+                        None,
+                    ),
+                );
+            }
+            if let Some(lock) = lock {
+                self.drain_surface_write_queue_for(lock, cx);
+            }
             return;
         };
         runtime.pending_approvals.push_back(PendingApproval {
@@ -2349,7 +2507,7 @@ impl super::Raku {
         }
 
         if let Some(ref pinned) = approval.pinned {
-            let panels = self.panel_surfaces_for(ctx.surface_session_id, cx);
+            let panels = self.caller_surfaces(&ctx, cx);
             let (cur_origin, cur_doc_gen, cur_snap_id) = match pinned.kind {
                 PanelSurfaceKind::Browser => self
                     .browser_view_for_surface(pinned.surface_id, cx)
@@ -2648,10 +2806,7 @@ impl super::Raku {
         only_caller: Option<Uuid>,
         disposition: CancelDisposition,
     ) {
-        let cancelled = self.host_tools.cancel_matching(|key, _, item| {
-            only_caller.map_or(true, |caller| key.caller_session_id == caller)
-                && item.surface_id() == Some(surface_id)
-        });
+        let cancelled = self.host_tools.cancel_for_surface(surface_id, only_caller);
         self.apply_host_tool_cancel(cancelled, disposition);
     }
 
@@ -2745,13 +2900,7 @@ impl super::Raku {
             if self.active_owner_connection_id != Some(q_conn) {
                 continue;
             }
-            let Some(runtime) = self.runtimes.get(&q_key.caller_session_id) else {
-                continue;
-            };
-            if runtime.runtime_id != Some(q_key.runtime_id) {
-                continue;
-            }
-            if q_cancel_gen < runtime.cancel_generation {
+            if !self.call_is_current(&q_key, q_cancel_gen) {
                 continue;
             }
             if !self.caller_has_active_turn(q_key.caller_session_id) {
@@ -2801,7 +2950,7 @@ impl super::Raku {
                 continue;
             }
 
-            let panels = self.panel_surfaces_for(ctx.surface_session_id, cx);
+            let panels = self.caller_surfaces(&ctx, cx);
             let (cur_origin, cur_doc_gen) = match pinned.as_ref().map(|p| (p.kind, p.surface_id)) {
                 Some((PanelSurfaceKind::Browser, _)) => self
                     .browser_view_for_surface(surface_id, cx)
@@ -2913,13 +3062,7 @@ impl super::Raku {
             if self.active_owner_connection_id != Some(item.connection_id) {
                 continue;
             }
-            let Some(runtime) = self.runtimes.get(&item.key.caller_session_id) else {
-                continue;
-            };
-            if runtime.runtime_id != Some(item.key.runtime_id) {
-                continue;
-            }
-            if item.cancel_generation < runtime.cancel_generation {
+            if !self.call_is_current(&item.key, item.cancel_generation) {
                 continue;
             }
             if !self.caller_has_active_turn(item.key.caller_session_id) {
@@ -3039,7 +3182,7 @@ impl super::Raku {
         let ctx = self.resolve_caller_context(key.caller_session_id);
         let panels = ctx
             .as_ref()
-            .map(|c| self.panel_surfaces_for(c.surface_session_id, cx))
+            .map(|ctx| self.caller_surfaces(ctx, cx))
             .unwrap_or_default();
         if let Err((code, message)) = revalidate_pinned_target(
             ctx.as_ref(),
@@ -3116,7 +3259,7 @@ impl super::Raku {
         };
 
         let now = Instant::now();
-        let panels = self.panel_surfaces_for(ctx.surface_session_id, cx);
+        let panels = self.caller_surfaces(&ctx, cx);
 
         if action == "list" {
             let panel = self.right_panel.read(cx);
@@ -3857,7 +4000,7 @@ impl super::Raku {
         };
 
         let now = Instant::now();
-        let panels = self.panel_surfaces_for(ctx.surface_session_id, cx);
+        let panels = self.caller_surfaces(&ctx, cx);
         let access_result = evaluate_surface_access(
             &panels,
             ctx.caller_session_id,
@@ -4229,6 +4372,37 @@ impl super::Raku {
         }
     }
 
+    /// Opens a tab for a call in flight. `open` gets the session on screen now:
+    /// the user may have switched since the call arrived, and the tab has to go
+    /// to the panel of its own session. `None` if the call was cancelled first,
+    /// an error if the window is gone.
+    fn open_tab_for_call<T>(
+        this: &gpui::WeakEntity<Self>,
+        window: gpui::AnyWindowHandle,
+        key: &HostToolKey,
+        cx: &mut gpui::AsyncApp,
+        open: impl FnOnce(
+            &mut RightPanel,
+            Option<Uuid>,
+            &mut gpui::Window,
+            &mut Context<RightPanel>,
+        ) -> (Uuid, T, RightPanelEffects),
+    ) -> anyhow::Result<Option<(Uuid, T)>> {
+        window.update(cx, |_, window, cx| {
+            this.update(cx, |raku, cx| {
+                if !raku.host_tools.in_flight.contains_key(key) {
+                    return None;
+                }
+                let selected = raku.state.selected_session;
+                let (tab_id, view, effects) = raku
+                    .right_panel
+                    .update(cx, |panel, cx| open(panel, selected, window, cx));
+                raku.apply_right_panel_effects(effects, cx);
+                Some((tab_id, view))
+            })
+        })?
+    }
+
     fn execute_browser_open(
         &mut self,
         key: HostToolKey,
@@ -4244,7 +4418,7 @@ impl super::Raku {
             .unwrap_or("")
             .trim()
             .to_owned();
-        let reveal = args.get("reveal").and_then(|v| v.as_bool()).unwrap_or(true);
+        let reveal = ctx.may_reveal(args.get("reveal").and_then(|v| v.as_bool()).unwrap_or(true));
         let wait_until = parse_wait_until(args.get("wait_until")).unwrap_or(WaitUntil::Load);
         let timeout_ms = parse_timeout_ms(args.get("timeout_ms"), DEFAULT_BROWSER_NAV_TIMEOUT_MS);
         let Some((cancelled_flag, cancel_rx)) = self.rearm_in_flight_execution(&key, true) else {
@@ -4252,8 +4426,6 @@ impl super::Raku {
         };
 
         let window_handle = self.window_handle;
-        let right_panel = self.right_panel.clone();
-        let selected_session = self.state.selected_session;
         let surface_session_id = ctx.surface_session_id;
         let caller_session_id = ctx.caller_session_id;
         let workspace_root = self
@@ -4266,18 +4438,23 @@ impl super::Raku {
 
         cx.spawn(async move |this, cx| {
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-            let Ok((tab_id, browser, effects)) = window_handle.update(cx, |_, window, cx| {
-                right_panel.update(cx, |panel, cx| {
+            let opened = Self::open_tab_for_call(
+                &this,
+                window_handle,
+                &key,
+                cx,
+                |panel, selected, window, cx| {
                     panel.open_agent_browser_tab(
-                        selected_session,
+                        selected,
                         surface_session_id,
                         caller_session_id,
                         reveal,
                         window,
                         cx,
                     )
-                })
-            }) else {
+                },
+            );
+            let Ok(opened) = opened else {
                 let _ = this.update(cx, |raku, _| {
                     raku.host_tools.take_in_flight(&key);
                     raku.send_host_tool_response_if_live(
@@ -4292,11 +4469,12 @@ impl super::Raku {
                 });
                 return;
             };
+            let Some((tab_id, browser)) = opened else {
+                return;
+            };
 
             let mut nav_task_opt = None;
             let _ = this.update(cx, |raku, cx| {
-                raku.apply_right_panel_effects(effects, cx);
-
                 if cancelled_flag.load(Ordering::Acquire)
                     || !raku.host_tools.in_flight.contains_key(&key)
                 {
@@ -5265,7 +5443,7 @@ impl super::Raku {
         };
 
         let now = Instant::now();
-        let panels = self.panel_surfaces_for(ctx.surface_session_id, cx);
+        let panels = self.caller_surfaces(&ctx, cx);
 
         if action == "list" {
             let panel = self.right_panel.read(cx);
@@ -5777,7 +5955,7 @@ impl super::Raku {
         };
 
         let now = Instant::now();
-        let panels = self.panel_surfaces_for(ctx.surface_session_id, cx);
+        let panels = self.caller_surfaces(&ctx, cx);
         let access_result = evaluate_surface_access(
             &panels,
             ctx.caller_session_id,
@@ -6091,7 +6269,7 @@ impl super::Raku {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let reveal = args.get("reveal").and_then(|v| v.as_bool()).unwrap_or(true);
+        let reveal = ctx.may_reveal(args.get("reveal").and_then(|v| v.as_bool()).unwrap_or(true));
         let Some((cancelled_flag, cancel_rx)) = self.rearm_in_flight_execution(&key, false) else {
             return;
         };
@@ -7574,6 +7752,198 @@ mod tests {
         );
         assert!(resolve_caller_context_from_sessions(&sessions, side_chat_id).is_none());
         assert!(resolve_caller_context_from_sessions(&sessions, subagent_id).is_none());
+    }
+
+    #[test]
+    fn a_scheduled_run_uses_its_own_tabs_and_what_the_user_shared_with_its_task() {
+        let (run_id, task, other) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let ctx = CallerContext::for_scheduled_run(
+            run_id,
+            task,
+            ProviderKind::Claude,
+            RuntimeMode::FullAccess,
+        );
+        assert!(ctx.is_scheduled_run());
+        assert!(!ctx.may_reveal(true));
+
+        let now = Instant::now();
+        let access = |mut metadata: SurfaceMetadata| {
+            metadata.lend_grant(task, run_id);
+            metadata.effective_access_for(run_id, None, false, now)
+        };
+        let shared_with = |caller, grant| {
+            let mut metadata = SurfaceMetadata::user();
+            metadata.grant_for_caller(caller, grant, None, None);
+            metadata
+        };
+        assert_eq!(
+            access(SurfaceMetadata::agent(run_id)),
+            SurfaceAccess::AgentOwned
+        );
+        assert_eq!(
+            access(SurfaceMetadata::agent(task)),
+            SurfaceAccess::HiddenForeignAgent
+        );
+        assert_eq!(access(SurfaceMetadata::user()), SurfaceAccess::NotAttached);
+        assert_eq!(
+            access(shared_with(other, AttachGrant::Control)),
+            SurfaceAccess::NotAttached
+        );
+        assert_eq!(
+            access(shared_with(task, AttachGrant::Read)).grant_label(),
+            Some("read")
+        );
+    }
+
+    /// A call by `caller` that holds the write lock of a tab in `task`.
+    fn write_in_flight(
+        state: &mut HostToolsState,
+        caller: Uuid,
+        task: Uuid,
+        tab: Uuid,
+    ) -> (HostToolKey, Arc<AtomicBool>) {
+        let key = HostToolKey {
+            caller_session_id: caller,
+            runtime_id: Uuid::from_u128(90),
+            request_id: format!("write-{caller}"),
+        };
+        let write = QueuedSurfaceWrite {
+            item: QueuedHostToolRequest {
+                key: key.clone(),
+                connection_id: Uuid::from_u128(91),
+                cancel_generation: 0,
+                received_at: Instant::now(),
+                request: HostToolRequest {
+                    request_id: key.request_id.clone(),
+                    call_id: None,
+                    tool: HostToolKind::TerminalWrite,
+                    arguments: serde_json::json!({ "action": "run_command", "command": "ls" }),
+                },
+            },
+            pinned: Some(PinnedTarget {
+                surface_session_id: task,
+                surface_id: tab,
+                kind: PanelSurfaceKind::Terminal,
+                agent_owned: false,
+                grant_generation: 1,
+                bound_origin: None,
+                document_generation: None,
+            }),
+        };
+        let started = state.start_or_queue_write(tab, write).unwrap();
+        let (cancelled, _) = state.register_in_flight(
+            key.clone(),
+            started.item.connection_id,
+            None,
+            started.item.request.tool,
+            true,
+            true,
+            started.pinned,
+        );
+        (key, cancelled)
+    }
+
+    #[test]
+    fn a_declined_call_gives_up_its_lock() {
+        let (run_id, task, tab) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let mut state = HostToolsState::default();
+        let (key, _) = write_in_flight(&mut state, run_id, task, tab);
+        assert_eq!(state.drop_call(&key), Some(tab));
+        assert!(state.in_flight.is_empty());
+        assert!(state.active_surface_writes.is_empty());
+        // The next call on the tab can start.
+        write_in_flight(&mut state, run_id, task, tab);
+
+        // One without a tab, such as opening a browser, holds no lock.
+        let open = HostToolKey {
+            request_id: "open".into(),
+            ..key
+        };
+        state.register_in_flight(
+            open.clone(),
+            Uuid::from_u128(91),
+            None,
+            HostToolKind::BrowserAct,
+            true,
+            true,
+            None,
+        );
+        assert_eq!(state.drop_call(&open), None);
+        assert_eq!(state.in_flight.len(), 1);
+    }
+
+    #[test]
+    fn what_the_user_stops_sharing_with_a_task_its_run_loses_too() {
+        let (task, run_id, group, member, other_member) = (
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            Uuid::from_u128(3),
+            Uuid::from_u128(4),
+            Uuid::from_u128(5),
+        );
+        let tab = Uuid::from_u128(6);
+
+        let mut state = HostToolsState::default();
+        let (key, cancelled) = write_in_flight(&mut state, run_id, task, tab);
+        assert!(
+            state
+                .cancel_for_surface(Uuid::from_u128(7), Some(task))
+                .is_empty()
+        );
+        assert!(state.cancel_for_surface(tab, Some(group)).is_empty());
+        let removed = state.cancel_for_surface(tab, Some(task));
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].0, key);
+        assert!(cancelled.load(Ordering::Acquire));
+
+        // Members of a group chat are shared with one by one.
+        let mut state = HostToolsState::default();
+        write_in_flight(&mut state, member, group, tab);
+        assert!(state.cancel_for_surface(tab, Some(other_member)).is_empty());
+        assert_eq!(state.cancel_for_surface(tab, Some(member)).len(), 1);
+
+        write_in_flight(&mut state, member, group, tab);
+        assert_eq!(state.cancel_for_surface(tab, None).len(), 1);
+    }
+
+    #[test]
+    fn a_run_gives_back_only_the_simulators_it_booted() {
+        let (run_id, chat) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut state = HostToolsState::default();
+        for (udid, caller, boot) in [("a", run_id, 10), ("b", chat, 20), ("c", run_id, 30)] {
+            state.agent_boots.insert(udid.into(), (caller, boot));
+        }
+        let mut booted = state.take_boots(run_id);
+        booted.sort();
+        assert_eq!(booted, [("a".to_owned(), 10), ("c".to_owned(), 30)]);
+        assert_eq!(state.agent_boots.get("b"), Some(&(chat, 20)));
+        assert!(state.take_boots(run_id).is_empty());
+    }
+
+    #[test]
+    fn only_a_scheduled_run_is_kept_from_the_front() {
+        let project = Uuid::new_v4();
+        let (task, group, member) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let sessions = vec![
+            ordinary_session(task, project),
+            group_session(
+                group,
+                project,
+                vec![GroupMember {
+                    session_id: member,
+                    agent: dummy_agent("alpha", true),
+                    writer: true,
+                    removed: false,
+                    instructions_updated: false,
+                }],
+            ),
+            group_member_session(member, group, project, "alpha", false),
+        ];
+        for caller in [task, member] {
+            let ctx = resolve_caller_context_from_sessions(&sessions, caller).unwrap();
+            assert!(!ctx.is_scheduled_run());
+            assert!(ctx.may_reveal(true) && !ctx.may_reveal(false));
+        }
     }
 
     #[test]
