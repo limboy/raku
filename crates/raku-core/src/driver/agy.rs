@@ -17,10 +17,12 @@ use raku_protocol::capabilities::RuntimeCapabilities;
 use raku_protocol::context_inspection::ContextDetail;
 use serde_json::{Value, json};
 
+mod goal_markers;
 mod prediction;
 mod processes;
 mod questions;
 
+use self::goal_markers::GoalMarkerFilter;
 use self::prediction::{PredictionModel, Predictor};
 use self::processes::{RunningCommand, StopError};
 use super::agy_mcp::RakuMcpBridge;
@@ -179,6 +181,7 @@ struct AgyStreamState {
     tool_calls: HashMap<String, AcpToolCallState>,
     /// The turn streamed reply text, so it has an answer of its own.
     saw_text: bool,
+    goal_markers: GoalMarkerFilter,
     /// The error agy reported for this turn. agy reports a failed model call
     /// (a backend 404, say) as a message chunk followed by a normal
     /// `end_turn`, so without this the error reads as the agent's reply.
@@ -225,6 +228,7 @@ impl AgyStreamState {
         if text.is_empty() {
             return;
         }
+        self.close_text(events);
         let id = self.open_reasoning(events);
         let _ = events.send(DriverEvent::ReasoningBlockDelta {
             id,
@@ -242,8 +246,37 @@ impl AgyStreamState {
         }
     }
 
-    fn reset_turn(&mut self, events: &impl DriverEventSink) {
+    fn append_text(&mut self, text: &str, events: &impl DriverEventSink) {
+        let text = self.goal_markers.push(text);
+        self.send_text(text, events);
+    }
+
+    /// End the current run of reply text, so whatever follows it cannot
+    /// overtake a tail held back as a possible goal marker.
+    fn close_text(&mut self, events: &impl DriverEventSink) {
+        let text = self.goal_markers.finish();
+        self.send_text(text, events);
+    }
+
+    fn send_text(&mut self, text: String, events: &impl DriverEventSink) {
+        if text.is_empty() {
+            return;
+        }
+        self.saw_text = true;
+        if let Some(predictor) = &self.predictor {
+            predictor.append_reply(&text);
+        }
+        let _ = events.send(DriverEvent::TextDelta(text));
+    }
+
+    /// Close whichever block is streaming before something else is reported.
+    fn close_blocks(&mut self, events: &impl DriverEventSink) {
+        self.close_text(events);
         self.close_reasoning(events);
+    }
+
+    fn reset_turn(&mut self, events: &impl DriverEventSink) {
+        self.close_blocks(events);
         self.saw_plan_artifact = false;
         self.tool_calls.clear();
         self.saw_text = false;
@@ -1753,7 +1786,7 @@ fn handle_prompt_response(
     events: &impl DriverEventSink,
     stream: &mut AgyStreamState,
 ) {
-    stream.close_reasoning(events);
+    stream.close_blocks(events);
     let (plan_mode, read_only) = {
         let mut guard = state.lock();
         // agy closes its open forms with the prompt that raised them.
@@ -1907,7 +1940,7 @@ fn handle_question_request(
         });
         return;
     };
-    stream.close_reasoning(events);
+    stream.close_blocks(events);
     let request_id = request_key(&raw_id);
     state
         .lock()
@@ -2332,6 +2365,7 @@ fn handle_session_update(
                 && !text.is_empty()
             {
                 if let Some(error) = agy_turn_error(text) {
+                    stream.close_text(events);
                     stream.turn_error = Some(error.to_owned());
                     // A reply already under way keeps the error in its text,
                     // where it was raised; a turn with no reply shows it as
@@ -2340,15 +2374,11 @@ fn handle_session_update(
                         return;
                     }
                 }
-                stream.saw_text = true;
-                if let Some(predictor) = &stream.predictor {
-                    predictor.append_reply(text);
-                }
-                let _ = events.send(DriverEvent::TextDelta(text.to_owned()));
+                stream.append_text(text, events);
             }
         }
         "tool_call" | "tool_call_update" => {
-            stream.close_reasoning(events);
+            stream.close_blocks(events);
             let Some(tool_call_id) = update
                 .get("toolCallId")
                 .and_then(Value::as_str)
@@ -2436,7 +2466,7 @@ fn handle_session_update(
             let _ = events.send(DriverEvent::RichActivity(item));
         }
         "plan" => {
-            stream.close_reasoning(events);
+            stream.close_blocks(events);
             if let Some(item) = normalize_plan_update(update) {
                 let _ = events.send(DriverEvent::RichActivity(item));
             }
@@ -3311,6 +3341,72 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn goal_markers_stay_out_of_the_reply() {
+        let fixtures = samples();
+        let run = |chunks: &[&str], then: &[&str]| {
+            let state = Mutex::new(AgyRuntimeState {
+                active_prompt_id: Some(10),
+                ..Default::default()
+            });
+            let (commands, _cmd_rx) = unbounded();
+            let (events, rx) = test_event_channel();
+            let mut stream = AgyStreamState::default();
+            let messages = chunks.iter().map(|text| {
+                let mut chunk = fixtures["agent_message_chunk"].clone();
+                chunk["params"]["update"]["content"]["text"] = json!(text);
+                chunk
+            });
+            for message in messages.chain(then.iter().map(|key| fixtures[*key].clone())) {
+                handle_acp_message(
+                    message,
+                    &state,
+                    &AtomicBool::new(false),
+                    &commands,
+                    &events,
+                    &mut stream,
+                    RuntimeMode::Ask,
+                    false,
+                    false,
+                );
+            }
+            rx.try_iter().collect::<Vec<_>>()
+        };
+
+        let emitted = run(
+            &["All done.", "\n<!-- GOAL_", "COMPLETE -->"],
+            &["prompt_end_turn"],
+        );
+        assert!(matches!(
+            emitted.as_slice(),
+            [
+                DriverEvent::TextDelta(first),
+                DriverEvent::TextDelta(second),
+                DriverEvent::TurnFinished { success: true, .. }
+            ] if first == "All done." && second == "\n"
+        ));
+
+        // A marker on its own leaves no empty reply behind.
+        let emitted = run(&["<!-- GOAL_CANCELLED -->"], &["prompt_end_turn"]);
+        assert!(matches!(
+            emitted.as_slice(),
+            [DriverEvent::TurnFinished { success: true, .. }]
+        ));
+
+        // Text held back as a possible marker keeps its place in the turn.
+        for next in ["tool_call", "agent_thought_chunk", "prompt_end_turn"] {
+            let emitted = run(&["1 <"], &[next]);
+            assert!(
+                matches!(
+                    emitted.as_slice(),
+                    [DriverEvent::TextDelta(first), DriverEvent::TextDelta(held), _, ..]
+                        if first == "1 " && held == "<"
+                ),
+                "before {next}"
+            );
+        }
     }
 
     #[test]
