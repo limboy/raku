@@ -20,6 +20,69 @@
   globalThis.__rakuRefs = new Map();
   globalThis.__rakuSnapshotId = 0;
 
+  // Raku keeps the keyboard away from pages that ask for it, and WebKit then
+  // reports focus moves with focusin and focusout but holds back focus and
+  // blur. While an agent acts, send those two from here, so that the page
+  // reacts as it would to a person. Going by the events covers every way focus
+  // moves: the action itself, a label, or the page's own handlers.
+  const FOCUSING_ACTIONS = new Set(["click", "type", "press_key"]);
+  const watchedRoots = new WeakSet();
+  let focusingActions = 0;
+  // The element whose last word from us or WebKit was focus, not blur.
+  let toldFocused = document.hasFocus() ? deepActiveElement() : null;
+
+  function deepActiveElement() {
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    const isDefault = el === document.body || el === document.documentElement;
+    return el && !isDefault && el.tagName !== "IFRAME" ? el : null;
+  }
+
+  function sendFocusEvent(type, el, relatedTarget) {
+    toldFocused = type === "focus" ? el : null;
+    el.dispatchEvent(new FocusEvent(type, { relatedTarget, view: window, composed: true }));
+  }
+
+  function onFocusEvent(event) {
+    const el = event.composedPath()[0];
+    if (!event.isTrusted || el?.nodeType !== Node.ELEMENT_NODE) return;
+    watchShadowRoots(el);
+    if (event.type === "focus") {
+      toldFocused = el;
+    } else if (event.type === "blur") {
+      if (toldFocused === el) toldFocused = null;
+    } else if (focusingActions > 0) {
+      // These run before the page's focusin and focusout listeners, which
+      // gives the standard order: blur, focusout, focus, focusin. A handler may
+      // have moved focus again by now, so check where it really is.
+      const isFocused = el.getRootNode().activeElement === el;
+      if (event.type === "focusout" && !isFocused && toldFocused === el) {
+        sendFocusEvent("blur", el, event.relatedTarget);
+      } else if (event.type === "focusin" && isFocused && toldFocused !== el) {
+        sendFocusEvent("focus", el, event.relatedTarget);
+      }
+    }
+  }
+
+  function watchFocus(root) {
+    if (watchedRoots.has(root)) return;
+    watchedRoots.add(root);
+    for (const type of ["focus", "blur", "focusin", "focusout"]) {
+      root.addEventListener(type, onFocusEvent, true);
+    }
+  }
+
+  // Focus moving inside one shadow tree is not visible outside it.
+  function watchShadowRoots(el) {
+    for (let root = el.getRootNode(); root instanceof ShadowRoot; root = root.host.getRootNode()) {
+      watchFocus(root);
+    }
+  }
+
+  // On the window, and before the page's own scripts run, so that no page
+  // listener can stop an event before it is seen here.
+  watchFocus(window);
+
   function collapseWhitespace(str, maxLen) {
     const out = String(str == null ? "" : str).replace(/\s+/g, " ").trim();
     return maxLen && out.length > maxLen ? out.slice(0, maxLen) + "…" : out;
@@ -829,6 +892,21 @@
   }
 
   async function act(params) {
+    if (!FOCUSING_ACTIONS.has(String(params?.action || ""))) return performAction(params);
+    focusingActions += 1;
+    try {
+      // The page may have focused something, as autofocus does, without WebKit
+      // telling it so. Catch up first, or its blur would be missed as well.
+      const current = deepActiveElement();
+      if (current) watchShadowRoots(current);
+      if (current && current !== toldFocused) sendFocusEvent("focus", current, null);
+      return await performAction(params);
+    } finally {
+      focusingActions -= 1;
+    }
+  }
+
+  async function performAction(params) {
     const action = String(params?.action || "");
 
     if (action === "click") {

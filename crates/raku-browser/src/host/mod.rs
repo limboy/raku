@@ -68,6 +68,20 @@ define_class!(
     unsafe impl NSObjectProtocol for RakuWebView {}
 );
 
+/// Keep a page's own scripts from taking the keyboard.
+///
+/// WebKit makes the webview first responder whenever a page focuses an
+/// element, so an agent's click, an `autofocus` field, or a timer would pull
+/// the keyboard out of the composer mid-word. This WebKit switch drops only
+/// those requests: a real click and [`WebviewHost::focus`] still work, and
+/// GPUI's view never resigns, which would break off an IME composition.
+fn ignore_page_focus_requests(wk: &WKWebView) {
+    // Private API, so tolerate its absence.
+    if wk.respondsToSelector(sel!(_setShouldSuppressFirstResponderChanges:)) {
+        let () = unsafe { msg_send![wk, _setShouldSuppressFirstResponderChanges: true] };
+    }
+}
+
 /// Whether AppKit is currently dispatching (or just dispatched) a user input
 /// event targeted at `wk` itself — never trusting clicks outside the webview
 /// (such as clicking "Approve" in GPUI).
@@ -314,6 +328,7 @@ impl WebviewHost {
             }
             wk.setHidden(true);
         }
+        ignore_page_focus_requests(&wk);
 
         let download_delegate = RakuDownloadDelegate::new(
             mtm,
