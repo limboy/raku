@@ -173,6 +173,126 @@ fn native_ns_window(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit
     unsafe { handle.ns_view.cast::<NSView>().as_ref().window() }
 }
 
+/// Hand the native keyboard back to GPUI whenever a child view drops it.
+///
+/// AppKit makes the window itself first responder when the view holding the
+/// keyboard is hidden or removed, as when a browser tab closes while its page
+/// has focus. The window swallows key and mouse-moved events, and a click does
+/// not recover them because GPUI's view does not accept first responder on
+/// click. GPUI cannot see any of this: its own focus moves on and the caret
+/// blinks, but typing and hover stay dead.
+pub fn keep_native_keyboard_in_gpui<T: 'static>(window: &Window, cx: &mut gpui::Context<T>) {
+    let Some(view) = native_ns_view(window) else {
+        return;
+    };
+    let Some(native_window) = view.window() else {
+        return;
+    };
+    let executor = cx.foreground_executor().clone();
+    let observer = first_responder::Observer::new(native_window, move |native_window| {
+        if !first_responder::is_window_itself(native_window) {
+            return;
+        }
+        // AppKit is still inside the responder change, possibly under a GPUI
+        // update. Finish both first, then check that nothing else took it.
+        let view = view.clone();
+        executor
+            .spawn(async move {
+                if let Some(native_window) = view.window()
+                    && first_responder::is_window_itself(&native_window)
+                {
+                    native_window.makeFirstResponder(Some(&view));
+                }
+            })
+            .detach();
+    });
+    cx.on_release(move |_, _| drop(observer)).detach();
+}
+
+mod first_responder {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+    use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::{NSResponder, NSWindow};
+    use objc2_foundation::{
+        NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions,
+        NSObjectNSKeyValueObserverRegistration, NSString, ns_string,
+    };
+
+    pub(super) struct Ivars {
+        window: Retained<NSWindow>,
+        on_change: Box<dyn Fn(&NSWindow)>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Ivars]
+        pub(super) struct Observer;
+
+        /// `firstResponder` is documented as KVO-compliant.
+        impl Observer {
+            #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+            fn observe_value_for_key_path(
+                &self,
+                _key_path: Option<&NSString>,
+                _of_object: Option<&AnyObject>,
+                _change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
+                _context: *mut c_void,
+            ) {
+                (self.ivars().on_change)(&self.ivars().window);
+            }
+        }
+
+        unsafe impl NSObjectProtocol for Observer {}
+    );
+
+    impl Observer {
+        pub(super) fn new(
+            window: Retained<NSWindow>,
+            on_change: impl Fn(&NSWindow) + 'static,
+        ) -> Retained<Self> {
+            let observer = Self::alloc(window.mtm()).set_ivars(Ivars {
+                window,
+                on_change: Box::new(on_change),
+            });
+            let observer: Retained<Self> = unsafe { msg_send![super(observer), init] };
+            unsafe {
+                observer
+                    .ivars()
+                    .window
+                    .addObserver_forKeyPath_options_context(
+                        &observer,
+                        ns_string!("firstResponder"),
+                        NSKeyValueObservingOptions::New,
+                        null_mut(),
+                    );
+            }
+            observer
+        }
+    }
+
+    impl Drop for Observer {
+        fn drop(&mut self) {
+            unsafe {
+                self.ivars()
+                    .window
+                    .removeObserver_forKeyPath(self, ns_string!("firstResponder"));
+            }
+        }
+    }
+
+    pub(super) fn is_window_itself(window: &NSWindow) -> bool {
+        let window_responder: &NSResponder = window;
+        window
+            .firstResponder()
+            .is_some_and(|responder| std::ptr::eq(&*responder, window_responder))
+    }
+}
+
 fn sync_window_mouse_tracking(window: &Window, cx: &mut gpui::App) {
     // This does not affect clicks, scrolling, or dragging.
     if let Some(native_window) = native_ns_window(window) {

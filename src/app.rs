@@ -2359,6 +2359,7 @@ impl Raku {
         let updater_events = updater.map(|updater| updater.events());
         let entity = cx.new(|cx| {
             crate::platform::configure_window_mouse_tracking(window, cx);
+            crate::platform::keep_native_keyboard_in_gpui(window, cx);
             let settings_focus = cx.focus_handle();
             let onboarding_add_project_focus = cx.focus_handle();
             let onboarding_projectless_focus = cx.focus_handle();
