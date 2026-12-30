@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [4.5.1] - 2026-12-30
+
+- Fix typing and hover stopping after closing a focused browser tab
+- Fix web pages in the browser panel stealing keyboard focus from the message box when they auto-focus or an agent interacts with them
+
 ## [4.5.0] - 2026-12-30
 
 - Ask an agent to send work to another project: it starts a new session there, which you can open from the conversation. The new session has the same access as the one that sent it, and Raku asks first unless that is Full access
