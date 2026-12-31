@@ -2455,7 +2455,7 @@ text_generation.settings_title:
 text_generation.off:
   en: "Off"
 text_generation.description:
-  en: "This model writes session titles when you select Generate title, commit messages left blank, and short headlines when the agent finishes thinking. Turned off, thinking rows show the thought's opening line. Thoughts from before a model was chosen keep their opening line."
+  en: "This model writes session titles when you select Generate title, and commit messages left blank."
 composer_predictions.settings_title:
   en: "Prompt Predictions"
 composer_predictions.description:

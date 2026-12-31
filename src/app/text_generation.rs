@@ -1,23 +1,13 @@
 //! The "text generation" model: a provider and model the user picks to write
-//! short labels, including session titles and headlines for finished reasoning blocks,
-//! and the default writer of generated commit messages.
+//! session titles and subagent descriptions, and the default writer of
+//! generated commit messages.
 //!
-//! Generation is off until a provider is chosen, because every label is a
-//! model request. Once on, each reasoning block that finishes while Raku is
-//! running gets one background request through the daemon; the headline is
-//! stored on the block and persisted with the transcript. Older reasoning is
-//! never backfilled, and its row keeps the opening-line fallback.
+//! Generation is off until a provider is chosen, and every request follows an
+//! explicit user action. Nothing here runs on its own while an agent works.
 
 use super::side_chat::{resolve_provider_target, resolve_side_chat_reasoning_effort};
 use super::*;
 
-/// Concurrent headline requests across all sessions. Thinking blocks can end
-/// every few seconds; a short queue keeps that from fanning out into a burst
-/// of provider processes.
-const MAX_HEADLINES_IN_FLIGHT: usize = 2;
-/// Transcript blocks scanned per drain. A finished block is always near the
-/// tail, so the scan stays independent of transcript length.
-const SCANNED_TAIL_BLOCKS: usize = 2;
 const TITLE_RECENT_MESSAGES: usize = 6;
 const TITLE_MESSAGE_CHARS: usize = 1_200;
 
@@ -56,28 +46,8 @@ fn title_conversation(messages: &[Message]) -> String {
     conversation
 }
 
-#[derive(Default)]
-pub(super) struct ReasoningHeadlines {
-    /// Reasoning activities already requested, successfully or not. A failed
-    /// request is not retried; the row keeps its fallback.
-    requested: HashSet<Uuid>,
-    in_flight: usize,
-    /// Reasoning that finished before this moment predates this run and is not
-    /// backfilled.
-    since_ms: u64,
-}
-
-impl ReasoningHeadlines {
-    pub(super) fn new() -> Self {
-        Self {
-            since_ms: unix_time_millis(),
-            ..Self::default()
-        }
-    }
-}
-
 impl Raku {
-    /// The provider and model that write labels, or `None` while generation
+    /// The provider and model that write text, or `None` while generation
     /// is off or the chosen provider is unavailable.
     pub(super) fn text_generation_target(&self) -> Option<(ProviderKind, Option<String>)> {
         let provider = self.state.text_generation_provider?;
@@ -190,114 +160,6 @@ impl Raku {
                     Err(_) => raku.show_toast(tr!("errors.generate_session_title")),
                 }
                 cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Request headlines for reasoning in `session_id` that finished during
-    /// this run. Called after a drain changed the session; reads only the
-    /// transcript tail.
-    pub(super) fn queue_reasoning_headlines(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        if self.reasoning_headlines.in_flight >= MAX_HEADLINES_IN_FLIGHT
-            || self.state.text_generation_provider.is_none()
-        {
-            return;
-        }
-        let Some(session) = self.state.sessions.iter().find(|s| s.id == session_id) else {
-            return;
-        };
-        let since_ms = self.reasoning_headlines.since_ms;
-        let pending = session
-            .transcript_blocks
-            .iter()
-            .rev()
-            .take(SCANNED_TAIL_BLOCKS)
-            .flat_map(|block| block.activities.iter())
-            .filter(|activity| activity.complete && !activity.failed)
-            .filter(|activity| !self.reasoning_headlines.requested.contains(&activity.id))
-            .filter_map(|activity| {
-                let reasoning = activity.reasoning.as_ref()?;
-                (reasoning.headline.is_none()
-                    && reasoning.started_at_ms != 0
-                    && reasoning.finished_at_ms >= since_ms
-                    && !reasoning.content.trim().is_empty())
-                .then(|| (activity.id, reasoning.content.clone()))
-            })
-            .take(MAX_HEADLINES_IN_FLIGHT - self.reasoning_headlines.in_flight)
-            .collect::<Vec<_>>();
-        if pending.is_empty() {
-            return;
-        }
-        let Some(invocation) = self.text_generation_invocation() else {
-            return;
-        };
-        for (activity_id, reasoning) in pending {
-            self.reasoning_headlines.requested.insert(activity_id);
-            self.reasoning_headlines.in_flight += 1;
-            self.spawn_reasoning_headline(
-                session_id,
-                activity_id,
-                reasoning,
-                invocation.clone(),
-                cx,
-            );
-        }
-    }
-
-    fn spawn_reasoning_headline(
-        &mut self,
-        session_id: Uuid,
-        activity_id: Uuid,
-        reasoning: String,
-        invocation: crate::git_commit::AgentInvocation,
-        cx: &mut Context<Self>,
-    ) {
-        let workspace_client = raku_client::WorkspaceClient::new(self.daemon.client());
-        cx.spawn(async move |raku, cx| {
-            let headline = cx
-                .background_executor()
-                .spawn(async move {
-                    match workspace_client.request(
-                        raku_client::WorkspaceOperation::GenerateReasoningHeadline {
-                            reasoning,
-                            invocation,
-                        },
-                    ) {
-                        Ok(raku_client::WorkspaceResult::ReasoningHeadline { headline }) => {
-                            Some(headline)
-                        }
-                        Ok(_) => None,
-                        Err(error) => {
-                            eprintln!("reasoning headline generation failed: {error:#}");
-                            None
-                        }
-                    }
-                })
-                .await;
-            let _ = raku.update(cx, |raku, cx| {
-                raku.reasoning_headlines.in_flight =
-                    raku.reasoning_headlines.in_flight.saturating_sub(1);
-                if let Some(headline) = headline
-                    && let Some(reasoning) = raku
-                        .state
-                        .session_mut(session_id)
-                        .and_then(|session| {
-                            session
-                                .transcript_blocks
-                                .iter_mut()
-                                .rev()
-                                .flat_map(|block| block.activities.iter_mut())
-                                .find(|activity| activity.id == activity_id)
-                        })
-                        .and_then(|activity| activity.reasoning.as_mut())
-                {
-                    reasoning.headline = Some(headline);
-                    raku.stream_state_dirty = true;
-                    cx.notify();
-                }
-                // A request slot opened; anything that queued behind it can go.
-                raku.queue_reasoning_headlines(session_id, cx);
             });
         })
         .detach();

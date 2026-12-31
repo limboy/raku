@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Thinking rows no longer use your Text Generation model, which made a request after every thought. They show the thought's opening line instead, and the model is still used for session titles, commit messages, and subagent descriptions
+
 ## [4.5.1] - 2026-12-30
 
 - Fix typing and hover stopping after closing a focused browser tab

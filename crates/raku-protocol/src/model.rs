@@ -6178,11 +6178,6 @@ pub struct ReasoningBlock {
     /// inferred from the arrival of a summary alone.
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
-    /// A short label for the reasoning, written by the user's text-generation
-    /// model once the block finished. Unset until then, and for reasoning that
-    /// finished before a model was chosen; rows fall back to its opening line.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub headline: Option<String>,
 }
 
 #[derive(Clone, Debug, Hash)]
@@ -7827,7 +7822,6 @@ mod tests {
                         content: "Looking around".into(),
                         started_at_ms: 1_000,
                         finished_at_ms: 2_000,
-                        headline: None,
                     },
                     true,
                 )],

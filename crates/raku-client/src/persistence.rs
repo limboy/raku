@@ -330,9 +330,9 @@ pub struct AppSettings {
     pub side_chat_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side_chat_reasoning_effort: Option<String>,
-    /// Provider and model that write short labels, such as reasoning
-    /// headlines. No provider turns generation off; that is the default,
-    /// because every label is a model request.
+    /// Provider and model that write short texts on request, such as session
+    /// titles. No provider turns generation off; that is the default, because
+    /// every text is a model request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_generation_provider: Option<ProviderKind>,
     #[serde(skip_serializing_if = "Option::is_none")]

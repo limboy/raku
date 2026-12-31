@@ -4138,8 +4138,7 @@ impl Raku {
                     // turn a noisy command into UI-thread work.
                 } else if prediction_event {
                     // Presentation-only ephemeral update: repaint the selected
-                    // session without saving, scanning headlines, or
-                    // remeasuring transcript rows.
+                    // session without saving or remeasuring transcript rows.
                     if self.state.selected_session == Some(session_id) {
                         changed = true;
                     }
@@ -4159,9 +4158,6 @@ impl Raku {
             runtime.stream_remeasure_pending = markdown_changed;
             if keep_runtime {
                 self.runtimes.insert(session_id, runtime);
-            }
-            if runtime_changed {
-                self.queue_reasoning_headlines(session_id, cx);
             }
             changed |= runtime_changed || background_changed;
             persisted_state_changed |= runtime_changed;

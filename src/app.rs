@@ -1446,7 +1446,6 @@ pub struct Raku {
     /// re-inserted it.
     pending_queue_drains: Vec<Uuid>,
     stream_state_dirty: bool,
-    reasoning_headlines: text_generation::ReasoningHeadlines,
     generating_session_titles: HashSet<Uuid>,
     last_stream_save: Instant,
     /// `app.json`/`state.json` land here rather than on the UI thread: a save
@@ -2979,7 +2978,6 @@ impl Raku {
                 response_fork_preparations: HashMap::new(),
                 pending_queue_drains: Vec::new(),
                 stream_state_dirty: false,
-                reasoning_headlines: text_generation::ReasoningHeadlines::new(),
                 generating_session_titles: HashSet::new(),
                 last_stream_save: Instant::now(),
                 background_executor: cx.background_executor().clone(),

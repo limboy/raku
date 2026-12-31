@@ -1641,7 +1641,6 @@ pub(super) fn start_session_reasoning(
             content: String::new(),
             started_at_ms: now,
             finished_at_ms: now,
-            headline: None,
         },
         false,
     );
@@ -1729,7 +1728,6 @@ pub(super) fn append_session_reasoning(
                     content: delta,
                     started_at_ms: now,
                     finished_at_ms: now,
-                    headline: None,
                 },
                 false,
             ),

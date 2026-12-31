@@ -33,7 +33,7 @@ composer eligibility decisions on its own.
   `#19974`).
 - **Cross-provider `text_generation` fallback.** Raku's
   `text_generation` target ([text_generation.rs](../src/app/text_generation.rs))
-  may point to a different provider chosen for titles and reasoning headlines;
+  may point to a different provider chosen for titles and commit messages;
   sending conversation tails and tool outcomes across providers is a separate
   data-sharing decision requiring explicit consent.
 - **Persistence or replay.** Predictions are never written to SQLite, the
@@ -220,7 +220,7 @@ Adding a `DriverEvent` variant and forwarding it through `events.send` in
 [daemon.rs](../crates/raku-core/src/daemon.rs#L957-L973) would push predictions
 into the daemon replay journal, advance persisted cursors in
 [raku-client/src/driver.rs](../crates/raku-client/src/driver.rs#L289-L305),
-and trigger `save()`, `queue_reasoning_headlines()`, and row remeasurement in
+and trigger `save()` and row remeasurement in
 [runtime.rs](../src/app/runtime.rs#L3961-L4006).
 
 Instead:
@@ -234,8 +234,8 @@ Instead:
    remains consistent.
 2. Classify `PromptSuggestionUpdated` as **presentation-only** in the desktop
    event pump ([runtime.rs](../src/app/runtime.rs)): update only the runtime's
-   in-memory prediction slot and call `cx.notify()`. Do not call `save()`, do
-   not scan reasoning headlines, and do not remeasure transcript rows.
+   in-memory prediction slot and call `cx.notify()`. Do not call `save()`
+   and do not remeasure transcript rows.
 3. Store prediction state on `SessionRuntime` ([app.rs](../src/app.rs#L844))
    alongside runtime-only extension status. Clear it on disconnect, runtime
    replacement, or reconnect.

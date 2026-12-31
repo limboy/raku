@@ -140,12 +140,7 @@ pub enum WorkspaceOperation {
         include_unstaged: bool,
         invocation: AgentInvocation,
     },
-    /// A short headline for a finished block of model reasoning, written by
-    /// the text-generation model in `invocation`.
-    GenerateReasoningHeadline {
-        reasoning: String,
-        invocation: AgentInvocation,
-    },
+    /// A session title written by the text-generation model in `invocation`.
     GenerateSessionTitle {
         conversation: String,
         invocation: AgentInvocation,
@@ -265,9 +260,6 @@ pub enum WorkspaceResult {
     },
     CommitMessage {
         message: String,
-    },
-    ReasoningHeadline {
-        headline: String,
     },
     SessionTitle {
         title: String,

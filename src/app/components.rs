@@ -2530,7 +2530,7 @@ pub(super) fn activity_row_detail(activity: &ActivityItem, reasoning_live: bool)
         ActivityKind::Reasoning => activity.reasoning.as_ref().map_or_else(
             || activity.title.clone(),
             |reasoning| {
-                reasoning_row_headline(reasoning, reasoning_live)
+                reasoning_headline(&reasoning.content, reasoning_live)
                     .or_else(|| reasoning_duration(reasoning, reasoning_live))
                     .unwrap_or_default()
             },
@@ -2631,16 +2631,8 @@ pub(super) fn command_row_duration(activity: &ActivityItem) -> Option<String> {
 /// took the detail slot that otherwise holds the duration.
 pub(super) fn reasoning_row_duration(activity: &ActivityItem, live: bool) -> Option<String> {
     let reasoning = activity.reasoning.as_ref()?;
-    reasoning_row_headline(reasoning, live)?;
+    reasoning_headline(&reasoning.content, live)?;
     reasoning_duration(reasoning, live)
-}
-
-/// The text-generation model's headline once it lands, else the opening line.
-fn reasoning_row_headline(reasoning: &ReasoningBlock, live: bool) -> Option<String> {
-    reasoning
-        .headline
-        .clone()
-        .or_else(|| reasoning_headline(&reasoning.content, live))
 }
 
 /// A one-line summary of what the model was thinking about, so a reasoning
@@ -3557,7 +3549,6 @@ mod message_time_tests {
                 content: "summary".into(),
                 started_at_ms: 0,
                 finished_at_ms: 1_000_000,
-                headline: None,
             },
             true,
         );
@@ -3613,27 +3604,21 @@ mod message_time_tests {
             );
         }
 
-        let mut generated = ActivityItem::from_reasoning(
+        let finished = ActivityItem::from_reasoning(
             ReasoningBlock {
                 content: "I'm putting together a simple Wordle clone as one HTML file.".into(),
                 started_at_ms: 1_000,
                 finished_at_ms: 2_000,
-                headline: Some("Planning a single-file Wordle clone".into()),
             },
             true,
         );
         assert_eq!(
-            activity_row_detail(&generated, false),
-            "Planning a single-file Wordle clone"
-        );
-        assert_eq!(
-            reasoning_row_duration(&generated, false).as_deref(),
-            Some("1 second")
-        );
-        generated.reasoning.as_mut().unwrap().headline = None;
-        assert_eq!(
-            activity_row_detail(&generated, false),
+            activity_row_detail(&finished, false),
             "I'm putting together a simple Wordle clone as one HTML file"
+        );
+        assert_eq!(
+            reasoning_row_duration(&finished, false).as_deref(),
+            Some("1 second")
         );
 
         let long = "word ".repeat(200);
@@ -3649,7 +3634,6 @@ mod message_time_tests {
                 content: "Inspecting history".into(),
                 started_at_ms: 1_000,
                 finished_at_ms: 2_000,
-                headline: None,
             },
             true,
         );

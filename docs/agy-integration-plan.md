@@ -225,7 +225,7 @@ Before writing Rust code, run a short Python probe script against `agy acp` (out
 3. `session/request_permission` exact parameter shape (`options[].optionId`, `options[].name`, `options[].kind`, `toolCall`) and expected response (`{ outcome: { outcome: "selected", optionId } }` vs cancelled).
 4. `session/set_config_option` request/response shape for `model`, `thought_level`, and `mode`, and whether `model` takes the base or suffixed ID. Check what happens when `thought_level` is unsupported by the current model.
 5. `session/list` and `session/load` / `session/resume` response shapes. Confirm whether `session/list` without `cwd` returns every session or only the current directory's, whether `session/load` replays history as `session/update` notifications, and whether `session/new` followed immediately by `session/close` leaves an empty session on disk.
-6. One-shot `agy -p --output-format text --disable-slash-commands --mode plan` behavior for commit messages and reasoning headlines: whether each run creates a conversation in agy's history, whether it can still read files, and which `--model` ID form it takes.
+6. One-shot `agy -p --output-format text --disable-slash-commands --mode plan` behavior for commit messages: whether each run creates a conversation in agy's history, whether it can still read files, and which `--model` ID form it takes.
 7. **Auth**: with credentials removed (or a fresh `--app-data-dir`), capture the error code and message from `session/new` and `session/prompt`, and what `agy acp --login` does.
 8. **Failed turns**: an exhausted quota or invalid key mid-session. Confirm the `stopReason` is not `end_turn` with empty output (`docs/providers.md` step 8).
 9. **Supervised semantics**: in `default` mode with an agy permission allowlist present, does every edit and command still raise `session/request_permission`? If not, verify whether `agy acp` accepts `--settings` (absent from `agy acp --help`) or another per-process override.
@@ -316,7 +316,7 @@ Save sanitized sample fixtures for unit tests in `crates/raku-core/src/driver/fi
 4. **One-Shot Text Generation & Commit Messages**:
    - `crates/raku-core/src/text_generation.rs`: add `ProviderKind::Antigravity` arm using `agy -p --output-format text --disable-slash-commands --mode plan` (plus `--model` / `--effort` when provided).
    - `crates/raku-core/src/git_commit.rs`: add `ProviderKind::Antigravity` arms (near lines 233 and 603) using the same print-mode flags, pinned to a fast model/low effort when available.
-   - Pi's arm passes `--no-session --no-tools`; agy has neither. If Phase 0 shows each run lands in agy's history or can read files, restrict it with `--settings` / `--sandbox`, or leave Antigravity out of commit and headline generation until it can run clean.
+   - Pi's arm passes `--no-session --no-tools`; agy has neither. If Phase 0 shows each run lands in agy's history or can read files, restrict it with `--settings` / `--sandbox`, or leave Antigravity out of text generation until it can run clean.
 5. **External Session Listing & Cold Import (`crates/raku-core/src/agy_session.rs` + `daemon.rs`)**:
    - The `match provider` arms in `daemon.rs` for listing (near line 529) and history (near line 586) need Antigravity arms in the MVP. Keep listing and history loading paired so the import picker never shows sessions that fail to open: either implement both together in Phase 3 (`session/list` → `ProviderSessionSummary` and `session/load` replay → `ProviderSessionHistory`), or return an empty list / unsupported in MVP and ship both together in Phase 5.
 6. **Daemon conversation arms (`crates/raku-core/src/daemon.rs`)**: the fork (near line 1137) and rollback (near line 1245) paths are `match provider`, not capability-driven. Add explicit unsupported arms.
@@ -376,5 +376,5 @@ Once core interactive sessions are solid:
    - Image attachment sent and acknowledged by the model.
    - Restart app / reopen session and verify `session/resume` continues the conversation without duplicated history.
    - Antigravity is absent from the side-chat and subagent provider pickers.
-   - Commit message generation and reasoning headline generation using `Antigravity`, and confirm they leave no stray conversations in agy's history.
+   - Commit message generation using `Antigravity`, and confirm they leave no stray conversations in agy's history.
    - New sessions get a title.

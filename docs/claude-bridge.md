@@ -44,7 +44,7 @@ human prompts carry a UUID and explicit human provenance; delegated prompts and
 forwarded subagent results do not claim human provenance.
 
 Catalog probes disable all hooks without suppressing command discovery.
-One-shot titles, headlines and commit messages use safe mode when supported,
+One-shot titles and commit messages use safe mode when supported,
 with isolated MCP configuration and disabled hooks as the compatibility
 fallback. `--bare` is deliberately avoided because it discards OAuth/keychain
 authentication.
