@@ -16,7 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [4.6.0] - 2026-12-31
+
 - Thinking rows no longer use your Text Generation model, which made a request after every thought. They show the thought's opening line instead, and the model is still used for session titles, commit messages, and subagent descriptions
+- Hide Antigravity's internal `/goal` completion markers from streamed replies
 
 ## [4.5.1] - 2026-12-30
 
