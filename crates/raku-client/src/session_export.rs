@@ -4,7 +4,9 @@
 use std::fmt::Write as _;
 
 use crate::group::{GroupSpec, MessageSpeaker};
-use crate::model::{ActivityItem, AgentSession, MessageAttachment, MessageRole, ProviderKind};
+use crate::model::{
+    ActivityItem, AgentSession, MessageAttachment, MessageRole, ProviderKind, SessionStatus,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportScope {
@@ -68,8 +70,15 @@ pub fn markdown(session: &AgentSession, scope: ExportScope) -> anyhow::Result<St
             writeln!(out, "- Model: {}", inline(model)).unwrap();
         }
     }
+    writeln!(out, "- Status: {}", status_label(session.status)).unwrap();
     writeln!(out, "- Created: {}", timestamp(session.created_at)).unwrap();
-    writeln!(out, "- Updated: {}\n", timestamp(session.updated_at)).unwrap();
+    writeln!(out, "- Updated: {}", timestamp(session.updated_at)).unwrap();
+    writeln!(
+        out,
+        "- Last activity: {}\n",
+        timestamp(session.last_activity_at())
+    )
+    .unwrap();
 
     // Blocks are anchored between messages. Stable sorting preserves provider
     // order for shared anchors, including blocks beyond the current tail.
@@ -128,6 +137,17 @@ pub fn markdown(session: &AgentSession, scope: ExportScope) -> anyhow::Result<St
         }
     }
     Ok(out)
+}
+
+fn status_label(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Idle => "Idle",
+        SessionStatus::Connecting => "Connecting",
+        SessionStatus::Working => "Working",
+        SessionStatus::Waiting => "Waiting for the user",
+        SessionStatus::Background => "Waiting for background work",
+        SessionStatus::Failed => "Failed",
+    }
 }
 
 fn write_members(out: &mut String, group: &GroupSpec) {
@@ -431,6 +451,37 @@ mod tests {
         assert!(out.contains("Status: Failed"));
         assert!(out.contains("````text\nTool output\n```\n#### raw heading\n````"));
         assert!(out.contains("```rust\nfn main() {}\n```\n\n[Source](https://example.com)"));
+    }
+
+    /// Every scope says whether the session was still running, as the
+    /// conversation alone cannot tell a stalled turn from a finished one.
+    #[test]
+    fn header_reports_status_and_when_work_last_moved() {
+        let mut session = session();
+        session.status = SessionStatus::Working;
+        session.created_at = 1_000;
+        for message in &mut session.messages {
+            message.created_at = 1_000;
+        }
+        for activity in session
+            .transcript_blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.activities)
+        {
+            activity.started_at_ms = 1_000_000;
+            activity.finished_at_ms = 0;
+        }
+        session.transcript_blocks[0].activities[0].finished_at_ms = 1_060_000;
+        // A rename or a queued follow-up moves this, not the last activity.
+        session.updated_at = 5_000;
+        for scope in [ExportScope::Conversation, ExportScope::All] {
+            let out = markdown(&session, scope).unwrap();
+            assert!(out.contains("- Status: Working\n"), "{out}");
+            assert!(
+                out.contains("- Last activity: 1970-01-01 00:17:40 UTC\n"),
+                "{out}"
+            );
+        }
     }
 
     #[test]

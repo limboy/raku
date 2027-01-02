@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::model::{
-    HostToolContent, HostToolResponse, MessageAttachment, host_tool_error_response,
-    strip_surfaces_context,
+    HostToolContent, HostToolResponse, MessageAttachment, TranscriptBlock,
+    host_tool_error_response, strip_surfaces_context,
 };
 use crate::persistence::{
     build_session_search_snippet, select_session_search_snippet_source, session_search_terms,
@@ -1125,6 +1125,7 @@ fn query_sessions(
                     COALESCE(p.name, s.project_id) AS project_name,
                     s.provider,
                     s.model,
+                    s.status,
                     s.created_at,
                     s.updated_at,
                     SUM(CASE WHEN m.role = 'user' THEN 1 ELSE 0 END) AS user_prompts,
@@ -1173,7 +1174,7 @@ fn query_sessions(
         .prepare(&format!(
             "{base_cte}
              SELECT id, title, auto_title, project_id, project_name, provider, model,
-                    created_at, updated_at, user_prompts, assistant_replies,
+                    status, created_at, updated_at, user_prompts, assistant_replies,
                     first_message_at, last_message_at
                FROM matched
               ORDER BY {order_by_cte}
@@ -1191,12 +1192,13 @@ fn query_sessions(
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
-                row.get::<_, i64>(7)?,
+                row.get::<_, String>(7)?,
                 row.get::<_, i64>(8)?,
                 row.get::<_, i64>(9)?,
                 row.get::<_, i64>(10)?,
                 row.get::<_, i64>(11)?,
                 row.get::<_, i64>(12)?,
+                row.get::<_, i64>(13)?,
             ))
         })
         .map_err(|err| HistoryError::new("database_error", err.to_string()))?;
@@ -1212,6 +1214,7 @@ fn query_sessions(
             pname,
             provider,
             model,
+            status,
             created_at,
             updated_at,
             user_prompts,
@@ -1226,6 +1229,7 @@ fn query_sessions(
             "project_name": pname,
             "provider": provider,
             "model": model,
+            "status": status,
             "created_at": timezone.format_rfc3339(created_at),
             "updated_at": timezone.format_rfc3339(updated_at),
             "first_message_at": timezone.format_rfc3339(first_message_at),
@@ -1328,6 +1332,45 @@ fn load_edge_message(
     }))
 }
 
+/// [`AgentSession::last_activity_at`](crate::model::AgentSession::last_activity_at)
+/// from the newest rows alone, without hydrating the session.
+fn load_last_activity_at(
+    conn: &Connection,
+    session_id: &str,
+    created_at: i64,
+    updated_at: i64,
+    last_reply_at: Option<i64>,
+) -> Result<i64, HistoryError> {
+    let message: Option<(i64, bool)> = conn
+        .query_row(
+            "SELECT created_at, streaming FROM messages
+              WHERE session_id = ?1 ORDER BY position DESC LIMIT 1",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| HistoryError::new("database_error", err.to_string()))?;
+    let block: Option<String> = conn
+        .query_row(
+            "SELECT data FROM transcript_blocks
+              WHERE session_id = ?1 ORDER BY position DESC LIMIT 1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| HistoryError::new("database_error", err.to_string()))?;
+    let message =
+        message.map(|(created_at, streaming)| if streaming { updated_at } else { created_at });
+    let work = block
+        .and_then(|data| serde_json::from_str::<TranscriptBlock>(&data).ok())
+        .and_then(|block| block.last_activity_at())
+        .and_then(|at| i64::try_from(at).ok());
+    Ok([message, work, last_reply_at]
+        .into_iter()
+        .flatten()
+        .fold(created_at, i64::max))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn query_read(
     conn: &Connection,
@@ -1347,10 +1390,22 @@ fn query_read(
         ));
     }
     let sid_str = session_id.to_string();
-    let meta: Option<(String, Option<String>, String, String, String, Option<String>, i64, i64)> =
-        conn.query_row(
+    type SessionMeta = (
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        String,
+        Option<i64>,
+    );
+    let meta: Option<SessionMeta> = conn
+        .query_row(
             "SELECT s.title, s.auto_title, s.project_id, COALESCE(p.name, s.project_id),
-                    s.provider, s.model, s.created_at, s.updated_at
+                    s.provider, s.model, s.created_at, s.updated_at, s.status, s.last_reply_at
                FROM sessions s
                LEFT JOIN projects p ON p.id = s.project_id
               WHERE s.id = ?1
@@ -1369,20 +1424,34 @@ fn query_read(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
         .optional()
         .map_err(|err| HistoryError::new("database_error", err.to_string()))?;
 
-    let Some((title, auto_title, project_id, project_name, provider, model, created_at, updated_at)) =
-        meta
+    let Some((
+        title,
+        auto_title,
+        project_id,
+        project_name,
+        provider,
+        model,
+        created_at,
+        updated_at,
+        status,
+        last_reply_at,
+    )) = meta
     else {
         return Err(HistoryError::new(
             "not_found",
             format!("No eligible historical session found for `{session_id}`."),
         ));
     };
+    let last_activity_at =
+        load_last_activity_at(conn, &sid_str, created_at, updated_at, last_reply_at)?;
 
     let role_placeholders = (0..roles.len())
         .map(|idx| format!("?{}", idx + 3))
@@ -1482,8 +1551,10 @@ fn query_read(
             "project_name": project_name,
             "provider": provider,
             "model": model,
+            "status": status,
             "created_at": timezone.format_rfc3339(created_at),
             "updated_at": timezone.format_rfc3339(updated_at),
+            "last_activity_at": timezone.format_rfc3339(last_activity_at),
         },
         "messages": messages,
         "total_chars": total_chars_used,
@@ -2139,6 +2210,120 @@ mod tests {
         assert_eq!(out_search["matches"].as_array().unwrap().len(), 1);
         assert_eq!(out_search["matches"][0]["session_id"], s1.to_string());
         assert_eq!(out_search["matches"][0]["match_count"], 2);
+    }
+
+    #[test]
+    fn a_stalled_session_reports_its_status_and_when_work_last_moved() {
+        let (_dir, db_path, conn) = temp_db();
+        let project = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        insert_project(&conn, project, "alpha", "/tmp/alpha");
+        insert_session(
+            &conn, session, project, "Stalled", None, "antigravity", None, 1_000, 5_000, None,
+            None, None, None,
+        );
+        insert_message(&conn, session, 0, "user", "go", None, 1_000);
+        let read = || {
+            let query = parse_history_query(&json!({
+                "action": "read",
+                "session_id": session.to_string(),
+                "timezone": "UTC",
+            }))
+            .unwrap();
+            let out = execute_history_query(&db_path, Uuid::new_v4(), Some(project), &query);
+            parse_response_json(out)["session"].clone()
+        };
+        assert_eq!(read()["status"], "idle");
+        assert_eq!(read()["last_activity_at"], read()["created_at"]);
+
+        conn.execute("UPDATE sessions SET status = 'working'", [])
+            .unwrap();
+        let mut step = crate::model::ActivityItem::new(
+            None,
+            crate::model::ActivityKind::Command,
+            "save",
+            None,
+            true,
+        );
+        step.started_at_ms = 1_030_000;
+        step.finished_at_ms = 1_060_000;
+        let block = TranscriptBlock {
+            after_message: 1,
+            turn_id: None,
+            activities: vec![step],
+        };
+        conn.execute(
+            "INSERT INTO transcript_blocks(session_id, position, data) VALUES(?1, 0, ?2)",
+            rusqlite::params![session.to_string(), serde_json::to_string(&block).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(read()["status"], "working");
+        // Not `updated_at`, which a rename or queued follow-up also moves.
+        assert_eq!(
+            read()["last_activity_at"],
+            HistoryTimezone::Utc.format_rfc3339(1_060)
+        );
+
+        let query =
+            parse_history_query(&json!({ "action": "sessions", "timezone": "UTC" })).unwrap();
+        let listed = parse_response_json(execute_history_query(
+            &db_path,
+            Uuid::new_v4(),
+            Some(project),
+            &query,
+        ));
+        assert_eq!(listed["sessions"][0]["status"], "working");
+
+        // A reasoning block's streaming progress moves `last_activity_at` even
+        // though `activity.finished_at_ms` remains 0; legacy untimed reasoning
+        // must not stamp wall-clock time on read.
+        let mut reasoning = crate::model::ActivityItem::from_reasoning(
+            crate::model::ReasoningBlock {
+                content: "Thinking".into(),
+                started_at_ms: 1_070_000,
+                finished_at_ms: 1_120_000,
+            },
+            false,
+        );
+        reasoning.finished_at_ms = 0;
+        let reasoning_block = TranscriptBlock {
+            after_message: 1,
+            turn_id: None,
+            activities: vec![reasoning],
+        };
+        conn.execute(
+            "INSERT INTO transcript_blocks(session_id, position, data) VALUES(?1, 1, ?2)",
+            rusqlite::params![
+                session.to_string(),
+                serde_json::to_string(&reasoning_block).unwrap()
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            read()["last_activity_at"],
+            HistoryTimezone::Utc.format_rfc3339(1_120)
+        );
+
+        let legacy_reasoning = json!({
+            "after_message": 1,
+            "content": {
+                "kind": "reasoning",
+                "data": {
+                    "content": "Legacy thought",
+                    "started_at_ms": 0,
+                    "finished_at_ms": 0
+                }
+            }
+        });
+        conn.execute(
+            "UPDATE transcript_blocks SET data = ?2 WHERE session_id = ?1 AND position = 1",
+            rusqlite::params![session.to_string(), legacy_reasoning.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            read()["last_activity_at"],
+            HistoryTimezone::Utc.format_rfc3339(1_000)
+        );
     }
 
     #[test]

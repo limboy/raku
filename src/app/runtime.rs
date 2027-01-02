@@ -3122,6 +3122,7 @@ impl Raku {
                 pending_user_input: None,
                 last_driver_error: None,
                 last_active_at: Instant::now(),
+                last_response_at: Instant::now(),
                 last_background_refresh_at: Instant::now()
                     .checked_sub(BACKGROUND_WORK_REFRESH_INTERVAL)
                     .unwrap_or_else(Instant::now),
@@ -3907,6 +3908,7 @@ impl Raku {
             runtime.pending_approvals.clear();
             runtime.pending_user_input = None;
             runtime.last_active_at = Instant::now();
+            runtime.expect_provider_response();
         }
         self.clear_blocking_plan(session_id);
         // The transcript already shows the turn — the prompt message, its

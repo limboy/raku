@@ -918,6 +918,22 @@ impl Raku {
             .find(|item| item.origin_activity_id.as_deref() == Some(activity_id))
     }
 
+    /// Whether the selected session currently paints a live working clock
+    /// (`elapsed_label` / quiet-turn notice). Normally the working row's
+    /// shimmer leases the pulse clock; under Reduce Motion that clock is off,
+    /// so the 1 s maintenance tick drives clock and quiet-notice updates.
+    fn session_shows_live_clock(&self, session_id: Uuid) -> bool {
+        self.state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .is_some_and(|session| {
+                session.status.is_busy()
+                    && session.status != SessionStatus::Background
+                    && session.active_turn_id().is_some()
+            })
+    }
+
     pub(super) fn maybe_refresh_background_work(&mut self, cx: &mut Context<Self>) {
         let mut output_changed = false;
         for registry in self.background_work.values_mut() {
@@ -942,7 +958,10 @@ impl Raku {
         }
 
         if self.last_background_work_tick.elapsed() >= BACKGROUND_WORK_TICK_INTERVAL
-            && selected.is_some_and(|session_id| self.session_has_live_background_work(session_id))
+            && selected.is_some_and(|session_id| {
+                self.session_has_live_background_work(session_id)
+                    || (cx.reduce_motion() && self.session_shows_live_clock(session_id))
+            })
         {
             self.last_background_work_tick = Instant::now();
             cx.notify();

@@ -1348,6 +1348,7 @@ impl Raku {
                         .driver
                         .respond_plan(request_id, PlanDecision::Approve);
                     runtime.last_active_at = Instant::now();
+                    runtime.expect_provider_response();
                 }
             }
             // Codex ended the planning turn; implementing is the next turn,
@@ -1445,6 +1446,7 @@ impl Raku {
             .driver
             .respond_plan(request_id, PlanDecision::Revise { feedback });
         runtime.last_active_at = Instant::now();
+        runtime.expect_provider_response();
         if let Some(session) = self.state.session_mut(session_id) {
             // The feedback joins the running turn, like a steer.
             session.push_user_message_with_tokens(
@@ -1835,10 +1837,11 @@ impl Raku {
             match pending.delivery {
                 UserInputDelivery::Request | UserInputDelivery::CancellableRequest => {
                     let answers = pending.answers();
-                    if let Some(runtime) = self.runtimes.get(&session_id) {
+                    if let Some(runtime) = self.runtimes.get_mut(&session_id) {
                         runtime
                             .driver
                             .respond_user_input(pending.request_id, answers);
+                        runtime.expect_provider_response();
                     }
                     if let Some(session) = self.state.session_mut(session_id) {
                         session.status = SessionStatus::Working;
@@ -1882,10 +1885,11 @@ impl Raku {
         };
         self.set_user_input_field(None, false, cx);
         if pending.delivery == UserInputDelivery::CancellableRequest {
-            if let Some(runtime) = self.runtimes.get(&session_id) {
+            if let Some(runtime) = self.runtimes.get_mut(&session_id) {
                 runtime
                     .driver
                     .respond_user_input(pending.request_id, Vec::new());
+                runtime.expect_provider_response();
             }
             if let Some(session) = self.state.session_mut(session_id) {
                 session.status = SessionStatus::Working;

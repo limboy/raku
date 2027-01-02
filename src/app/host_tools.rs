@@ -2130,6 +2130,9 @@ impl super::Raku {
     }
 
     pub(super) fn restore_session_status_after_approval(&mut self, session_id: Uuid) {
+        if let Some(runtime) = self.runtimes.get_mut(&session_id) {
+            runtime.expect_provider_response();
+        }
         self.restore_session_status_after_approval_with_runtime(session_id, None);
     }
 

@@ -2135,6 +2135,8 @@ transcript.you_stopped_after:
   en: You stopped after %{duration}
 transcript.working:
   en: Working
+transcript.no_response:
+  en: No response from %{provider} for %{duration}
 transcript.live_command:
   en: Running a command
 transcript.live_file_change:

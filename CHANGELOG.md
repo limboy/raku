@@ -16,6 +16,9 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Say so when an agent goes quiet: after 3 minutes without a response, the working row shows "No response from Antigravity for 3m" (or whichever provider it is) until it answers. It stays hidden while a command, tool, or subagent is running, or while the agent is waiting for you
+- Exported sessions, and sessions attached to a message, show their status and when they were last active. Agents reading your history see both too, and session listings include status
+
 ## [4.6.0] - 2026-12-31
 
 - Thinking rows no longer use your Text Generation model, which made a request after every thought. They show the thought's opening line instead, and the model is still used for session titles, commit messages, and subagent descriptions

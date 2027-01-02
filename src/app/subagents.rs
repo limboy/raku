@@ -553,6 +553,7 @@ impl SessionRuntime {
         match self.subagent_handoff.resume(session, input) {
             Ok(prompt) => {
                 self.last_active_at = Instant::now();
+                self.expect_provider_response();
                 self.driver.prompt(prompt);
                 None
             }

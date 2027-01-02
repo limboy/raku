@@ -2721,9 +2721,12 @@ impl Raku {
                             &ctx,
                         ));
                     }
+                    let quiet = member.and_then(|member| self.quiet_turn_notice(member));
                     // Blocked on the approval card above the composer.
                     let label = if self.awaits_approval(member_id) {
                         tr!("group.status_needs_approval")
+                    } else if quiet.is_some() {
+                        tr!("group.status_replying")
                     } else {
                         member
                             .and_then(live_activity_label)
@@ -2748,7 +2751,10 @@ impl Raku {
                                 theme.text,
                                 theme.canvas,
                             ))
-                            .child(elapsed_label(elapsed, theme)),
+                            .child(elapsed_label(elapsed, theme))
+                            .children(
+                                quiet.map(|notice| quiet_turn::quiet_turn_label(notice, theme)),
+                            ),
                     );
                 }
             }
@@ -2774,8 +2780,12 @@ impl Raku {
             .unwrap_or(0);
         // A parked turn is waiting on detached work, not working.
         let parked = session.is_some_and(|session| session.status == SessionStatus::Background);
+        let quiet = session.and_then(|session| self.quiet_turn_notice(session));
         let label = if parked {
             tr!("transcript.waiting_background")
+        } else if quiet.is_some() {
+            // The last step is over, so naming it would claim it still runs.
+            tr!("transcript.working")
         } else {
             session
                 .and_then(live_activity_label)
@@ -2802,7 +2812,8 @@ impl Raku {
                 theme.text,
                 theme.canvas,
             ))
-            .when(!parked, |row| row.child(elapsed_label(elapsed, theme)));
+            .when(!parked, |row| row.child(elapsed_label(elapsed, theme)))
+            .children(quiet.map(|notice| quiet_turn::quiet_turn_label(notice, theme)));
         // The agent's task list sits right above the row that says what it
         // is doing; both exist exactly while the turn runs.
         let task_list = self.render_task_list(cx);

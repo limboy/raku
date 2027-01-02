@@ -1043,6 +1043,7 @@ transcript.worked: 已完成
 transcript.worked_for: 用时 %{duration}
 transcript.you_stopped_after: 你在工作 %{duration} 后停止了
 transcript.working: 工作中
+transcript.no_response: "%{provider} 已 %{duration} 无响应"
 transcript.live_command: 正在运行命令
 transcript.live_file_change: 正在编辑文件
 transcript.live_file_read: 正在读取文件

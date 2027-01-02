@@ -244,6 +244,9 @@ impl Raku {
         ) {
             runtime.last_active_at = Instant::now();
         }
+        if quiet_turn::is_provider_response(&event) {
+            runtime.last_response_at = Instant::now();
+        }
         // A successful provider reply can be interim. Reuse the native
         // background wait UI, but Raku owns the wake for delegated tools.
         let event = if let DriverEvent::TurnFinished { success, .. } = &event

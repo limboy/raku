@@ -901,6 +901,10 @@ struct SessionRuntime {
     last_driver_error: Option<String>,
     /// When this session last sent or received anything, for idle reaping.
     last_active_at: Instant,
+    /// When the provider was last heard from, or last handed something to act
+    /// on, for the quiet-turn notice. Unlike `last_active_at`, events Raku
+    /// polls for itself do not move it.
+    last_response_at: Instant,
     /// Background-process snapshots are provider IPC. Keep the polling clock
     /// on the runtime so switching tasks never creates duplicate probes.
     last_background_refresh_at: Instant,
@@ -1764,6 +1768,7 @@ mod project_picker;
 mod provider_prompts;
 mod provider_updates;
 mod quick_entry;
+mod quiet_turn;
 mod quit;
 mod render;
 mod right_panel;
